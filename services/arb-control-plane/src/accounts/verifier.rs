@@ -1,0 +1,526 @@
+//! 交易所账户连通性预热测速、时钟偏移校准与只读密钥权限独立核验器。
+
+use super::*;
+use super::region::resolve_detected_region;
+use crate::execution::hyperliquid_signer::{normalize_eth_address, HyperliquidEip712Signer};
+
+/// 解析交易所真实 API 权限查询响应（Binance `/sapi/v1/account/apiRestrictions`、OKX `/api/v5/account/config`、Bybit `/v5/user/query-api`），
+/// 检测当前 API Key 是否开启了高危提币（Withdraw）权限（零提币密钥红线）。
+pub fn detect_exchange_withdraw_permission(
+    exchange: ExchangeId,
+    payload: &serde_json::Value,
+) -> bool {
+    match exchange {
+        ExchangeId::Binance => payload
+            .get("enableWithdrawals")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        ExchangeId::Okx => {
+            if let Some(perm) = payload.get("perm").and_then(serde_json::Value::as_str) {
+                if perm.to_ascii_lowercase().contains("withdraw") {
+                    return true;
+                }
+            }
+            payload
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.get("perm")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|p| p.to_ascii_lowercase().contains("withdraw"))
+                    })
+                })
+        }
+        ExchangeId::Bybit => {
+            let root = payload.get("result").unwrap_or(payload);
+            root.get("permissions")
+                .and_then(|p| p.get("Wallet"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|entry| entry.to_ascii_lowercase().contains("withdraw"))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// 检测 Hyperliquid 账户配置的私钥是否为拥有完整链上提币权的主钱包 L1 私钥（而非仅具挂撤单权限的 API Wallet Agent 子密钥）。
+pub fn is_hyperliquid_l1_master_private_key(api_key: &str, api_secret: &str) -> bool {
+    let trimmed_sec = api_secret.trim();
+    if trimmed_sec.is_empty() {
+        return false;
+    }
+    let Ok(signer) = HyperliquidEip712Signer::from_private_key_hex(trimmed_sec) else {
+        return false;
+    };
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
+        return true;
+    }
+    normalize_eth_address(trimmed_key)
+        .map(|master_addr| signer.address_hex().eq_ignore_ascii_case(&master_addr))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountDiagnosticsReport {
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    pub reachable: bool,
+    pub rtt_ms: u64,
+    pub server_clock_offset_ms: i64,
+    pub clock_sync_healthy: bool,
+    pub credentials_configured: bool,
+    pub margin_mode: AccountMarginMode,
+    pub recommended_region: String,
+    pub server_timezone: String,
+    pub server_utc_offset: String,
+    pub detected_edge_pop: String,
+    pub region_detect_source: String,
+    pub diagnostic_notes: String,
+}
+
+impl AccountRegistry {
+    /// 先发送一次不计时的预热请求激活 Keep-Alive TLS 会话，再在热连接上精确测量源站单次 HTTPS RTT 与本地中点时间戳（Hyperliquid 使用 `POST /info`）。
+    pub(super) async fn probe_warm_time_endpoint(
+        &self,
+        exchange: ExchangeId,
+        time_url: &str,
+    ) -> (
+        u64,
+        i64,
+        std::result::Result<reqwest::Response, reqwest::Error>,
+    ) {
+        let send_probe = || {
+            if exchange == ExchangeId::Hyperliquid {
+                self.http
+                    .post(time_url)
+                    .json(&serde_json::json!({ "type": "meta" }))
+                    .send()
+            } else {
+                self.http.get(time_url).send()
+            }
+        };
+        if let Ok(warm_resp) = send_probe().await {
+            let _ = warm_resp.bytes().await;
+        }
+        let start = Instant::now();
+        let local_before = Utc::now().timestamp_millis();
+        let resp = send_probe().await;
+        let rtt_ms = (start.elapsed().as_millis() as u64).max(1);
+        let local_mid = local_before + (rtt_ms as i64 / 2);
+        (rtt_ms, local_mid, resp)
+    }
+
+    /// 将在线执行节点心跳上报的各交易所热连接最低 RTT 实时同步到内存账户状态，使集群拓扑、推荐地区与状态列延迟保持一致。
+    pub fn sync_live_venue_latencies(&self, best_by_venue: &[(ExchangeId, String, String, u64)]) {
+        if best_by_venue.is_empty() {
+            return;
+        }
+        let mut guard = self.accounts.write();
+        for slot in guard.values_mut() {
+            if !slot.enabled {
+                continue;
+            }
+            let Some((_, worker_region, worker_id, rtt_ms)) = best_by_venue
+                .iter()
+                .find(|(ex, _, _, _)| *ex == slot.exchange)
+            else {
+                continue;
+            };
+            slot.last_rtt_ms = Some(*rtt_ms);
+            slot.detected_edge_pop = format!("{} ({}ms)", worker_id, rtt_ms);
+            if slot.region_detect_source.is_empty()
+                || slot.region_detect_source == "topology_auto"
+                || slot.region_detect_source == "fleet_rtt"
+            {
+                if let Some((reg, tz, off)) = region_timezone_from_cloud_region(worker_region) {
+                    slot.recommended_region = reg.to_string();
+                    slot.server_timezone = tz.to_string();
+                    slot.server_utc_offset = off.to_string();
+                    slot.region_detect_source = "fleet_rtt".to_string();
+                }
+            }
+            if slot.last_health_status.starts_with("ONLINE (") {
+                slot.last_health_status =
+                    format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, slot.clock_offset_ms);
+            }
+        }
+    }
+
+    /// 只读验证已启用的实盘和测试网账户，跳过刚保存或手动验证过的账户。
+    pub async fn refresh_credential_access(&self, account_id: &str) {
+        const MIN_CHECK_INTERVAL_MS: i64 = 60_000;
+        let Some(acc) = self.get(account_id) else {
+            return;
+        };
+        let active = acc.enabled && acc.environment != AccountEnvironment::LocalPaper;
+        if !active || !acc.has_api_credentials() {
+            return;
+        }
+        let checked_at_ms = Utc::now().timestamp_millis();
+        if let Some(previous) = acc.credential_access {
+            if checked_at_ms - previous.checked_at_ms < MIN_CHECK_INTERVAL_MS {
+                return;
+            }
+        }
+        let mut access = CredentialAccess {
+            authenticated: false,
+            checked_at_ms,
+        };
+        let Ok((key, secret, passphrase)) = self.decrypt_account_snapshot(&acc) else {
+            self.update_credential_verify_status(&acc, access, None);
+            return;
+        };
+        let query = WalletBalanceQuery {
+            exchange: acc.exchange,
+            is_testnet: acc.environment == AccountEnvironment::ExchangeTestnet,
+            api_key: &key,
+            api_secret: &secret,
+            passphrase: &passphrase,
+            clock_offset_ms: acc.clock_offset_ms,
+        };
+        let report = self
+            .verify_and_probe_withdraw_permissions(&self.http, &query)
+            .await;
+        access.authenticated = report.authenticated;
+        self.update_credential_verify_status(
+            &acc,
+            access,
+            report
+                .authenticated
+                .then_some(report.withdraw_enabled_warning),
+        );
+    }
+
+    /// 执行零下单鉴权与余额核验，并针对 OKX / Bybit / Hyperliquid 补充探测真实 API 提币权限位（Binance 已在 `verify_exchange_credentials` 内探测 `enableWithdrawals`）。
+    pub async fn verify_and_probe_withdraw_permissions(
+        &self,
+        client: &reqwest::Client,
+        query: &WalletBalanceQuery<'_>,
+    ) -> crate::execution::live::CredentialVerifyReport {
+        let mut report = verify_exchange_credentials(client, query).await;
+        if query.exchange == ExchangeId::Hyperliquid
+            && is_hyperliquid_l1_master_private_key(query.api_key, query.api_secret)
+        {
+            report.withdraw_enabled_warning = true;
+        }
+        if report.authenticated && !query.is_testnet {
+            match query.exchange {
+                ExchangeId::Okx => {
+                    if let Ok(cfg_json) = crate::execution::exchange_ledger::okx_get_json(
+                        client,
+                        "/api/v5/account/config",
+                        query,
+                    )
+                    .await
+                    {
+                        if detect_exchange_withdraw_permission(ExchangeId::Okx, &cfg_json) {
+                            report.withdraw_enabled_warning = true;
+                        }
+                    }
+                }
+                ExchangeId::Bybit => {
+                    if let Ok(api_json) = crate::execution::exchange_ledger::bybit_get_json(
+                        client,
+                        "https://api.bybit.com",
+                        "/v5/user/query-api",
+                        "",
+                        query,
+                    )
+                    .await
+                    {
+                        if detect_exchange_withdraw_permission(ExchangeId::Bybit, &api_json) {
+                            report.withdraw_enabled_warning = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        report
+    }
+
+    /// 按请求发起时间写入匹配当前密钥的结果，忽略换钥、删除或乱序返回的旧请求。
+    pub fn update_credential_verify_status(
+        &self,
+        tested: &ExchangeAccount,
+        access: CredentialAccess,
+        withdraw_warn: Option<bool>,
+    ) {
+        let mut accounts = self.accounts.write();
+        let Some(slot) = accounts.get_mut(&tested.account_id) else {
+            return;
+        };
+        let outdated = slot
+            .credential_access
+            .is_some_and(|check| check.checked_at_ms > access.checked_at_ms);
+        if outdated || !slot.same_credentials(tested) {
+            return;
+        }
+        slot.credential_access = Some(access);
+        let changed_warning =
+            withdraw_warn.filter(|warning| *warning != slot.withdraw_permission_warning);
+        if let Some(withdraw_warn) = changed_warning {
+            slot.withdraw_permission_warning = withdraw_warn;
+            slot.version = slot.version.max(1).saturating_add(1);
+            let updated = slot.clone();
+            drop(accounts);
+            self.persist_account(&updated);
+        }
+    }
+
+    /// 探测交易所公开时间端点以校准时钟偏移、测量网络 RTT，并自动检测交易所服务器所在时区与推荐部署地区。
+    pub async fn run_diagnostics(&self, account_id: &str) -> Result<AccountDiagnosticsReport> {
+        self.run_diagnostics_with_fleet(account_id, None).await
+    }
+
+    /// 结合可选的集群多节点实测最低延迟线索与热连接 HTTPS 探测，消除冷握手虚高偏差并统一账户延迟与时钟校准结果。
+    pub async fn run_diagnostics_with_fleet(
+        &self,
+        account_id: &str,
+        fleet_hint: Option<(String, String, u64)>,
+    ) -> Result<AccountDiagnosticsReport> {
+        let acc = self
+            .get(account_id)
+            .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", account_id))?;
+
+        let time_url = match acc.exchange {
+            ExchangeId::Binance => format!("{}/api/v3/time", acc.effective_spot_rest_url()),
+            ExchangeId::Okx => format!("{}/api/v5/public/time", acc.effective_spot_rest_url()),
+            ExchangeId::Bybit => format!("{}/v5/market/time", acc.effective_spot_rest_url()),
+            ExchangeId::Astralx => format!("{}/openapi/time", acc.effective_spot_rest_url()),
+            ExchangeId::Hotcoin => format!("{}/v1/common/timestamp", acc.effective_spot_rest_url()),
+            ExchangeId::Hyperliquid => format!("{}/info", acc.effective_spot_rest_url()),
+        };
+
+        let (warm_http_rtt_ms, local_mid, resp) =
+            self.probe_warm_time_endpoint(acc.exchange, &time_url).await;
+        let display_rtt_ms = fleet_hint
+            .as_ref()
+            .map_or(warm_http_rtt_ms, |(_, _, worker_rtt)| *worker_rtt);
+
+        let (reachable, server_ts_opt, edge_pop, note) = match resp {
+            Ok(r) if r.status().is_success() => {
+                let pop = extract_edge_pop_from_headers(r.headers());
+                let header_date_ms = r
+                    .headers()
+                    .get(reqwest::header::DATE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+                    .map(|dt| dt.timestamp_millis());
+                let val: serde_json::Value = r.json().await.unwrap_or_default();
+                let srv_ms = parse_exchange_server_time_ms(acc.exchange, &val).or(header_date_ms);
+                (
+                    true,
+                    srv_ms,
+                    pop,
+                    format!(
+                        "Warm Keep-Alive HTTPS reachable ({}ms RTT); server clock & region calibrated",
+                        display_rtt_ms
+                    ),
+                )
+            }
+            Ok(r) => {
+                let pop = extract_edge_pop_from_headers(r.headers());
+                (
+                    false,
+                    None,
+                    pop,
+                    format!(
+                        "HTTP {} returned from {} (WS/Paper operational)",
+                        r.status(),
+                        time_url
+                    ),
+                )
+            }
+            Err(e) => (false, None, None, format!("Connection error: {}", e)),
+        };
+
+        let rtt_ms = if reachable {
+            display_rtt_ms
+        } else {
+            warm_http_rtt_ms
+        };
+        let offset_ms = server_ts_opt.map_or(0, |srv| srv - local_mid);
+        let hint_ref = fleet_hint
+            .as_ref()
+            .map(|(reg, nid, rtt)| (reg.as_str(), nid.as_str(), *rtt));
+        let (rec_reg, srv_tz, srv_off, pop_detail, detect_src) = resolve_detected_region(
+            acc.exchange,
+            hint_ref,
+            edge_pop.as_deref(),
+            reachable.then_some(rtt_ms),
+        );
+
+        if let Some(slot) = self.accounts.write().get_mut(account_id) {
+            slot.clock_offset_ms = offset_ms;
+            if reachable {
+                slot.last_rtt_ms = Some(rtt_ms);
+                slot.last_health_status = format!("ONLINE ({}ms, drift {:+}ms)", rtt_ms, offset_ms);
+            } else if slot.environment != AccountEnvironment::LocalPaper {
+                slot.last_health_status = "WS_ONLY / PAPER".to_string();
+            }
+            slot.recommended_region = rec_reg.clone();
+            slot.server_timezone = srv_tz.clone();
+            slot.server_utc_offset = srv_off.clone();
+            slot.detected_edge_pop = pop_detail.clone();
+            slot.region_detect_source = detect_src.clone();
+        }
+
+        Ok(AccountDiagnosticsReport {
+            account_id: acc.account_id.clone(),
+            exchange: acc.exchange,
+            reachable,
+            rtt_ms,
+            server_clock_offset_ms: offset_ms,
+            clock_sync_healthy: offset_ms.abs() < 1000,
+            credentials_configured: acc.has_api_credentials(),
+            margin_mode: acc.margin_mode,
+            recommended_region: rec_reg,
+            server_timezone: srv_tz,
+            server_utc_offset: srv_off,
+            detected_edge_pop: pop_detail,
+            region_detect_source: detect_src,
+            diagnostic_notes: note,
+        })
+    }
+}
+
+/// 从各交易所时间接口 JSON 响应中提取毫秒级服务器时间戳。
+fn parse_exchange_server_time_ms(exchange: ExchangeId, val: &serde_json::Value) -> Option<i64> {
+    match exchange {
+        ExchangeId::Binance => val["serverTime"].as_i64(),
+        ExchangeId::Okx => val["data"][0]["ts"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok()),
+        ExchangeId::Bybit => val["time"].as_i64().or_else(|| {
+            val["result"]["timeSecond"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|sec| sec * 1000)
+        }),
+        ExchangeId::Astralx => val["serverTime"]
+            .as_i64()
+            .or_else(|| val["data"]["serverTime"].as_i64()),
+        ExchangeId::Hotcoin => val["data"]
+            .as_i64()
+            .or_else(|| val["data"].as_str().and_then(|s| s.parse::<i64>().ok()))
+            .or_else(|| val["time"].as_i64()),
+        ExchangeId::Hyperliquid => val["time"].as_i64(),
+    }
+}
+
+pub(super) trait MutexExt<T> {
+    fn write_or_init(&self) -> parking_lot::MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn write_or_init(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.lock()
+    }
+}
+
+#[cfg(test)]
+mod credential_access_tests {
+    use super::*;
+
+    /// 同一交易所各账户的验证结果独立，公开测速与乱序请求均不能覆盖最近的验证结果。
+    #[test]
+    pub(super) fn access_is_per_account_and_independent_of_network_health() {
+        let registry = AccountRegistry::default();
+        let mut first = AccountRegistry::default_hotcoin_account();
+        first.last_health_status = "ONLINE (4ms, drift +1ms)".into();
+        let mut second = first.clone();
+        second.account_id = "second".into();
+        for account in [&first, &second] {
+            registry
+                .accounts
+                .write()
+                .insert(account.account_id.clone(), account.clone());
+        }
+        let failed = CredentialAccess {
+            authenticated: false,
+            checked_at_ms: 200,
+        };
+        let passed = CredentialAccess {
+            authenticated: true,
+            checked_at_ms: 100,
+        };
+        registry.update_credential_verify_status(&first, failed, None);
+        registry.update_credential_verify_status(&first, passed, Some(true));
+        registry.update_credential_verify_status(&second, passed, None);
+
+        let current = registry.get(&first.account_id).unwrap();
+        assert_eq!(current.last_health_status, first.last_health_status);
+        assert!(!current.credential_access.unwrap().authenticated);
+        assert!(
+            registry
+                .get(&second.account_id)
+                .unwrap()
+                .credential_access
+                .unwrap()
+                .authenticated
+        );
+        let payload = serde_json::to_value(current).unwrap();
+        assert_eq!(payload["credential_access"]["checked_at_ms"], 200);
+        assert_eq!(payload["credential_access"].as_object().unwrap().len(), 2);
+    }
+
+    /// 检测过程中更换私钥或切换环境，旧请求不得把新配置标成已通过。
+    #[test]
+    pub(super) fn rejects_results_from_previous_credentials_or_environment() {
+        let registry = AccountRegistry::default();
+        let tested = AccountRegistry::default_hotcoin_account();
+        let mut rotated = tested.clone();
+        rotated.encrypted_api_secret = "replaced".into();
+        let mut switched = tested.clone();
+        switched.environment = AccountEnvironment::ExchangeTestnet;
+        let passed = CredentialAccess {
+            authenticated: true,
+            checked_at_ms: 100,
+        };
+        for updated in [rotated, switched] {
+            registry
+                .accounts
+                .write()
+                .insert(updated.account_id.clone(), updated);
+            registry.update_credential_verify_status(&tested, passed, Some(true));
+            let current = registry.get(&tested.account_id).unwrap();
+            assert!(current.credential_access.is_none());
+            assert!(!current.withdraw_permission_warning);
+        }
+    }
+
+    /// 通过无法解密的测试占位符验证自动检测的范围和失败状态，全程不访问交易所。
+    #[tokio::test]
+    pub(super) async fn automatic_checks_skip_paper_and_disabled_accounts() {
+        let registry = AccountRegistry::default();
+        let mut account = AccountRegistry::default_hotcoin_account();
+        let id = account.account_id.clone();
+        account.encrypted_api_key = "invalid-ciphertext".into();
+        account.encrypted_api_secret = "invalid-ciphertext".into();
+        for (environment, enabled) in [
+            (AccountEnvironment::LocalPaper, true),
+            (AccountEnvironment::Mainnet, false),
+        ] {
+            account.environment = environment;
+            account.enabled = enabled;
+            registry
+                .accounts
+                .write()
+                .insert(id.clone(), account.clone());
+            registry.refresh_credential_access(&id).await;
+            assert!(registry.get(&id).unwrap().credential_access.is_none());
+        }
+        account.enabled = true;
+        registry.accounts.write().insert(id.clone(), account);
+        registry.refresh_credential_access(&id).await;
+        let result = registry.get(&id).unwrap().credential_access.unwrap();
+        assert!(!result.authenticated);
+        assert!(result.checked_at_ms > 0);
+    }
+}

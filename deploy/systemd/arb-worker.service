@@ -1,0 +1,26 @@
+[Unit]
+Description=ArbitrageOS High-Frequency Sharded Execution Worker (arb-worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/arbitrage/cluster.env
+WorkingDirectory=/opt/arbitrage
+ExecStart=/opt/arbitrage/bin/arb-worker \
+  --node-id ${ARB_WORKER_NODE_ID} \
+  --region ${ARB_WORKER_REGION} \
+  --zone ${ARB_WORKER_ZONE} \
+  --control-url ${ARB_CONTROL_PLANE_URL} \
+  --listen-host 127.0.0.1 \
+  --listen-port 9091 \
+  --wal-path /opt/arbitrage/worker/execution-crash.redb \
+  --shards 2 \
+  --mode live \
+  --feed live
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

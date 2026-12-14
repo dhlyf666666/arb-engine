@@ -1,0 +1,87 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arb-types",
+    "crates/arb-runtime",
+    "crates/arb-config",
+    "crates/arb-security",
+    "crates/arb-state",
+    "crates/arb-strategy",
+    "crates/arb-venues",
+    "crates/arb-ledger",
+    "crates/arb-oms",
+    "services/arb-control-plane",
+    "services/arb-reconciler",
+    "services/arb-worker",
+    "services/arb-desk-api",
+]
+
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+arb-types = { path = "crates/arb-types" }
+arb-runtime = { path = "crates/arb-runtime" }
+arb-config = { path = "crates/arb-config" }
+arb-security = { path = "crates/arb-security" }
+arb-state = { path = "crates/arb-state" }
+arb-strategy = { path = "crates/arb-strategy" }
+arb-venues = { path = "crates/arb-venues" }
+arb-ledger = { path = "crates/arb-ledger" }
+arb-oms = { path = "crates/arb-oms" }
+
+aes-gcm = "0.10"
+anyhow = "1.0"
+arc-swap = "1.7"
+arrow-array = { version = "54", default-features = false }
+arrow-schema = { version = "54", default-features = false }
+async-trait = "0.1"
+axum = "0.7"
+base64 = "0.22"
+bincode = "1.3"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crc = "3.2"
+crossbeam-utils = "0.8"
+dashmap = "6.1"
+dotenvy = "0.15"
+futures-util = "0.3"
+hdrhistogram = { version = "7.5", default-features = false }
+hex = "0.4"
+hmac = "0.12"
+k256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+parking_lot = "0.12"
+parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+rand = "0.8"
+redb = "2.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust_decimal = { version = "1.36", features = ["serde", "serde-with-str", "maths"] }
+rust_decimal_macros = "1.36"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+snap = "1.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros", "rust_decimal", "json", "uuid"] }
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+

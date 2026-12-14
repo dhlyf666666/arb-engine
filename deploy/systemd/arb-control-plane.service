@@ -1,0 +1,21 @@
+[Unit]
+Description=ArbitrageOS Control-Plane & Fleet Coordinator (arb-control-plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/arbitrage/cluster.env
+WorkingDirectory=/opt/arbitrage
+ExecStart=/opt/arbitrage/bin/arb-control-plane \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --desk-api-url ${ARB_DESK_API_PUBLIC_URL} \
+  --data-dir /opt/arbitrage/system/data \
+  --external-reconciler
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

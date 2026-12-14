@@ -1,0 +1,825 @@
+//! 对冲持仓逐笔盯市（Mark-to-Market）、强平距离风险估值、资金费率周期结算与双腿联动退场执行器。
+
+use super::*;
+
+impl PositionManager {
+    /// 刷新全部在途对冲持仓的实时盘口价差、强平距离与年化费率，返回满足风控减仓或真实费率收敛退出的持仓 ID。
+    pub fn mark_to_market(&self, store: &MarketStore, auto_exit_apr_pct: Decimal) -> Vec<Uuid> {
+        let mut to_close = Vec::new();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut guard = self.positions.write();
+
+        for pos in guard.iter_mut() {
+            if pos.status != PositionStatus::Open {
+                continue;
+            }
+            let use_ema = self.exit_policy == PositionExitPolicy::LiveWorker;
+            let has_live_apr = Self::refresh_position_quotes_and_apr(pos, store, use_ema);
+            Self::refresh_position_risk_and_pnl(pos, Some(store));
+            let both_books_fresh = Self::are_hedged_books_fresh(pos, store, now_ms);
+            let trigger = match self.exit_policy {
+                PositionExitPolicy::LiveWorker => Self::should_trigger_auto_exit(
+                    pos,
+                    now_ms,
+                    auto_exit_apr_pct,
+                    has_live_apr,
+                    both_books_fresh,
+                ),
+                PositionExitPolicy::ControlPlane => {
+                    if !pos.is_funding() {
+                        false
+                    } else {
+                        let yield_collapsed = has_live_apr
+                            && (now_ms - pos.opened_at_ms)
+                                > CONTROL_PLANE_MIN_HOLD_BEFORE_YIELD_EXIT_MS
+                            && pos.current_apr_pct < auto_exit_apr_pct;
+                        pos.distance_to_liq_pct < MIN_SAFE_LIQ_DISTANCE_PCT || yield_collapsed
+                    }
+                }
+            };
+            if trigger {
+                to_close.push(pos.id);
+            }
+        }
+
+        to_close
+    }
+
+    /// 校验对冲组合多空双腿盘口是否同时处于新鲜有效窗口内，杜绝单所断流造成虚跳价差触发误止损。
+    pub(super) fn are_hedged_books_fresh(
+        pos: &HedgedPosition,
+        store: &MarketStore,
+        now_ms: i64,
+    ) -> bool {
+        let is_funding = pos.is_funding();
+        store
+            .validate_leg_freshness(
+                pos.exchange,
+                &pos.symbol,
+                pos.long_instrument,
+                now_ms,
+                is_funding,
+                EXIT_SPREAD_BOOK_MAX_AGE_MS,
+            )
+            .is_ok()
+            && store
+                .validate_leg_freshness(
+                    pos.short_venue(),
+                    &pos.symbol,
+                    InstrumentType::Perp,
+                    now_ms,
+                    is_funding,
+                    EXIT_SPREAD_BOOK_MAX_AGE_MS,
+                )
+                .is_ok()
+    }
+
+    pub(super) fn resolve_leg_funding_rate(
+        store: &MarketStore,
+        exchange: ExchangeId,
+        symbol: &str,
+        use_ema: bool,
+    ) -> Option<Decimal> {
+        let tick = store.get_funding(exchange, symbol)?;
+        if use_ema && tick.source == crate::types::FeedSource::LiveWs {
+            store
+                .smoothed_funding_rate(exchange, symbol)
+                .or(Some(tick.funding_rate))
+        } else {
+            Some(tick.funding_rate)
+        }
+    }
+
+    /// 用最新盘口与资金费率行情刷新持仓报价与年化收益率；仅当所需费率腿均已在行情库就绪时返回 `true`。
+    pub(super) fn refresh_position_quotes_and_apr(
+        pos: &mut HedgedPosition,
+        store: &MarketStore,
+        use_ema: bool,
+    ) -> bool {
+        let short_venue = pos.short_venue();
+        if let Some(long_book) = store.get_book(pos.exchange, &pos.symbol, pos.long_instrument) {
+            if let Some(bid) = long_book.best_bid() {
+                pos.current_spot_price = bid.price;
+            }
+        }
+        if let Some(perp_book) = store.get_book(short_venue, &pos.symbol, InstrumentType::Perp) {
+            if let Some(ask) = perp_book.best_ask() {
+                pos.current_perp_price = ask.price;
+            }
+        }
+        let long_fx = store.venue_quote_to_usdt_rate(pos.exchange, &pos.symbol);
+        let short_fx = store.venue_quote_to_usdt_rate(short_venue, &pos.symbol);
+        let cur_long_usdt = pos.current_spot_price * long_fx;
+        let cur_short_usdt = pos.current_perp_price * short_fx;
+        if cur_long_usdt > Decimal::ZERO {
+            pos.current_basis_bps =
+                (((cur_short_usdt - cur_long_usdt) / cur_long_usdt) * dec!(10000)).round_dp(2);
+        }
+
+        if pos.position_archetype == "cross_perp_funding" {
+            let long_hrs = store.funding_interval_hours(pos.exchange, &pos.symbol).max(1);
+            let short_hrs = store.funding_interval_hours(short_venue, &pos.symbol).max(1);
+            pos.funding_interval_hours = long_hrs.min(short_hrs);
+            if let (Some(long_rate), Some(short_rate)) = (
+                Self::resolve_leg_funding_rate(store, pos.exchange, &pos.symbol, use_ema),
+                Self::resolve_leg_funding_rate(store, short_venue, &pos.symbol, use_ema),
+            ) {
+                let short_apr =
+                    short_rate * dec!(100) * (Decimal::from(24) / Decimal::from(short_hrs)) * dec!(365);
+                let long_apr =
+                    long_rate * dec!(100) * (Decimal::from(24) / Decimal::from(long_hrs)) * dec!(365);
+                pos.current_apr_pct = (short_apr - long_apr).round_dp(2);
+                return true;
+            }
+            return false;
+        }
+        if !pos.is_basis_reversion() {
+            if let Some(short_rate) =
+                Self::resolve_leg_funding_rate(store, short_venue, &pos.symbol, use_ema)
+            {
+                let dyn_hrs = store
+                    .funding_interval_hours(short_venue, &pos.symbol)
+                    .min(pos.funding_interval_hours.max(1))
+                    .max(1);
+                pos.funding_interval_hours = dyn_hrs;
+                let apr =
+                    short_rate * dec!(100) * (Decimal::from(24) / Decimal::from(dyn_hrs)) * dec!(365);
+                pos.current_apr_pct = apr.round_dp(2);
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// 计算双腿距强平百分比、保证金占用率、ADL 档位与按结算稳定币汇率折算的未实现净盈亏。
+    pub(super) fn refresh_position_risk_and_pnl(pos: &mut HedgedPosition, store: Option<&MarketStore>) {
+        if pos.current_perp_price > Decimal::ZERO && pos.leverage > Decimal::ZERO {
+            let short_liq_px = pos.entry_perp_price
+                * (dec!(1) + (dec!(1) / pos.leverage) - PERP_MAINT_MARGIN_BUFFER);
+            let short_dist =
+                ((short_liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
+            let min_dist = if pos.long_instrument == InstrumentType::Perp
+                && pos.current_spot_price > Decimal::ZERO
+            {
+                let long_liq_px = pos.entry_spot_price
+                    * (dec!(1) - (dec!(1) / pos.leverage) + PERP_MAINT_MARGIN_BUFFER);
+                let long_dist =
+                    ((pos.current_spot_price - long_liq_px) / pos.current_spot_price) * dec!(100);
+                short_dist.min(long_dist)
+            } else {
+                short_dist
+            };
+            pos.distance_to_liq_pct = min_dist.max(Decimal::ZERO).round_dp(2);
+            pos.margin_ratio_pct = (dec!(100)
+                / (pos.leverage * (dec!(1) + min_dist / dec!(100)).max(dec!(0.2))))
+            .min(dec!(99.9))
+            .round_dp(1);
+        }
+
+        pos.adl_lights = if pos.current_apr_pct >= dec!(80) {
+            4
+        } else if pos.current_apr_pct >= dec!(50) {
+            3
+        } else if pos.current_apr_pct >= dec!(20) {
+            2
+        } else {
+            1
+        };
+
+        let (long_fx, short_fx) = Self::resolve_leg_fx_rates(pos, store);
+        let long_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty * long_fx;
+        let short_leg_pnl =
+            (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty * short_fx;
+        let basis_pnl_usd = long_leg_pnl + short_leg_pnl;
+        pos.unrealized_basis_pnl_usd = basis_pnl_usd.round_dp(4);
+        pos.net_pnl_usd =
+            (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd - pos.total_fees_usd)
+                .round_dp(4);
+    }
+
+    /// 解析多空双腿各自交易所原始计价币一次精确折算为 USD（`USDT`）的汇率乘数（消除二次汇率重复乘算）。
+    pub(super) fn resolve_leg_fx_rates(
+        pos: &HedgedPosition,
+        store: Option<&MarketStore>,
+    ) -> (Decimal, Decimal) {
+        let Some(s) = store else {
+            return (Decimal::ONE, Decimal::ONE);
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let long_fx = s
+            .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms)
+            .unwrap_or_else(|| s.venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms));
+        let short_fx = s
+            .try_venue_quote_to_usdt_rate_at(pos.short_venue(), &pos.symbol, now_ms)
+            .unwrap_or_else(|| {
+                s.venue_quote_to_usdt_rate_at(pos.short_venue(), &pos.symbol, now_ms)
+            });
+        (long_fx, short_fx)
+    }
+
+    /// 判断持仓是否触发强平保护、基差回归止盈/逆向止损（强制双腿盘口新鲜度校验）或已核验实时费率跌破退出线。
+    pub(super) fn should_trigger_auto_exit(
+        pos: &HedgedPosition,
+        now_ms: i64,
+        auto_exit_apr_pct: Decimal,
+        has_live_apr: bool,
+        both_books_fresh: bool,
+    ) -> bool {
+        if pos.distance_to_liq_pct < MIN_SAFE_LIQ_DISTANCE_PCT {
+            return true;
+        }
+        if pos.is_basis_reversion() {
+            let timed_out = (now_ms - pos.opened_at_ms) > MAX_BASIS_MR_HOLD_MS;
+            if !both_books_fresh {
+                return timed_out;
+            }
+            let converged = pos
+                .target_exit_basis_bps
+                .is_some_and(|target| pos.current_basis_bps <= target);
+            let adverse_stop_loss = (pos.current_basis_bps - pos.entry_basis_bps)
+                >= MAX_BASIS_MR_ADVERSE_STOP_LOSS_BPS;
+            return converged || adverse_stop_loss || timed_out;
+        }
+        let hold_elapsed_ms = now_ms - pos.opened_at_ms;
+        if !has_live_apr {
+            return false;
+        }
+        if pos.current_apr_pct <= NEGATIVE_BLEED_EXIT_APR_PCT
+            && hold_elapsed_ms >= MIN_HOLD_BEFORE_NEGATIVE_BLEED_EXIT_MS
+        {
+            return true;
+        }
+        let zero_yield_floor = auto_exit_apr_pct.min(Decimal::ZERO);
+        hold_elapsed_ms >= MIN_HOLD_BEFORE_ZERO_YIELD_EXIT_MS
+            && pos.current_apr_pct <= zero_yield_floor
+    }
+
+    /// 结算一次资金费率周期；任一必需合约腿缺失真实费率行情时严格跳过（Fail-Closed），绝不伪造 `+0.0003` 假收益！
+    pub fn settle_funding_interval(
+        &self,
+        store: &MarketStore,
+        portfolio: &AccountPortfolio,
+    ) -> Decimal {
+        let mut total_collected = Decimal::ZERO;
+        let mut guard = self.positions.write();
+
+        for pos in guard.iter_mut() {
+            if pos.status != PositionStatus::Open || !pos.is_funding() {
+                continue;
+            }
+            let short_venue = pos.short_venue();
+            let Some(short_tick) = store.get_funding(short_venue, &pos.symbol) else {
+                continue;
+            };
+            let long_rate_opt = if pos.long_instrument == InstrumentType::Perp {
+                let Some(long_tick) = store.get_funding(pos.exchange, &pos.symbol) else {
+                    continue;
+                };
+                Some(long_tick.funding_rate)
+            } else {
+                None
+            };
+            let short_mark = Self::latest_short_price(pos);
+            let short_payout = (pos.base_qty * short_mark * short_tick.funding_rate).round_dp(4);
+
+            let long_payout = if let Some(long_rate) = long_rate_opt {
+                let long_mark = Self::latest_long_price(pos);
+                -(pos.base_qty * long_mark * long_rate).round_dp(4)
+            } else {
+                Decimal::ZERO
+            };
+
+            let payout = (short_payout + long_payout).round_dp(4);
+            pos.accrued_funding_usd = (pos.accrued_funding_usd + payout).round_dp(4);
+            pos.funding_settlements_count += 1;
+            pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
+                - pos.total_fees_usd)
+                .round_dp(4);
+
+            let short_collat = if short_venue == ExchangeId::Hyperliquid {
+                "USDC"
+            } else {
+                "USDT"
+            };
+            let cur_short_bal = portfolio.spot_balance(short_venue, short_collat);
+            portfolio.set_spot_balance(
+                short_venue,
+                short_collat,
+                (cur_short_bal + short_payout).max(Decimal::ZERO),
+            );
+            if long_payout != Decimal::ZERO {
+                let long_collat = if pos.exchange == ExchangeId::Hyperliquid {
+                    "USDC"
+                } else {
+                    "USDT"
+                };
+                let cur_long_bal = portfolio.spot_balance(pos.exchange, long_collat);
+                portfolio.set_spot_balance(
+                    pos.exchange,
+                    long_collat,
+                    (cur_long_bal + long_payout).max(Decimal::ZERO),
+                );
+            }
+            total_collected += payout;
+            let _ = self.persist_position(pos);
+        }
+
+        total_collected.round_dp(4)
+    }
+
+    /// 原子平掉在途对冲持仓并返回更新后的已平仓对象。
+    pub async fn close_position(
+        &self,
+        position_id: Uuid,
+        executor: Arc<dyn ExchangeExecutor>,
+        reason: impl Into<String>,
+    ) -> anyhow::Result<HedgedPosition> {
+        let (closed, _) = self
+            .close_position_with_report(position_id, executor, None, reason)
+            .await?;
+        Ok(closed)
+    }
+
+    /// 原子执行双腿平仓（`Sell Long + Buy Short`），按双所结算稳定币汇率折算平仓实现基差损益并生成可上报归因的平仓 `ExecutionReport`。
+    pub async fn close_position_with_report(
+        &self,
+        position_id: Uuid,
+        executor: Arc<dyn ExchangeExecutor>,
+        store: Option<&MarketStore>,
+        reason: impl Into<String>,
+    ) -> anyhow::Result<(HedgedPosition, ExecutionReport)> {
+        let attached_pf = self.portfolio.read().clone();
+        self.close_position_with_portfolio(
+            position_id,
+            executor,
+            store,
+            attached_pf.as_ref(),
+            reason,
+        )
+        .await
+    }
+
+    /// 原子加锁 `Open -> Closing` 后执行双腿有界限价平仓（支持 `Ambiguous` 权威反查、单边部分成交/拒单紧急回补中性化及 `ManualInterventionRequired` 锁止）。
+    pub async fn close_position_with_portfolio(
+        &self,
+        position_id: Uuid,
+        executor: Arc<dyn ExchangeExecutor>,
+        store: Option<&MarketStore>,
+        portfolio_opt: Option<&AccountPortfolio>,
+        reason: impl Into<String>,
+    ) -> anyhow::Result<(HedgedPosition, ExecutionReport)> {
+        self.close_position_with_vault(
+            position_id,
+            executor,
+            store,
+            portfolio_opt,
+            None,
+            reason,
+        )
+        .await
+    }
+
+    /// 在可选 `CredentialVault` 子账户作用域下执行双腿有界 `±150 bps` `IocLimit` 平仓；任何不确定态必须先对账核实，任何非对称成交立即反向回补中性化！
+    pub async fn close_position_with_vault(
+        &self,
+        position_id: Uuid,
+        executor: Arc<dyn ExchangeExecutor>,
+        store: Option<&MarketStore>,
+        portfolio_opt: Option<&AccountPortfolio>,
+        vault: Option<&CredentialVault>,
+        reason: impl Into<String>,
+    ) -> anyhow::Result<(HedgedPosition, ExecutionReport)> {
+        let mut pos = self.acquire_closing_lock(position_id)?;
+        let long_unwind_qty = self.resolve_long_unwind_qty(&pos, portfolio_opt);
+        let (sell_long_req, cover_perp_req) =
+            self.build_hedged_exit_requests(&pos, long_unwind_qty, store);
+
+        let (spot_res, perp_res) = tokio::join!(
+            Self::execute_scoped_exit_leg(
+                &executor,
+                vault,
+                &pos.scoped_accounts,
+                0,
+                sell_long_req
+            ),
+            Self::execute_scoped_exit_leg(
+                &executor,
+                vault,
+                &pos.scoped_accounts,
+                1,
+                cover_perp_req
+            ),
+        );
+        let long_full = spot_res.success
+            && !spot_res.is_ambiguous()
+            && (spot_res.filled_qty + EXIT_FILL_EPSILON >= long_unwind_qty);
+        let short_full = perp_res.success
+            && !perp_res.is_ambiguous()
+            && (perp_res.filled_qty + EXIT_FILL_EPSILON >= pos.base_qty);
+        if !long_full || !short_full {
+            let rehedge_opt = self
+                .try_neutralize_asymmetric_unwind(
+                    &pos,
+                    long_unwind_qty,
+                    &spot_res,
+                    &perp_res,
+                    &executor,
+                    vault,
+                    store,
+                )
+                .await;
+            return Err(self.transition_failed_unwind_state(
+                position_id,
+                pos,
+                &spot_res,
+                &perp_res,
+                rehedge_opt.as_ref(),
+            ));
+        }
+
+        let close_reason = reason.into();
+        let closed_at_ms = Utc::now().timestamp_millis();
+        let exit_fees = spot_res.fee_usd + perp_res.fee_usd;
+        let final_basis_pnl =
+            Self::compute_closed_basis_pnl_usd(&pos, &spot_res, &perp_res, store);
+
+        pos.current_spot_price = spot_res.avg_fill_price;
+        pos.current_perp_price = perp_res.avg_fill_price;
+        pos.unrealized_basis_pnl_usd = final_basis_pnl.round_dp(4);
+        pos.total_fees_usd = (pos.total_fees_usd + exit_fees).round_dp(4);
+        pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
+            - pos.total_fees_usd)
+            .round_dp(4);
+        pos.status = PositionStatus::Closed;
+        pos.closed_at_ms = Some(closed_at_ms);
+        pos.close_reason = Some(close_reason.clone());
+
+        {
+            let mut guard = self.positions.write();
+            if let Some(slot) = guard.iter_mut().find(|p| p.id == position_id) {
+                *slot = pos.clone();
+            }
+        }
+        let _ = self.persist_position(&pos);
+        let close_report = Self::build_close_execution_report(
+            &pos,
+            spot_res,
+            perp_res,
+            final_basis_pnl,
+            &close_reason,
+        );
+        Ok((pos, close_report))
+    }
+
+    #[inline]
+    fn latest_long_price(pos: &HedgedPosition) -> Decimal {
+        if pos.current_spot_price > Decimal::ZERO {
+            pos.current_spot_price
+        } else {
+            pos.entry_spot_price
+        }
+    }
+
+    #[inline]
+    fn latest_short_price(pos: &HedgedPosition) -> Decimal {
+        if pos.current_perp_price > Decimal::ZERO {
+            pos.current_perp_price
+        } else {
+            pos.entry_perp_price
+        }
+    }
+
+    fn build_hedged_exit_requests(
+        &self,
+        pos: &HedgedPosition,
+        long_unwind_qty: Decimal,
+        store: Option<&MarketStore>,
+    ) -> (OrderRequest, OrderRequest) {
+        let short_venue = pos.short_venue();
+        let long_ref_px = store
+            .and_then(|s| s.get_book(pos.exchange, &pos.symbol, pos.long_instrument))
+            .and_then(|b| b.best_bid().map(|l| l.price))
+            .filter(|p| *p > Decimal::ZERO)
+            .unwrap_or_else(|| Self::latest_long_price(pos));
+        let short_ref_px = store
+            .and_then(|s| s.get_book(short_venue, &pos.symbol, InstrumentType::Perp))
+            .and_then(|b| b.best_ask().map(|l| l.price))
+            .filter(|p| *p > Decimal::ZERO)
+            .unwrap_or_else(|| Self::latest_short_price(pos));
+        let sell_collar = self.compute_bounded_exit_limit_price(
+            pos.exchange,
+            &pos.symbol,
+            pos.long_instrument,
+            Side::Sell,
+            long_ref_px,
+        );
+        let buy_collar = self.compute_bounded_exit_limit_price(
+            short_venue,
+            &pos.symbol,
+            InstrumentType::Perp,
+            Side::Buy,
+            short_ref_px,
+        );
+        let sell_long_req = OrderRequest {
+            client_order_id: crate::execution::next_neutral_client_order_id('x'),
+            exchange: pos.exchange,
+            symbol: pos.symbol.clone(),
+            instrument: pos.long_instrument,
+            side: Side::Sell,
+            order_type: OrderType::IocLimit,
+            quantity: long_unwind_qty,
+            limit_price: Some(sell_collar),
+            is_rollback: false,
+            reduce_only: pos.long_instrument == InstrumentType::Perp,
+        };
+        let cover_perp_req = OrderRequest {
+            client_order_id: crate::execution::next_neutral_client_order_id('x'),
+            exchange: short_venue,
+            symbol: pos.symbol.clone(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            order_type: OrderType::IocLimit,
+            quantity: pos.base_qty,
+            limit_price: Some(buy_collar),
+            is_rollback: false,
+            reduce_only: true,
+        };
+        (sell_long_req, cover_perp_req)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_neutralize_asymmetric_unwind(
+        &self,
+        pos: &HedgedPosition,
+        long_unwind_qty: Decimal,
+        spot_res: &LegExecutionResult,
+        perp_res: &LegExecutionResult,
+        executor: &Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        store: Option<&MarketStore>,
+    ) -> Option<LegExecutionResult> {
+        // 任一腿仍处于不确定态时严禁盲目反向对冲，必须等待人工或账本权威核实。
+        if spot_res.is_ambiguous() || perp_res.is_ambiguous() {
+            return None;
+        }
+        let long_full = spot_res.success && (spot_res.filled_qty + EXIT_FILL_EPSILON >= long_unwind_qty);
+        let eff_long_closed = if long_full {
+            pos.base_qty
+        } else {
+            spot_res.filled_qty.max(Decimal::ZERO)
+        };
+        let short_closed = perp_res.filled_qty.max(Decimal::ZERO);
+        let short_venue = pos.short_venue();
+
+        let (rehedge_ex, rehedge_inst, rehedge_side, raw_delta, ref_px) =
+            if short_closed > eff_long_closed + EXIT_FILL_EPSILON {
+                let px = store
+                    .and_then(|s| s.get_book(short_venue, &pos.symbol, InstrumentType::Perp))
+                    .and_then(|b| b.best_bid().map(|l| l.price))
+                    .filter(|p| *p > Decimal::ZERO)
+                    .unwrap_or_else(|| Self::latest_short_price(pos));
+                (
+                    short_venue,
+                    InstrumentType::Perp,
+                    Side::Sell,
+                    short_closed - eff_long_closed,
+                    px,
+                )
+            } else if eff_long_closed > short_closed + EXIT_FILL_EPSILON {
+                let px = store
+                    .and_then(|s| s.get_book(pos.exchange, &pos.symbol, pos.long_instrument))
+                    .and_then(|b| b.best_ask().map(|l| l.price))
+                    .filter(|p| *p > Decimal::ZERO)
+                    .unwrap_or_else(|| Self::latest_long_price(pos));
+                (
+                    pos.exchange,
+                    pos.long_instrument,
+                    Side::Buy,
+                    eff_long_closed - short_closed,
+                    px,
+                )
+            } else {
+                return None;
+            };
+
+        let qty = if let Some(ref cat) = *self.catalog.read() {
+            cat.get(rehedge_ex, &pos.symbol, rehedge_inst)
+                .map(|spec| spec.floor_base_qty(raw_delta))
+                .unwrap_or_else(|| raw_delta.normalize())
+        } else {
+            raw_delta.normalize()
+        };
+        if qty <= Decimal::ZERO {
+            return None;
+        }
+        let collar_px = self.compute_bounded_exit_limit_price(
+            rehedge_ex,
+            &pos.symbol,
+            rehedge_inst,
+            rehedge_side,
+            ref_px,
+        );
+        let rehedge_req = OrderRequest {
+            client_order_id: crate::execution::next_neutral_client_order_id('r'),
+            exchange: rehedge_ex,
+            symbol: pos.symbol.clone(),
+            instrument: rehedge_inst,
+            side: rehedge_side,
+            order_type: OrderType::IocLimit,
+            quantity: qty,
+            limit_price: Some(collar_px),
+            is_rollback: true,
+            reduce_only: false,
+        };
+        Some(
+            Self::execute_scoped_exit_leg(
+                executor,
+                vault,
+                &pos.scoped_accounts,
+                2,
+                rehedge_req,
+            )
+            .await,
+        )
+    }
+
+    fn acquire_closing_lock(&self, position_id: Uuid) -> anyhow::Result<HedgedPosition> {
+        let locked = {
+            let mut guard = self.positions.write();
+            let Some(slot) = guard.iter_mut().find(|p| p.id == position_id) else {
+                anyhow::bail!("Hedged position {} not found", position_id);
+            };
+            match slot.status {
+                PositionStatus::Open => {
+                    slot.status = PositionStatus::Closing;
+                    slot.clone()
+                }
+                PositionStatus::Closing => {
+                    anyhow::bail!(
+                        "Hedged position {} is already Closing in flight; duplicate unwind blocked",
+                        position_id
+                    );
+                }
+                PositionStatus::ManualInterventionRequired => {
+                    anyhow::bail!(
+                        "Hedged position {} is locked in ManualInterventionRequired; automatic re-close blocked",
+                        position_id
+                    );
+                }
+                PositionStatus::Closed => {
+                    anyhow::bail!("Hedged position {} is already Closed", position_id);
+                }
+            }
+        };
+        let _ = self.persist_position(&locked);
+        Ok(locked)
+    }
+
+    fn resolve_long_unwind_qty(
+        &self,
+        pos: &HedgedPosition,
+        portfolio_opt: Option<&AccountPortfolio>,
+    ) -> Decimal {
+        let mut target_qty = pos.base_qty;
+        if pos.long_instrument == InstrumentType::Spot {
+            if let (Some(pf), Some((base, _))) = (portfolio_opt, crate::types::split_symbol(&pos.symbol)) {
+                let avail = pf.spot_balance(pos.exchange, base);
+                let fee_floor = pos.base_qty * SPOT_FEE_CLAMP_FLOOR_RATIO;
+                if avail > Decimal::ZERO && avail < pos.base_qty && avail >= fee_floor {
+                    target_qty = avail;
+                }
+            }
+        }
+        if let Some(ref cat) = *self.catalog.read() {
+            if let Some(spec) = cat.get(pos.exchange, &pos.symbol, pos.long_instrument) {
+                let floored = spec.floor_base_qty(target_qty);
+                if floored > Decimal::ZERO {
+                    return floored;
+                }
+            }
+        }
+        target_qty.normalize()
+    }
+
+    fn transition_failed_unwind_state(
+        &self,
+        position_id: Uuid,
+        mut pos: HedgedPosition,
+        spot_res: &LegExecutionResult,
+        perp_res: &LegExecutionResult,
+        rehedge_res: Option<&LegExecutionResult>,
+    ) -> anyhow::Error {
+        let both_confirmed_zero = !spot_res.success
+            && !perp_res.success
+            && spot_res.is_confirmed_zero_exposure()
+            && perp_res.is_confirmed_zero_exposure()
+            && spot_res.filled_qty <= Decimal::ZERO
+            && perp_res.filled_qty <= Decimal::ZERO;
+
+        if both_confirmed_zero {
+            pos.status = PositionStatus::ManualInterventionRequired;
+            pos.close_reason = Some(format!(
+                "MANUAL_INTERVENTION_REQUIRED: both unwind legs rejected with zero fill (long_err={:?}, short_err={:?})",
+                spot_res.error, perp_res.error
+            ));
+        } else {
+            let rehedged_long = rehedge_res
+                .filter(|r| r.success && r.side == Side::Buy)
+                .map(|r| r.filled_qty)
+                .unwrap_or(Decimal::ZERO);
+            let rehedged_short = rehedge_res
+                .filter(|r| r.success && r.side == Side::Sell)
+                .map(|r| r.filled_qty)
+                .unwrap_or(Decimal::ZERO);
+            let unclosed_long =
+                (pos.base_qty - spot_res.filled_qty + rehedged_long).max(Decimal::ZERO);
+            let unclosed_short =
+                (pos.base_qty - perp_res.filled_qty + rehedged_short).max(Decimal::ZERO);
+            let rehedge_fee = rehedge_res.map(|r| r.fee_usd).unwrap_or(Decimal::ZERO);
+            pos.base_qty = unclosed_long.max(unclosed_short).normalize();
+            pos.total_fees_usd =
+                (pos.total_fees_usd + spot_res.fee_usd + perp_res.fee_usd + rehedge_fee)
+                    .round_dp(4);
+            pos.status = PositionStatus::ManualInterventionRequired;
+            pos.close_reason = Some(format!(
+                "MANUAL_INTERVENTION_REQUIRED: asymmetric unwind halted (long_filled={}, unclosed_long={}, short_filled={}, unclosed_short={}, rehedged={})",
+                spot_res.filled_qty,
+                unclosed_long,
+                perp_res.filled_qty,
+                unclosed_short,
+                rehedged_long + rehedged_short
+            ));
+        }
+
+        {
+            let mut guard = self.positions.write();
+            if let Some(slot) = guard.iter_mut().find(|p| p.id == position_id) {
+                *slot = pos.clone();
+            }
+        }
+        let _ = self.persist_position(&pos);
+        anyhow::anyhow!(
+            "Dual-leg position unwind failed and locked to ManualInterventionRequired (spot_ok={}, perp_ok={})",
+            spot_res.success,
+            perp_res.success
+        )
+    }
+
+    /// 按多空双腿各自交易所的结算稳定币汇率一次精确计算平仓最终落袋的美元基差损益（零重复汇率乘算）。
+    pub(super) fn compute_closed_basis_pnl_usd(
+        pos: &HedgedPosition,
+        long_exit: &LegExecutionResult,
+        short_exit: &LegExecutionResult,
+        store: Option<&MarketStore>,
+    ) -> Decimal {
+        let (long_fx, short_fx) = Self::resolve_leg_fx_rates(pos, store);
+        ((long_exit.avg_fill_price - pos.entry_spot_price) * long_fx
+            + (pos.entry_perp_price - short_exit.avg_fill_price) * short_fx)
+            * pos.base_qty
+    }
+
+    /// 组装对冲持仓双腿平仓的 `ExecutionReport`，仅确认本次平仓实现的基差回归损益与平仓手续费（建仓手续费已在建仓回报中计入）。
+    pub(super) fn build_close_execution_report(
+        pos: &HedgedPosition,
+        long_exit: LegExecutionResult,
+        short_exit: LegExecutionResult,
+        final_basis_pnl_usd: Decimal,
+        close_reason: &str,
+    ) -> ExecutionReport {
+        let exit_fees = long_exit.fee_usd + short_exit.fee_usd;
+        let close_realized_pnl = (final_basis_pnl_usd - exit_fees).round_dp(4);
+        let strategy = if pos.is_basis_reversion() {
+            StrategyKind::Spatial
+        } else {
+            StrategyKind::FundingRate
+        };
+        let latency_us = long_exit.latency_us.max(short_exit.latency_us);
+        ExecutionReport {
+            execution_id: Uuid::new_v4(),
+            execution_instance_id: pos.opening_strategy_ids.first().cloned(),
+            opportunity_id: pos.id,
+            strategy,
+            summary: format!(
+                "{} Dual-Leg Unwind: Sell {} @ {} / Buy {} @ {} (Basis PnL {:+.4} USD)",
+                pos.symbol,
+                pos.exchange,
+                long_exit.avg_fill_price.round_dp(4),
+                pos.short_venue(),
+                short_exit.avg_fill_price.round_dp(4),
+                final_basis_pnl_usd
+            ),
+            status: ExecutionStatus::Filled,
+            notional_usd: pos.notional_usd,
+            expected_profit_usd: Decimal::ZERO,
+            realized_pnl_usd: close_realized_pnl,
+            total_fees_usd: exit_fees.round_dp(4),
+            leg_results: vec![long_exit, short_exit],
+            rollback_results: Vec::new(),
+            total_latency_us: latency_us,
+            timestamp_ms: pos.closed_at_ms.unwrap_or_else(|| Utc::now().timestamp_millis()),
+            notes: format!("[CLOSE_POSITION:{}] {}", pos.id, close_reason),
+        }
+    }
+
+}

@@ -1,0 +1,45 @@
+name: arb-engine-ci
+
+on:
+  push:
+    branches: [main, uat, test]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-rust-and-boundaries:
+    name: Rust Tests & Layer Isolation Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard against prohibited secret or local files
+        run: |
+          ! git ls-files | grep -E '(^|/)(cluster\.env|\.env(\..+)?|AGENTS\.md|GEMINI\.md|\.idea/|\.agents/|.*\.(pem|key|p12|pfx|secret))$' | grep -v '\.env\.example$'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Enforce compile-time isolation boundaries (cargo tree)
+        run: |
+          # arb-desk-api must NEVER link sqlx, arb-security, arb-venues, or arb-oms
+          if cargo tree -p arb-desk-api -e normal | grep -E '\b(sqlx|arb-security|arb-venues|arb-oms)\b'; then
+            echo "FATAL: arb-desk-api violated read-only physical isolation boundary!"
+            exit 1
+          fi
+          # arb-strategy must NEVER link reqwest, tokio-tungstenite, sqlx, or arb-security
+          if cargo tree -p arb-strategy -e normal | grep -E '\b(reqwest|tokio-tungstenite|sqlx|arb-security)\b'; then
+            echo "FATAL: arb-strategy violated pure-computation isolation boundary!"
+            exit 1
+          fi
+          # arb-worker must NEVER link sqlx or arb-security
+          if cargo tree -p arb-worker -e normal | grep -E '\b(sqlx|arb-security)\b'; then
+            echo "FATAL: arb-worker violated hot-path privilege isolation boundary!"
+            exit 1
+          fi
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace --locked

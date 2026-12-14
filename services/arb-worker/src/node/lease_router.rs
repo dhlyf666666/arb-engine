@@ -1,0 +1,612 @@
+//! 分布式策略租约四维匹配、实盘合约授权与独占校验、子账户路由绑定及全量 18 策略本金/亏损预算门禁。
+
+use super::*;
+use crate::types::AccountFeeOverride;
+
+/// 校验分布式租约是否与候选套利信号在「强类型 `AlgorithmId` × 交易币对 × 交易所角色 × 净利门槛」四维完全匹配（单源委托 `StrategyAssignmentLease::matches_opportunity`）。
+pub fn lease_matches_opportunity(
+    lease: &StrategyAssignmentLease,
+    opp: &ArbitrageOpportunity,
+) -> bool {
+    lease.matches_opportunity(opp)
+}
+
+/// 单套策略最近一次被风控或执行门禁拦截的诊断记录（随遥测流低频同步至控制面展示在策略详情页）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StrategyGateNotice {
+    pub code: String,
+    pub message: String,
+    pub updated_at_ms: i64,
+}
+
+impl WorkerExecutionNode {
+    /// 按最新核验清单整体替换开仓授权，移除已停用、核验失败或被删除的币对。
+    #[cfg(test)]
+    pub(super) fn sync_verified_perps(&self, verified: Vec<(String, ExchangeId, String)>) {
+        self.sync_verified_perps_with_accounts(verified, Vec::new());
+    }
+
+    /// 结合账户级合约授权同步开仓白名单，并在 `AccountPortfolio` 中强制执行 `(account_id, exchange, symbol)` 单向净仓独占校验！
+    pub(crate) fn sync_verified_perps_with_accounts(
+        &self,
+        verified: Vec<(String, ExchangeId, String)>,
+        verified_accounts: Vec<(String, ExchangeId, String, String)>,
+    ) {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut conflicted_triples: HashSet<(String, ExchangeId, String)> = HashSet::new();
+
+        for (instance, exchange, symbol, account_id) in verified_accounts {
+            let eff_acct = if account_id.trim().is_empty() {
+                "venue-default"
+            } else {
+                account_id.trim()
+            };
+            if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
+                eff_acct,
+                exchange,
+                &symbol,
+                &instance,
+            ) {
+                warn!(
+                    instance = %instance,
+                    account = %eff_acct,
+                    exchange = %exchange,
+                    symbol = %symbol,
+                    reason = %conflict_msg,
+                    "拦截同子账户同币对永续合约多策略共享冲突，自动冻结冲突策略合约授权"
+                );
+                conflicted_triples.insert((instance.clone(), exchange, symbol.clone()));
+                self.pause_instance_new_orders(&instance);
+                self.record_instance_gate_notice(
+                    &instance,
+                    "perp_exclusivity_conflict",
+                    conflict_msg,
+                    now_ms,
+                );
+            }
+        }
+
+        let claimed_snap = self.lease_claimed_accounts.read().clone();
+        let mut index = VerifiedPerps::new();
+        for (instance, exchange, symbol) in verified {
+            if conflicted_triples.contains(&(instance.clone(), exchange, symbol.clone())) {
+                continue;
+            }
+            let acct = Self::lookup_claimed_account_in_map(&claimed_snap, &instance, exchange, &symbol)
+                .unwrap_or_else(|| "venue-default".to_string());
+            if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
+                &acct,
+                exchange,
+                &symbol,
+                &instance,
+            ) {
+                warn!(
+                    instance = %instance,
+                    account = %acct,
+                    exchange = %exchange,
+                    symbol = %symbol,
+                    reason = %conflict_msg,
+                    "拦截永续合约独占权冲突，拒绝授予合约开仓白名单"
+                );
+                self.pause_instance_new_orders(&instance);
+                self.record_instance_gate_notice(
+                    &instance,
+                    "perp_exclusivity_conflict",
+                    conflict_msg,
+                    now_ms,
+                );
+                continue;
+            }
+            index
+                .entry(instance)
+                .or_default()
+                .entry(exchange)
+                .or_default()
+                .insert(symbol);
+        }
+        *self.verified_perps.write() = index;
+    }
+
+    fn lookup_claimed_account_in_map(
+        claimed: &HashMap<String, HashMap<String, String>>,
+        instance_id: &str,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<String> {
+        let map = claimed.get(instance_id)?;
+        let exact_key = format!("{}:{}", exchange.as_str(), symbol);
+        let wildcard_key = format!("{}:*", exchange.as_str());
+        map.get(&exact_key)
+            .or_else(|| map.get(&wildcard_key))
+            .cloned()
+    }
+
+    /// 同步控制面下发的处于「暂停新单 · 仅维护存量」模式的策略实例集合（同时保留本地因崩溃恢复/紧急领口未成交触发的锁定暂停态）。
+    pub fn sync_paused_new_order_instances(&self, mut paused_ids: HashSet<String>) {
+        for local_latched in self.locally_fault_paused_instances.read().iter() {
+            paused_ids.insert(local_latched.clone());
+        }
+        *self.paused_new_order_instances.write() = paused_ids;
+    }
+
+    /// 本地风控/崩溃恢复/ADL 异常立即单向锁定暂停指定策略实例的新开仓。
+    pub fn pause_instance_new_orders(&self, instance_id: &str) {
+        if instance_id.is_empty() || instance_id == "unleased" {
+            return;
+        }
+        self.locally_fault_paused_instances
+            .write()
+            .insert(instance_id.to_string());
+        self.paused_new_order_instances
+            .write()
+            .insert(instance_id.to_string());
+    }
+
+    /// 判断指定策略租约是否已开启「暂停新单 · 仅维护存量」或已被撤销迁移。
+    pub fn is_lease_new_orders_paused(&self, instance_id: &str) -> bool {
+        self.paused_new_order_instances.read().contains(instance_id)
+            || self.revoked_lease_instances.read().contains(instance_id)
+    }
+
+    /// 判断指定策略租约是否已被管控面显式撤销（两阶段迁移已移交其他节点，本节点禁止再发任何新单或退场单）。
+    pub fn is_instance_lease_revoked(&self, instance_id: &str) -> bool {
+        self.revoked_lease_instances.read().contains(instance_id)
+    }
+
+    /// 同步子账户专属 VIP 手续费率覆盖配置。
+    pub fn sync_account_fee_overrides(&self, overrides: Vec<AccountFeeOverride>) {
+        let mut map = HashMap::new();
+        for item in overrides {
+            map.insert(
+                (item.account_id.trim().to_lowercase(), item.exchange),
+                item,
+            );
+        }
+        *self.account_fee_overrides.write() = map;
+    }
+
+    /// 查询单腿在目标子账户 VIP 覆盖或全局交易所配置下的真实费率（bps）。
+    pub fn effective_leg_fee_bps(
+        &self,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        is_maker: bool,
+    ) -> Decimal {
+        if let Some(acc) = account_id.filter(|s| !s.trim().is_empty()) {
+            let key = (acc.trim().to_lowercase(), exchange);
+            if let Some(ov) = self.account_fee_overrides.read().get(&key) {
+                let candidate = match (instrument, is_maker) {
+                    (InstrumentType::Spot, true) => ov.spot_maker_bps,
+                    (InstrumentType::Spot, false) => ov.spot_taker_bps,
+                    (InstrumentType::Perp, true) => ov.perp_maker_bps,
+                    (InstrumentType::Perp, false) => ov.perp_taker_bps,
+                };
+                if let Some(bps) = candidate {
+                    return bps;
+                }
+            }
+        }
+        let ex_cfg = &self.config_mgr.get_arc().exchanges;
+        if is_maker {
+            ex_cfg.maker_fee_rate(exchange, instrument) * dec!(10000)
+        } else {
+            ex_cfg.taker_fee_rate(exchange, instrument) * dec!(10000)
+        }
+    }
+
+    /// 同步控制面账户池为各策略分配的 `"exchange:symbol" -> "account_id"` 路由映射。
+    pub fn sync_lease_claimed_accounts(
+        &self,
+        claimed: HashMap<String, HashMap<String, String>>,
+    ) {
+        *self.lease_claimed_accounts.write() = claimed;
+    }
+
+    pub(super) fn resolve_scoped_accounts_for_opp(
+        &self,
+        instance_id: &str,
+        opp: &ArbitrageOpportunity,
+    ) -> HashMap<ExchangeId, String> {
+        let guard = self.lease_claimed_accounts.read();
+        if let Some(map) = guard.get(instance_id) {
+            let mut out = HashMap::new();
+            for leg in &opp.legs {
+                let exact_key = format!("{}:{}", leg.exchange.as_str(), leg.symbol);
+                let wildcard_key = format!("{}:*", leg.exchange.as_str());
+                if let Some(acc_id) = map.get(&exact_key).or_else(|| map.get(&wildcard_key)) {
+                    out.insert(leg.exchange, acc_id.clone());
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        drop(guard);
+
+        let Some(ref leases) = *self.leased_instances.load() else {
+            return HashMap::new();
+        };
+        let Some(lease) = leases.iter().find(|l| l.instance_id == instance_id) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for leg in &opp.legs {
+            let exact_key = format!("{}:{}", leg.exchange.as_str(), leg.symbol);
+            let wildcard_key = format!("{}:*", leg.exchange.as_str());
+            if let Some(acc_id) = lease
+                .claimed_accounts
+                .get(&exact_key)
+                .or_else(|| lease.claimed_accounts.get(&wildcard_key))
+            {
+                out.insert(leg.exchange, acc_id.clone());
+            }
+        }
+        out
+    }
+
+    /// 为后台自动退场与止损平仓解析该对冲仓位归属策略实例的子账户路由映射（优先使用持仓持久化记录的 `scoped_accounts`）。
+    pub(super) fn resolve_scoped_accounts_for_hedged_position(
+        &self,
+        pos: &crate::positions::HedgedPosition,
+    ) -> HashMap<ExchangeId, String> {
+        if !pos.scoped_accounts.is_empty() {
+            return pos
+                .scoped_accounts
+                .iter()
+                .map(|(&ex, acct)| (ex, acct.clone()))
+                .collect();
+        }
+        let inst_opt = pos
+            .opening_strategy_ids
+            .first()
+            .cloned()
+            .or_else(|| self.resolve_hedged_position_instance_id(pos));
+        let Some(inst_id) = inst_opt else {
+            return HashMap::new();
+        };
+        let guard = self.lease_claimed_accounts.read();
+        let mut out = HashMap::new();
+        let short_ex = pos.short_venue();
+        if let Some(map) = guard.get(&inst_id) {
+            for ex in [pos.exchange, short_ex] {
+                let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
+                let wildcard_key = format!("{}:*", ex.as_str());
+                if let Some(acc_id) = map.get(&exact_key).or_else(|| map.get(&wildcard_key)) {
+                    out.insert(ex, acc_id.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(ref leases) = *self.leased_instances.load() {
+                if let Some(lease) = leases.iter().find(|l| l.instance_id == inst_id) {
+                    for ex in [pos.exchange, short_ex] {
+                        let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
+                        let wildcard_key = format!("{}:*", ex.as_str());
+                        if let Some(acc_id) = lease
+                            .claimed_accounts
+                            .get(&exact_key)
+                            .or_else(|| lease.claimed_accounts.get(&wildcard_key))
+                        {
+                            out.insert(ex, acc_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 对所有实盘订单强制执行单调 `LeaseFencer` 租约有效性、策略未撤销校验、合约杠杆白名单核验及 `AccountPortfolio` 合约独占校验！
+    pub(super) fn permits_order_entry(
+        &self,
+        instance: &str,
+        opp: &ArbitrageOpportunity,
+        now_ms: i64,
+    ) -> bool {
+        if !self.fencer.is_lease_valid(now_ms) || self.is_instance_lease_revoked(instance) {
+            return false;
+        }
+        if opp
+            .legs
+            .iter()
+            .all(|leg| leg.instrument == InstrumentType::Spot)
+        {
+            return true;
+        }
+        let scoped = self.resolve_scoped_accounts_for_opp(instance, opp);
+        let index = self.verified_perps.read();
+        let venues = index.get(instance);
+        for leg in opp
+            .legs
+            .iter()
+            .filter(|leg| leg.instrument == InstrumentType::Perp)
+        {
+            let verified_ok = venues
+                .and_then(|v| v.get(&leg.exchange))
+                .is_some_and(|symbols| symbols.contains(&leg.symbol));
+            if !verified_ok {
+                return false;
+            }
+            let acct_scope = scoped
+                .get(&leg.exchange)
+                .map(String::as_str)
+                .unwrap_or("venue-default");
+            if self
+                .portfolio
+                .claim_perp_contract_exclusivity(acct_scope, leg.exchange, &leg.symbol, instance)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 对整组新订单逐腿核验租约有效性与永续合约杠杆对齐授权（供单元测试断言调用）。
+    #[cfg(test)]
+    pub(super) fn permits_perp_entry(&self, instance: &str, opp: &ArbitrageOpportunity) -> bool {
+        self.permits_order_entry(instance, opp, Utc::now().timestamp_millis())
+    }
+
+    /// 提取当前节点上所有已启用生命周期持仓型策略（资金费率套利 / 基差回归）绑定的币对集合，用于物理隔离无状态做市策略仓位。
+    pub fn active_lifecycle_leased_symbols(&self) -> HashSet<String> {
+        let guard = self.leased_instances.load();
+        let Some(ref leases) = *guard else {
+            return HashSet::new();
+        };
+        let mut out = HashSet::new();
+        for lease in leases.iter().filter(|l| l.enabled) {
+            let is_lifecycle = matches!(
+                lease.archetype_key.as_str(),
+                "spot_perp_funding"
+                    | "derivatives_funding_lifecycle"
+                    | "cross_perp_funding_arb"
+                    | "perp_basis_mean_reversion"
+                    | "lead_lag_maker_basis_mr"
+            );
+            if is_lifecycle {
+                for sym in &lease.symbols {
+                    out.insert(sym.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 替换策略租约，自动释放被移除或停用策略占用的 `AccountPortfolio` 永续合约独占锁，并为活跃租约预声明独占权！
+    pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
+        let prev_ids: HashSet<String> = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .map(|list| list.iter().map(|l| l.instance_id.clone()).collect())
+            .unwrap_or_default();
+        let active_new_ids: HashSet<String> = leases
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| l.instance_id.clone())
+            .collect();
+        for prev_id in prev_ids {
+            if !active_new_ids.contains(&prev_id) {
+                self.portfolio.release_perp_claims_for_instance(&prev_id);
+            }
+        }
+
+        if leases.is_empty() {
+            self.verified_perps.write().clear();
+            self.paused_new_order_instances.write().clear();
+            self.lease_claimed_accounts.write().clear();
+            self.lease_loss_budgets.write().clear();
+            self.lease_capital_limits.write().clear();
+            self.lease_window_pnl.write().clear();
+            self.instance_gate_notices.write().clear();
+        } else {
+            let mut revoked_guard = self.revoked_lease_instances.write();
+            let mut cap_guard = self.lease_capital_limits.write();
+            let now_ms = Utc::now().timestamp_millis();
+            for lease in &leases {
+                if lease.enabled {
+                    revoked_guard.remove(&lease.instance_id);
+                    if lease.allocated_capital_usd > Decimal::ZERO {
+                        cap_guard.insert(lease.instance_id.clone(), lease.allocated_capital_usd);
+                    }
+                    self.claim_perp_exclusivity_for_lease(lease, now_ms);
+                } else {
+                    self.portfolio
+                        .release_perp_claims_for_instance(&lease.instance_id);
+                }
+            }
+        }
+        self.leased_instances.store(Some(Arc::new(leases)));
+    }
+
+    fn claim_perp_exclusivity_for_lease(&self, lease: &StrategyAssignmentLease, now_ms: i64) {
+        let uses_perp = Self::archetype_uses_perp(&lease.archetype_key);
+        if !uses_perp {
+            return;
+        }
+        for (scope_key, acct_id) in &lease.claimed_accounts {
+            let Some((ex_str, sym_part)) = scope_key.split_once(':') else {
+                continue;
+            };
+            let Some(ex) = Self::parse_exchange_key(ex_str) else {
+                continue;
+            };
+            let syms: Vec<&str> = if sym_part == "*" {
+                lease.symbols.iter().map(String::as_str).collect()
+            } else {
+                vec![sym_part]
+            };
+            for sym in syms {
+                if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
+                    acct_id,
+                    ex,
+                    sym,
+                    &lease.instance_id,
+                ) {
+                    self.pause_instance_new_orders(&lease.instance_id);
+                    self.record_instance_gate_notice(
+                        &lease.instance_id,
+                        "perp_exclusivity_conflict",
+                        conflict_msg,
+                        now_ms,
+                    );
+                }
+            }
+        }
+    }
+
+    fn archetype_uses_perp(archetype_key: &str) -> bool {
+        matches!(
+            archetype_key,
+            "perp_spatial_taker"
+                | "perp_basis_mean_reversion"
+                | "lead_lag_maker_basis_mr"
+                | "derivatives_funding_lifecycle"
+                | "cross_perp_funding_arb"
+                | "spot_perp_funding"
+                | "quant_hl_cascade"
+                | "quant_onchain_liquidation_cascade"
+                | "quant_funding_snapback"
+                | "quant_ofi_lead_lag"
+                | "quant_obi_reversal"
+                | "quant_micro_obi_reversal"
+                | "quant_vol_breakout"
+                | "quant_volatility_breakout"
+                | "quant_xs_momentum"
+                | "quant_ml_gbdt"
+        )
+    }
+
+    fn parse_exchange_key(raw: &str) -> Option<ExchangeId> {
+        ExchangeId::ALL
+            .into_iter()
+            .find(|ex| ex.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+
+    /// 记录指定策略实例最新一次被风控或资金门禁拦截的原因，供遥测线程同步至策略详情页展示。
+    pub fn record_instance_gate_notice(
+        &self,
+        instance_id: &str,
+        code: &str,
+        message: impl Into<String>,
+        now_ms: i64,
+    ) {
+        if instance_id.is_empty() || instance_id == "unleased" {
+            return;
+        }
+        self.instance_gate_notices.write().insert(
+            instance_id.to_string(),
+            StrategyGateNotice {
+                code: code.to_string(),
+                message: message.into(),
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+
+    /// 返回当前各策略实例最新门禁拦截诊断的快照副本。
+    pub fn snapshot_instance_gate_notices(&self) -> HashMap<String, StrategyGateNotice> {
+        self.instance_gate_notices.read().clone()
+    }
+
+    /// 同步控制面下发的各策略单边总分配资金上限（`allocated_capital_usd`）。
+    pub fn sync_lease_capital_limits(&self, mut limits: HashMap<String, Decimal>) {
+        if let Some(ref leases) = *self.leased_instances.load() {
+            for lease in leases.iter() {
+                if lease.allocated_capital_usd > Decimal::ZERO {
+                    limits
+                        .entry(lease.instance_id.clone())
+                        .or_insert(lease.allocated_capital_usd);
+                }
+            }
+        }
+        *self.lease_capital_limits.write() = limits;
+    }
+
+    /// 解析指定策略租约的真实分配本金配额（`allocated_capital_usd`）。
+    pub fn resolved_lease_allocated_capital(&self, lease: &StrategyAssignmentLease) -> Decimal {
+        if lease.allocated_capital_usd > Decimal::ZERO {
+            return lease.allocated_capital_usd;
+        }
+        self.lease_capital_limits
+            .read()
+            .get(&lease.instance_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    /// 计算指定策略租约当前已确认占用敞口（永续单边实仓 + 本策略单腿方向型持仓），供事前原子配额切片统一核算！
+    pub fn confirmed_instance_exposure_usd(&self, lease: &StrategyAssignmentLease) -> Decimal {
+        let perp_used = self.portfolio.single_side_perp_exposure_for_scope(
+            &lease.allowed_exchanges,
+            &lease.symbols,
+            &self.store,
+        );
+        let dir_used: Decimal = self
+            .position_mgr
+            .all_directional_positions()
+            .into_iter()
+            .filter(|d| {
+                d.opening_strategy_id.as_deref() == Some(lease.instance_id.as_str())
+                    && d.instrument == InstrumentType::Spot
+            })
+            .map(|d| d.notional_usd)
+            .sum();
+        (perp_used + dir_used).round_dp(2)
+    }
+
+    /// 校验全量 18 策略任一租约当前已确认敞口 + 未决在途敞口叠加本笔是否超出 `allocated_capital_usd`（若 `allocated_capital_usd <= 0` 直接 Fail-Closed 视为溢出！）。
+    pub fn check_lease_capital_overflow(
+        &self,
+        lease: &StrategyAssignmentLease,
+        order_notional_usd: Decimal,
+    ) -> Option<(Decimal, Decimal)> {
+        let cap = self.resolved_lease_allocated_capital(lease);
+        if cap <= Decimal::ZERO {
+            return Some((Decimal::ZERO, Decimal::ZERO));
+        }
+        let confirmed_used = self.confirmed_instance_exposure_usd(lease);
+        let inflight_used = self
+            .portfolio
+            .inflight_notional_for_instance(&lease.instance_id);
+        let total_used = confirmed_used + inflight_used;
+        (total_used + order_notional_usd > cap).then_some((total_used.round_dp(2), cap.round_dp(2)))
+    }
+
+    /// 同步控制面下发的各策略剩余亏损保护预算；若本地遥测发件箱已清空，则一并重置心跳窗口内累计盈亏。
+    pub fn sync_lease_loss_budgets(
+        &self,
+        budgets: HashMap<String, Decimal>,
+        reset_window_pnl: bool,
+    ) {
+        *self.lease_loss_budgets.write() = budgets;
+        if reset_window_pnl {
+            self.lease_window_pnl.write().clear();
+        }
+    }
+
+    /// 判断指定策略实例在当前心跳窗口内的剩余亏损保护预算是否已耗尽（未开启保护的策略返回 `false`）。
+    pub fn is_lease_loss_budget_exhausted(&self, instance_id: &str) -> bool {
+        let Some(&budget) = self.lease_loss_budgets.read().get(instance_id) else {
+            return false;
+        };
+        let window_pnl = self
+            .lease_window_pnl
+            .read()
+            .get(instance_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        (budget + window_pnl) <= Decimal::ZERO
+    }
+
+    /// 记录指定策略在当前心跳周期内的本地成交盈亏增量，用于亚秒级单策略亏损熔断拦截。
+    pub fn record_lease_window_pnl(&self, instance_id: &str, pnl_delta: Decimal) {
+        let mut guard = self.lease_window_pnl.write();
+        let entry = guard
+            .entry(instance_id.to_string())
+            .or_insert(Decimal::ZERO);
+        *entry += pnl_delta;
+    }
+}

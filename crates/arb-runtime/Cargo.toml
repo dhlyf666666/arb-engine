@@ -1,0 +1,19 @@
+[package]
+name = "arb-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-scale partitioned shard scheduler, O(1) inverted symbol dispatch index, latest-tick conflation backpressure mailbox, catch_unwind strategy fault sandbox, async write-behind WAL batcher, and RCU broadcast plane for ArbitrageOS v2.0."
+
+[dependencies]
+arb-types = { workspace = true }
+arc-swap = { workspace = true }
+chrono = { workspace = true }
+crossbeam-utils = { workspace = true }
+dashmap = { workspace = true }
+hdrhistogram = { workspace = true }
+parking_lot = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }

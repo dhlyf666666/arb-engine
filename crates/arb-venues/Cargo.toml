@@ -1,0 +1,39 @@
+[package]
+name = "arb-venues"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified 6-exchange protocol layer: task-local CredentialVault, real-time WS market feeds, precision InstrumentCatalog sync, and tri-state REST/WS order execution & ambiguous-order reconciliation."
+
+[dependencies]
+arb-types = { workspace = true }
+arb-runtime = { workspace = true }
+arb-config = { workspace = true }
+arb-state = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+dashmap = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+k256 = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1.40", features = ["full", "test-util"] }

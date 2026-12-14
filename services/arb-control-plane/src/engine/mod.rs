@@ -1,0 +1,1967 @@
+//! ArbitrageOS 控制面编排引擎核心：维护多域状态容器、遥测汇聚、按需 RCU 大盘快照发布与分片仿真评估，按职责委托账户同步、策略运维、排行榜与运行诊断子模块。
+
+mod account_sync;
+mod diagnostics;
+mod leaderboard;
+mod strategy_ops;
+mod strategy_records;
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use parking_lot::RwLock;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::info;
+use uuid::Uuid;
+
+use crate::accounts::{AccountRegistry, ExchangeAccount};
+use crate::alerts::{AlertManager, AlertSeverity, SystemAlert};
+use crate::backtest::{AlphaDecaySummary, BacktestAndDecayLab};
+use crate::catalog::{quantize_dual_leg, InstrumentCatalog};
+use crate::config::{ExecutionMode, FeedMode, SystemConfig, TriangularCycleConfig};
+use crate::execution::coordinator::ExecutionCoordinator;
+use crate::execution::live::{CredentialVault, LiveRestExecutor};
+use crate::execution::paper::PaperExecutor;
+use crate::execution::portfolio::{AccountPortfolio, ExchangeWalletView};
+use crate::execution::{DynamicModeExecutor, ExchangeExecutor};
+use crate::fleet::ClusterFleetCoordinator;
+use crate::market::simulator::{InjectedScenario, SimulationController};
+use crate::market::store::{MarketStore, VenueHealthSnapshot};
+use crate::oms::{DustItemView, OmsAccountingEngine, PnlWaterfallSnapshot};
+use crate::persistence::{AuditStore, ConfigManager, SqliteStore};
+use crate::positions::{HedgedPosition, InventoryRebalancer, InventorySkewReport, PositionManager};
+use crate::quant::feature_store::QuantFeatureCollector;
+use crate::quant::strategy::QuantAlphaEngine;
+use crate::quant::FeatureStoreStatusSnapshot;
+use crate::risk::{RiskEngine, RiskStatusSnapshot};
+use crate::rules::{
+    discover_triangular_cycles, InstanceLifecycleStage, InstanceLiveMonitorView,
+    RuleAndInstanceEngine, StrategyInstance, SymbolRoutingRule,
+};
+use crate::security::{RbacManager, SecretCipher};
+use crate::strategy::spatial::SpatialArbitrageStrategy;
+use crate::strategy::StrategyEngine;
+use crate::subscription::{SubscriptionGovernor, SubscriptionPlanSnapshot, SubscriptionTopic};
+use crate::treasury::{TreasuryEngine, TreasurySnapshot};
+use crate::types::{
+    ArbitrageOpportunity, ClusterRuntimeSnapshot, ExchangeId, ExecutionReport, ExecutionStatus,
+    FleetClusterSnapshot, FundingRateTick, InstrumentType, MarketEvent, OrderBookSnapshot,
+    StrategyKind,
+};
+use arb_runtime::ClusterRuntime;
+use tokio::task::AbortHandle;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PnlPoint {
+    pub timestamp_ms: i64,
+    pub cumulative_pnl_usd: Decimal,
+    pub drawdown_usd: Decimal,
+}
+
+
+pub use diagnostics::{DiagnosticIssue, RuntimeDiagnosticsReport};
+pub use leaderboard::{classify_opportunity_algorithm_key, AlgorithmOpportunityStat};
+use leaderboard::{build_algorithm_leaderboard, AlgorithmStatAccumulator};
+
+
+/// 控制面 `EngineTelemetry` 短临界区快照副本，用于在释放读锁后安全组装大盘状态。
+struct TelemetrySnapshotSlice {
+    opportunities_detected: u64,
+    trades_filled: u64,
+    trades_rolled_back: u64,
+    cumulative_pnl_usd: Decimal,
+    cumulative_fees_usd: Decimal,
+    peak_pnl_usd: Decimal,
+    max_drawdown_usd: Decimal,
+    last_latency_us: u64,
+    avg_latency_us: u64,
+    win_rate_pct: Decimal,
+    profit_factor: Decimal,
+    edge_capture_ratio_pct: Decimal,
+    recent_opportunities: Vec<ArbitrageOpportunity>,
+    algorithm_stats: Vec<AlgorithmOpportunityStat>,
+    recent_executions: Vec<ExecutionReport>,
+    pnl_curve: Vec<PnlPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStatsSnapshot {
+    pub execution_mode: ExecutionMode,
+    pub feed_mode: FeedMode,
+    pub config_version: u64,
+    pub engine_paused: bool,
+    pub uptime_secs: i64,
+    pub market_updates_total: u64,
+    pub opportunities_detected: u64,
+    pub trades_filled: u64,
+    pub trades_rolled_back: u64,
+    pub cumulative_pnl_usd: Decimal,
+    pub cumulative_fees_usd: Decimal,
+    pub peak_pnl_usd: Decimal,
+    pub max_drawdown_usd: Decimal,
+    pub win_rate_pct: Decimal,
+    pub profit_factor: Decimal,
+    pub edge_capture_ratio_pct: Decimal,
+    pub open_positions_count: usize,
+    pub unacknowledged_alerts_count: usize,
+    pub last_latency_us: u64,
+    pub avg_latency_us: u64,
+    pub enabled_strategies: Vec<StrategyKind>,
+    pub enabled_exchanges: Vec<ExchangeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardStatePayload {
+    pub stats: EngineStatsSnapshot,
+    pub risk: RiskStatusSnapshot,
+    pub venue_health: Vec<VenueHealthSnapshot>,
+    pub inventory_skew: InventorySkewReport,
+    pub positions: Vec<HedgedPosition>,
+    pub alerts: Vec<SystemAlert>,
+    pub books: Vec<OrderBookSnapshot>,
+    pub funding: Vec<FundingRateTick>,
+    pub wallets: Vec<ExchangeWalletView>,
+    pub recent_opportunities: Vec<ArbitrageOpportunity>,
+    #[serde(default)]
+    pub algorithm_stats: Vec<AlgorithmOpportunityStat>,
+    pub recent_executions: Vec<ExecutionReport>,
+    pub pnl_curve: Vec<PnlPoint>,
+    // v1.0 ~ v3.0 Enterprise Domain, Partitioned Runtime & Distributed Worker Fleet Snapshots
+    pub accounts: Vec<ExchangeAccount>,
+    pub rules: Vec<SymbolRoutingRule>,
+    pub instances: Vec<StrategyInstance>,
+    #[serde(default)]
+    pub live_strategies: Vec<InstanceLiveMonitorView>,
+    #[serde(default)]
+    pub exchange_ledger: crate::types::ExchangeLedgerSnapshot,
+    pub subscriptions: SubscriptionPlanSnapshot,
+    pub waterfall: PnlWaterfallSnapshot,
+    pub dust: Vec<DustItemView>,
+    pub treasury: TreasurySnapshot,
+    pub alpha_decay: AlphaDecaySummary,
+    pub discovered_triangles: Vec<TriangularCycleConfig>,
+    pub cluster: ClusterRuntimeSnapshot,
+    pub fleet: FleetClusterSnapshot,
+    #[serde(default)]
+    pub quant_feature_store: FeatureStoreStatusSnapshot,
+    #[serde(default)]
+    pub pool_conflicts: Vec<crate::fleet::StrategyPoolConflict>,
+    #[serde(default)]
+    pub account_pool_usage: Vec<crate::fleet::AccountPoolUsageView>,
+}
+
+struct TelemetryInner {
+    opportunities_detected: u64,
+    trades_filled: u64,
+    trades_rolled_back: u64,
+    winning_trades: u64,
+    gross_wins_usd: Decimal,
+    gross_losses_usd: Decimal,
+    cumulative_expected_profit_usd: Decimal,
+    cumulative_pnl_usd: Decimal,
+    cumulative_fees_usd: Decimal,
+    peak_pnl_usd: Decimal,
+    max_drawdown_usd: Decimal,
+    peak_protected_nav_usd: Decimal,
+    last_latency_us: u64,
+    total_latency_us: u64,
+    recent_opportunities: VecDeque<ArbitrageOpportunity>,
+    algorithm_accumulators: std::collections::HashMap<&'static str, AlgorithmStatAccumulator>,
+    recent_executions: VecDeque<ExecutionReport>,
+    pnl_curve: VecDeque<PnlPoint>,
+}
+
+const SIGNAL_DEDUP_WINDOW_MS: i64 = 1_500;
+const SIGNAL_EDGE_JUMP_BPS: Decimal = dec!(0.5);
+const FUNDING_SIGNAL_DEDUP_WINDOW_MS: i64 = 120_000;
+const FUNDING_SIGNAL_EDGE_JUMP_BPS: Decimal = dec!(3.0);
+const ALERT_DEDUP_COOLDOWN_MS: i64 = 600_000;
+const MIN_UPTIME_FOR_FEED_CHECK_SECS: i64 = 25;
+
+
+
+#[derive(Clone)]
+struct StrategyRecordsCacheSlot {
+    cached_at_ms: i64,
+    ledger_synced_at_ms: Option<i64>,
+    telemetry_rev: u64,
+    limit: usize,
+    payload: Arc<serde_json::Value>,
+}
+
+#[derive(Clone)]
+pub struct ArbitrageEngine {
+    pub config_mgr: ConfigManager,
+    pub db: SqliteStore,
+    pub observability: crate::observability::SystemObservability,
+    pub audit_store: AuditStore,
+    pub alert_mgr: AlertManager,
+    pub position_mgr: PositionManager,
+    pub credential_vault: CredentialVault,
+    pub rbac: RbacManager,
+    pub account_registry: AccountRegistry,
+    pub catalog: InstrumentCatalog,
+    pub sub_governor: SubscriptionGovernor,
+    pub rule_engine: RuleAndInstanceEngine,
+    pub oms: OmsAccountingEngine,
+    pub treasury: TreasuryEngine,
+    pub backtest_lab: BacktestAndDecayLab,
+    pub cluster: ClusterRuntime,
+    pub fleet: ClusterFleetCoordinator,
+    pub store: MarketStore,
+    pub sim_controller: SimulationController,
+    pub quant_engine: QuantAlphaEngine,
+    pub feature_collector: QuantFeatureCollector,
+    remote_feature_store: Arc<RwLock<Option<FeatureStoreStatusSnapshot>>>,
+    pub strategy_engine: StrategyEngine,
+    pub risk_engine: RiskEngine,
+    pub portfolio: AccountPortfolio,
+    pub exchange_ledger: crate::execution::exchange_ledger::ExchangeLedgerStore,
+    pub coordinator: ExecutionCoordinator,
+    dynamic_executor: Arc<dyn ExchangeExecutor>,
+    paper_executor: PaperExecutor,
+    paused: Arc<AtomicBool>,
+    worker_lease_mode: Arc<AtomicBool>,
+    started_at_ms: i64,
+    telemetry: Arc<RwLock<TelemetryInner>>,
+    shard_worker_handles: Arc<parking_lot::Mutex<Vec<AbortHandle>>>,
+    signal_dedup: Arc<parking_lot::Mutex<std::collections::HashMap<String, (i64, Decimal)>>>,
+    exec_gate: Arc<tokio::sync::Mutex<()>>,
+    last_rcu_publish_ms: Arc<AtomicI64>,
+    strategy_records_cache: Arc<RwLock<Option<StrategyRecordsCacheSlot>>>,
+}
+
+impl ArbitrageEngine {
+    pub fn new(config: SystemConfig) -> Self {
+        Self::new_with_persistence(ConfigManager::new(config, None), None)
+    }
+
+    pub fn new_with_persistence(config_mgr: ConfigManager, data_dir: Option<&Path>) -> Self {
+        let fallback_mgr = config_mgr.clone();
+        Self::try_new_with_persistence(config_mgr, data_dir).unwrap_or_else(|err| {
+            tracing::error!(
+                "Database initialization error ({}); falling back to embedded SQLite",
+                err
+            );
+            let db = SqliteStore::open(data_dir).unwrap_or_default();
+            Self::build_with_store(fallback_mgr, db)
+        })
+    }
+
+    pub fn try_new_with_persistence(
+        config_mgr: ConfigManager,
+        data_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let initial_cfg = config_mgr.get();
+        let db = SqliteStore::open_from_config(&initial_cfg.database, data_dir)?;
+        Ok(Self::build_with_store(config_mgr, db))
+    }
+
+    /// 生产级原生全异步初始化入口：直接在主 Tokio Runtime 建立 `PgPool` 并执行 `sqlx::migrate!`，不发生任何静默降级。
+    pub async fn try_new_with_persistence_async(
+        config_mgr: ConfigManager,
+        data_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let initial_cfg = config_mgr.get();
+        let db = SqliteStore::open_from_config_async(&initial_cfg.database, data_dir).await?;
+        Ok(Self::build_with_store(config_mgr, db))
+    }
+
+    fn build_with_store(config_mgr: ConfigManager, db: SqliteStore) -> Self {
+        let initial_cfg = config_mgr.get();
+        config_mgr.attach_validator(Arc::new(
+            crate::persistence::validate_control_plane_outbound_urls,
+        ));
+        config_mgr.attach_store(db.clone());
+
+        let observability = crate::observability::SystemObservability::new();
+        db.attach_observability(observability.clone());
+        let mut audit_store = AuditStore::new_with_db(db.clone());
+        audit_store.attach_observability(observability.clone());
+        let alert_mgr = AlertManager::new(config_mgr.clone(), db.clone());
+        let position_mgr = PositionManager::new(db.clone());
+        let credential_vault = CredentialVault::from_env();
+        let cipher = SecretCipher::from_env();
+        let rbac = RbacManager::new_with_db(db.clone());
+        let account_registry = AccountRegistry::new_with_db_and_seed(
+            cipher,
+            Some(db.clone()),
+            initial_cfg.seed_demo_data,
+        );
+        let catalog = InstrumentCatalog::new_with_db(Some(db.clone()));
+        let sub_governor = SubscriptionGovernor::default();
+        let rule_engine = RuleAndInstanceEngine::new_with_db_and_seed(
+            Some(db.clone()),
+            initial_cfg.seed_demo_data,
+        );
+        let oms = OmsAccountingEngine::new();
+        let treasury = TreasuryEngine::new();
+        let backtest_lab = BacktestAndDecayLab::new();
+        let cluster = ClusterRuntime::new(
+            initial_cfg.cluster.node_role,
+            initial_cfg.cluster.worker_shards,
+        );
+        let fleet = ClusterFleetCoordinator::new();
+        fleet.attach_governance_db(db.clone());
+
+        let store = MarketStore::new();
+        let sim_controller = SimulationController::new();
+        let strategy_engine = StrategyEngine::new(config_mgr.clone());
+        let risk_engine =
+            RiskEngine::new_with_manager_and_catalog(config_mgr.clone(), Some(catalog.clone()));
+        let portfolio = if initial_cfg.execution_mode == ExecutionMode::Live {
+            AccountPortfolio::new_live()
+        } else {
+            AccountPortfolio::new_paper(
+                &initial_cfg.paper,
+                &initial_cfg.exchanges.enabled_exchanges(),
+            )
+        };
+        let exchange_ledger =
+            crate::execution::exchange_ledger::ExchangeLedgerStore::new_with_db(Some(db.clone()));
+        treasury.attach_exchange_ledger(exchange_ledger.clone());
+        for ex in ExchangeId::ALL {
+            let hydrated_perp = exchange_ledger.signed_perp_positions_by_exchange(ex);
+            if !hydrated_perp.is_empty() {
+                portfolio.replace_exchange_perp_positions(ex, hydrated_perp);
+            }
+        }
+        // 仅在显式开启演示种子模式时注入 ARB/USDT 沙盒测试库存
+        if initial_cfg.seed_demo_data {
+            for ex in initial_cfg.exchanges.enabled_exchanges() {
+                portfolio.set_spot_balance(ex, "ARB", dec!(3000));
+            }
+        }
+
+        position_mgr.attach_portfolio(portfolio.clone());
+        position_mgr.attach_catalog(catalog.clone());
+
+        let paper_executor =
+            PaperExecutor::new_with_manager(store.clone(), config_mgr.clone(), portfolio.clone());
+        let live_executor = LiveRestExecutor::new(
+            config_mgr.clone(),
+            credential_vault.clone(),
+            store.clone(),
+            portfolio.clone(),
+        )
+        .with_catalog(catalog.clone());
+        let dynamic_exec: Arc<dyn ExchangeExecutor> = Arc::new(DynamicModeExecutor::new(
+            config_mgr.clone(),
+            paper_executor.clone(),
+            live_executor,
+        ));
+
+        let coordinator = ExecutionCoordinator::new_with_manager(
+            Arc::clone(&dynamic_exec),
+            risk_engine.clone(),
+            store.clone(),
+            config_mgr.clone(),
+        );
+        coordinator.attach_credential_vault(credential_vault.clone());
+        coordinator.attach_position_manager(position_mgr.clone());
+        coordinator.attach_oms_accounting(oms.clone());
+        coordinator.attach_catalog(catalog.clone());
+
+        let persisted_execs = db.query_executions(None, None, 60).unwrap_or_default();
+        for e in persisted_execs.iter().rev() {
+            rule_engine.attribute_execution_to_instances(e, Some(&account_registry), None, false);
+        }
+        let mut recent_execs = VecDeque::with_capacity(80);
+        for e in persisted_execs {
+            recent_execs.push_back(e);
+        }
+
+        let persisted_opps = db.load_recent_opportunities(2000).unwrap_or_default();
+        for opp in persisted_opps.iter().rev() {
+            rule_engine.observe_opportunity_for_instances(
+                opp,
+                Some(&account_registry),
+                None,
+                false,
+            );
+        }
+        let persisted_opp_total = db.count_opportunities().unwrap_or(0);
+        let mut recent_opps = VecDeque::with_capacity(64);
+        let mut initial_algo_acc: std::collections::HashMap<
+            &'static str,
+            AlgorithmStatAccumulator,
+        > = std::collections::HashMap::new();
+        for (idx, opp) in persisted_opps.into_iter().enumerate() {
+            let algo_key = classify_opportunity_algorithm_key(&opp);
+            initial_algo_acc.entry(algo_key).or_default().observe(&opp);
+            if idx < 60 {
+                recent_opps.push_back(opp);
+            }
+        }
+        let hydrated_algo_total: u64 = initial_algo_acc.values().map(|a| a.count).sum();
+        let initial_opps_detected = persisted_opp_total.max(hydrated_algo_total);
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut initial_curve = VecDeque::with_capacity(200);
+        initial_curve.push_back(PnlPoint {
+            timestamp_ms: now_ms,
+            cumulative_pnl_usd: Decimal::ZERO,
+            drawdown_usd: Decimal::ZERO,
+        });
+
+        let is_pure_control_plane =
+            initial_cfg.cluster.node_role == crate::types::NodeRole::ControlPlane;
+        let quant_engine = QuantAlphaEngine::new();
+        let feature_collector = if is_pure_control_plane {
+            QuantFeatureCollector::new_control_plane_readonly()
+        } else {
+            QuantFeatureCollector::from_env()
+        };
+        if !is_pure_control_plane {
+            quant_engine.bind_auto_trainer(feature_collector.auto_trainer().clone());
+            quant_engine.bind_outcome_collector(feature_collector.clone());
+        }
+
+        let engine = Self {
+            config_mgr,
+            db,
+            observability,
+            audit_store,
+            alert_mgr,
+            position_mgr,
+            credential_vault,
+            rbac,
+            account_registry,
+            catalog,
+            sub_governor,
+            rule_engine,
+            oms,
+            treasury,
+            backtest_lab,
+            cluster,
+            fleet,
+            store,
+            sim_controller,
+            quant_engine,
+            feature_collector,
+            remote_feature_store: Arc::new(RwLock::new(None)),
+            strategy_engine,
+            risk_engine,
+            portfolio,
+            exchange_ledger,
+            coordinator,
+            dynamic_executor: dynamic_exec,
+            paper_executor,
+            paused: Arc::new(AtomicBool::new(is_pure_control_plane)),
+            worker_lease_mode: Arc::new(AtomicBool::new(is_pure_control_plane)),
+            started_at_ms: now_ms,
+            telemetry: Arc::new(RwLock::new(TelemetryInner {
+                opportunities_detected: initial_opps_detected,
+                trades_filled: 0,
+                trades_rolled_back: 0,
+                winning_trades: 0,
+                gross_wins_usd: Decimal::ZERO,
+                gross_losses_usd: Decimal::ZERO,
+                cumulative_expected_profit_usd: Decimal::ZERO,
+                cumulative_pnl_usd: Decimal::ZERO,
+                cumulative_fees_usd: Decimal::ZERO,
+                peak_pnl_usd: Decimal::ZERO,
+                max_drawdown_usd: Decimal::ZERO,
+                peak_protected_nav_usd: Decimal::ZERO,
+                last_latency_us: 0,
+                total_latency_us: 0,
+                recent_opportunities: recent_opps,
+                algorithm_accumulators: initial_algo_acc,
+                recent_executions: recent_execs,
+                pnl_curve: initial_curve,
+            })),
+            shard_worker_handles: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            signal_dedup: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            exec_gate: Arc::new(tokio::sync::Mutex::new(())),
+            last_rcu_publish_ms: Arc::new(AtomicI64::new(0)),
+            strategy_records_cache: Arc::new(RwLock::new(None)),
+        };
+
+        engine.restore_encrypted_alert_secrets();
+        engine.restore_risk_governance_state();
+        engine.sync_registry_credentials_to_vault();
+        let _ = engine.reconcile_subscriptions();
+        engine
+    }
+
+    /// 将当前全局风控硬上限（`MasterRiskCeiling`）、场馆黑天鹅隔离名单、全局紧急熔断与集群暂停状态持久化至 `arb_v7_governance_state`，确保管控面重启绝不自动解封故障场馆或解除紧急停机。
+    pub fn persist_risk_governance_state(&self) {
+        let rk_snap = self.risk_engine.status_snapshot();
+        let payload = serde_json::json!({
+            "master_ceiling": self.risk_engine.master_ceiling(),
+            "isolated_venues": rk_snap.isolated_venues,
+            "circuit_breaker_active": rk_snap.circuit_breaker_active,
+            "circuit_breaker_reason": rk_snap.circuit_breaker_reason,
+            "cluster_paused": self.fleet.is_cluster_paused(),
+        });
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            let _ = self.db.upsert_governance_state_json(
+                "risk_governance",
+                Utc::now().timestamp_millis(),
+                &raw,
+            );
+        }
+    }
+
+    /// 冷启动或导入后从持久化存储恢复风控硬上限、隔离场馆、全局熔断与集群暂停状态。
+    pub fn restore_risk_governance_state(&self) {
+        let Ok(Some(raw)) = self.db.load_governance_state_json("risk_governance") else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        if let Some(mc_val) = val.get("master_ceiling") {
+            if let Ok(ceiling) =
+                serde_json::from_value::<crate::risk::MasterRiskCeiling>(mc_val.clone())
+            {
+                let _ = self.risk_engine.update_master_ceiling(ceiling);
+            }
+        }
+        if let Some(arr) = val.get("isolated_venues").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(ex) = serde_json::from_value::<ExchangeId>(item.clone()) {
+                    self.risk_engine.set_venue_isolated(ex, true);
+                }
+            }
+        }
+        if val
+            .get("circuit_breaker_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let reason = val
+                .get("circuit_breaker_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Restored persisted emergency circuit breaker on startup")
+                .to_string();
+            self.risk_engine.trip_circuit_breaker(reason);
+        }
+        if let Some(cp) = val.get("cluster_paused").and_then(|v| v.as_bool()) {
+            self.fleet.set_cluster_paused(cp);
+        }
+    }
+
+
+
+    /// Rebuilds the O(1) FNV-1a Inverted Symbol Dispatch Index & registers isolated strategy sandboxes
+    /// whenever active routing rules, strategy instances, or shard count changes.
+    pub fn sync_cluster_index(&self) {
+        let mut enabled_symbols: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let cfg = self.config_mgr.get();
+        for sym in &cfg.strategies.spatial.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+        for sym in &cfg.strategies.dislocation.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+
+        let instances = self.rule_engine.list_instances();
+        let bindings: Vec<(String, Vec<String>)> = instances
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| (i.instance_id.clone(), i.symbols.clone()))
+            .collect();
+
+        let discovered = discover_triangular_cycles(&enabled_symbols, &["USDT"]);
+        let tri_tuples: Vec<(String, String, String)> = discovered
+            .iter()
+            .map(|c| {
+                (
+                    c.leg1_symbol.clone(),
+                    c.leg2_symbol.clone(),
+                    c.leg3_symbol.clone(),
+                )
+            })
+            .collect();
+
+        let num_shards = self.cluster.shard_count();
+        self.cluster
+            .symbol_index
+            .rebuild(&enabled_symbols, &bindings, &tri_tuples, num_shards);
+
+        // Ensure core execution sandboxes are pre-registered for real-time watchdog visibility
+        self.cluster
+            .sandbox
+            .ensure_registered("core-spatial", "Cross-CEX Spatial Engine");
+        self.cluster
+            .sandbox
+            .ensure_registered("core-funding", "Spot-Perp Funding Engine");
+        self.cluster
+            .sandbox
+            .ensure_registered("core-triangular", "Auto-Graph Triangular Engine");
+        self.cluster.sandbox.ensure_registered(
+            "core-dislocation-sniper",
+            "Dislocation & Wick Sniper Engine",
+        );
+    }
+
+    /// Hot-resizes the partitioned worker shard pool, rebuilds the O(1) symbol routing table,
+    /// and seamlessly restarts active async shard worker tasks if the runtime loop is running.
+    pub fn resize_cluster_shards(&self, new_count: usize) -> usize {
+        let mut enabled_symbols: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let cfg = self.config_mgr.get();
+        for sym in &cfg.strategies.spatial.symbols {
+            if !enabled_symbols.contains(sym) {
+                enabled_symbols.push(sym.clone());
+            }
+        }
+        let bindings: Vec<(String, Vec<String>)> = self
+            .rule_engine
+            .list_instances()
+            .into_iter()
+            .filter(|i| i.enabled)
+            .map(|i| (i.instance_id, i.symbols))
+            .collect();
+        let discovered = discover_triangular_cycles(&enabled_symbols, &["USDT"]);
+        let tri_tuples: Vec<(String, String, String)> = discovered
+            .iter()
+            .map(|c| {
+                (
+                    c.leg1_symbol.clone(),
+                    c.leg2_symbol.clone(),
+                    c.leg3_symbol.clone(),
+                )
+            })
+            .collect();
+
+        let applied =
+            self.cluster
+                .resize_shards(new_count, &enabled_symbols, &bindings, &tri_tuples);
+        let _ = self.config_mgr.update_with(false, |c| {
+            c.cluster.worker_shards = applied;
+            Ok(())
+        });
+        let _ = self.persist_sanitized_runtime_config_atomic();
+
+        let had_running_workers = !self.shard_worker_handles.lock().is_empty();
+        if had_running_workers {
+            self.spawn_partitioned_shard_workers();
+        }
+        applied
+    }
+
+    /// Recomputes dynamic WebSocket topic subscriptions & connection shards whenever rules, instances,
+    /// accounts, or subscription governor settings change.
+    pub fn reconcile_subscriptions(&self) -> (Vec<SubscriptionTopic>, Vec<SubscriptionTopic>) {
+        self.sync_cluster_index();
+        if !self.is_worker_lease_mode() {
+            let cfg = self.config_mgr.get();
+            let rk = self.risk_engine.status_snapshot();
+            let _ = self.fleet.reconcile_assignments_with_registry(
+                &self.rule_engine.list_instances(),
+                Some(&self.account_registry),
+                &cfg.risk,
+                rk.circuit_breaker_active,
+                rk.circuit_breaker_reason,
+                None,
+            );
+        }
+        self.fleet.refresh_leverage_scopes(self);
+        let sub_cfg = self.sub_governor.config();
+        let mut desired = self.rule_engine.build_desired_subscription_set(
+            &self.account_registry,
+            sub_cfg.default_depth_tier,
+            sub_cfg.default_push_speed,
+        );
+        desired.retain(|topic| {
+            self.catalog
+                .is_pair_listed(topic.exchange, &topic.symbol, topic.instrument)
+        });
+        let total_catalog = self.catalog.list_specs().len();
+        self.sub_governor
+            .reconcile_desired_topics(desired, total_catalog)
+    }
+
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_worker_lease_mode(&self, enabled: bool) {
+        self.worker_lease_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_worker_lease_mode(&self) -> bool {
+        self.worker_lease_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn cumulative_pnl_usd(&self) -> Decimal {
+        self.telemetry.read().cumulative_pnl_usd
+    }
+
+    /// 返回统一委托执行器动态引用（供人工平仓与可交易残余现货真实市价清扫复用）。
+    pub fn executor_ref(&self) -> &dyn ExchangeExecutor {
+        self.dynamic_executor.as_ref()
+    }
+
+    /// 执行零提币权限红线下的同账户现货钱包 <-> 永续合约钱包真实内部资金划转。
+    pub async fn execute_internal_wallet_transfer(
+        &self,
+        account_id: &str,
+        direction: arb_venues::driver::InternalWalletTransferDirection,
+        asset: &str,
+        amount: Decimal,
+    ) -> anyhow::Result<arb_venues::driver::InternalWalletTransferReceipt> {
+        let acc = self
+            .account_registry
+            .get(account_id)
+            .ok_or_else(|| anyhow::anyhow!("Exchange account '{}' not found", account_id))?;
+        let (api_key, api_secret, passphrase) =
+            self.account_registry.decrypt_credentials(account_id)?;
+        let cred = crate::execution::live::SubAccountCredential {
+            account_id: acc.account_id.clone(),
+            exchange: acc.exchange,
+            is_testnet: acc.environment == crate::accounts::AccountEnvironment::ExchangeTestnet,
+            api_key,
+            api_secret,
+            passphrase,
+            clock_offset_ms: acc.clock_offset_ms,
+        };
+        let registry = arb_venues::driver::VenueRegistry::with_builtin_six_venues();
+        let driver = registry.driver(acc.exchange)?;
+        let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .timeout(Duration::from_millis(5000))
+            .build()?;
+        let sys_cfg = self.config_mgr.get();
+        driver
+            .transfer_internal_wallet(&http, &sys_cfg, &cred, direction, asset, amount)
+            .await
+    }
+
+    /// 返回当前按捕获次数降序排列的 9 大套利算法机会对比统计榜。
+    pub fn algorithm_opportunity_stats(&self) -> Vec<AlgorithmOpportunityStat> {
+        let guard = self.telemetry.read();
+        build_algorithm_leaderboard(&guard.algorithm_accumulators)
+    }
+
+    /// 接收分布式工作节点推送的实时套利或量化信号，执行有界路由窗口去重、限频日志与异步批量落盘；返回是否为新有效信号。
+    pub fn ingest_remote_opportunity(&self, opp: ArbitrageOpportunity) -> bool {
+        const CONTROL_DEDUP_PRUNE_WATERMARK: usize = 4_096;
+        const CONTROL_DEDUP_RETENTION_MS: i64 = 300_000;
+        const MAX_REMOTE_OPP_INFO_LOGS_PER_SEC: u64 = 6;
+        static LOG_SEC_BUCKET: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static LOG_SEC_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let rk = opp.route_key.as_str();
+            let (win_ms, jump_bps) = if rk.starts_with("quant_xs:") {
+                (180_000i64, dec!(4.0))
+            } else if rk.starts_with("quant_breakout:") || rk.starts_with("quant_ml:") {
+                (60_000i64, dec!(3.5))
+            } else if rk.starts_with("quant_hl_cascade:") || rk.starts_with("quant_snapback:") {
+                (45_000i64, dec!(3.0))
+            } else if rk.starts_with("quant_obi:") || rk.starts_with("quant_ofi:") {
+                (20_000i64, dec!(2.5))
+            } else if opp.strategy == StrategyKind::FundingRate {
+                (FUNDING_SIGNAL_DEDUP_WINDOW_MS, FUNDING_SIGNAL_EDGE_JUMP_BPS)
+            } else {
+                (SIGNAL_DEDUP_WINDOW_MS, SIGNAL_EDGE_JUMP_BPS)
+            };
+            let mut dedup = self.signal_dedup.lock();
+            if dedup.len() >= CONTROL_DEDUP_PRUNE_WATERMARK {
+                dedup.retain(|_, (ts, _)| now_ms.saturating_sub(*ts) <= CONTROL_DEDUP_RETENTION_MS);
+            }
+            if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
+                let elapsed = now_ms.saturating_sub(prev_ms);
+                let delta = opp.net_edge_bps - prev_bps;
+                if elapsed < win_ms && delta < jump_bps {
+                    return false;
+                }
+                let static_win = win_ms.max(60_000);
+                if elapsed < static_win && delta.abs() < jump_bps {
+                    return false;
+                }
+            }
+            dedup.insert(opp.route_key.clone(), (now_ms, opp.net_edge_bps));
+        }
+
+        let mut guard = self.telemetry.write();
+        if guard
+            .recent_opportunities
+            .iter()
+            .any(|prev| prev.id == opp.id)
+        {
+            return false;
+        }
+        guard.opportunities_detected += 1;
+        let algo_key = classify_opportunity_algorithm_key(&opp);
+        guard
+            .algorithm_accumulators
+            .entry(algo_key)
+            .or_default()
+            .observe(&opp);
+        if guard.recent_opportunities.len() >= 60 {
+            guard.recent_opportunities.pop_back();
+        }
+        guard.recent_opportunities.push_front(opp.clone());
+        drop(guard);
+
+        self.audit_store.persist_opportunity(&opp);
+
+        let sec_now = (now_ms.max(0) as u64) / 1_000;
+        let prev_sec = LOG_SEC_BUCKET.swap(sec_now, Ordering::Relaxed);
+        let seq_in_sec = if prev_sec != sec_now {
+            LOG_SEC_COUNT.store(1, Ordering::Relaxed);
+            1
+        } else {
+            LOG_SEC_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+        };
+        if seq_in_sec <= MAX_REMOTE_OPP_INFO_LOGS_PER_SEC {
+            tracing::info!(
+                strategy = ?opp.strategy,
+                route = %opp.route_key,
+                net_edge_bps = %opp.net_edge_bps,
+                expected_profit_usd = %opp.expected_profit_usd,
+                "捕获有效实时套利机会"
+            );
+        }
+        if !self.is_worker_lease_mode() && tokio::runtime::Handle::try_current().is_ok() {
+            self.backtest_lab
+                .spawn_post_signal_decay_probe(opp, self.store.clone());
+        }
+        true
+    }
+
+    /// 判断当前管控面是否必须严格禁止本地直发交易所订单（实盘模式或工作节点租约模式下恒为 `true`）。
+    pub fn should_delegate_live_orders_to_worker(&self) -> bool {
+        self.config_mgr.get().execution_mode == ExecutionMode::Live || self.is_worker_lease_mode()
+    }
+
+    /// 以 `0600` 权限临时文件 + `sync_all` + 原子 `rename` 方式持久化已脱敏的 `runtime_config.toml`（磁盘零明文密钥），
+    /// 并将非空告警通道密钥经 `SecretCipher` (`enc:v2:`) 加密存入治理存储，兼顾磁盘零明文与冷重启自动恢复。
+    pub fn persist_sanitized_runtime_config_atomic(&self) -> anyhow::Result<()> {
+        self.persist_encrypted_alert_secrets();
+        let Some(target_path) = self.config_mgr.runtime_file_path() else {
+            return Ok(());
+        };
+        let sanitized_toml = self.config_mgr.export_toml()?;
+        crate::persistence::write_sanitized_toml_atomic(
+            std::path::Path::new(&target_path),
+            &sanitized_toml,
+        )
+    }
+
+    /// 将当前告警 Webhook 与 Telegram Bot Token 经 AES-256-GCM (`enc:v2:`) 加密写入治理状态表。
+    fn persist_encrypted_alert_secrets(&self) {
+        let alerts = self.config_mgr.get().alerts;
+        let cipher = SecretCipher::from_env();
+        let enc_field = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains("****") {
+                String::new()
+            } else {
+                cipher.encrypt(trimmed).unwrap_or_default()
+            }
+        };
+        let vault_json = serde_json::json!({
+            "feishu_webhook_url": enc_field(&alerts.feishu_webhook_url),
+            "slack_webhook_url": enc_field(&alerts.slack_webhook_url),
+            "telegram_bot_token": enc_field(&alerts.telegram_bot_token),
+        });
+        if let Ok(raw) = serde_json::to_string(&vault_json) {
+            let _ = self.db.upsert_governance_state_json(
+                "alerts_secrets_vault",
+                Utc::now().timestamp_millis(),
+                &raw,
+            );
+        }
+    }
+
+    /// 冷启动从治理状态表解密恢复告警通道密钥（当脱敏 `runtime_config.toml` 中的对应字段为空或含 `****` 掩码时注入内存）。
+    fn restore_encrypted_alert_secrets(&self) {
+        let Ok(Some(raw)) = self.db.load_governance_state_json("alerts_secrets_vault") else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let cipher = SecretCipher::from_env();
+        let dec_field = |key: &str| -> Option<String> {
+            let enc = val.get(key)?.as_str()?.trim();
+            if enc.is_empty() {
+                return None;
+            }
+            cipher.decrypt(enc).ok().filter(|s| !s.trim().is_empty())
+        };
+        let feishu = dec_field("feishu_webhook_url");
+        let slack = dec_field("slack_webhook_url");
+        let tg_tok = dec_field("telegram_bot_token");
+        if feishu.is_none() && slack.is_none() && tg_tok.is_none() {
+            return;
+        }
+        let _ = self.config_mgr.update_with(false, |cfg| {
+            if (cfg.alerts.feishu_webhook_url.is_empty()
+                || cfg.alerts.feishu_webhook_url.contains("****"))
+                && feishu.is_some()
+            {
+                cfg.alerts.feishu_webhook_url = feishu.unwrap_or_default();
+            }
+            if (cfg.alerts.slack_webhook_url.is_empty()
+                || cfg.alerts.slack_webhook_url.contains("****"))
+                && slack.is_some()
+            {
+                cfg.alerts.slack_webhook_url = slack.unwrap_or_default();
+            }
+            if (cfg.alerts.telegram_bot_token.is_empty()
+                || cfg.alerts.telegram_bot_token.contains("****"))
+                && tg_tok.is_some()
+            {
+                cfg.alerts.telegram_bot_token = tg_tok.unwrap_or_default();
+            }
+            Ok(())
+        });
+    }
+
+    pub async fn close_hedged_position(
+        &self,
+        position_id: Uuid,
+        reason: impl Into<String>,
+    ) -> anyhow::Result<HedgedPosition> {
+        let reason_str = reason.into();
+        if self.should_delegate_live_orders_to_worker() {
+            let hp = self
+                .position_mgr
+                .all_positions()
+                .into_iter()
+                .find(|p| p.id == position_id && p.status == crate::positions::PositionStatus::Open)
+                .ok_or_else(|| anyhow::anyhow!("Open hedged position '{}' not found", position_id))?;
+            let owner_id = hp.opening_strategy_ids.first().cloned();
+            if let Some(ref inst_id) = owner_id {
+                let _ = self.rule_engine.set_instance_pause_new_orders(inst_id, true);
+                let _ = self.reconcile_subscriptions();
+                let _ = self.fleet.enqueue_strategy_unwind(
+                    inst_id,
+                    None,
+                    Some(hp.short_venue()),
+                    Some(hp.symbol.clone()),
+                    true,
+                    hp.long_instrument == InstrumentType::Spot,
+                    dec!(50),
+                    &reason_str,
+                );
+                if hp.long_instrument == InstrumentType::Perp && hp.exchange != hp.short_venue() {
+                    let _ = self.fleet.enqueue_strategy_unwind(
+                        inst_id,
+                        None,
+                        Some(hp.exchange),
+                        Some(hp.symbol.clone()),
+                        true,
+                        false,
+                        dec!(50),
+                        &reason_str,
+                    );
+                }
+            } else {
+                let _ = self.fleet.enqueue_unwind_all_workers(
+                    Some(hp.short_venue()),
+                    Some(hp.symbol.clone()),
+                    true,
+                    hp.long_instrument == InstrumentType::Spot,
+                    dec!(50),
+                    &reason_str,
+                );
+            }
+            let mut delegated = hp;
+            delegated.close_reason = Some(format!(
+                "Delegated to arb-worker UnwindPositions ({reason_str})"
+            ));
+            return Ok(delegated);
+        }
+
+        let (closed, close_report) = self
+            .position_mgr
+            .close_position_with_report(
+                position_id,
+                Arc::clone(&self.dynamic_executor),
+                Some(&self.store),
+                reason_str,
+            )
+            .await?;
+        if let Some(inst_id) = closed.opening_strategy_ids.first() {
+            self.rule_engine
+                .record_instance_execution(inst_id, &close_report, true);
+        }
+        self.record_execution(close_report);
+
+        self.alert_mgr.emit(
+            AlertSeverity::Info,
+            "positions",
+            format!(
+                "Closed {} {} Hedged Position",
+                closed.exchange, closed.symbol
+            ),
+            format!(
+                "Dual-leg unwind completed. Realized Net PnL: ${:.4} (Funding: ${:.4})",
+                closed.net_pnl_usd, closed.accrued_funding_usd
+            ),
+        );
+        Ok(closed)
+    }
+
+    pub fn settle_open_funding(&self) -> Decimal {
+        let open_before = self.position_mgr.all_positions();
+        let collected = self
+            .position_mgr
+            .settle_funding_interval(&self.store, &self.portfolio);
+        if !collected.is_zero() {
+            let first_open = open_before
+                .into_iter()
+                .find(|p| p.status == crate::positions::PositionStatus::Open);
+            if let Some(p) = first_open {
+                self.oms
+                    .record_funding_settlement(p.exchange, &p.symbol, collected);
+            } else {
+                self.oms
+                    .record_funding_settlement(ExchangeId::Okx, "ETH/USDT", collected);
+            }
+
+            let mut guard = self.telemetry.write();
+            guard.cumulative_pnl_usd = (guard.cumulative_pnl_usd + collected).round_dp(4);
+            if guard.cumulative_pnl_usd > guard.peak_pnl_usd {
+                guard.peak_pnl_usd = guard.cumulative_pnl_usd;
+            }
+            let dd = (guard.peak_pnl_usd - guard.cumulative_pnl_usd).max(Decimal::ZERO);
+            let cum = guard.cumulative_pnl_usd;
+            guard.pnl_curve.push_back(PnlPoint {
+                timestamp_ms: Utc::now().timestamp_millis(),
+                cumulative_pnl_usd: cum,
+                drawdown_usd: dd,
+            });
+        }
+        collected
+    }
+
+    pub fn trigger_rollback_demo(&self) {
+        self.paper_executor.arm_one_shot_leg_failure(1);
+        self.risk_engine.clear_cooldown();
+        self.sim_controller.inject(
+            InjectedScenario::SpatialDislocation {
+                symbol: "BTC/USDT".to_string(),
+                cheap_exchange: ExchangeId::Binance,
+                rich_exchange: ExchangeId::Okx,
+                spread_bps: Decimal::new(42, 0),
+            },
+            1_800,
+        );
+    }
+
+    pub fn clear_telemetry_history(&self) {
+        self.oms.reset();
+        self.rule_engine.clear_runtime_telemetry();
+        let _ = self.db.clear_opportunities();
+        let mut guard = self.telemetry.write();
+        guard.opportunities_detected = 0;
+        guard.trades_filled = 0;
+        guard.trades_rolled_back = 0;
+        guard.winning_trades = 0;
+        guard.gross_wins_usd = Decimal::ZERO;
+        guard.gross_losses_usd = Decimal::ZERO;
+        guard.cumulative_expected_profit_usd = Decimal::ZERO;
+        guard.cumulative_pnl_usd = Decimal::ZERO;
+        guard.cumulative_fees_usd = Decimal::ZERO;
+        guard.peak_pnl_usd = Decimal::ZERO;
+        guard.max_drawdown_usd = Decimal::ZERO;
+        guard.last_latency_us = 0;
+        guard.total_latency_us = 0;
+        guard.recent_opportunities.clear();
+        guard.algorithm_accumulators.clear();
+        guard.recent_executions.clear();
+        guard.pnl_curve.clear();
+        guard.pnl_curve.push_back(PnlPoint {
+            timestamp_ms: Utc::now().timestamp_millis(),
+            cumulative_pnl_usd: Decimal::ZERO,
+            drawdown_usd: Decimal::ZERO,
+        });
+    }
+
+
+    /// 按需发布 RCU 快照：存在活跃 WebSocket 订阅者（管理台或观测台长流）或首次冷缓存时按 `ws_push_interval_ms`（下限 500ms）实时刷新；
+    /// 无任何订阅者时自动降频至 `5,000ms` 低功耗维护，彻底消除空载每秒 4 次全量大盘 JSON 序列化浪费。
+    pub fn publish_rcu_snapshot_on_demand(&self) {
+        const ACTIVE_MIN_INTERVAL_MS: i64 = 500;
+        const IDLE_REFRESH_INTERVAL_MS: i64 = 5_000;
+
+        let now_ms = Utc::now().timestamp_millis();
+        let last_ms = self.last_rcu_publish_ms();
+        let has_subs = self.cluster.rcu_broadcaster.subscriber_count() > 0;
+        let cache_empty = self.cluster.rcu_broadcaster.latest_cached_json().is_empty();
+        if cache_empty {
+            self.publish_rcu_snapshot();
+            return;
+        }
+        let target_interval = if has_subs {
+            (self.config_mgr.get_arc().server.ws_push_interval_ms as i64).max(ACTIVE_MIN_INTERVAL_MS)
+        } else {
+            IDLE_REFRESH_INTERVAL_MS
+        };
+        if now_ms.saturating_sub(last_ms) >= target_interval {
+            self.publish_rcu_snapshot();
+        }
+    }
+
+    /// 预序列化单个共享 `Arc<String>` JSON 快照供所有并发 WebSocket 标签页零锁复用（RCU 模式），消除双倍盘口克隆并记录发布时间戳。
+    pub fn publish_rcu_snapshot(&self) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_rcu_publish_ms.store(now_ms, Ordering::Relaxed);
+        let snap = self.dashboard_snapshot();
+        let total_books = snap.books.len();
+        if let Ok(json_frame) = serde_json::to_string(&snap) {
+            self.cluster
+                .rcu_broadcaster
+                .publish_frame(json_frame, total_books);
+        }
+    }
+
+    /// 返回最近一次发布 RCU 快照帧的毫秒级时间戳，用于定时循环防抖与新连接新鲜度校验。
+    pub fn last_rcu_publish_ms(&self) -> i64 {
+        self.last_rcu_publish_ms.load(Ordering::Relaxed)
+    }
+
+    /// Spawns (or hot-restarts on shard resize) the `N` consistent-hash partitioned strategy shard worker tasks.
+    pub fn spawn_partitioned_shard_workers(&self) {
+        if self.config_mgr.get_arc().cluster.node_role == crate::types::NodeRole::ControlPlane {
+            return;
+        }
+        let mut guard = self.shard_worker_handles.lock();
+        for old in guard.drain(..) {
+            old.abort();
+        }
+
+        let mailboxes = self.cluster.mailboxes();
+        for mailbox in mailboxes {
+            let eng = self.clone();
+            let jh = tokio::spawn(async move {
+                loop {
+                    let dirty_batch = mailbox.wait_for_dirty_batch(32).await;
+                    if dirty_batch.is_empty() {
+                        continue;
+                    }
+                    let t0 = std::time::Instant::now();
+                    eng.evaluate_shard_dirty_batch(&dirty_batch).await;
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    mailbox.record_batch_evaluated(dirty_batch.len() as u64, elapsed_us);
+                }
+            });
+            guard.push(jh.abort_handle());
+        }
+    }
+
+    pub fn spawn_loop(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        self.sync_cluster_index();
+        let sys_cfg = self.config_mgr.get();
+        let wal_tel = self.audit_store.start_async_wal_pipeline(
+            sys_cfg.cluster.wal_queue_capacity,
+            sys_cfg.cluster.wal_batch_size,
+            sys_cfg.cluster.wal_flush_interval_ms,
+        );
+        self.cluster.attach_wal_telemetry(wal_tel);
+        self.publish_rcu_snapshot();
+        self.spawn_partitioned_shard_workers();
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut rx = engine.store.subscribe();
+            let ws_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(500);
+            let mut rcu_timer = tokio::time::interval(Duration::from_millis(ws_ms));
+            let mut mtm_timer = tokio::time::interval(Duration::from_secs(1));
+            let mut funding_timer = tokio::time::interval(Duration::from_secs(45));
+            funding_timer.tick().await;
+
+            info!(
+                shards = engine.cluster.shard_count(),
+                role = ?engine.cluster.active_role,
+                "ArbitrageOS v2.0 4-Plane Partitioned Runtime (O(1) Router + Conflating Shards + Async WAL + RCU Broadcaster) started"
+            );
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        let mut guard = engine.shard_worker_handles.lock();
+                        for h in guard.drain(..) {
+                            h.abort();
+                        }
+                        break;
+                    }
+                    evt_res = rx.recv() => {
+                        match evt_res {
+                            Ok(MarketEvent::OrderBookUpdated(key)) => {
+                                engine.cluster.route_dirty_symbol(&key.symbol);
+                            }
+                            Ok(MarketEvent::FundingUpdated(_, symbol)) => {
+                                engine.cluster.route_dirty_symbol(&symbol);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                        // Drain any immediately buffered events in O(1) into ConflatingShardMailboxes
+                        while let Ok(ev) = rx.try_recv() {
+                            match ev {
+                                MarketEvent::OrderBookUpdated(k) => engine.cluster.route_dirty_symbol(&k.symbol),
+                                MarketEvent::FundingUpdated(_, s) => engine.cluster.route_dirty_symbol(&s),
+                            }
+                        }
+                    }
+                    _ = rcu_timer.tick() => {
+                        const RCU_TIMER_COALESCE_WINDOW_MS: i64 = 900;
+                        if engine.cluster.rcu_broadcaster.subscriber_count() > 0 {
+                            let elapsed_ms = Utc::now()
+                                .timestamp_millis()
+                                .saturating_sub(engine.last_rcu_publish_ms());
+                            if elapsed_ms >= RCU_TIMER_COALESCE_WINDOW_MS {
+                                engine.publish_rcu_snapshot();
+                            }
+                        }
+                    }
+                    _ = mtm_timer.tick() => {
+                        let auto_exit_ids = engine.position_mgr.mark_to_market(
+                            &engine.store,
+                            engine.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
+                        );
+                        for pos_id in auto_exit_ids {
+                            let _ = engine
+                                .close_hedged_position(
+                                    pos_id,
+                                    "Auto-lifecycle unwind: funding APR below threshold or Perp Liquidation Shield (<15% dist)",
+                                )
+                                .await;
+                        }
+                    }
+                    _ = funding_timer.tick() => {
+                        if engine.config_mgr.get().execution_mode == ExecutionMode::Paper
+                            && engine.position_mgr.open_count() > 0
+                        {
+                            let _ = engine.settle_open_funding();
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Evaluates ONLY the dirty symbols assigned to a single consistent-hash shard inside fault-isolated sandboxes.
+    pub async fn evaluate_shard_dirty_batch(&self, dirty_symbols: &[String]) {
+        if self.config_mgr.get_arc().cluster.node_role == crate::types::NodeRole::ControlPlane {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let active_rule_syms: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let discovered_cycles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
+
+        let (opportunities, caught_panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+            dirty_symbols,
+            &self.cluster,
+            &discovered_cycles,
+            &self.store,
+            Some(&self.portfolio),
+            now_ms,
+        );
+
+        for (sandbox_id, panic_msg) in caught_panics {
+            self.alert_mgr.emit(
+                AlertSeverity::Critical,
+                "strategy_sandbox_panic",
+                format!("Strategy Sandbox Quarantined ({})", sandbox_id),
+                format!(
+                    "catch_unwind isolated fatal panic without crashing worker shard: {}",
+                    panic_msg
+                ),
+            );
+        }
+
+        if !opportunities.is_empty() {
+            self.process_detected_opportunities(opportunities, now_ms)
+                .await;
+        }
+    }
+
+    pub async fn evaluate_step(&self) {
+        if self.config_mgr.get_arc().cluster.node_role == crate::types::NodeRole::ControlPlane {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let sys_cfg = self.config_mgr.get();
+
+        // 1. Mark-to-market open Spot-Perp positions & execute auto-exits (yield collapse OR <15% liquidation distance!)
+        let auto_exit_ids = self.position_mgr.mark_to_market(
+            &self.store,
+            sys_cfg.strategies.funding.auto_exit_annualized_yield_pct,
+        );
+        for pos_id in auto_exit_ids {
+            let _ = self
+                .close_hedged_position(
+                    pos_id,
+                    "Auto-lifecycle unwind: funding APR below threshold or Perp Liquidation Shield (<15% dist)",
+                )
+                .await;
+        }
+
+        // 2. Scan active strategies + any extra enabled SymbolRoutingRule symbols (e.g. ARB/USDT)
+        let mut opportunities = self.strategy_engine.scan_all_with_portfolio(
+            &self.store,
+            Some(&self.portfolio),
+            now_ms,
+        );
+
+        if sys_cfg.strategies.spatial.enabled {
+            let extra_rule_symbols: Vec<String> = self
+                .rule_engine
+                .list_rules()
+                .into_iter()
+                .filter(|r| {
+                    r.enabled
+                        && r.symbol.ends_with("/USDT")
+                        && !sys_cfg.strategies.spatial.symbols.contains(&r.symbol)
+                })
+                .map(|r| r.symbol)
+                .collect();
+
+            if !extra_rule_symbols.is_empty() {
+                let mut ext_spatial = sys_cfg.strategies.spatial.clone();
+                ext_spatial.symbols = extra_rule_symbols;
+                let extra_opps = SpatialArbitrageStrategy::evaluate_with_config(
+                    &ext_spatial,
+                    &self.store,
+                    &sys_cfg.exchanges,
+                    Some(&self.portfolio),
+                    now_ms,
+                );
+                opportunities.extend(extra_opps);
+                opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+            }
+        }
+
+        if !self.is_worker_lease_mode() && self.fleet.online_worker_count() == 0 {
+            let mut quant_syms = sys_cfg.symbols.clone();
+            for r in self.rule_engine.list_rules() {
+                if r.enabled && r.symbol.ends_with("/USDT") && !quant_syms.contains(&r.symbol) {
+                    quant_syms.push(r.symbol);
+                }
+            }
+            if let Some((feature_snaps, quant_signals)) =
+                self.quant_engine
+                    .poll_cycle(&quant_syms, &self.store, &sys_cfg.exchanges, now_ms)
+            {
+                self.feature_collector
+                    .ingest_snapshots(&feature_snaps, now_ms);
+                opportunities.extend(quant_signals);
+            }
+        }
+
+        if !opportunities.is_empty() {
+            self.process_detected_opportunities(opportunities, now_ms)
+                .await;
+        }
+    }
+
+    async fn process_detected_opportunities(
+        &self,
+        mut opportunities: Vec<ArbitrageOpportunity>,
+        now_ms: i64,
+    ) {
+        let sys_cfg = self.config_mgr.get();
+
+        // Filter through granular SymbolRoutingRule Matrix (Spot/Perp account mapping, directional blocks, spread overrides)
+        opportunities.retain(|opp| {
+            self.rule_engine
+                .rule_allows_opportunity(opp, &self.account_registry)
+        });
+
+        let active_instances = self.rule_engine.list_instances();
+        if !active_instances.is_empty() {
+            opportunities.retain(|opp| {
+                active_instances
+                    .iter()
+                    .any(|inst| inst.matches_opportunity(opp, Some(&self.account_registry)))
+            });
+        }
+
+        if opportunities.is_empty() {
+            return;
+        }
+
+        let mut newly_logged: Vec<ArbitrageOpportunity> = Vec::new();
+        {
+            let mut guard = self.telemetry.write();
+            for opp in opportunities.iter().take(3) {
+                let recently_logged = guard.recent_opportunities.iter().take(6).any(|prev| {
+                    prev.route_key == opp.route_key && (now_ms - prev.detected_at_ms) < 800
+                });
+                if !recently_logged {
+                    guard.opportunities_detected += 1;
+                    let algo_key = classify_opportunity_algorithm_key(opp);
+                    guard
+                        .algorithm_accumulators
+                        .entry(algo_key)
+                        .or_default()
+                        .observe(opp);
+                    if guard.recent_opportunities.len() >= 60 {
+                        guard.recent_opportunities.pop_back();
+                    }
+                    guard.recent_opportunities.push_front(opp.clone());
+                    newly_logged.push(opp.clone());
+                }
+            }
+        }
+        for opp in &newly_logged {
+            self.quant_engine.record_accepted_quant_signal(opp);
+            self.audit_store.persist_opportunity(opp);
+            self.rule_engine.observe_opportunity_for_instances(
+                opp,
+                Some(&self.account_registry),
+                None,
+                false,
+            );
+        }
+
+        if self.is_paused() || self.should_delegate_live_orders_to_worker() {
+            return;
+        }
+
+        for mut opp in opportunities.into_iter().take(3) {
+            if opp.strategy == StrategyKind::FundingRate
+                && self.position_mgr.funding_open_count()
+                    >= sys_cfg.strategies.funding.max_open_positions
+            {
+                continue;
+            }
+
+            let primary_sym = opp
+                .legs
+                .first()
+                .map(|l| l.symbol.clone())
+                .unwrap_or_default();
+
+            // Match 3D (Exchange/Account × Symbol × StrategyArchetype) StrategyInstances
+            let matching_insts: Vec<&StrategyInstance> = active_instances
+                .iter()
+                .filter(|inst| inst.matches_opportunity(&opp, Some(&self.account_registry)))
+                .collect();
+
+            let mut matched_live_instance_id: Option<String> = None;
+            if matching_insts.is_empty()
+                && (!active_instances.is_empty() || self.is_worker_lease_mode())
+            {
+                continue;
+            }
+            if !matching_insts.is_empty() {
+                let live_inst = matching_insts.iter().find(|i| {
+                    !i.pause_new_orders
+                        && matches!(
+                            i.stage,
+                            InstanceLifecycleStage::CanaryLive
+                                | InstanceLifecycleStage::ProductionLive
+                        )
+                });
+                if let Some(inst) = live_inst {
+                    matched_live_instance_id = Some(inst.instance_id.clone());
+                    let target_usd = if inst.stage == InstanceLifecycleStage::CanaryLive {
+                        if inst.order_notional_usd > Decimal::ZERO {
+                            inst.order_notional_usd.min(dec!(250))
+                        } else {
+                            dec!(250)
+                        }
+                    } else if inst.order_notional_usd > Decimal::ZERO {
+                        inst.order_notional_usd
+                    } else {
+                        opp.notional_usd
+                    };
+
+                    if target_usd > Decimal::ZERO
+                        && opp.notional_usd > Decimal::ZERO
+                        && (target_usd - opp.notional_usd).abs() > dec!(0.01)
+                    {
+                        let scale = target_usd / opp.notional_usd;
+                        opp.notional_usd = target_usd.round_dp(2);
+                        opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
+                        for leg in &mut opp.legs {
+                            leg.quantity = (leg.quantity * scale).round_dp(6);
+                        }
+                    }
+                } else {
+                    // Only ShadowPaper / Backtest instances matched: run live 50ms/150ms Alpha Decay probe without sending orders!
+                    for s_inst in matching_insts
+                        .iter()
+                        .filter(|i| i.stage == InstanceLifecycleStage::ShadowPaper)
+                    {
+                        self.rule_engine.record_instance_pnl(
+                            &s_inst.instance_id,
+                            Decimal::ZERO,
+                            true,
+                        );
+                    }
+                    self.backtest_lab
+                        .spawn_post_signal_decay_probe(opp, self.store.clone());
+                    continue;
+                }
+            }
+
+            // Apply Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up for same-symbol 2-leg routes
+            let mut pending_dust: Option<(ExchangeId, String, Decimal)> = None;
+            if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
+                let leg0 = opp.legs[0].clone();
+                let leg1 = opp.legs[1].clone();
+                if let (Some(spec0), Some(spec1)) = (
+                    self.catalog
+                        .get(leg0.exchange, &leg0.symbol, leg0.instrument),
+                    self.catalog
+                        .get(leg1.exchange, &leg1.symbol, leg1.instrument),
+                ) {
+                    let buy_fee_in_base = if leg0.instrument == InstrumentType::Spot {
+                        self.account_registry
+                            .primary_for_exchange(leg0.exchange)
+                            .and_then(|acc| {
+                                if acc.platform_token_fee_discount {
+                                    None
+                                } else {
+                                    Some((acc.spot_taker_bps / dec!(10000)).max(Decimal::ZERO))
+                                }
+                            })
+                    } else {
+                        None
+                    };
+
+                    if let Some(plan) = quantize_dual_leg(
+                        &spec0,
+                        &spec1,
+                        opp.notional_usd,
+                        leg0.expected_price,
+                        leg1.expected_price,
+                        sys_cfg.strategies.spatial.slippage_buffer_bps,
+                        buy_fee_in_base,
+                    ) {
+                        opp.legs[0].quantity = plan.buy_order_base_qty;
+                        opp.legs[1].quantity = plan.sell_order_base_qty;
+                        opp.notional_usd =
+                            (plan.matched_net_base_qty * leg0.expected_price).round_dp(2);
+                        if plan.expected_base_dust > Decimal::ZERO {
+                            pending_dust = Some((
+                                leg0.exchange,
+                                spec0.base_asset.clone(),
+                                plan.expected_base_dust,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Serialize OMS validation + order dispatch across concurrent shards to prevent double-spending margin
+            let _oms_lock = self.exec_gate.lock().await;
+            // 在整组订单进入执行器前核验所有永续腿，避免一侧已成交才发现另一侧尚未就绪。
+            if sys_cfg.execution_mode == ExecutionMode::Live && !self.fleet.permits_perp_entry(matched_live_instance_id.as_deref(), &opp) {
+                continue;
+            }
+            if self
+                .risk_engine
+                .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
+                .is_ok()
+            {
+                if matches!(
+                    opp.strategy,
+                    StrategyKind::Spatial | StrategyKind::Dislocation
+                ) {
+                    self.backtest_lab
+                        .spawn_post_signal_decay_probe(opp.clone(), self.store.clone());
+                }
+
+                let apr_opt = opp.annualized_yield_pct.unwrap_or(Decimal::ZERO);
+                let f_hours = opp
+                    .legs
+                    .iter()
+                    .filter(|l| l.instrument == InstrumentType::Perp)
+                    .filter_map(|l| {
+                        self.catalog
+                            .get(l.exchange, &primary_sym, InstrumentType::Perp)
+                            .map(|s| s.funding_interval_hours)
+                    })
+                    .min()
+                    .unwrap_or(8);
+
+                let mut report = self.coordinator.execute_opportunity(&opp).await;
+                report.execution_instance_id = matched_live_instance_id.clone();
+                if report.status == ExecutionStatus::Filled {
+                    if let Some((d_ex, d_asset, d_qty)) = pending_dust {
+                        self.oms.record_dust(d_ex, &d_asset, d_qty);
+                    }
+                    if report.strategy == StrategyKind::FundingRate {
+                        self.position_mgr
+                            .record_funding_entry_with_interval(&report, apr_opt, f_hours);
+                    }
+                }
+                if let Some(inst_id) = matched_live_instance_id {
+                    self.rule_engine
+                        .record_instance_execution(&inst_id, &report, true);
+                }
+                self.record_execution(report);
+                let _ = self.evaluate_all_strategies_loss_protection().await;
+                break;
+            }
+        }
+    }
+
+    pub fn record_execution(&self, report: ExecutionReport) {
+        self.audit_store.persist_execution(&report);
+        self.oms.record_execution_attribution(&report);
+        let _ = self.evaluate_protected_nav_drawdown_usd();
+        let sys_cfg = self.config_mgr.get();
+
+        let (tripped_dd, current_dd) = {
+            let mut guard = self.telemetry.write();
+            match report.status {
+                ExecutionStatus::Filled => guard.trades_filled += 1,
+                ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed => {
+                    guard.trades_rolled_back += 1;
+                }
+                ExecutionStatus::RejectedByRisk => {}
+            }
+
+            if report.realized_pnl_usd > Decimal::ZERO {
+                guard.winning_trades += 1;
+                guard.gross_wins_usd += report.realized_pnl_usd;
+            } else if report.realized_pnl_usd < Decimal::ZERO {
+                guard.gross_losses_usd += report.realized_pnl_usd.abs();
+            }
+
+            if report.expected_profit_usd > Decimal::ZERO {
+                guard.cumulative_expected_profit_usd += report.expected_profit_usd;
+            }
+
+            guard.cumulative_pnl_usd =
+                (guard.cumulative_pnl_usd + report.realized_pnl_usd).round_dp(4);
+            guard.cumulative_fees_usd =
+                (guard.cumulative_fees_usd + report.total_fees_usd).round_dp(4);
+
+            if guard.cumulative_pnl_usd > guard.peak_pnl_usd {
+                guard.peak_pnl_usd = guard.cumulative_pnl_usd;
+            }
+            let drawdown = (guard.peak_pnl_usd - guard.cumulative_pnl_usd).max(Decimal::ZERO);
+            if drawdown > guard.max_drawdown_usd {
+                guard.max_drawdown_usd = drawdown;
+            }
+
+            guard.last_latency_us = report.total_latency_us;
+            guard.total_latency_us += report.total_latency_us;
+
+            let cum_pnl = guard.cumulative_pnl_usd;
+            let ts = report.timestamp_ms;
+
+            if guard.pnl_curve.len() >= 180 {
+                guard.pnl_curve.pop_front();
+            }
+            guard.pnl_curve.push_back(PnlPoint {
+                timestamp_ms: ts,
+                cumulative_pnl_usd: cum_pnl,
+                drawdown_usd: drawdown.round_dp(4),
+            });
+
+            if guard.recent_executions.len() >= 60 {
+                guard.recent_executions.pop_back();
+            }
+            guard.recent_executions.push_front(report.clone());
+
+            let effective_dd_limit = sys_cfg.risk.max_daily_drawdown_usd.min(
+                self.risk_engine
+                    .master_ceiling()
+                    .ceiling_max_daily_drawdown_usd,
+            );
+
+            (drawdown >= effective_dd_limit, drawdown)
+        };
+
+        if matches!(
+            report.status,
+            ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
+        ) {
+            self.observability.record_execution_error(
+                &format!("{:?}", report.strategy),
+                format!("单腿执行异常回滚: {}", report.notes),
+            );
+        }
+        if matches!(
+            report.status,
+            ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
+        ) && sys_cfg.alerts.notify_on_rollback
+        {
+            self.alert_mgr.emit(
+                AlertSeverity::Warning,
+                "execution_rollback",
+                format!("Emergency Single-Leg Unwind ({:?})", report.strategy),
+                format!(
+                    "{} | Net Scratch PnL: ${:.4}",
+                    report.notes, report.realized_pnl_usd
+                ),
+            );
+        }
+
+        if tripped_dd && !self.risk_engine.is_circuit_breaker_active() {
+            let msg = format!(
+                "Session trading drawdown ${:.2} exceeded max_daily_drawdown_usd limit ${:.2}",
+                current_dd, sys_cfg.risk.max_daily_drawdown_usd
+            );
+            self.risk_engine.trip_circuit_breaker(msg.clone());
+            self.persist_risk_governance_state();
+            self.fleet.enqueue_emergency_kill_switch_all(true, &msg);
+            self.alert_mgr.emit(
+                AlertSeverity::Critical,
+                "daily_drawdown_stop",
+                "Daily Max Drawdown Kill-Switch Triggered",
+                msg,
+            );
+        } else if self.risk_engine.is_circuit_breaker_active()
+            && sys_cfg.alerts.notify_on_circuit_breaker
+            && matches!(
+                report.status,
+                ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
+            )
+        {
+            self.alert_mgr.emit(
+                AlertSeverity::Critical,
+                "circuit_breaker",
+                "Risk Circuit Breaker Engaged",
+                "Automated order dispatch halted due to consecutive leg failures",
+            );
+        }
+    }
+
+    /// 在极短临界区内拷贝控制面遥测指标与近期队列并立即释放 `telemetry` 读锁，防止后续跨模块快照产生重入死锁。
+    fn read_telemetry_snapshot_slice(&self) -> TelemetrySnapshotSlice {
+        let guard = self.telemetry.read();
+        let total_execs = guard.trades_filled + guard.trades_rolled_back;
+        let avg_latency_us = guard.total_latency_us.checked_div(total_execs).unwrap_or(0);
+        let win_rate_pct = if total_execs > 0 {
+            ((Decimal::from(guard.winning_trades) / Decimal::from(total_execs)) * dec!(100))
+                .round_dp(1)
+        } else {
+            Decimal::ZERO
+        };
+        let profit_factor = if guard.gross_losses_usd > Decimal::ZERO {
+            (guard.gross_wins_usd / guard.gross_losses_usd).round_dp(2)
+        } else if guard.gross_wins_usd > Decimal::ZERO {
+            dec!(99.99)
+        } else {
+            Decimal::ZERO
+        };
+        let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
+            ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
+                .round_dp(1)
+        } else {
+            Decimal::ZERO
+        };
+
+        TelemetrySnapshotSlice {
+            opportunities_detected: guard.opportunities_detected,
+            trades_filled: guard.trades_filled,
+            trades_rolled_back: guard.trades_rolled_back,
+            cumulative_pnl_usd: guard.cumulative_pnl_usd,
+            cumulative_fees_usd: guard.cumulative_fees_usd,
+            peak_pnl_usd: guard.peak_pnl_usd,
+            max_drawdown_usd: guard.max_drawdown_usd.round_dp(4),
+            last_latency_us: guard.last_latency_us,
+            avg_latency_us,
+            win_rate_pct,
+            profit_factor,
+            edge_capture_ratio_pct,
+            recent_opportunities: guard.recent_opportunities.iter().cloned().collect(),
+            algorithm_stats: build_algorithm_leaderboard(&guard.algorithm_accumulators),
+            recent_executions: guard.recent_executions.iter().cloned().collect(),
+            pnl_curve: guard.pnl_curve.iter().cloned().collect(),
+        }
+    }
+
+    /// 组装无锁嵌套的全量管理端与观测端实时状态快照。
+    pub fn dashboard_snapshot(&self) -> DashboardStatePayload {
+        let now_ms = Utc::now().timestamp_millis();
+        let cfg = self.config_mgr.get();
+        let enabled_exchanges = cfg.exchanges.enabled_exchanges();
+        let _ = self.position_mgr.mark_to_market(
+            &self.store,
+            cfg.strategies.funding.auto_exit_annualized_yield_pct,
+        );
+        let tel = self.read_telemetry_snapshot_slice();
+        let inventory_skew = InventoryRebalancer::analyze(
+            &self.portfolio,
+            &self.store,
+            &enabled_exchanges,
+            cfg.risk.max_inventory_skew_pct,
+        );
+        let active_rule_syms: Vec<String> = self
+            .rule_engine
+            .list_rules()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.symbol)
+            .collect();
+        let discovered_triangles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
+        let effective_paused = if self.fleet.online_worker_count() > 0 {
+            self.fleet.is_cluster_paused()
+        } else {
+            self.is_paused()
+        };
+
+        let stats = EngineStatsSnapshot {
+            execution_mode: cfg.execution_mode,
+            feed_mode: cfg.feed_mode,
+            config_version: self.config_mgr.version(),
+            engine_paused: effective_paused,
+            uptime_secs: ((now_ms - self.started_at_ms) / 1000).max(0),
+            market_updates_total: self.store.total_updates() + self.fleet.total_worker_ticks(),
+            opportunities_detected: tel.opportunities_detected,
+            trades_filled: tel.trades_filled,
+            trades_rolled_back: tel.trades_rolled_back,
+            cumulative_pnl_usd: tel.cumulative_pnl_usd,
+            cumulative_fees_usd: tel.cumulative_fees_usd,
+            peak_pnl_usd: tel.peak_pnl_usd,
+            max_drawdown_usd: tel.max_drawdown_usd,
+            win_rate_pct: tel.win_rate_pct,
+            profit_factor: tel.profit_factor,
+            edge_capture_ratio_pct: tel.edge_capture_ratio_pct,
+            open_positions_count: self.position_mgr.open_count(),
+            unacknowledged_alerts_count: self.alert_mgr.unacknowledged_count(),
+            last_latency_us: tel.last_latency_us,
+            avg_latency_us: tel.avg_latency_us,
+            enabled_strategies: self.strategy_engine.enabled_strategies(),
+            enabled_exchanges: enabled_exchanges.clone(),
+        };
+
+        const WS_SNAPSHOT_BOOKS_CAP: usize = 32;
+        const WS_SNAPSHOT_BOOK_DEPTH_CAP: usize = 5;
+        const WS_SNAPSHOT_ALERTS_CAP: usize = 30;
+        const WS_SNAPSHOT_OPPORTUNITIES_CAP: usize = 30;
+        const WS_SNAPSHOT_EXECUTIONS_CAP: usize = 30;
+        const WS_SNAPSHOT_PNL_CURVE_CAP: usize = 80;
+
+        let books_cap = self
+            .cluster
+            .rcu_broadcaster
+            .serialized_books_cap()
+            .min(WS_SNAPSHOT_BOOKS_CAP);
+        let mut capped_books = self.store.all_books();
+        capped_books.truncate(books_cap);
+        for book in &mut capped_books {
+            book.bids.truncate(WS_SNAPSHOT_BOOK_DEPTH_CAP);
+            book.asks.truncate(WS_SNAPSHOT_BOOK_DEPTH_CAP);
+        }
+
+        let mut capped_alerts = self.alert_mgr.recent_alerts();
+        capped_alerts.truncate(WS_SNAPSHOT_ALERTS_CAP);
+        let mut capped_opps = tel.recent_opportunities;
+        capped_opps.truncate(WS_SNAPSHOT_OPPORTUNITIES_CAP);
+        let mut capped_execs = tel.recent_executions;
+        capped_execs.truncate(WS_SNAPSHOT_EXECUTIONS_CAP);
+        let mut capped_pnl_curve = tel.pnl_curve;
+        if capped_pnl_curve.len() > WS_SNAPSHOT_PNL_CURVE_CAP {
+            let drain_count = capped_pnl_curve.len() - WS_SNAPSHOT_PNL_CURVE_CAP;
+            capped_pnl_curve.drain(0..drain_count);
+        }
+
+        let fleet_snap = self.fleet.snapshot(self);
+        let (pool_conflicts, account_pool_usage) = self.fleet.pool_conflicts_and_account_usage(self);
+        let mut live_strategies =
+            self.rule_engine
+                .build_live_monitor_views(&self.account_registry, &fleet_snap, true);
+        for lv in &mut live_strategies {
+            if let Some(inst) = self.rule_engine.get_instance(&lv.instance_id) {
+                let open_upnl = self.compute_instance_open_unrealized_pnl(&inst);
+                lv.current_tracked_loss_usd = inst.current_tracked_loss_usd(open_upnl);
+            }
+            self.enrich_instance_live_status(lv, &pool_conflicts);
+        }
+
+        DashboardStatePayload {
+            stats,
+            risk: self
+                .risk_engine
+                .status_snapshot_with_store(Some(&self.store)),
+            venue_health: self.store.venue_health(&enabled_exchanges),
+            inventory_skew,
+            positions: self.position_mgr.all_positions(),
+            alerts: capped_alerts,
+            books: capped_books,
+            funding: self.store.all_funding(),
+            wallets: self.portfolio.snapshot_wallets(&self.store),
+            recent_opportunities: capped_opps,
+            algorithm_stats: tel.algorithm_stats,
+            recent_executions: capped_execs,
+            pnl_curve: capped_pnl_curve,
+            accounts: self.account_registry.list(),
+            rules: self.rule_engine.list_rules(),
+            instances: self.rule_engine.list_instances(),
+            live_strategies,
+            exchange_ledger: self.exchange_ledger.snapshot(
+                crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
+                crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+            ),
+            subscriptions: self.sub_governor.compact_ws_snapshot(),
+            waterfall: self.oms.waterfall_snapshot(),
+            dust: self.oms.list_dust(&self.store),
+            treasury: self.treasury.snapshot(&self.portfolio, &self.store),
+            alpha_decay: self.backtest_lab.decay_summary(),
+            discovered_triangles,
+            cluster: self
+                .fleet
+                .aggregated_cluster_runtime(self.cluster.snapshot()),
+            fleet: fleet_snap,
+            quant_feature_store: self.feature_store_status(),
+            pool_conflicts,
+            account_pool_usage,
+        }
+    }
+
+    /// 缓存执行节点遥测上报的嵌入式列式特征库与规则量化策略验真状态。
+    pub fn update_remote_feature_store_status(&self, status: FeatureStoreStatusSnapshot) {
+        *self.remote_feature_store.write() = Some(status);
+    }
+
+    /// 返回当前集群或单机模式下的列式 Parquet 特征库状态及三套量化策略实盘验真统计。
+    pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
+        if self.fleet.online_worker_count() > 0 {
+            if let Some(remote) = self.remote_feature_store.read().clone() {
+                return remote;
+            }
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let (tracked, paper_stats) = self
+            .quant_engine
+            .paper_verification_snapshot(&self.store, now_ms);
+        self.feature_collector.status_snapshot(tracked, paper_stats)
+    }
+}

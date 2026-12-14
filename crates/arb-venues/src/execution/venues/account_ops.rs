@@ -1,0 +1,2406 @@
+//! 实盘账户连通性探测、多所实时钱包余额同步与紧急一键永续平仓服务。
+
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+use std::time::Instant;
+
+use anyhow::Result;
+use chrono::{SecondsFormat, Utc};
+use reqwest::Client;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::catalog::resolve_contract_multiplier;
+use crate::execution::live::LiveRestExecutor;
+use crate::execution::venues::astralx::{parse_astralx_balances, sign_astralx_query};
+use crate::execution::venues::binance::{
+    parse_binance_futures_balances, parse_binance_spot_balances, sign_binance_query,
+};
+use crate::execution::venues::bybit::{parse_bybit_balances, sign_bybit_v5_request};
+use crate::execution::venues::hotcoin::{
+    hotcoin_percent_encode, parse_hotcoin_balances, sign_hotcoin_v2,
+};
+use crate::execution::venues::hyperliquid::{
+    next_hyperliquid_nonce_ms, parse_hyperliquid_balances, place_hyperliquid_order,
+    resolve_hyperliquid_asset_meta, verify_hyperliquid_agent_authorization,
+};
+use crate::execution::venues::hyperliquid_signer::{normalize_eth_address, HyperliquidEip712Signer};
+use crate::execution::venues::okx::{parse_okx_balances, sign_okx_request};
+use crate::execution::venues::vault::SubAccountCredential;
+use crate::execution::venues::{
+    extract_host_from_base_url, normalize_compact_quote_symbol, parse_json_decimal,
+};
+use crate::execution::ExchangeExecutor;
+use crate::types::{
+    to_exchange_symbol, ExchangeId, ExchangeSyncedPosition, InstrumentType, OrderRequest,
+    OrderType, Side,
+};
+use uuid::Uuid;
+
+const BALANCE_RECV_WINDOW_MS: u64 = 10_000;
+const CRED_VERIFY_MAX_TOP_ASSETS: usize = 4;
+const BYBIT_RET_UNIFIED_MISMATCH: i64 = 10001;
+const BINANCE_ERR_TIMESTAMP_DRIFT: i64 = -1021;
+const BINANCE_ERR_INVALID_SIGNATURE: i64 = -1022;
+const BINANCE_ERR_INVALID_KEY_OR_IP: i64 = -2015;
+const ETH_ADDRESS_HEX_LEN: usize = 40;
+const PRIVKEY_HEX_LEN: usize = 64;
+
+/// 实盘交易所账户余额与权限查询请求上下文。
+pub struct WalletBalanceQuery<'a> {
+    pub exchange: ExchangeId,
+    pub is_testnet: bool,
+    pub api_key: &'a str,
+    pub api_secret: &'a str,
+    pub passphrase: &'a str,
+    pub clock_offset_ms: i64,
+}
+
+/// 一键实盘全平执行汇总报告。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveFlattenReport {
+    pub binance_closed: usize,
+    pub hyperliquid_closed: usize,
+    pub other_closed: usize,
+    pub closed_orders: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// 单个交易所账户 API 密钥连通性、签名鉴权、交易权限与实时余额的校验结果快照。
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialVerifyReport {
+    pub exchange: ExchangeId,
+    pub environment: String,
+    pub authenticated: bool,
+    pub spot_ready: bool,
+    pub perp_ready: bool,
+    pub withdraw_enabled_warning: bool,
+    pub latency_ms: u64,
+    pub balance_summary: String,
+    pub balances: HashMap<String, Decimal>,
+    pub summary: String,
+    pub detail: String,
+}
+
+impl CredentialVerifyReport {
+    fn failed(q: &WalletBalanceQuery<'_>, latency_ms: u64, summary: &str, detail: String) -> Self {
+        Self {
+            exchange: q.exchange,
+            environment: env_tag(q.is_testnet),
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
+            withdraw_enabled_warning: false,
+            latency_ms,
+            balance_summary: String::new(),
+            balances: HashMap::new(),
+            summary: summary.to_string(),
+            detail,
+        }
+    }
+}
+
+fn env_tag(is_testnet: bool) -> String {
+    if is_testnet {
+        "exchange_testnet".to_string()
+    } else {
+        "mainnet".to_string()
+    }
+}
+
+fn shorten_eth_addr(addr: &str) -> String {
+    let t = addr.trim();
+    if t.len() <= 12 {
+        return t.to_string();
+    }
+    format!("{}...{}", &t[..6], &t[t.len() - 4..])
+}
+
+/// 将资产余额映射表格式化为按优先稳定币与金额排序的精简摘要（最多展示前 4 项非零资产）。
+pub fn format_verified_balance_summary(balances: &HashMap<String, Decimal>) -> String {
+    if balances.is_empty() {
+        return "0.00（当前账户暂无非零资产）".to_string();
+    }
+    let priority = |coin: &str| -> u8 {
+        match coin {
+            "USDT" => 0,
+            "USDC" => 1,
+            "FDUSD" => 2,
+            "BNB" | "OKB" | "HYPE" => 3,
+            "BTC" | "ETH" | "SOL" => 4,
+            _ => 5,
+        }
+    };
+    let mut items: Vec<(&String, &Decimal)> =
+        balances.iter().filter(|(_, v)| **v > Decimal::ZERO).collect();
+    items.sort_by(|(a_c, a_v), (b_c, b_v)| {
+        priority(a_c.as_str())
+            .cmp(&priority(b_c.as_str()))
+            .then_with(|| b_v.cmp(a_v))
+    });
+    let parts: Vec<String> = items
+        .iter()
+        .take(CRED_VERIFY_MAX_TOP_ASSETS)
+        .map(|(coin, val)| format!("{} {}", val.round_dp(4).normalize(), coin))
+        .collect();
+    if items.len() > CRED_VERIFY_MAX_TOP_ASSETS {
+        format!("{} 等 {} 项资产", parts.join(" · "), items.len())
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// 从交易所非 2xx 或业务错误 JSON 中提取可读错误码与原因描述。
+pub fn extract_exchange_api_error(
+    status: reqwest::StatusCode,
+    body_text: &str,
+) -> (Option<i64>, String) {
+    if let Ok(val) = serde_json::from_str::<Value>(body_text) {
+        let code_num = val
+            .get("code")
+            .or_else(|| val.get("retCode"))
+            .and_then(|c| c.as_i64().or_else(|| c.as_str()?.parse::<i64>().ok()));
+        let code_str = val
+            .get("code")
+            .or_else(|| val.get("retCode"))
+            .and_then(|c| {
+                c.as_str()
+                    .map(String::from)
+                    .or_else(|| c.as_i64().map(|n| n.to_string()))
+            });
+        let msg = val
+            .get("msg")
+            .or_else(|| val.get("retMsg"))
+            .or_else(|| val.get("message"))
+            .or_else(|| val.get("err-msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if code_str.is_some() || !msg.is_empty() {
+            let label = match (code_str, msg.is_empty()) {
+                (Some(c), false) => format!("[{}] {}", c, msg),
+                (Some(c), true) => format!("错误码 {}", c),
+                (None, false) => msg.to_string(),
+                (None, true) => format!("HTTP {}", status.as_u16()),
+            };
+            return (code_num, label);
+        }
+    }
+    let snippet: String = body_text.trim().chars().take(140).collect();
+    let fallback = if snippet.is_empty() {
+        format!("HTTP {}", status)
+    } else {
+        format!("HTTP {}: {}", status.as_u16(), snippet)
+    };
+    (None, fallback)
+}
+
+/// 通过只读签名请求查询单个交易所账户的真实钱包资产余额。
+pub async fn fetch_exchange_wallet_balances(
+    client: &Client,
+    query: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    match query.exchange {
+        ExchangeId::Binance => fetch_binance_wallet_balances(client, query).await,
+        ExchangeId::Okx => fetch_okx_wallet_balances(client, query).await,
+        ExchangeId::Bybit => fetch_bybit_wallet_balances(client, query).await,
+        ExchangeId::Astralx => fetch_astralx_wallet_balances(client, query).await,
+        ExchangeId::Hotcoin => fetch_hotcoin_wallet_balances(client, query).await,
+        ExchangeId::Hyperliquid => fetch_hyperliquid_wallet_balances(client, query).await,
+    }
+}
+
+async fn fetch_binance_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let spot_base = if q.is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let qs = format!("recvWindow={}&timestamp={}", BALANCE_RECV_WINDOW_MS, ts);
+    let sig = sign_binance_query(q.api_secret, &qs);
+    let spot_url = format!("{}/api/v3/account?{}&signature={}", spot_base, qs, sig);
+    let spot_resp: Value = client
+        .get(&spot_url)
+        .header("X-MBX-APIKEY", q.api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = HashMap::new();
+    parse_binance_spot_balances(&spot_resp, &mut out);
+
+    let perp_base = if q.is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    };
+    let perp_ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let perp_qs = format!("recvWindow={}&timestamp={}", BALANCE_RECV_WINDOW_MS, perp_ts);
+    let perp_sig = sign_binance_query(q.api_secret, &perp_qs);
+    let perp_url = format!("{}/fapi/v2/balance?{}&signature={}", perp_base, perp_qs, perp_sig);
+    let perp_resp = client
+        .get(&perp_url)
+        .header("X-MBX-APIKEY", q.api_key)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Binance /fapi/v2/balance transport error: {}", e.without_url()))?;
+    if !perp_resp.status().is_success() {
+        let st = perp_resp.status();
+        let body = perp_resp.text().await.unwrap_or_default();
+        let (_, msg) = extract_exchange_api_error(st, &body);
+        anyhow::bail!("Binance /fapi/v2/balance HTTP {} failed: {}", st.as_u16(), msg);
+    }
+    let perp_json: Value = perp_resp.json().await?;
+    parse_binance_futures_balances(&perp_json, &mut out);
+    Ok(out)
+}
+
+async fn fetch_okx_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let path = "/api/v5/account/balance";
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let iso_ts = adjusted.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(q.api_secret, &iso_ts, "GET", path, "");
+    let mut req = client
+        .get(format!("https://www.okx.com{}", path))
+        .header("OK-ACCESS-KEY", q.api_key)
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", q.passphrase);
+    if q.is_testnet {
+        req = req.header("x-simulated-trading", "1");
+    }
+    let resp: Value = req.send().await?.error_for_status()?.json().await?;
+    parse_okx_balances(&resp)
+}
+
+async fn fetch_bybit_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let base = if q.is_testnet {
+        "https://api-testnet.bybit.com"
+    } else {
+        "https://api.bybit.com"
+    };
+    let payload = "accountType=UNIFIED";
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let sig = sign_bybit_v5_request(q.api_secret, ts, q.api_key, BALANCE_RECV_WINDOW_MS, payload);
+    let url = format!("{}/v5/account/wallet-balance?{}", base, payload);
+    let resp: Value = client
+        .get(&url)
+        .header("X-BAPI-API-KEY", q.api_key)
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", BALANCE_RECV_WINDOW_MS.to_string())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_bybit_balances(&resp)
+}
+
+async fn fetch_astralx_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let effective_secret = if q.api_secret.trim().is_empty() {
+        q.api_key
+    } else {
+        q.api_secret
+    };
+    let (qs, sig) = sign_astralx_query(&params, effective_secret);
+    let url = format!("https://www.astralx.com/openapi/account?{}&signature={}", qs, sig);
+    let resp: Value = client
+        .get(&url)
+        .header("APIKEY-HEADER", q.api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_astralx_balances(&resp)
+}
+
+async fn fetch_hotcoin_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let ts_iso = adjusted.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut params = BTreeMap::new();
+    params.insert("AccessKeyId".to_string(), q.api_key.to_string());
+    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    params.insert("SignatureVersion".to_string(), "2".to_string());
+    params.insert("Timestamp".to_string(), ts_iso);
+    let path = "/v1/balance";
+    let (canonical_query, sig_b64) =
+        sign_hotcoin_v2("GET", "api.hotcoinfin.com", path, &params, q.api_secret);
+    let url = format!(
+        "https://api.hotcoinfin.com{}?{}&Signature={}",
+        path,
+        canonical_query,
+        hotcoin_percent_encode(&sig_b64)
+    );
+    let resp: Value = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_hotcoin_balances(&resp)
+}
+
+async fn fetch_hyperliquid_wallet_balances(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<HashMap<String, Decimal>> {
+    let base = if q.is_testnet {
+        "https://api.hyperliquid-testnet.xyz"
+    } else {
+        "https://api.hyperliquid.xyz"
+    };
+    let user_addr = if !q.api_key.trim().is_empty() {
+        normalize_eth_address(q.api_key)?
+    } else {
+        HyperliquidEip712Signer::from_private_key_hex(q.api_secret)?
+            .address_hex()
+            .to_string()
+    };
+    let info_url = format!("{}/info", base);
+    let perp_resp: Value = client
+        .post(&info_url)
+        .json(&json!({ "type": "clearinghouseState", "user": user_addr }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let spot_resp: Option<Value> = match client
+        .post(&info_url)
+        .json(&json!({ "type": "spotClearinghouseState", "user": user_addr }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json().await.ok(),
+        _ => None,
+    };
+    Ok(parse_hyperliquid_balances(&perp_resp, spot_resp.as_ref()))
+}
+
+/// 对单个交易所账户发起零下单、只读签名的真实密钥连通性、权限范围与实时余额校验。
+pub async fn verify_exchange_credentials(
+    client: &Client,
+    query: &WalletBalanceQuery<'_>,
+) -> CredentialVerifyReport {
+    let started = Instant::now();
+    if let Some(missing_msg) = check_required_credential_fields(query) {
+        return CredentialVerifyReport::failed(query, 0, "密钥未填写完整", missing_msg);
+    }
+    match query.exchange {
+        ExchangeId::Binance => verify_binance_credentials(client, query, started).await,
+        ExchangeId::Hyperliquid => verify_hyperliquid_credentials(client, query, started).await,
+        ExchangeId::Okx => verify_okx_credentials(client, query, started).await,
+        ExchangeId::Bybit => verify_bybit_credentials(client, query, started).await,
+        ExchangeId::Astralx => verify_astralx_credentials(client, query, started).await,
+        ExchangeId::Hotcoin => verify_hotcoin_credentials(client, query, started).await,
+    }
+}
+
+fn check_required_credential_fields(q: &WalletBalanceQuery<'_>) -> Option<String> {
+    let has_key = !q.api_key.trim().is_empty();
+    let has_sec = !q.api_secret.trim().is_empty();
+    let has_pass = !q.passphrase.trim().is_empty();
+    match q.exchange {
+        ExchangeId::Astralx if !has_key => {
+            Some("AstralX 需填写 API Key（支持单 Key HMAC 模式）".to_string())
+        }
+        ExchangeId::Hyperliquid => {
+            let clean_key = q
+                .api_key
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let clean_sec = q
+                .api_secret
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if clean_key.len() == PRIVKEY_HEX_LEN && clean_sec.len() == ETH_ADDRESS_HEX_LEN {
+                return Some(
+                    "检测到 API Key 与 API Secret 填反了：API Key 请填 42 位 0x 主钱包地址，API Secret 请填 64 位 API Wallet 私钥"
+                        .to_string(),
+                );
+            }
+            if !has_sec {
+                return Some(
+                    "Hyperliquid 需在 API Secret 填写 API Wallet (Agent) 64 位十六进制私钥，并在 API Key 填写主钱包 0x 地址"
+                        .to_string(),
+                );
+            }
+            None
+        }
+        ExchangeId::Okx if !(has_key && has_sec && has_pass) => {
+            Some("OKX 需同时填写 API Key、API Secret 与 Passphrase 口令".to_string())
+        }
+        ExchangeId::Binance | ExchangeId::Bybit | ExchangeId::Hotcoin if !(has_key && has_sec) => {
+            Some(format!("{} 需同时填写 API Key 与 API Secret 私钥", q.exchange))
+        }
+        _ => None,
+    }
+}
+
+async fn send_binance_signed_get(
+    client: &Client,
+    base_url: &str,
+    path: &str,
+    q: &WalletBalanceQuery<'_>,
+    offset_ms: i64,
+) -> Result<(reqwest::StatusCode, String)> {
+    let ts = Utc::now().timestamp_millis() + offset_ms;
+    let qs = format!("recvWindow={}&timestamp={}", BALANCE_RECV_WINDOW_MS, ts);
+    let sig = sign_binance_query(q.api_secret.trim(), &qs);
+    let url = format!("{}{}?{}&signature={}", base_url, path, qs, sig);
+    let resp = client
+        .get(&url)
+        .header("X-MBX-APIKEY", q.api_key.trim())
+        .send()
+        .await?;
+    Ok((resp.status(), resp.text().await.unwrap_or_default()))
+}
+
+fn format_binance_error_hint(code: Option<i64>, raw: &str) -> String {
+    match code {
+        Some(BINANCE_ERR_INVALID_KEY_OR_IP) => format!(
+            "{}（请确认 API Key 有效、已开启对应现货/合约权限，且 IP 白名单已放行当前服务器出口 IP）",
+            raw
+        ),
+        Some(BINANCE_ERR_INVALID_SIGNATURE) => {
+            format!("{}（API Secret 签名校验失败，请核对私钥是否复制完整且无多余空格）", raw)
+        }
+        Some(BINANCE_ERR_TIMESTAMP_DRIFT) => {
+            format!("{}（服务器时钟偏移超出时间窗，请先点击『测速校准』）", raw)
+        }
+        _ => raw.to_string(),
+    }
+}
+
+async fn probe_binance_withdraw_flag(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    offset_ms: i64,
+) -> bool {
+    if q.is_testnet {
+        return false;
+    }
+    let Ok((status, body)) = send_binance_signed_get(
+        client,
+        "https://api.binance.com",
+        "/sapi/v1/account/apiRestrictions",
+        q,
+        offset_ms,
+    )
+    .await
+    else {
+        return false;
+    };
+    if !status.is_success() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("enableWithdrawals").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+async fn verify_binance_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let spot_base = if q.is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let perp_base = if q.is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    };
+    let spot_res =
+        send_binance_signed_get(client, spot_base, "/api/v3/account", q, q.clock_offset_ms).await;
+    let perp_res =
+        send_binance_signed_get(client, perp_base, "/fapi/v2/balance", q, q.clock_offset_ms).await;
+    let withdraw_warn = probe_binance_withdraw_flag(client, q, q.clock_offset_ms).await;
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+
+    let mut balances = HashMap::new();
+    let (spot_ready, spot_note) = match spot_res {
+        Ok((st, body)) if st.is_success() => {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                parse_binance_spot_balances(&v, &mut balances);
+            }
+            (true, "现货权限正常".to_string())
+        }
+        Ok((st, body)) => {
+            let (code, msg) = extract_exchange_api_error(st, &body);
+            (false, format!("现货受限: {}", format_binance_error_hint(code, &msg)))
+        }
+        Err(e) => (false, format!("现货网络异常: {}", e)),
+    };
+    let (perp_ready, perp_note) = match perp_res {
+        Ok((st, body)) if st.is_success() => {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                parse_binance_futures_balances(&v, &mut balances);
+            }
+            (true, "U本位永续合约权限正常".to_string())
+        }
+        Ok((st, body)) => {
+            let (code, msg) = extract_exchange_api_error(st, &body);
+            (
+                false,
+                format!("U本位合约受限: {}", format_binance_error_hint(code, &msg)),
+            )
+        }
+        Err(e) => (false, format!("U本位合约网络异常: {}", e)),
+    };
+
+    if !spot_ready && !perp_ready {
+        return CredentialVerifyReport::failed(
+            q,
+            latency_ms,
+            "Binance 密钥鉴权失败",
+            format!("{}；{}", perp_note, spot_note),
+        );
+    }
+    let bal_summary = format_verified_balance_summary(&balances);
+    let summary = match (spot_ready, perp_ready) {
+        (true, true) => "Binance 密钥验证通过（现货 + U本位合约均就绪）",
+        (false, true) => "Binance 密钥验证通过（U本位合约就绪，现货未启用）",
+        (true, false) => "Binance 现货通过，但 U本位合约未开通（请在币安勾选允许合约）",
+        (false, false) => unreachable!(),
+    };
+    CredentialVerifyReport {
+        exchange: q.exchange,
+        environment: env_tag(q.is_testnet),
+        authenticated: true,
+        spot_ready,
+        perp_ready,
+        withdraw_enabled_warning: withdraw_warn,
+        latency_ms,
+        balance_summary: bal_summary.clone(),
+        balances,
+        summary: summary.to_string(),
+        detail: format!("{} · {} · 资产: {}", perp_note, spot_note, bal_summary),
+    }
+}
+
+async fn verify_hyperliquid_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let signer = match HyperliquidEip712Signer::from_private_key_hex(q.api_secret.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                started.elapsed().as_millis() as u64,
+                "Hyperliquid 私钥格式错误",
+                format!("API Secret 不是有效的 64 位十六进制私钥: {}", e),
+            );
+        }
+    };
+    let agent_addr = signer.address_hex().to_string();
+    let user_addr = if q.api_key.trim().is_empty() {
+        agent_addr.clone()
+    } else {
+        match normalize_eth_address(q.api_key.trim()) {
+            Ok(a) => a,
+            Err(e) => {
+                return CredentialVerifyReport::failed(
+                    q,
+                    started.elapsed().as_millis() as u64,
+                    "Hyperliquid 主钱包地址格式错误",
+                    format!("API Key 请填写 42 位 0x 开头的以太坊/Arbitrum 主钱包地址: {}", e),
+                );
+            }
+        }
+    };
+    let base = if q.is_testnet {
+        "https://api.hyperliquid-testnet.xyz"
+    } else {
+        "https://api.hyperliquid.xyz"
+    };
+    let info_url = format!("{}/info", base);
+    let agent_note = match verify_hyperliquid_agent_authorization(
+        client,
+        &info_url,
+        &user_addr,
+        &agent_addr,
+    )
+    .await
+    {
+        Ok(note) => note,
+        Err(err) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Hyperliquid 子钱包未授权或已过期",
+                err.to_string(),
+            );
+        }
+    };
+    let normalized_q = WalletBalanceQuery {
+        exchange: q.exchange,
+        is_testnet: q.is_testnet,
+        api_key: &user_addr,
+        api_secret: q.api_secret.trim(),
+        passphrase: q.passphrase,
+        clock_offset_ms: q.clock_offset_ms,
+    };
+    match fetch_hyperliquid_wallet_balances(client, &normalized_q).await {
+        Ok(balances) => {
+            let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+            let bal_summary = format_verified_balance_summary(&balances);
+            CredentialVerifyReport {
+                exchange: q.exchange,
+                environment: env_tag(q.is_testnet),
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms,
+                balance_summary: bal_summary.clone(),
+                balances,
+                summary: "Hyperliquid 密钥与链上交易授权验证通过".to_string(),
+                detail: format!(
+                    "主钱包 {} · {} · 资产: {}",
+                    shorten_eth_addr(&user_addr),
+                    agent_note,
+                    bal_summary
+                ),
+            }
+        }
+        Err(err) => CredentialVerifyReport::failed(
+            q,
+            (started.elapsed().as_millis() as u64).max(1),
+            "Hyperliquid 账户状态查询失败",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn verify_okx_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let path = "/api/v5/account/balance";
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let iso_ts = adjusted.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(q.api_secret.trim(), &iso_ts, "GET", path, "");
+    let mut req = client
+        .get(format!("https://www.okx.com{}", path))
+        .header("OK-ACCESS-KEY", q.api_key.trim())
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", q.passphrase.trim());
+    if q.is_testnet {
+        req = req.header("x-simulated-trading", "1");
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "OKX 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Ok(balances) = parse_okx_balances(&val) {
+            if status.is_success() {
+                let bal_summary = format_verified_balance_summary(&balances);
+                return CredentialVerifyReport {
+                    exchange: q.exchange,
+                    environment: env_tag(q.is_testnet),
+                    authenticated: true,
+                    spot_ready: true,
+                    perp_ready: true,
+                    withdraw_enabled_warning: false,
+                    latency_ms,
+                    balance_summary: bal_summary.clone(),
+                    balances,
+                    summary: "OKX 统一账户密钥验证通过".to_string(),
+                    detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
+                };
+            }
+        }
+    }
+    let (_, msg) = extract_exchange_api_error(status, &body);
+    CredentialVerifyReport::failed(
+        q,
+        latency_ms,
+        "OKX 密钥鉴权失败",
+        format!("{}（请核对 Key / Secret / Passphrase 及 IP 白名单）", msg),
+    )
+}
+
+async fn send_bybit_balance_request(
+    client: &Client,
+    base: &str,
+    account_type: &str,
+    q: &WalletBalanceQuery<'_>,
+) -> Result<(reqwest::StatusCode, String)> {
+    let payload = format!("accountType={}", account_type);
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let sig = sign_bybit_v5_request(
+        q.api_secret.trim(),
+        ts,
+        q.api_key.trim(),
+        BALANCE_RECV_WINDOW_MS,
+        &payload,
+    );
+    let url = format!("{}/v5/account/wallet-balance?{}", base, payload);
+    let resp = client
+        .get(&url)
+        .header("X-BAPI-API-KEY", q.api_key.trim())
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", BALANCE_RECV_WINDOW_MS.to_string())
+        .send()
+        .await?;
+    Ok((resp.status(), resp.text().await.unwrap_or_default()))
+}
+
+async fn verify_bybit_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let base = if q.is_testnet {
+        "https://api-testnet.bybit.com"
+    } else {
+        "https://api.bybit.com"
+    };
+    let (mut status, mut body) = match send_bybit_balance_request(client, base, "UNIFIED", q).await {
+        Ok(res) => res,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Bybit 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let (code_opt, _) = extract_exchange_api_error(status, &body);
+    if code_opt == Some(BYBIT_RET_UNIFIED_MISMATCH) {
+        if let Ok(fallback) = send_bybit_balance_request(client, base, "CONTRACT", q).await {
+            status = fallback.0;
+            body = fallback.1;
+        }
+    }
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Ok(balances) = parse_bybit_balances(&val) {
+            if status.is_success() {
+                let bal_summary = format_verified_balance_summary(&balances);
+                return CredentialVerifyReport {
+                    exchange: q.exchange,
+                    environment: env_tag(q.is_testnet),
+                    authenticated: true,
+                    spot_ready: true,
+                    perp_ready: true,
+                    withdraw_enabled_warning: false,
+                    latency_ms,
+                    balance_summary: bal_summary.clone(),
+                    balances,
+                    summary: "Bybit V5 密钥验证通过".to_string(),
+                    detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
+                };
+            }
+        }
+    }
+    let (_, msg) = extract_exchange_api_error(status, &body);
+    CredentialVerifyReport::failed(
+        q,
+        latency_ms,
+        "Bybit 密钥鉴权失败",
+        format!("{}（请核对 API Key / Secret 及 IP 白名单）", msg),
+    )
+}
+
+async fn verify_astralx_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let effective_secret = if q.api_secret.trim().is_empty() {
+        q.api_key.trim()
+    } else {
+        q.api_secret.trim()
+    };
+    let (qs, sig) = sign_astralx_query(&params, effective_secret);
+    let url = format!("https://www.astralx.com/openapi/account?{}&signature={}", qs, sig);
+    let resp = match client
+        .get(&url)
+        .header("APIKEY-HEADER", q.api_key.trim())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "AstralX 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Ok(balances) = parse_astralx_balances(&val) {
+            if status.is_success() {
+                let bal_summary = format_verified_balance_summary(&balances);
+                return CredentialVerifyReport {
+                    exchange: q.exchange,
+                    environment: env_tag(q.is_testnet),
+                    authenticated: true,
+                    spot_ready: true,
+                    perp_ready: true,
+                    withdraw_enabled_warning: false,
+                    latency_ms,
+                    balance_summary: bal_summary.clone(),
+                    balances,
+                    summary: "AstralX OpenAPI 密钥验证通过".to_string(),
+                    detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
+                };
+            }
+        }
+    }
+    let (_, msg) = extract_exchange_api_error(status, &body);
+    CredentialVerifyReport::failed(
+        q,
+        latency_ms,
+        "AstralX 密钥鉴权失败",
+        format!("{}（请确认 API Key 有效且 IP 白名单已放行）", msg),
+    )
+}
+
+async fn verify_hotcoin_credentials(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    started: Instant,
+) -> CredentialVerifyReport {
+    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
+    let ts_iso = adjusted.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut params = BTreeMap::new();
+    params.insert("AccessKeyId".to_string(), q.api_key.trim().to_string());
+    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    params.insert("SignatureVersion".to_string(), "2".to_string());
+    params.insert("Timestamp".to_string(), ts_iso);
+    let path = "/v1/balance";
+    let (canonical_query, sig_b64) =
+        sign_hotcoin_v2("GET", "api.hotcoinfin.com", path, &params, q.api_secret.trim());
+    let url = format!(
+        "https://api.hotcoinfin.com{}?{}&Signature={}",
+        path,
+        canonical_query,
+        hotcoin_percent_encode(&sig_b64)
+    );
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return CredentialVerifyReport::failed(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                "Hotcoin 网络连接失败",
+                e.to_string(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Ok(balances) = parse_hotcoin_balances(&val) {
+            if status.is_success() {
+                let bal_summary = format_verified_balance_summary(&balances);
+                return CredentialVerifyReport {
+                    exchange: q.exchange,
+                    environment: env_tag(q.is_testnet),
+                    authenticated: true,
+                    spot_ready: true,
+                    perp_ready: true,
+                    withdraw_enabled_warning: false,
+                    latency_ms,
+                    balance_summary: bal_summary.clone(),
+                    balances,
+                    summary: "Hotcoin 密钥验证通过".to_string(),
+                    detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
+                };
+            }
+        }
+    }
+    let (_, msg) = extract_exchange_api_error(status, &body);
+    CredentialVerifyReport::failed(
+        q,
+        latency_ms,
+        "Hotcoin 密钥鉴权失败",
+        format!("{}（请核对 AccessKey / SecretKey 及 IP 白名单）", msg),
+    )
+}
+
+/// 按指定交易所范围与可选币对集合执行实盘永续合约全账户（主账户 + 所有已配置子账户）`reduceOnly` 市价平仓。
+pub(crate) async fn execute_scoped_flatten(
+    exec: &LiveRestExecutor,
+    exchanges: &[ExchangeId],
+    symbol_allowlist: Option<&[String]>,
+    synced_positions: &[ExchangeSyncedPosition],
+) -> LiveFlattenReport {
+    let mut report = LiveFlattenReport::default();
+    for &ex in exchanges {
+        match ex {
+            ExchangeId::Binance => flatten_binance_perps(exec, &mut report, symbol_allowlist).await,
+            ExchangeId::Hyperliquid => {
+                flatten_hyperliquid_perps(exec, &mut report, symbol_allowlist).await
+            }
+            ExchangeId::Okx | ExchangeId::Bybit | ExchangeId::Astralx | ExchangeId::Hotcoin => {
+                flatten_venue_accounts_perps(
+                    exec,
+                    ex,
+                    &mut report,
+                    symbol_allowlist,
+                    synced_positions,
+                )
+                .await;
+            }
+        }
+    }
+    report
+}
+
+fn symbol_allowed(symbol_allowlist: Option<&[String]>, norm_sym: &str) -> bool {
+    match symbol_allowlist {
+        Some(allow) => allow.iter().any(|s| s.eq_ignore_ascii_case(norm_sym)),
+        None => true,
+    }
+}
+
+async fn dispatch_scoped_perp_close(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol: String,
+    close_side: Side,
+    qty: Decimal,
+    ref_px: Option<Decimal>,
+) -> std::result::Result<String, String> {
+    let sym_alnum: String = symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let venue_tag: String = acc.exchange.as_str().chars().take(2).collect();
+    let ts_tail = (Utc::now().timestamp_millis().max(0) as u64) % 100_000_000;
+    let nonce_tail = &Uuid::new_v4().simple().to_string()[..8];
+    let req = OrderRequest {
+        client_order_id: format!(
+            "cls{}{}{}{}",
+            venue_tag,
+            sym_alnum.to_ascii_lowercase(),
+            ts_tail,
+            nonce_tail
+        ),
+        exchange: acc.exchange,
+        symbol: symbol.clone(),
+        instrument: InstrumentType::Perp,
+        side: close_side,
+        order_type: OrderType::Market,
+        quantity: qty,
+        limit_price: ref_px.filter(|p| *p > Decimal::ZERO),
+        is_rollback: false,
+        reduce_only: true,
+    };
+    let scoped = HashMap::from([(acc.exchange, acc.account_id.clone())]);
+    let res = exec
+        .vault
+        .with_scoped_accounts(scoped, exec.execute_order(0, req))
+        .await;
+    if res.success {
+        Ok(format!(
+            "{}({}) {} {:?} {}",
+            acc.exchange.as_str().to_uppercase(),
+            acc.account_id,
+            symbol,
+            close_side,
+            res.filled_qty.normalize()
+        ))
+    } else {
+        Err(format!(
+            "{}({}) 平仓 {} 失败: {}",
+            acc.exchange.as_str().to_uppercase(),
+            acc.account_id,
+            symbol,
+            res.error.unwrap_or_else(|| "unknown error".to_string())
+        ))
+    }
+}
+
+async fn flatten_venue_accounts_perps(
+    exec: &LiveRestExecutor,
+    exchange: ExchangeId,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+    synced_positions: &[ExchangeSyncedPosition],
+) {
+    let accounts = exec.vault.all_configured_accounts_for(exchange);
+    if accounts.is_empty() {
+        return;
+    }
+    for acc in &accounts {
+        let matched_synced: Vec<&ExchangeSyncedPosition> = synced_positions
+            .iter()
+            .filter(|p| {
+                p.exchange == exchange
+                    && p.quantity > Decimal::ZERO
+                    && (p.account_id.is_empty()
+                        || p.account_id == acc.account_id
+                        || accounts.len() == 1)
+            })
+            .collect();
+
+        if !matched_synced.is_empty() {
+            for pos in matched_synced {
+                if !symbol_allowed(symbol_allowlist, &pos.symbol) {
+                    continue;
+                }
+                let close_side = if pos.direction.eq_ignore_ascii_case("LONG") {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                match dispatch_scoped_perp_close(
+                    exec,
+                    acc,
+                    pos.symbol.clone(),
+                    close_side,
+                    pos.quantity,
+                    Some(pos.mark_price),
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        report.other_closed += 1;
+                        report.closed_orders.push(summary);
+                    }
+                    Err(err) => report.errors.push(err),
+                }
+            }
+            continue;
+        }
+
+        // 当控制面未传入缓存持仓列表（如全局紧急全平）时，主动通过 REST 拉取该账户真实永续敞口并平仓
+        match exchange {
+            ExchangeId::Okx => flatten_okx_account_live(exec, acc, report, symbol_allowlist).await,
+            ExchangeId::Bybit => {
+                flatten_bybit_account_live(exec, acc, report, symbol_allowlist).await
+            }
+            ExchangeId::Astralx => {
+                flatten_astralx_account_live(exec, acc, report, symbol_allowlist).await
+            }
+            ExchangeId::Hotcoin => {
+                flatten_hotcoin_account_live(exec, acc, report, symbol_allowlist).await
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn flatten_okx_account_live(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() || acc.passphrase.is_empty() {
+        return;
+    }
+    let sys_cfg = exec.config_mgr.get_arc();
+    let base_url = sys_cfg.exchanges.okx.spot_rest_url.trim_end_matches('/');
+    let path = "/api/v5/account/positions?instType=SWAP";
+    let iso_ts = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(&acc.api_secret, &iso_ts, "GET", path, "");
+    let mut req_b = exec
+        .client
+        .get(format!("{}{}", base_url, path))
+        .header("OK-ACCESS-KEY", &acc.api_key)
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", &acc.passphrase);
+    if acc.is_testnet {
+        req_b = req_b.header("x-simulated-trading", "1");
+    }
+    let resp: Value = match req_b.send().await {
+        Ok(r) => match r.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("OKX({}) 解析持仓失败: {}", acc.account_id, e));
+                return;
+            }
+        },
+        Err(e) => {
+            report.errors.push(format!("OKX({}) 查询持仓网络错误: {}", acc.account_id, e));
+            return;
+        }
+    };
+    let Some(items) = resp["data"].as_array() else {
+        return;
+    };
+    let cat = exec.catalog_snapshot();
+    for item in items {
+        let inst_id = item["instId"].as_str().unwrap_or_default();
+        let pos_contracts = parse_json_decimal(item.get("pos"));
+        if inst_id.is_empty() || pos_contracts.is_zero() {
+            continue;
+        }
+        let norm_sym = normalize_compact_quote_symbol(inst_id, "USDT");
+        if !symbol_allowed(symbol_allowlist, &norm_sym) {
+            continue;
+        }
+        let pos_side = item["posSide"].as_str().unwrap_or("net").to_ascii_lowercase();
+        let close_side = match pos_side.as_str() {
+            "long" => Side::Sell,
+            "short" => Side::Buy,
+            _ if pos_contracts > Decimal::ZERO => Side::Sell,
+            _ => Side::Buy,
+        };
+        let mult = resolve_contract_multiplier(
+            cat.as_ref(),
+            ExchangeId::Okx,
+            &norm_sym,
+            InstrumentType::Perp,
+        );
+        let base_qty = (pos_contracts.abs() * mult).normalize();
+        let mark_px = parse_json_decimal(item.get("markPx"));
+        if matches!(pos_side.as_str(), "long" | "short") {
+            close_okx_hedge_mode_position(
+                exec,
+                acc,
+                report,
+                (inst_id, &pos_side, close_side, pos_contracts.abs()),
+            )
+            .await;
+        } else {
+            match dispatch_scoped_perp_close(
+                exec,
+                acc,
+                norm_sym,
+                close_side,
+                base_qty,
+                Some(mark_px),
+            )
+            .await
+            {
+                Ok(s) => {
+                    report.other_closed += 1;
+                    report.closed_orders.push(s);
+                }
+                Err(e) => report.errors.push(e),
+            }
+        }
+    }
+}
+
+async fn close_okx_hedge_mode_position(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    report: &mut LiveFlattenReport,
+    pos: (&str, &str, Side, Decimal),
+) {
+    let (inst_id, pos_side, close_side, contracts) = pos;
+    let base_url = exec
+        .config_mgr
+        .get_arc()
+        .exchanges
+        .okx
+        .spot_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let path = "/api/v5/trade/order";
+    let side_str = if close_side == Side::Buy { "buy" } else { "sell" };
+    let body = json!({
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": side_str,
+        "posSide": pos_side,
+        "ordType": "market",
+        "sz": contracts.normalize().to_string()
+    })
+    .to_string();
+    let iso_ts = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig = sign_okx_request(&acc.api_secret, &iso_ts, "POST", path, &body);
+    let mut req_b = exec
+        .client
+        .post(format!("{}{}", base_url, path))
+        .header("Content-Type", "application/json")
+        .header("OK-ACCESS-KEY", &acc.api_key)
+        .header("OK-ACCESS-SIGN", sig)
+        .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+        .header("OK-ACCESS-PASSPHRASE", &acc.passphrase)
+        .body(body);
+    if acc.is_testnet {
+        req_b = req_b.header("x-simulated-trading", "1");
+    }
+    match req_b.send().await {
+        Ok(r) => match r.json::<Value>().await {
+            Ok(v) if v["code"].as_str() == Some("0") => {
+                report.other_closed += 1;
+                report.closed_orders.push(format!(
+                    "OKX({}) {} {} {} contracts",
+                    acc.account_id,
+                    inst_id,
+                    side_str,
+                    contracts.normalize()
+                ));
+            }
+            Ok(v) => report.errors.push(format!(
+                "OKX({}) 平仓 {} 失败: {}",
+                acc.account_id, inst_id, v
+            )),
+            Err(e) => report.errors.push(format!(
+                "OKX({}) 平仓 {} 响应异常: {}",
+                acc.account_id, inst_id, e
+            )),
+        },
+        Err(e) => report.errors.push(format!(
+            "OKX({}) 平仓 {} 网络异常: {}",
+            acc.account_id, inst_id, e
+        )),
+    }
+}
+
+async fn flatten_bybit_account_live(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+        return;
+    }
+    let cfg_base = exec
+        .config_mgr
+        .get_arc()
+        .exchanges
+        .bybit
+        .spot_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let is_local = cfg_base.contains("127.0.0.1") || cfg_base.contains("localhost");
+    let base_url = if acc.is_testnet && !is_local {
+        "https://api-testnet.bybit.com"
+    } else {
+        cfg_base.as_str()
+    };
+    let query = "category=linear&settleCoin=USDT";
+    let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+    let sig = sign_bybit_v5_request(&acc.api_secret, ts, &acc.api_key, 5_000, query);
+    let resp: Value = match exec
+        .client
+        .get(format!("{}/v5/position/list?{}", base_url, query))
+        .header("X-BAPI-API-KEY", &acc.api_key)
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", "5000")
+        .send()
+        .await
+    {
+        Ok(r) => match r.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("Bybit({}) 解析持仓失败: {}", acc.account_id, e));
+                return;
+            }
+        },
+        Err(e) => {
+            report.errors.push(format!("Bybit({}) 查询持仓网络错误: {}", acc.account_id, e));
+            return;
+        }
+    };
+    let Some(items) = resp["result"]["list"].as_array() else {
+        return;
+    };
+    for item in items {
+        let sym = item["symbol"].as_str().unwrap_or_default();
+        let size = parse_json_decimal(item.get("size"));
+        let side_raw = item["side"].as_str().unwrap_or_default();
+        if sym.is_empty() || size <= Decimal::ZERO || side_raw.is_empty() || side_raw == "None" {
+            continue;
+        }
+        let norm_sym = normalize_compact_quote_symbol(sym, "USDT");
+        if !symbol_allowed(symbol_allowlist, &norm_sym) {
+            continue;
+        }
+        let close_side = if side_raw.eq_ignore_ascii_case("Buy") {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let pos_idx = item["positionIdx"].as_i64().unwrap_or(0);
+        let mark_px = parse_json_decimal(item.get("markPrice"));
+        if pos_idx == 1 || pos_idx == 2 {
+            close_bybit_hedge_mode_position(
+                exec,
+                acc,
+                base_url,
+                report,
+                (sym, close_side, size, pos_idx),
+            )
+            .await;
+        } else {
+            match dispatch_scoped_perp_close(exec, acc, norm_sym, close_side, size, Some(mark_px))
+                .await
+            {
+                Ok(s) => {
+                    report.other_closed += 1;
+                    report.closed_orders.push(s);
+                }
+                Err(e) => report.errors.push(e),
+            }
+        }
+    }
+}
+
+async fn close_bybit_hedge_mode_position(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    base_url: &str,
+    report: &mut LiveFlattenReport,
+    pos: (&str, Side, Decimal, i64),
+) {
+    let (sym, close_side, size, pos_idx) = pos;
+    let side_str = if close_side == Side::Buy { "Buy" } else { "Sell" };
+    let body = json!({
+        "category": "linear",
+        "symbol": sym,
+        "side": side_str,
+        "orderType": "Market",
+        "qty": size.normalize().to_string(),
+        "reduceOnly": true,
+        "positionIdx": pos_idx
+    })
+    .to_string();
+    let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+    let sig = sign_bybit_v5_request(&acc.api_secret, ts, &acc.api_key, 5_000, &body);
+    match exec
+        .client
+        .post(format!("{}/v5/order/create", base_url))
+        .header("Content-Type", "application/json")
+        .header("X-BAPI-API-KEY", &acc.api_key)
+        .header("X-BAPI-SIGN", sig)
+        .header("X-BAPI-TIMESTAMP", ts.to_string())
+        .header("X-BAPI-RECV-WINDOW", "5000")
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(r) => match r.json::<Value>().await {
+            Ok(v) if v["retCode"].as_i64() == Some(0) => {
+                report.other_closed += 1;
+                report.closed_orders.push(format!(
+                    "Bybit({}) {} {} {}",
+                    acc.account_id,
+                    sym,
+                    side_str,
+                    size.normalize()
+                ));
+            }
+            Ok(v) => report.errors.push(format!(
+                "Bybit({}) 平仓 {} 失败: {}",
+                acc.account_id, sym, v
+            )),
+            Err(e) => report.errors.push(format!(
+                "Bybit({}) 平仓 {} 响应异常: {}",
+                acc.account_id, sym, e
+            )),
+        },
+        Err(e) => report.errors.push(format!(
+            "Bybit({}) 平仓 {} 网络异常: {}",
+            acc.account_id, sym, e
+        )),
+    }
+}
+
+async fn flatten_astralx_account_live(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    if acc.api_key.is_empty() {
+        return;
+    }
+    let secret = if acc.api_secret.trim().is_empty() {
+        acc.api_key.as_str()
+    } else {
+        acc.api_secret.as_str()
+    };
+    let base_url = exec
+        .config_mgr
+        .get_arc()
+        .exchanges
+        .astralx
+        .perp_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), "5000".to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let (qs, sig) = sign_astralx_query(&params, secret);
+    let url = format!("{}/openapi/contract/positions?{}&signature={}", base_url, qs, sig);
+    let Ok(resp) = exec
+        .client
+        .get(&url)
+        .header("APIKEY-HEADER", &acc.api_key)
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return;
+    };
+    let arr_opt = val
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("positions").and_then(Value::as_array))
+        .or_else(|| val.as_array());
+    let Some(items) = arr_opt else {
+        return;
+    };
+    let cat = exec.catalog_snapshot();
+    for item in items {
+        let sym = item["symbol"].as_str().unwrap_or_default();
+        let raw_contracts = parse_json_decimal(
+            item.get("positionAmt")
+                .or_else(|| item.get("availPosition"))
+                .or_else(|| item.get("position")),
+        );
+        if sym.is_empty() || raw_contracts.is_zero() {
+            continue;
+        }
+        let norm_sym = normalize_compact_quote_symbol(sym, "USDT");
+        if !symbol_allowed(symbol_allowlist, &norm_sym) {
+            continue;
+        }
+        let side_hint = item["side"].as_str().unwrap_or("").to_ascii_uppercase();
+        let is_long = if side_hint.contains("SHORT") || side_hint == "SELL" {
+            false
+        } else if side_hint.contains("LONG") || side_hint == "BUY" {
+            true
+        } else {
+            raw_contracts > Decimal::ZERO
+        };
+        let close_side = if is_long { Side::Sell } else { Side::Buy };
+        let mult = resolve_contract_multiplier(
+            cat.as_ref(),
+            ExchangeId::Astralx,
+            &norm_sym,
+            InstrumentType::Perp,
+        );
+        let base_qty = (raw_contracts.abs() * mult).normalize();
+        let mark_px = parse_json_decimal(item.get("markPrice"));
+        match dispatch_scoped_perp_close(exec, acc, norm_sym, close_side, base_qty, Some(mark_px))
+            .await
+        {
+            Ok(s) => {
+                report.other_closed += 1;
+                report.closed_orders.push(s);
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+}
+
+async fn flatten_hotcoin_account_live(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+        return;
+    }
+    let base_url = exec
+        .config_mgr
+        .get_arc()
+        .exchanges
+        .hotcoin
+        .perp_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let host = extract_host_from_base_url(&base_url, "api-ct.hotcoin.fit");
+    let path = "/api/v1/perpetual/positions";
+    let iso_ts = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut qp = BTreeMap::new();
+    qp.insert("AccessKeyId".to_string(), acc.api_key.clone());
+    qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    qp.insert("SignatureVersion".to_string(), "2".to_string());
+    qp.insert("Timestamp".to_string(), iso_ts);
+    let (qq, qs) = sign_hotcoin_v2("GET", &host, path, &qp, &acc.api_secret);
+    let url = format!(
+        "{}{}?{}&Signature={}",
+        base_url,
+        path,
+        qq,
+        hotcoin_percent_encode(&qs)
+    );
+    let Ok(resp) = exec.client.get(&url).send().await else {
+        return;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return;
+    };
+    let Some(items) = val
+        .get("data")
+        .and_then(|d| d.get("list").or(Some(d)))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let cat = exec.catalog_snapshot();
+    for item in items {
+        let sym = item
+            .get("contractCode")
+            .or_else(|| item.get("symbol"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let amt = parse_json_decimal(item.get("amount").or_else(|| item.get("holdAmount")));
+        if sym.is_empty() || amt.is_zero() {
+            continue;
+        }
+        let norm_sym = normalize_compact_quote_symbol(sym, "USDT");
+        if !symbol_allowed(symbol_allowlist, &norm_sym) {
+            continue;
+        }
+        let side_hint = item["side"].as_str().unwrap_or("").to_ascii_lowercase();
+        let is_long = if side_hint.contains("short") {
+            false
+        } else if side_hint.contains("long") {
+            true
+        } else {
+            amt > Decimal::ZERO
+        };
+        let close_side = if is_long { Side::Sell } else { Side::Buy };
+        let mult = resolve_contract_multiplier(
+            cat.as_ref(),
+            ExchangeId::Hotcoin,
+            &norm_sym,
+            InstrumentType::Perp,
+        );
+        let base_qty = (amt.abs() * mult).normalize();
+        let mark_px = parse_json_decimal(item.get("markPrice"));
+        match dispatch_scoped_perp_close(exec, acc, norm_sym, close_side, base_qty, Some(mark_px))
+            .await
+        {
+            Ok(s) => {
+                report.other_closed += 1;
+                report.closed_orders.push(s);
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+}
+
+async fn flatten_binance_perps(
+    exec: &LiveRestExecutor,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    let accounts = exec.vault.all_configured_accounts_for(ExchangeId::Binance);
+    let cfg_base = exec
+        .config_mgr
+        .get_arc()
+        .exchanges
+        .binance
+        .perp_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let is_local = cfg_base.contains("127.0.0.1") || cfg_base.contains("localhost");
+
+    for acc in accounts {
+        if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+            continue;
+        }
+        let base_url = if acc.is_testnet && !is_local {
+            "https://testnet.binancefuture.com"
+        } else {
+            cfg_base.as_str()
+        };
+        let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+        let query = format!("recvWindow=5000&timestamp={}", ts);
+        let sig = sign_binance_query(&acc.api_secret, &query);
+        let url = format!("{}/fapi/v2/positionRisk?{}&signature={}", base_url, query, sig);
+        let resp = match exec
+            .client
+            .get(&url)
+            .header("X-MBX-APIKEY", &acc.api_key)
+            .send()
+            .await
+        {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok) => ok.json::<Value>().await,
+                Err(e) => {
+                    report.errors.push(format!(
+                        "Binance({}) 查询持仓失败: {}",
+                        acc.account_id, e
+                    ));
+                    continue;
+                }
+            },
+            Err(e) => {
+                report.errors.push(format!(
+                    "Binance({}) 查询持仓网络错误: {}",
+                    acc.account_id, e
+                ));
+                continue;
+            }
+        };
+        let Ok(Value::Array(items)) = resp else {
+            continue;
+        };
+        for item in items {
+            let sym = item["symbol"].as_str().unwrap_or_default();
+            let amt = item["positionAmt"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            if sym.is_empty() || amt.is_zero() {
+                continue;
+            }
+            let norm_sym = normalize_compact_quote_symbol(sym, "USDT");
+            if !symbol_allowed(symbol_allowlist, &norm_sym) {
+                continue;
+            }
+            let pos_side = item["positionSide"].as_str().unwrap_or("BOTH").trim().to_ascii_uppercase();
+            let close_side = match pos_side.as_str() {
+                "LONG" => "SELL",
+                "SHORT" => "BUY",
+                _ if amt > Decimal::ZERO => "SELL",
+                _ => "BUY",
+            };
+            let mode_clause = if matches!(pos_side.as_str(), "LONG" | "SHORT") {
+                format!("positionSide={}", pos_side)
+            } else {
+                "reduceOnly=true".to_string()
+            };
+            let qty = amt.abs().normalize();
+            let ts_ord = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+            let q = format!(
+                "symbol={}&side={}&type=MARKET&quantity={}&{}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
+                sym, close_side, qty, mode_clause, ts_ord
+            );
+            let s = sign_binance_query(&acc.api_secret, &q);
+            let ord_url = format!("{}/fapi/v1/order?{}&signature={}", base_url, q, s);
+            match exec
+                .client
+                .post(&ord_url)
+                .header("X-MBX-APIKEY", &acc.api_key)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    report.binance_closed += 1;
+                    report.closed_orders.push(format!(
+                        "Binance({}) {} {} {}",
+                        acc.account_id, sym, close_side, qty
+                    ));
+                }
+                Ok(r) => {
+                    let body = r.text().await.unwrap_or_default();
+                    report.errors.push(format!(
+                        "Binance({}) 平仓 {} 失败: {}",
+                        acc.account_id, sym, body
+                    ));
+                }
+                Err(e) => {
+                    report.errors.push(format!(
+                        "Binance({}) 平仓 {} 网络错误: {}",
+                        acc.account_id, sym, e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn flatten_hyperliquid_perps(
+    exec: &LiveRestExecutor,
+    report: &mut LiveFlattenReport,
+    symbol_allowlist: Option<&[String]>,
+) {
+    let accounts = exec
+        .vault
+        .all_configured_accounts_for(ExchangeId::Hyperliquid);
+    let sys_cfg = exec.config_mgr.get_arc();
+    let cfg_base = sys_cfg
+        .exchanges
+        .hyperliquid
+        .perp_rest_url
+        .trim_end_matches('/')
+        .to_string();
+    let is_local = cfg_base.contains("127.0.0.1") || cfg_base.contains("localhost");
+
+    for acc in accounts {
+        if acc.api_secret.is_empty() {
+            continue;
+        }
+        let user_addr = match Some(acc.api_key.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|a| normalize_eth_address(a).ok())
+        {
+            Some(addr) => addr,
+            None => match HyperliquidEip712Signer::from_private_key_hex(&acc.api_secret) {
+                Ok(signer) => signer.address_hex().to_string(),
+                Err(_) => continue,
+            },
+        };
+        let base_url = if acc.is_testnet && !is_local {
+            "https://api.hyperliquid-testnet.xyz"
+        } else {
+            cfg_base.as_str()
+        };
+        let resp = match exec
+            .client
+            .post(format!("{}/info", base_url))
+            .json(&json!({ "type": "clearinghouseState", "user": user_addr }))
+            .send()
+            .await
+        {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok) => ok.json::<Value>().await,
+                Err(e) => {
+                    report.errors.push(format!(
+                        "Hyperliquid({}) 查询持仓失败: {}",
+                        acc.account_id, e
+                    ));
+                    continue;
+                }
+            },
+            Err(e) => {
+                report.errors.push(format!(
+                    "Hyperliquid({}) 查询持仓网络错误: {}",
+                    acc.account_id, e
+                ));
+                continue;
+            }
+        };
+        let Ok(val) = resp else {
+            continue;
+        };
+        let Some(items) = val["assetPositions"].as_array() else {
+            continue;
+        };
+        for entry in items {
+            let pos = &entry["position"];
+            let coin = pos["coin"].as_str().unwrap_or_default();
+            let szi = pos["szi"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO);
+            if coin.is_empty() || szi.is_zero() {
+                continue;
+            }
+            let norm_sym = format!("{}/USDT", coin.trim().to_uppercase());
+            if !symbol_allowed(symbol_allowlist, &norm_sym) {
+                continue;
+            }
+            let qty = szi.abs();
+            let side = if szi > Decimal::ZERO {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let pos_val = parse_json_decimal(pos.get("positionValue"));
+            let entry_px = parse_json_decimal(pos.get("entryPx"));
+            let ref_px = if pos_val > Decimal::ZERO && qty > Decimal::ZERO {
+                pos_val / qty
+            } else {
+                entry_px
+            };
+            let slip_px = if side == Side::Buy {
+                ref_px * dec!(1.015)
+            } else {
+                ref_px * dec!(0.985)
+            };
+            let coin_alnum: String = coin
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect();
+            let nonce_tail = &Uuid::new_v4().simple().to_string()[..8];
+            let ts_ms = Utc::now().timestamp_millis().max(0);
+            let req = OrderRequest {
+                client_order_id: format!(
+                    "flhl{}{}{}",
+                    coin_alnum.to_ascii_lowercase(),
+                    ts_ms % 100_000_000,
+                    nonce_tail
+                ),
+                exchange: ExchangeId::Hyperliquid,
+                symbol: norm_sym,
+                instrument: InstrumentType::Perp,
+                side,
+                order_type: OrderType::Market,
+                quantity: qty,
+                limit_price: (slip_px > Decimal::ZERO).then_some(slip_px),
+                is_rollback: true,
+                reduce_only: true,
+            };
+            let scoped = HashMap::from([(ExchangeId::Hyperliquid, acc.account_id.clone())]);
+            let mut ep_cfg = sys_cfg.exchanges.hyperliquid.clone();
+            ep_cfg.perp_rest_url = base_url.to_string();
+            let place_res = exec
+                .vault
+                .with_scoped_accounts(
+                    scoped,
+                    place_hyperliquid_order(&exec.client, &exec.vault, &ep_cfg, &exec.store, &req),
+                )
+                .await;
+            match place_res {
+                Ok((_, filled_qty, _)) if filled_qty > Decimal::ZERO => {
+                    report.hyperliquid_closed += 1;
+                    report.closed_orders.push(format!(
+                        "Hyperliquid({}) {} {:?} {}",
+                        acc.account_id,
+                        coin,
+                        side,
+                        filled_qty.normalize()
+                    ));
+                }
+                Ok((oid, _, _)) => {
+                    report.errors.push(format!(
+                        "Hyperliquid({}) 平仓 {} 零成交未撮合 (oid={})",
+                        acc.account_id, coin, oid
+                    ));
+                }
+                Err(e) => {
+                    report.errors.push(format!(
+                        "Hyperliquid({}) 平仓 {} 失败: {}",
+                        acc.account_id, coin, e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 紧急停机（Kill-Switch）或租约撤销时并发撤销各交易所指定币对或全市场开放挂单，返回成功发起撤单的挂单/批次数。
+pub async fn execute_cancel_all_open_orders(
+    exec: &LiveRestExecutor,
+    exchange_filter: Option<ExchangeId>,
+    symbol_filter: Option<&str>,
+) -> usize {
+    let venues: Vec<ExchangeId> = match exchange_filter {
+        Some(ex) => vec![ex],
+        None => ExchangeId::ALL.to_vec(),
+    };
+    let mut total_canceled = 0usize;
+    for ex in venues {
+        let accounts = if exec.vault.has_active_scoped_account(ex) {
+            exec.vault.active_credential_for(ex).into_iter().collect()
+        } else {
+            exec.vault.all_configured_accounts_for(ex)
+        };
+        for acc in accounts {
+            total_canceled += cancel_all_for_account(exec, &acc, symbol_filter).await;
+        }
+    }
+    total_canceled
+}
+
+async fn cancel_all_for_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    match acc.exchange {
+        ExchangeId::Binance => cancel_all_binance_account(exec, acc, symbol_filter).await,
+        ExchangeId::Bybit => cancel_all_bybit_account(exec, acc, symbol_filter).await,
+        ExchangeId::Okx => cancel_all_okx_account(exec, acc, symbol_filter).await,
+        ExchangeId::Hyperliquid => cancel_all_hyperliquid_account(exec, acc, symbol_filter).await,
+        ExchangeId::Astralx => cancel_all_astralx_account(exec, acc, symbol_filter).await,
+        ExchangeId::Hotcoin => cancel_all_hotcoin_account(exec, acc, symbol_filter).await,
+    }
+}
+
+async fn cancel_all_binance_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+        return 0;
+    }
+    let cfg = exec.config_mgr.get_arc();
+    let spot_cfg = cfg.exchanges.binance.spot_rest_url.trim_end_matches('/');
+    let perp_cfg = cfg.exchanges.binance.perp_rest_url.trim_end_matches('/');
+    let is_local = spot_cfg.contains("127.0.0.1") || spot_cfg.contains("localhost");
+    let spot_base = if acc.is_testnet && !is_local {
+        "https://testnet.binance.vision"
+    } else {
+        spot_cfg
+    };
+    let perp_base = if acc.is_testnet && !is_local {
+        "https://testnet.binancefuture.com"
+    } else {
+        perp_cfg
+    };
+    let mut canceled = 0usize;
+    for (inst, base, open_path, cancel_path) in [
+        (InstrumentType::Spot, spot_base, "/api/v3/openOrders", "/api/v3/openOrders"),
+        (InstrumentType::Perp, perp_base, "/fapi/v1/openOrders", "/fapi/v1/allOpenOrders"),
+    ] {
+        let symbols: Vec<String> = if let Some(sym) = symbol_filter {
+            vec![to_exchange_symbol(ExchangeId::Binance, sym, inst)]
+        } else {
+            fetch_binance_open_symbols(&exec.client, base, open_path, acc).await
+        };
+        for ex_sym in symbols {
+            let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+            let qs = format!("symbol={}&recvWindow=5000&timestamp={}", ex_sym, ts);
+            let sig = sign_binance_query(&acc.api_secret, &qs);
+            let url = format!("{}{}?{}&signature={}", base, cancel_path, qs, sig);
+            if let Ok(resp) = exec
+                .client
+                .delete(&url)
+                .header("X-MBX-APIKEY", &acc.api_key)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    canceled += 1;
+                }
+            }
+        }
+    }
+    canceled
+}
+
+async fn fetch_binance_open_symbols(
+    client: &Client,
+    base: &str,
+    open_path: &str,
+    acc: &SubAccountCredential,
+) -> Vec<String> {
+    let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+    let qs = format!("recvWindow=5000&timestamp={}", ts);
+    let sig = sign_binance_query(&acc.api_secret, &qs);
+    let url = format!("{}{}?{}&signature={}", base, open_path, qs, sig);
+    let Ok(resp) = client.get(&url).header("X-MBX-APIKEY", &acc.api_key).send().await else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut syms = Vec::new();
+    for item in arr {
+        if let Some(s) = item["symbol"].as_str().map(str::to_uppercase) {
+            if !syms.contains(&s) {
+                syms.push(s);
+            }
+        }
+    }
+    syms
+}
+
+async fn cancel_all_bybit_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+        return 0;
+    }
+    let cfg = exec.config_mgr.get_arc();
+    let raw = cfg.exchanges.bybit.spot_rest_url.trim_end_matches('/');
+    let is_local = raw.contains("127.0.0.1") || raw.contains("localhost");
+    let base = if acc.is_testnet && !is_local {
+        "https://api-testnet.bybit.com"
+    } else {
+        raw
+    };
+    let mut canceled = 0usize;
+    for (inst, cat) in [(InstrumentType::Perp, "linear"), (InstrumentType::Spot, "spot")] {
+        let mut body_json = json!({ "category": cat });
+        if let Some(sym) = symbol_filter {
+            body_json["symbol"] = json!(to_exchange_symbol(ExchangeId::Bybit, sym, inst));
+        } else if inst == InstrumentType::Perp {
+            body_json["settleCoin"] = json!("USDT");
+        }
+        let body = body_json.to_string();
+        let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+        let sig = sign_bybit_v5_request(&acc.api_secret, ts, &acc.api_key, 5_000, &body);
+        if let Ok(resp) = exec
+            .client
+            .post(format!("{}/v5/order/cancel-all", base))
+            .header("Content-Type", "application/json")
+            .header("X-BAPI-API-KEY", &acc.api_key)
+            .header("X-BAPI-SIGN", sig)
+            .header("X-BAPI-TIMESTAMP", ts.to_string())
+            .header("X-BAPI-RECV-WINDOW", "5000")
+            .body(body)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                if val["retCode"].as_i64() == Some(0) {
+                    let n = val["result"]["list"].as_array().map_or(1, |a| a.len().max(1));
+                    canceled += n;
+                }
+            }
+        }
+    }
+    canceled
+}
+
+async fn cancel_all_okx_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() || acc.passphrase.is_empty() {
+        return 0;
+    }
+    let cfg = exec.config_mgr.get_arc();
+    let base = cfg.exchanges.okx.spot_rest_url.trim_end_matches('/');
+    let q_path = "/api/v5/trade/orders-pending";
+    let iso_q = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sig_q = sign_okx_request(&acc.api_secret, &iso_q, "GET", q_path, "");
+    let mut req_q = exec
+        .client
+        .get(format!("{}{}", base, q_path))
+        .header("OK-ACCESS-KEY", &acc.api_key)
+        .header("OK-ACCESS-SIGN", sig_q)
+        .header("OK-ACCESS-TIMESTAMP", &iso_q)
+        .header("OK-ACCESS-PASSPHRASE", &acc.passphrase);
+    if acc.is_testnet {
+        req_q = req_q.header("x-simulated-trading", "1");
+    }
+    let Ok(resp) = req_q.send().await else {
+        return 0;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return 0;
+    };
+    let Some(items) = val["data"].as_array() else {
+        return 0;
+    };
+    let mut batch = Vec::new();
+    for item in items {
+        let inst_id = item["instId"].as_str().unwrap_or_default();
+        let ord_id = item["ordId"].as_str().unwrap_or_default();
+        if inst_id.is_empty() || ord_id.is_empty() {
+            continue;
+        }
+        if let Some(sym) = symbol_filter {
+            let norm = normalize_compact_quote_symbol(inst_id, "USDT");
+            if !norm.eq_ignore_ascii_case(sym.trim()) {
+                continue;
+            }
+        }
+        batch.push(json!({ "instId": inst_id, "ordId": ord_id }));
+    }
+    let mut canceled = 0usize;
+    let c_path = "/api/v5/trade/cancel-batch-orders";
+    for chunk in batch.chunks(20) {
+        let body = serde_json::to_string(chunk).unwrap_or_default();
+        let iso_c = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let sig_c = sign_okx_request(&acc.api_secret, &iso_c, "POST", c_path, &body);
+        let mut req_c = exec
+            .client
+            .post(format!("{}{}", base, c_path))
+            .header("Content-Type", "application/json")
+            .header("OK-ACCESS-KEY", &acc.api_key)
+            .header("OK-ACCESS-SIGN", sig_c)
+            .header("OK-ACCESS-TIMESTAMP", &iso_c)
+            .header("OK-ACCESS-PASSPHRASE", &acc.passphrase)
+            .body(body);
+        if acc.is_testnet {
+            req_c = req_c.header("x-simulated-trading", "1");
+        }
+        if let Ok(r) = req_c.send().await {
+            if r.status().is_success() {
+                canceled += chunk.len();
+            }
+        }
+    }
+    canceled
+}
+
+async fn cancel_all_hyperliquid_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    let Ok(signer) = HyperliquidEip712Signer::from_private_key_hex(&acc.api_secret) else {
+        return 0;
+    };
+    let user_addr = match Some(acc.api_key.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|a| normalize_eth_address(a).ok())
+    {
+        Some(a) => a,
+        None => signer.address_hex().to_string(),
+    };
+    let cfg = exec.config_mgr.get_arc();
+    let raw = cfg.exchanges.hyperliquid.perp_rest_url.trim_end_matches('/');
+    let is_local = raw.contains("127.0.0.1") || raw.contains("localhost");
+    let (base, is_mainnet) = if acc.is_testnet && !is_local {
+        ("https://api.hyperliquid-testnet.xyz", false)
+    } else {
+        (raw, !raw.to_ascii_lowercase().contains("testnet"))
+    };
+    let Ok(resp) = exec
+        .client
+        .post(format!("{}/info", base))
+        .json(&json!({ "type": "openOrders", "user": user_addr }))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    let Ok(Value::Array(items)) = resp.json::<Value>().await else {
+        return 0;
+    };
+    let mut canceled = 0usize;
+    for item in items {
+        let coin = item["coin"].as_str().unwrap_or_default();
+        let Some(oid) = item["oid"].as_u64() else {
+            continue;
+        };
+        let (norm_sym, inst) = if coin.contains('/') {
+            (coin.to_uppercase(), InstrumentType::Spot)
+        } else {
+            (format!("{}/USDT", coin.to_uppercase()), InstrumentType::Perp)
+        };
+        if let Some(sym) = symbol_filter {
+            if !norm_sym.eq_ignore_ascii_case(sym.trim()) {
+                continue;
+            }
+        }
+        let Ok((asset_id, _)) =
+            resolve_hyperliquid_asset_meta(&exec.client, base, is_mainnet, inst, &norm_sym).await
+        else {
+            continue;
+        };
+        let nonce_ms = next_hyperliquid_nonce_ms(signer.address_hex(), acc.clock_offset_ms);
+        if let Ok(payload) = signer.sign_cancel_action(asset_id, oid, nonce_ms, None, is_mainnet) {
+            if let Ok(r) = exec
+                .client
+                .post(format!("{}/exchange", base))
+                .json(&payload)
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    canceled += 1;
+                }
+            }
+        }
+    }
+    canceled
+}
+
+async fn cancel_all_astralx_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    if acc.api_key.is_empty() {
+        return 0;
+    }
+    let secret = if acc.api_secret.trim().is_empty() {
+        acc.api_key.as_str()
+    } else {
+        acc.api_secret.as_str()
+    };
+    let cfg = exec.config_mgr.get_arc();
+    let spot_base = cfg.exchanges.astralx.spot_rest_url.trim_end_matches('/');
+    let ts = Utc::now().timestamp_millis() + acc.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), "5000".to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let (qs, sig) = sign_astralx_query(&params, secret);
+    let Ok(resp) = exec
+        .client
+        .get(format!("{}/openapi/openOrders?{}&signature={}", spot_base, qs, sig))
+        .header("APIKEY-HEADER", &acc.api_key)
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return 0;
+    };
+    let Some(arr) = val.get("data").unwrap_or(&val).as_array() else {
+        return 0;
+    };
+    let mut canceled = 0usize;
+    for item in arr {
+        let sym = item["symbol"].as_str().unwrap_or_default();
+        let ord_id = item["orderId"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| item["orderId"].as_i64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        if sym.is_empty() || ord_id.is_empty() {
+            continue;
+        }
+        if let Some(f) = symbol_filter {
+            let norm = normalize_compact_quote_symbol(sym, "USDT");
+            if !norm.eq_ignore_ascii_case(f.trim()) {
+                continue;
+            }
+        }
+        let mut cp = BTreeMap::new();
+        cp.insert("orderId".to_string(), ord_id);
+        cp.insert("recvWindow".to_string(), "5000".to_string());
+        cp.insert("symbol".to_string(), sym.to_string());
+        cp.insert(
+            "timestamp".to_string(),
+            (Utc::now().timestamp_millis() + acc.clock_offset_ms).to_string(),
+        );
+        let (cq, cs) = sign_astralx_query(&cp, secret);
+        if let Ok(r) = exec
+            .client
+            .post(format!("{}/openapi/spot/order/cancel?{}&signature={}", spot_base, cq, cs))
+            .header("APIKEY-HEADER", &acc.api_key)
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                canceled += 1;
+            }
+        }
+    }
+    canceled
+}
+
+async fn cancel_all_hotcoin_account(
+    exec: &LiveRestExecutor,
+    acc: &SubAccountCredential,
+    symbol_filter: Option<&str>,
+) -> usize {
+    if acc.api_key.is_empty() || acc.api_secret.is_empty() {
+        return 0;
+    }
+    let cfg = exec.config_mgr.get_arc();
+    let perp_base = cfg.exchanges.hotcoin.perp_rest_url.trim_end_matches('/');
+    let host = extract_host_from_base_url(perp_base, "api-ct.hotcoin.fit");
+    let candidate_syms: Vec<String> = match symbol_filter {
+        Some(s) => vec![s.to_string()],
+        None => cfg.symbols.clone(),
+    };
+    let mut canceled = 0usize;
+    for sym in candidate_syms {
+        if !sym.to_ascii_uppercase().ends_with("/USDT") {
+            continue;
+        }
+        let code = to_exchange_symbol(ExchangeId::Hotcoin, &sym, InstrumentType::Perp);
+        let q_path = format!("/api/v1/perpetual/products/{}/orders", code);
+        let iso_ts = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut qp = BTreeMap::new();
+        qp.insert("AccessKeyId".to_string(), acc.api_key.clone());
+        qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+        qp.insert("SignatureVersion".to_string(), "2".to_string());
+        qp.insert("Timestamp".to_string(), iso_ts);
+        let (qq, qs) = sign_hotcoin_v2("GET", &host, &q_path, &qp, &acc.api_secret);
+        let Ok(resp) = exec
+            .client
+            .get(format!("{}{}?{}&Signature={}", perp_base, q_path, qq, hotcoin_percent_encode(&qs)))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(arr) = val
+            .get("data")
+            .and_then(|d| d.get("list").or(Some(d)))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for ord in arr {
+            let Some(oid) = ord
+                .get("orderId")
+                .or_else(|| ord.get("id"))
+                .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
+            else {
+                continue;
+            };
+            let c_path = format!("/api/v1/perpetual/products/{}/cancel-order", code);
+            let iso_c = (Utc::now() + chrono::Duration::milliseconds(acc.clock_offset_ms))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let mut cp = BTreeMap::new();
+            cp.insert("AccessKeyId".to_string(), acc.api_key.clone());
+            cp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+            cp.insert("SignatureVersion".to_string(), "2".to_string());
+            cp.insert("Timestamp".to_string(), iso_c);
+            let (cq, cs) = sign_hotcoin_v2("POST", &host, &c_path, &cp, &acc.api_secret);
+            if let Ok(r) = exec
+                .client
+                .post(format!("{}{}?{}&Signature={}", perp_base, c_path, cq, hotcoin_percent_encode(&cs)))
+                .json(&json!({ "orderId": oid }))
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    canceled += 1;
+                }
+            }
+        }
+    }
+    canceled
+}

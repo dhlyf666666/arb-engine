@@ -1,0 +1,44 @@
+target/
+.arbitrageos-linux-target/
+.DS_Store
+*.log
+data/
+*.parquet
+*.redb
+*.db
+*.sqlite*
+
+# Local agent / server reference notes & IDE state
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.claude/
+.codex/
+.idea/
+**/.idea/
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+!**/.env.example
+cluster.env
+*.secret
+secrets.*
+credentials.*
+*credentials*.json
+
+# Keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*

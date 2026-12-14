@@ -1,0 +1,1253 @@
+//! 分布式工作节点集群协调器（`ClusterFleetCoordinator`）：管理节点注册、心跳租约续期、遥测归并、失联围栏接管（Fencing Watchdog）与集群全景快照。
+
+mod auth_guard;
+mod leverage;
+mod placement;
+pub use auth_guard::{
+    CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER, CLUSTER_TOKEN_HEADER,
+};
+pub use leverage::{AccountClaimedStrategySummary, AccountPoolUsageView, StrategyPoolConflict};
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::env;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
+use rust_decimal::Decimal;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::config::{ExecutionMode, FeedMode, RiskConfig};
+use crate::engine::ArbitrageEngine;
+use crate::rules::{StrategyArchetype, StrategyInstance};
+use crate::types::{
+    AccountFeeOverride, AssignStrategyNodeRequest, ClusterInboundHeaderView, ClusterNonceTracker,
+    ClusterPrincipalRole, ClusterRuntimeSnapshot, ExchangeId, ExecutionStatus,
+    FailoverAuditEvent, FleetClusterSnapshot, FleetPolicyUpdateRequest, HydratedAccountBalance,
+    NodeRiskQuota, PlacementPolicy, PlaneNodeHealth, ShardWorkerSnapshot,
+    StrategyAssignmentLease, StrategyKind, StrategySandboxSnapshot, WorkerCommandSyncResponse,
+    WorkerControlCommand, WorkerControlCommandAck, WorkerHeartbeatRequest, WorkerNodeInfo,
+    WorkerNodeStatus, WorkerRegisterRequest, WorkerRuntimeConfigSync, WorkerTelemetryAckResponse,
+    WorkerTelemetryPushRequest,
+};
+
+use auth_guard::DEFAULT_DEV_CLUSTER_SECRET;
+
+/// 两阶段策略租约迁移挂起记录：在旧节点 `from_node_id` 确认撤销租约或旧租约物理过期（`+500ms` 时钟偏斜护栏）前，严禁向新节点 `to_node_id` 激活租约或下发私钥。
+#[derive(Debug, Clone)]
+pub struct PendingLeaseHandoff {
+    pub instance_id: String,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub revoked_lease_epoch: u64,
+    pub command_id: Uuid,
+    pub fence_deadline_ms: i64,
+}
+
+const CLUSTER_EPOCH_RESTART_STEP: u64 = 1_000;
+const RECENT_EXECUTION_DEDUP_CAP: usize = 16_384;
+const MAX_PENDING_COMMANDS_PER_NODE: usize = 256;
+const RECENT_COMMAND_ACKS_CAP: usize = 128;
+
+/// Central Control-Plane Coordinator managing distributed `arb-worker` execution nodes,
+/// fencing leases (`lease_epoch`), RTT latency-affinity placement, sliced risk budgets,
+/// graceful node draining, and dead-node automatic failover.
+#[derive(Clone)]
+pub struct ClusterFleetCoordinator {
+    cluster_secret: String,
+    nonce_tracker: Arc<Mutex<ClusterNonceTracker>>,
+    leverage_checks: Arc<RwLock<Vec<leverage::Check>>>,
+    nodes: Arc<DashMap<String, WorkerNodeInfo>>,
+    worker_runtimes: Arc<DashMap<String, ClusterRuntimeSnapshot>>,
+    assignments: Arc<RwLock<HashMap<String, StrategyAssignmentLease>>>,
+    failover_events: Arc<RwLock<VecDeque<FailoverAuditEvent>>>,
+    pending_scenarios: Arc<DashMap<String, Vec<String>>>,
+    pending_commands: Arc<DashMap<String, Vec<WorkerControlCommand>>>,
+    deferred_strategy_commands: Arc<RwLock<Vec<(String, WorkerControlCommand)>>>,
+    pending_handoffs: Arc<DashMap<String, PendingLeaseHandoff>>,
+    recent_command_acks: Arc<RwLock<VecDeque<WorkerControlCommandAck>>>,
+    recent_execution_ids: Arc<Mutex<(VecDeque<Uuid>, HashSet<Uuid>)>>,
+    recent_instance_leases: Arc<DashMap<(String, String), i64>>,
+    cluster_lease_epoch: Arc<AtomicU64>,
+    governance_db: Arc<RwLock<Option<crate::persistence::RelationalStore>>>,
+    control_wakeup_tx: Arc<watch::Sender<u64>>,
+    control_wakeup_rx: watch::Receiver<u64>,
+    auto_failover_enabled: Arc<AtomicBool>,
+    cluster_paused: Arc<AtomicBool>,
+    lease_ttl_ms: Arc<AtomicI64>,
+    heartbeat_timeout_ms: Arc<AtomicI64>,
+    admin_api_origin: Arc<RwLock<String>>,
+    desk_api_origin: Arc<RwLock<String>>,
+}
+
+impl Default for ClusterFleetCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClusterFleetCoordinator {
+    pub fn new() -> Self {
+        let secret = match env::var("ARB_CLUSTER_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(s) => s,
+            None => {
+                warn!(
+                    "ARB_CLUSTER_SECRET is not set — falling back to local development cluster secret. Always configure a strong ARB_CLUSTER_SECRET in production!"
+                );
+                DEFAULT_DEV_CLUSTER_SECRET.to_string()
+            }
+        };
+
+        let (control_wakeup_tx, control_wakeup_rx) = watch::channel(0u64);
+
+        Self {
+            cluster_secret: secret,
+            nonce_tracker: Arc::new(Mutex::new(ClusterNonceTracker::default())),
+            leverage_checks: Arc::default(),
+            nodes: Arc::new(DashMap::new()),
+            worker_runtimes: Arc::new(DashMap::new()),
+            assignments: Arc::new(RwLock::new(HashMap::new())),
+            failover_events: Arc::new(RwLock::new(VecDeque::with_capacity(64))),
+            pending_scenarios: Arc::new(DashMap::new()),
+            pending_commands: Arc::new(DashMap::new()),
+            deferred_strategy_commands: Arc::new(RwLock::new(Vec::new())),
+            pending_handoffs: Arc::new(DashMap::new()),
+            recent_command_acks: Arc::new(RwLock::new(VecDeque::with_capacity(
+                RECENT_COMMAND_ACKS_CAP,
+            ))),
+            recent_execution_ids: Arc::new(Mutex::new((
+                VecDeque::with_capacity(1024),
+                HashSet::with_capacity(1024),
+            ))),
+            recent_instance_leases: Arc::new(DashMap::new()),
+            cluster_lease_epoch: Arc::new(AtomicU64::new(CLUSTER_EPOCH_RESTART_STEP)),
+            governance_db: Arc::new(RwLock::new(None)),
+            control_wakeup_tx: Arc::new(control_wakeup_tx),
+            control_wakeup_rx,
+            auto_failover_enabled: Arc::new(AtomicBool::new(true)),
+            cluster_paused: Arc::new(AtomicBool::new(false)),
+            lease_ttl_ms: Arc::new(AtomicI64::new(6_000)),
+            heartbeat_timeout_ms: Arc::new(AtomicI64::new(10_000)),
+            admin_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8080".to_string())),
+            desk_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8081".to_string())),
+        }
+    }
+
+    /// 绑定治理存储并在管控面启动时将全局单调租约世代号向上跨步递增 `+1_000` 并立即落盘，使重启前残存旧 `epoch` 的分区僵尸节点被 100% 拒绝。
+    pub fn attach_governance_db(&self, db: crate::persistence::RelationalStore) {
+        let loaded = db
+            .load_governance_state_json("cluster_lease_epoch")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()))
+            .unwrap_or(0);
+        let bumped = loaded
+            .saturating_add(CLUSTER_EPOCH_RESTART_STEP)
+            .max(CLUSTER_EPOCH_RESTART_STEP);
+        self.cluster_lease_epoch.store(bumped, Ordering::SeqCst);
+        *self.governance_db.write() = Some(db);
+        self.persist_cluster_lease_epoch(bumped);
+    }
+
+    fn persist_cluster_lease_epoch(&self, epoch: u64) {
+        let Some(db) = self.governance_db.read().clone() else {
+            return;
+        };
+        let raw = serde_json::json!({ "epoch": epoch }).to_string();
+        let _ = db.upsert_governance_state_json(
+            "cluster_lease_epoch",
+            Utc::now().timestamp_millis(),
+            &raw,
+        );
+    }
+
+    /// 分配下一个全局严格单调递增的集群/策略租约世代号，并同步刷新持久化高水位。
+    pub fn next_monotonic_epoch(&self) -> u64 {
+        let next = self.cluster_lease_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.persist_cluster_lease_epoch(next);
+        next
+    }
+
+    /// 读取当前全局单调租约世代高水位。
+    pub fn current_cluster_lease_epoch(&self) -> u64 {
+        self.cluster_lease_epoch.load(Ordering::SeqCst)
+    }
+
+    /// 订阅控制面主动推送唤醒信号（供常驻工作节点 WebSocket 流在 `< 5ms` 内推送熔断、撤单、平仓或租约变更）。
+    pub fn subscribe_control_wakeup(&self) -> watch::Receiver<u64> {
+        self.control_wakeup_rx.clone()
+    }
+
+    /// 触发全集群已连接工作节点 WebSocket 流立即主动推送最新 `WorkerCommandSyncResponse`。
+    pub fn notify_control_change(&self) {
+        self.control_wakeup_tx.send_modify(|rev| {
+            *rev = rev.wrapping_add(1);
+        });
+    }
+
+    /// 判断指定工作节点是否已在当前协调器完成注册。
+    pub fn is_node_registered(&self, node_id: &str) -> bool {
+        self.nodes.contains_key(node_id)
+    }
+
+    /// 向指定工作节点入队一条强类型控制指令（自动去重并限制队列上界），并立即唤醒 `< 5ms` 主动推送通道。
+    pub(crate) fn control_command_id(cmd: &WorkerControlCommand) -> Uuid {
+        match cmd {
+            WorkerControlCommand::EmergencyKillSwitch { command_id, .. }
+            | WorkerControlCommand::RevokeStrategyLease { command_id, .. }
+            | WorkerControlCommand::UnwindPositions { command_id, .. } => *command_id,
+        }
+    }
+
+    pub fn enqueue_worker_command(&self, node_id: &str, cmd: WorkerControlCommand) {
+        {
+            let mut entry = self
+                .pending_commands
+                .entry(node_id.to_string())
+                .or_default();
+            if let WorkerControlCommand::EmergencyKillSwitch { .. } = cmd {
+                entry.retain(|c| !matches!(c, WorkerControlCommand::EmergencyKillSwitch { .. }));
+            }
+            let target_id = Self::control_command_id(&cmd);
+            if !entry
+                .iter()
+                .any(|c| Self::control_command_id(c) == target_id)
+            {
+                if entry.len() >= MAX_PENDING_COMMANDS_PER_NODE {
+                    entry.remove(0);
+                }
+                entry.push(cmd);
+            }
+        }
+        self.notify_control_change();
+    }
+
+    /// 在全局紧急熔断（Kill-Switch）触发或解除时，向所有在线及优雅排空中的工作节点自动下发 `EmergencyKillSwitch` 撤单停机指令并毫秒级唤醒推送。
+    pub fn enqueue_emergency_kill_switch_all(&self, active: bool, reason: &str) -> usize {
+        let targets: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.value().status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for nid in &targets {
+            self.enqueue_worker_command(
+                nid,
+                WorkerControlCommand::EmergencyKillSwitch {
+                    command_id: Uuid::new_v4(),
+                    active,
+                    cancel_all_open_orders: active,
+                    reason: reason.to_string(),
+                },
+            );
+        }
+        self.notify_control_change();
+        targets.len()
+    }
+
+    /// 向集群内全部在线/排空工作节点广播一键平仓/清扫指令（管控面实盘零直接下单）。
+    pub fn enqueue_unwind_all_workers(
+        &self,
+        exchange: Option<ExchangeId>,
+        symbol: Option<String>,
+        close_perp: bool,
+        liquidate_spot: bool,
+        max_slippage_bps: Decimal,
+        reason: &str,
+    ) -> Vec<Uuid> {
+        let targets: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.value().status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        let mut ids = Vec::with_capacity(targets.len());
+        for nid in targets {
+            let cid = Uuid::new_v4();
+            ids.push(cid);
+            self.enqueue_worker_command(
+                &nid,
+                WorkerControlCommand::UnwindPositions {
+                    command_id: cid,
+                    instance_id: None,
+                    account_id: None,
+                    exchange,
+                    symbol: symbol.clone(),
+                    close_perp,
+                    liquidate_spot,
+                    max_slippage_bps,
+                    reason: reason.to_string(),
+                },
+            );
+        }
+        self.notify_control_change();
+        ids
+    }
+
+    /// 按策略租约归属向持有该策略的工作节点入队 `UnwindPositions` 平仓/卖币指令；若当前无在线节点持有租约则暂存待节点重连后即时派发。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_strategy_unwind(
+        &self,
+        instance_id: &str,
+        account_id: Option<String>,
+        exchange: Option<ExchangeId>,
+        symbol: Option<String>,
+        close_perp: bool,
+        liquidate_spot: bool,
+        max_slippage_bps: Decimal,
+        reason: &str,
+    ) -> (Option<String>, Uuid) {
+        let cid = Uuid::new_v4();
+        let cmd = WorkerControlCommand::UnwindPositions {
+            command_id: cid,
+            instance_id: Some(instance_id.to_string()),
+            account_id,
+            exchange,
+            symbol,
+            close_perp,
+            liquidate_spot,
+            max_slippage_bps,
+            reason: reason.to_string(),
+        };
+        let assigned_opt = self
+            .assignments
+            .read()
+            .get(instance_id)
+            .and_then(|l| l.assigned_node_id.clone());
+        let target_node = assigned_opt
+            .filter(|nid| {
+                self.nodes.get(nid).is_some_and(|n| {
+                    matches!(
+                        n.status,
+                        WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                    )
+                })
+            })
+            .or_else(|| {
+                self.pending_handoffs
+                    .get(instance_id)
+                    .map(|h| h.from_node_id.clone())
+                    .filter(|nid| {
+                        self.nodes.get(nid).is_some_and(|n| {
+                            matches!(
+                                n.status,
+                                WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                            )
+                        })
+                    })
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|e| {
+                        e.value().status == WorkerNodeStatus::Online
+                            && exchange
+                                .is_none_or(|ex| Self::worker_supports_exchange(e.value(), ex))
+                    })
+                    .map(|e| e.key().clone())
+            });
+        if let Some(ref nid) = target_node {
+            self.enqueue_worker_command(nid, cmd);
+        } else {
+            let mut guard = self.deferred_strategy_commands.write();
+            if guard.len() >= MAX_PENDING_COMMANDS_PER_NODE {
+                guard.remove(0);
+            }
+            guard.push((instance_id.to_string(), cmd));
+            self.notify_control_change();
+        }
+        (target_node, cid)
+    }
+
+    /// 处理工作节点在心跳或遥测帧中回传的 `command_acks`，移除已确认指令并在收到 `RevokeStrategyLease` 确认时立即解锁两阶段租约切换。
+    pub fn process_command_acks(&self, node_id: &str, acks: &[WorkerControlCommandAck]) {
+        if acks.is_empty() {
+            return;
+        }
+        let mut unlocked_handoff = false;
+        if let Some(mut entry) = self.pending_commands.get_mut(node_id) {
+            for ack in acks {
+                entry.retain(|cmd| Self::control_command_id(cmd) != ack.command_id);
+            }
+        }
+        for ack in acks {
+            let remove_inst = self
+                .pending_handoffs
+                .iter()
+                .find(|h| {
+                    h.value().from_node_id == node_id
+                        && (h.value().command_id == ack.command_id
+                            || (ack
+                                .instance_id
+                                .as_deref()
+                                .is_some_and(|id| id == h.value().instance_id)
+                                && ack
+                                    .revoked_lease_epoch
+                                    .is_none_or(|ep| ep >= h.value().revoked_lease_epoch)))
+                })
+                .map(|h| h.key().clone());
+            if let Some(inst_id) = remove_inst {
+                self.pending_handoffs.remove(&inst_id);
+                unlocked_handoff = true;
+            }
+            let mut recent = self.recent_command_acks.write();
+            if !recent.iter().any(|x| x.command_id == ack.command_id) {
+                if recent.len() >= RECENT_COMMAND_ACKS_CAP {
+                    recent.pop_back();
+                }
+                recent.push_front(ack.clone());
+            }
+        }
+        if unlocked_handoff {
+            self.notify_control_change();
+        }
+    }
+
+    /// 查询最近已确认的工作节点控制指令回执快照。
+    pub fn recent_command_acks_snapshot(&self) -> Vec<WorkerControlCommandAck> {
+        self.recent_command_acks.read().iter().cloned().collect()
+    }
+
+    /// 查询指定策略当前是否存在尚未完成旧节点撤销确认的两阶段挂起迁移记录。
+    pub fn pending_handoff_for_instance(&self, instance_id: &str) -> Option<PendingLeaseHandoff> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.prune_expired_handoffs(now_ms);
+        self.pending_handoffs
+            .get(instance_id)
+            .map(|e| e.value().clone())
+    }
+
+    /// 查询指定策略实例当前在租约分配表中获配的子账户集合（用于精确界定单策略浮盈亏与平仓账户范围）。
+    pub fn leased_accounts_for_instance(&self, instance_id: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Some(lease) = self.assignments.read().get(instance_id) {
+            for id in &lease.account_ids {
+                out.insert(id.clone());
+            }
+            for id in lease.claimed_accounts.values() {
+                out.insert(id.clone());
+            }
+        }
+        out
+    }
+
+    /// 为常驻 WebSocket 主动推送构造指定工作节点的最新同步载荷。
+    pub fn build_push_sync_for_worker(
+        &self,
+        node_id: &str,
+        engine: &ArbitrageEngine,
+    ) -> Result<WorkerCommandSyncResponse> {
+        self.build_sync_response(node_id, engine)
+    }
+
+
+    pub fn set_api_origins(&self, admin_origin: String, desk_origin: String) {
+        *self.admin_api_origin.write() = admin_origin;
+        *self.desk_api_origin.write() = desk_origin;
+    }
+
+    pub fn set_cluster_paused(&self, paused: bool) {
+        let prev = self.cluster_paused.swap(paused, Ordering::SeqCst);
+        if prev != paused {
+            self.notify_control_change();
+        }
+    }
+
+    pub fn is_cluster_paused(&self) -> bool {
+        self.cluster_paused.load(Ordering::Relaxed)
+    }
+
+    /// 判断当前集群是否存在支持指定交易所的在线 `arb-worker` 执行节点。
+    pub fn has_online_worker_for_exchange(&self, ex: ExchangeId) -> bool {
+        self.nodes.iter().any(|entry| {
+            entry.value().status == WorkerNodeStatus::Online
+                && Self::worker_supports_exchange(entry.value(), ex)
+        })
+    }
+
+    pub fn enqueue_sim_scenario(&self, scenario: &str) {
+        let wanted_prefix = match scenario {
+            "funding" => "derivatives_funding_lifecycle",
+            "triangular" => "auto_graph_triangular",
+            "wick_sniper" => "dislocation_wick_sniper",
+            _ => "spatial_",
+        };
+
+        let lease_matched_node = self
+            .assignments
+            .read()
+            .values()
+            .find(|l| {
+                l.enabled
+                    && l.archetype_key.starts_with(wanted_prefix)
+                    && l.assigned_node_id
+                        .as_deref()
+                        .and_then(|nid| self.nodes.get(nid))
+                        .map(|n| n.status == WorkerNodeStatus::Online)
+                        .unwrap_or(false)
+            })
+            .and_then(|l| l.assigned_node_id.clone());
+
+        let target_opt = lease_matched_node
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|e| {
+                        e.value().status == WorkerNodeStatus::Online
+                            && !e.value().assigned_instance_ids.is_empty()
+                    })
+                    .map(|e| e.key().clone())
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|e| e.value().status == WorkerNodeStatus::Online)
+                    .map(|e| e.key().clone())
+            });
+
+        if let Some(nid) = target_opt {
+            self.pending_scenarios
+                .entry(nid)
+                .or_default()
+                .push(scenario.to_string());
+        }
+    }
+
+    /// 向当前所有在线工作节点广播一条一次性内部控制指令（如触发节点本地样本库立即重训模型）。
+    pub fn broadcast_worker_command(&self, cmd: &str) -> usize {
+        let online_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|e| e.value().status == WorkerNodeStatus::Online)
+            .map(|e| e.key().clone())
+            .collect();
+        let count = online_ids.len();
+        for nid in online_ids {
+            self.pending_scenarios
+                .entry(nid)
+                .or_default()
+                .push(cmd.to_string());
+        }
+        count
+    }
+
+    pub fn online_worker_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.value().status == WorkerNodeStatus::Online)
+            .count()
+    }
+
+    /// 从当前在线执行节点上报的交易所实测延迟中，选出指定交易所延迟最低的节点区域 `(region, node_id, rtt_ms)`。
+    pub fn lowest_rtt_region_for_exchange(
+        &self,
+        exchange: ExchangeId,
+    ) -> Option<(String, String, u64)> {
+        self.nodes
+            .iter()
+            .filter(|entry| entry.value().status == WorkerNodeStatus::Online)
+            .filter_map(|entry| {
+                let info = entry.value();
+                let rtt = info
+                    .venue_latencies
+                    .iter()
+                    .find(|probe| probe.exchange == exchange)?
+                    .rtt_ms;
+                Some((info.region.clone(), info.node_id.clone(), rtt))
+            })
+            .min_by_key(|(_, _, rtt)| *rtt)
+    }
+
+    /// 汇总当前在线节点对各交易所的最低实测热连接 RTT，实时刷新账户注册表的内存延迟快照。
+    pub(super) fn sync_best_latencies_to_accounts(&self, engine: &ArbitrageEngine) {
+        let best_list: Vec<(ExchangeId, String, String, u64)> = ExchangeId::ALL
+            .iter()
+            .filter_map(|&ex| {
+                let (reg, nid, rtt) = self.lowest_rtt_region_for_exchange(ex)?;
+                Some((ex, reg, nid, rtt))
+            })
+            .collect();
+        engine
+            .account_registry
+            .sync_live_venue_latencies(&best_list);
+    }
+
+
+    pub fn register_worker(
+        &self,
+        req: WorkerRegisterRequest,
+        engine: &ArbitrageEngine,
+    ) -> Result<WorkerCommandSyncResponse> {
+        let now_ms = Utc::now().timestamp_millis();
+        let ttl = self.lease_ttl_ms.load(Ordering::Relaxed);
+        let next_epoch = self.next_monotonic_epoch();
+        self.pending_commands.remove(&req.node_id);
+
+        let info = WorkerNodeInfo {
+            node_id: req.node_id.clone(),
+            hostname: req.hostname,
+            region: req.region,
+            zone: req.zone,
+            listen_addr: req.listen_addr,
+            status: WorkerNodeStatus::Online,
+            worker_shards: req.worker_shards.clamp(1, 32),
+            cpu_usage_pct: Decimal::ZERO,
+            memory_mb: 0,
+            active_ws_streams: 0,
+            venue_latencies: req.venue_latencies,
+            tags: req.tags,
+            assigned_instance_ids: Vec::new(),
+            lease_epoch: next_epoch,
+            lease_expires_at_ms: now_ms + ttl,
+            last_heartbeat_ms: now_ms,
+            registered_at_ms: now_ms,
+            risk_quota: NodeRiskQuota::default(),
+            processed_ticks_total: 0,
+            opportunities_total: 0,
+            fills_total: 0,
+            realized_pnl_usd: Decimal::ZERO,
+            current_exposure_usd: Decimal::ZERO,
+            outbox_buffered: 0,
+            binary_version: req.binary_version,
+        };
+        self.nodes.insert(req.node_id.clone(), info);
+        self.sync_best_latencies_to_accounts(engine);
+
+        let cfg = engine.config_mgr.get();
+        let rk_snap = engine.risk_engine.status_snapshot();
+        let _ = self.reconcile_assignments_with_registry(
+            &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
+            &cfg.risk,
+            rk_snap.circuit_breaker_active,
+            rk_snap.circuit_breaker_reason,
+            Some("Worker node joined cluster"),
+        );
+
+        self.build_sync_response(&req.node_id, engine)
+    }
+
+    /// 计算剔除滑动租约过期时间戳后的确定性控制状态 64 位 FNV-1a 摘要，用于双工长连接增量续租。
+    pub fn compute_worker_sync_digest(sync: &WorkerCommandSyncResponse) -> u64 {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut normalized = sync.clone();
+        normalized.lease_expires_at_ms = 0;
+        normalized.lease_ttl_remaining_ms = 0;
+        for lease in &mut normalized.assigned_leases {
+            lease.lease_expires_at_ms = 0;
+            lease.lease_ttl_remaining_ms = 0;
+        }
+        if let Some(ref mut rt) = normalized.runtime_config {
+            for hydrated in &mut rt.hydrated_accounts {
+                hydrated.synced_at_ms = 0;
+            }
+        }
+        let Ok(bytes) = serde_json::to_vec(&normalized) else {
+            return 0;
+        };
+        let mut hash = FNV_OFFSET_BASIS;
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
+
+    pub fn heartbeat_worker(
+        &self,
+        req: WorkerHeartbeatRequest,
+        engine: &ArbitrageEngine,
+    ) -> Result<WorkerCommandSyncResponse> {
+        let now_ms = Utc::now().timestamp_millis();
+        let ttl = self.lease_ttl_ms.load(Ordering::Relaxed);
+        self.process_command_acks(&req.node_id, &req.command_acks);
+        if let Some(rt) = req.shard_runtime {
+            self.worker_runtimes.insert(req.node_id.clone(), rt);
+        }
+
+        let revived = {
+            let Some(mut node) = self.nodes.get_mut(&req.node_id) else {
+                return Err(anyhow!(
+                    "Unknown worker node '{}'; must call /register first",
+                    req.node_id
+                ));
+            };
+            let was_offline = node.status == WorkerNodeStatus::Offline;
+            if was_offline {
+                node.status = WorkerNodeStatus::Online;
+                node.lease_epoch = self.next_monotonic_epoch();
+            }
+            node.cpu_usage_pct = req.cpu_usage_pct;
+            node.memory_mb = req.memory_mb;
+            node.worker_shards = req.worker_shards.clamp(1, 32);
+            node.active_ws_streams = req.active_ws_streams;
+            if !req.venue_latencies.is_empty() {
+                node.venue_latencies = req.venue_latencies;
+            }
+            node.processed_ticks_total = req.processed_ticks_total;
+            node.opportunities_total = req.opportunities_total;
+            node.fills_total = req.fills_total;
+            node.realized_pnl_usd = req.realized_pnl_usd;
+            node.current_exposure_usd = req.current_exposure_usd;
+            node.outbox_buffered = req.outbox_buffered;
+            node.last_heartbeat_ms = now_ms;
+            node.lease_expires_at_ms = now_ms + ttl;
+
+            if node.status == WorkerNodeStatus::Draining
+                && req.in_flight_legs == 0
+                && node.assigned_instance_ids.is_empty()
+            {
+                node.status = WorkerNodeStatus::Drained;
+            }
+            was_offline
+        };
+        self.sync_best_latencies_to_accounts(engine);
+
+        let cfg = engine.config_mgr.get();
+        let rk_snap = engine.risk_engine.status_snapshot();
+        let _ = self.reconcile_assignments_with_registry(
+            &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
+            &cfg.risk,
+            rk_snap.circuit_breaker_active,
+            rk_snap.circuit_breaker_reason,
+            if revived {
+                Some("Worker node recovered from offline partition")
+            } else {
+                None
+            },
+        );
+
+        self.build_sync_response(&req.node_id, engine)
+    }
+
+    /// Enforces Split-Brain Fencing on incoming worker telemetry & trade fills.
+    /// Requires exact `req.node_lease_epoch == node.lease_epoch` (`!=` rejected), deduplicates `execution_id`,
+    /// processes incoming `command_acks`, and attributes PnL strictly by `execution_instance_id`.
+    pub fn ingest_worker_telemetry(
+        &self,
+        req: WorkerTelemetryPushRequest,
+        engine: &ArbitrageEngine,
+    ) -> WorkerTelemetryAckResponse {
+        if !req.command_acks.is_empty()
+            && self
+                .nodes
+                .get(&req.node_id)
+                .is_some_and(|n| n.status != WorkerNodeStatus::Offline)
+        {
+            self.process_command_acks(&req.node_id, &req.command_acks);
+        }
+
+        let Some(mut node) = self.nodes.get_mut(&req.node_id) else {
+            return WorkerTelemetryAckResponse {
+                ok: false,
+                stale_lease_fenced: true,
+                expected_lease_epoch: 0,
+                message: format!("Unregistered node '{}'", req.node_id),
+            };
+        };
+
+        if node.status == WorkerNodeStatus::Offline || req.node_lease_epoch != node.lease_epoch {
+            return WorkerTelemetryAckResponse {
+                ok: false,
+                stale_lease_fenced: true,
+                expected_lease_epoch: node.lease_epoch,
+                message: format!(
+                    "Fencing rejection: reported lease_epoch {} != active epoch {} (node status {:?})",
+                    req.node_lease_epoch, node.lease_epoch, node.status
+                ),
+            };
+        }
+
+        let mut unique_execs = Vec::with_capacity(req.executions.len());
+        {
+            let mut dedup = self.recent_execution_ids.lock();
+            for exec in req.executions {
+                if dedup.1.insert(exec.execution_id) {
+                    if dedup.0.len() >= RECENT_EXECUTION_DEDUP_CAP {
+                        if let Some(evicted) = dedup.0.pop_front() {
+                            dedup.1.remove(&evicted);
+                        }
+                    }
+                    dedup.0.push_back(exec.execution_id);
+                    unique_execs.push(exec);
+                }
+            }
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut authorized_inst_ids = node.assigned_instance_ids.clone();
+        for item in self.recent_instance_leases.iter() {
+            let (nid, iid) = item.key();
+            if nid == &req.node_id
+                && now_ms.saturating_sub(*item.value()) <= 60_000
+                && !authorized_inst_ids.contains(iid)
+            {
+                authorized_inst_ids.push(iid.clone());
+            }
+        }
+        node.processed_ticks_total = req.processed_ticks_total;
+        node.active_ws_streams = req.active_ws_streams;
+        node.current_exposure_usd = req.current_exposure_usd;
+        node.realized_pnl_usd = req.realized_pnl_usd;
+        node.fills_total += unique_execs.len() as u64;
+        drop(node);
+
+        let sys_cfg = engine.config_mgr.get();
+        let mut accepted_opps = 0u64;
+
+        // 汇总工作节点上报的去重有效套利机会，并同步归因至各实盘与影子策略实例的运行态遥测
+        for opp in req.opportunities {
+            if engine.ingest_remote_opportunity(opp.clone()) {
+                accepted_opps += 1;
+                engine.rule_engine.observe_opportunity_for_instances(
+                    &opp,
+                    Some(&engine.account_registry),
+                    Some(&authorized_inst_ids),
+                    true,
+                );
+            }
+        }
+        if accepted_opps > 0 {
+            if let Some(mut node_mut) = self.nodes.get_mut(&req.node_id) {
+                node_mut.opportunities_total += accepted_opps;
+            }
+        }
+        for mut exec in unique_execs {
+            exec.execution_instance_id = exec
+                .execution_instance_id
+                .filter(|id| authorized_inst_ids.contains(id));
+            if !exec.notes.contains(&req.node_id) {
+                exec.notes = format!("[node:{}] {}", req.node_id, exec.notes);
+            }
+
+            if sys_cfg.execution_mode == ExecutionMode::Paper {
+                for leg in exec.leg_results.iter().chain(exec.rollback_results.iter()) {
+                    if leg.success && leg.filled_qty > Decimal::ZERO {
+                        engine.portfolio.apply_fill(
+                            leg.exchange,
+                            &leg.symbol,
+                            leg.instrument,
+                            leg.side,
+                            leg.filled_qty,
+                            leg.avg_fill_price,
+                            leg.fee_usd,
+                        );
+                    }
+                }
+            }
+
+            if exec.status == ExecutionStatus::Filled {
+                let is_unwind =
+                    !exec.leg_results.is_empty() && exec.leg_results.iter().all(|l| l.is_rollback);
+                if is_unwind
+                    && matches!(
+                        exec.strategy,
+                        StrategyKind::FundingRate | StrategyKind::Spatial
+                    )
+                {
+                    engine
+                        .position_mgr
+                        .apply_worker_funding_close(&exec, &engine.store);
+                } else if !is_unwind && exec.strategy == StrategyKind::FundingRate {
+                    let f_hours = Self::resolve_exec_funding_interval_hours(&exec, engine);
+                    let live_apr = Self::resolve_exec_live_funding_apr(
+                        &exec,
+                        engine,
+                        sys_cfg.strategies.funding.min_annualized_yield_pct,
+                    );
+                    engine
+                        .position_mgr
+                        .record_funding_entry_with_interval(&exec, live_apr, f_hours);
+                }
+            }
+
+            engine.rule_engine.attribute_execution_to_instances(
+                &exec,
+                Some(&engine.account_registry),
+                Some(&authorized_inst_ids),
+                true,
+            );
+
+            engine.record_execution(exec);
+        }
+
+        // Cluster-Wide Aggregate Exposure & Drawdown Check
+        let cluster_pnl: Decimal = self.nodes.iter().map(|n| n.value().realized_pnl_usd).sum();
+        let effective_dd_limit = sys_cfg
+            .risk
+            .max_daily_drawdown_usd
+            .min(engine.risk_engine.master_ceiling().ceiling_max_daily_drawdown_usd);
+        if cluster_pnl <= -effective_dd_limit && !engine.risk_engine.is_circuit_breaker_active() {
+            let reason = format!(
+                "Cluster-wide aggregate net loss -${:.2} breached global limit ${:.2}",
+                cluster_pnl.abs(),
+                effective_dd_limit
+            );
+            engine.risk_engine.trip_circuit_breaker(reason.clone());
+            engine.persist_risk_governance_state();
+            self.enqueue_emergency_kill_switch_all(true, &reason);
+        }
+
+        WorkerTelemetryAckResponse {
+            ok: true,
+            stale_lease_fenced: false,
+            expected_lease_epoch: req.node_lease_epoch,
+            message: "Telemetry ingested".to_string(),
+        }
+    }
+
+    /// 解析资金费率成交回报中各永续合约腿的最短结算周期（融合 `MarketStore` 实时周期与 `InstrumentCatalog` 规格）。
+    pub(super) fn resolve_exec_funding_interval_hours(
+        exec: &crate::types::ExecutionReport,
+        engine: &ArbitrageEngine,
+    ) -> u32 {
+        exec.leg_results
+            .iter()
+            .filter(|l| l.instrument == crate::types::InstrumentType::Perp)
+            .map(|l| {
+                let store_hrs = engine
+                    .store
+                    .funding_interval_hours(l.exchange, &l.symbol)
+                    .max(1);
+                engine
+                    .catalog
+                    .get(l.exchange, &l.symbol, crate::types::InstrumentType::Perp)
+                    .map(|s| s.funding_interval_hours.max(1).min(store_hrs))
+                    .unwrap_or(store_hrs)
+            })
+            .min()
+            .unwrap_or(8)
+    }
+
+    /// 根据控制面实时资金费率行情估算建仓当刻的真实年化收益率，缺失行情时回退配置门槛。
+    pub(super) fn resolve_exec_live_funding_apr(
+        exec: &crate::types::ExecutionReport,
+        engine: &ArbitrageEngine,
+        fallback_apr: Decimal,
+    ) -> Decimal {
+        if exec.leg_results.len() < 2 {
+            return fallback_apr;
+        }
+        let (long_leg, short_leg) = if exec.leg_results[0].side == crate::types::Side::Buy {
+            (&exec.leg_results[0], &exec.leg_results[1])
+        } else {
+            (&exec.leg_results[1], &exec.leg_results[0])
+        };
+        let short_hrs = engine
+            .store
+            .funding_interval_hours(short_leg.exchange, &short_leg.symbol)
+            .max(1);
+        let Some(sft) = engine.store.get_funding(short_leg.exchange, &short_leg.symbol) else {
+            return fallback_apr;
+        };
+        let short_apr = sft.annualized_yield_pct_for_interval(short_hrs);
+        if long_leg.instrument != crate::types::InstrumentType::Perp {
+            return short_apr.round_dp(2);
+        }
+        let long_hrs = engine
+            .store
+            .funding_interval_hours(long_leg.exchange, &long_leg.symbol)
+            .max(1);
+        engine
+            .store
+            .get_funding(long_leg.exchange, &long_leg.symbol)
+            .map(|lft| (short_apr - lft.annualized_yield_pct_for_interval(long_hrs)).round_dp(2))
+            .unwrap_or(fallback_apr)
+    }
+
+
+    /// 更新集群租约与故障切换策略：强制执行单调租约安全边界 `heartbeat_timeout_ms >= lease_ttl_ms + 2_000`，从数学上根绝新旧节点租约重叠脑裂。
+    pub fn update_policy(&self, req: FleetPolicyUpdateRequest) {
+        const LEASE_FENCING_SAFETY_MARGIN_MS: i64 = 2_000;
+        self.auto_failover_enabled
+            .store(req.auto_failover_enabled, Ordering::Relaxed);
+        let ttl_ms = req.lease_ttl_ms.clamp(3_000, 30_000);
+        let min_timeout_ms = ttl_ms + LEASE_FENCING_SAFETY_MARGIN_MS;
+        let timeout_ms = req.heartbeat_timeout_ms.clamp(min_timeout_ms, 60_000);
+        self.lease_ttl_ms.store(ttl_ms, Ordering::Relaxed);
+        self.heartbeat_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
+    }
+
+    /// Periodic watchdog checking for missed worker heartbeats and executing automated fencing failover
+    /// strictly AFTER the stale worker's local lease TTL + clock-skew guard (`500ms`) has elapsed.
+    pub fn check_heartbeat_timeouts(&self, engine: &ArbitrageEngine) -> Vec<FailoverAuditEvent> {
+        const CLOCK_DRIFT_FENCE_GUARD_MS: i64 = 500;
+        let now_ms = Utc::now().timestamp_millis();
+        let timeout_ms = self.heartbeat_timeout_ms.load(Ordering::Relaxed);
+        let mut timed_out_nodes = Vec::new();
+
+        for mut entry in self.nodes.iter_mut() {
+            if entry.status == WorkerNodeStatus::Online
+                && now_ms.saturating_sub(entry.last_heartbeat_ms) > timeout_ms
+                && now_ms > entry.lease_expires_at_ms.saturating_add(CLOCK_DRIFT_FENCE_GUARD_MS)
+            {
+                entry.status = WorkerNodeStatus::Offline;
+                entry.lease_epoch = self.next_monotonic_epoch();
+                entry.lease_expires_at_ms = 0;
+                timed_out_nodes.push(entry.node_id.clone());
+            }
+        }
+        let had_expired_handoffs = self.prune_expired_handoffs(now_ms);
+        if had_expired_handoffs {
+            self.notify_control_change();
+        }
+
+        if timed_out_nodes.is_empty() {
+            return Vec::new();
+        }
+
+        let cfg = engine.config_mgr.get();
+        let rk_snap = engine.risk_engine.status_snapshot();
+        let events = self.reconcile_assignments_with_registry(
+            &engine.rule_engine.list_instances(),
+            Some(&engine.account_registry),
+            &cfg.risk,
+            rk_snap.circuit_breaker_active,
+            rk_snap.circuit_breaker_reason,
+            Some("Heartbeat timeout -> automated fencing failover"),
+        );
+
+        for dead_id in timed_out_nodes {
+            engine.alert_mgr.emit(
+                crate::alerts::AlertSeverity::Critical,
+                "fleet_node_offline",
+                format!("Worker Node Offline ({}) — Lease Fenced & Failed Over", dead_id),
+                format!(
+                    "Node '{}' missed heartbeats > {}ms. Fencing epoch incremented and strategies migrated to surviving workers.",
+                    dead_id, timeout_ms
+                ),
+            );
+        }
+
+        events
+    }
+
+    pub fn spawn_watchdog(
+        &self,
+        engine: ArbitrageEngine,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let coord = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(1_000));
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = ticker.tick() => {
+                        let events = coord.check_heartbeat_timeouts(&engine);
+                        if !events.is_empty() {
+                            engine.publish_rcu_snapshot();
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn snapshot(&self, engine: &ArbitrageEngine) -> FleetClusterSnapshot {
+        let cfg = engine.config_mgr.get();
+        let rk_snap = engine.risk_engine.status_snapshot();
+        if self.assignments.read().is_empty() {
+            let _ = self.reconcile_assignments_with_registry(
+                &engine.rule_engine.list_instances(),
+                Some(&engine.account_registry),
+                &cfg.risk,
+                rk_snap.circuit_breaker_active,
+                rk_snap.circuit_breaker_reason,
+                None,
+            );
+        }
+
+        let mut nodes: Vec<WorkerNodeInfo> = self.nodes.iter().map(|e| e.value().clone()).collect();
+        nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        let mut assignments: Vec<StrategyAssignmentLease> =
+            self.assignments.read().values().cloned().collect();
+        assignments.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+
+        let online_workers_count = nodes
+            .iter()
+            .filter(|n| n.status == WorkerNodeStatus::Online)
+            .count();
+        let draining_workers_count = nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    WorkerNodeStatus::Draining | WorkerNodeStatus::Drained
+                )
+            })
+            .count();
+        let offline_workers_count = nodes
+            .iter()
+            .filter(|n| n.status == WorkerNodeStatus::Offline)
+            .count();
+
+        let cluster_exposure_used_usd: Decimal = nodes.iter().map(|n| n.current_exposure_usd).sum();
+        let cluster_realized_pnl_usd: Decimal = if nodes.is_empty() {
+            engine.cumulative_pnl_usd()
+        } else {
+            nodes.iter().map(|n| n.realized_pnl_usd).sum()
+        };
+
+        FleetClusterSnapshot {
+            architecture_mode:
+                "ArbitrageOS v4.0 (5-Repository Physically Separated Admin/Desk/Worker Suite)"
+                    .to_string(),
+            separated_frontend_ready: true,
+            admin_api_origin: self.admin_api_origin.read().clone(),
+            desk_api_origin: self.desk_api_origin.read().clone(),
+            online_workers_count,
+            draining_workers_count,
+            offline_workers_count,
+            auto_failover_enabled: self.auto_failover_enabled.load(Ordering::Relaxed),
+            global_trading_paused: self.cluster_paused.load(Ordering::Relaxed),
+            lease_ttl_ms: self.lease_ttl_ms.load(Ordering::Relaxed),
+            heartbeat_timeout_ms: self.heartbeat_timeout_ms.load(Ordering::Relaxed),
+            cluster_exposure_used_usd,
+            cluster_exposure_limit_usd: cfg.risk.max_total_exposure_usd,
+            cluster_realized_pnl_usd,
+            nodes,
+            assignments,
+            recent_failovers: self.failover_events.read().iter().cloned().collect(),
+        }
+    }
+
+    pub fn total_worker_ticks(&self) -> u64 {
+        self.nodes
+            .iter()
+            .map(|n| n.value().processed_ticks_total)
+            .sum()
+    }
+
+    /// Aggregates live `ClusterRuntimeSnapshot` shard & sandbox metrics reported by online `arb-worker` nodes
+    /// so Control-Plane and Observation Desk display true distributed multi-core shard throughput.
+    pub fn aggregated_cluster_runtime(
+        &self,
+        mut base: ClusterRuntimeSnapshot,
+    ) -> ClusterRuntimeSnapshot {
+        let mut online_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.value().status == WorkerNodeStatus::Online)
+            .map(|n| n.key().clone())
+            .collect();
+        online_ids.sort();
+
+        if online_ids.is_empty() {
+            return base;
+        }
+
+        let mut agg_shards: Vec<ShardWorkerSnapshot> = Vec::new();
+        let mut sandbox_map: HashMap<String, StrategySandboxSnapshot> = HashMap::new();
+        let mut total_shards = 0usize;
+        let mut max_indexed_syms = 0usize;
+        let mut total_bindings = 0usize;
+        let mut planes: Vec<PlaneNodeHealth> = Vec::new();
+
+        for nid in &online_ids {
+            if let Some(node_info) = self.nodes.get(nid) {
+                planes.push(PlaneNodeHealth {
+                    plane_id: format!("worker:{}", nid),
+                    role: crate::types::NodeRole::StrategyShard,
+                    status: "ONLINE".to_string(),
+                    isolation_mode: format!(
+                        "{} ({} shards)",
+                        node_info.region, node_info.worker_shards
+                    ),
+                    last_heartbeat_ms: node_info.last_heartbeat_ms,
+                    detail: format!(
+                        "Epoch #{} · {} ticks · {} active WS streams",
+                        node_info.lease_epoch,
+                        node_info.processed_ticks_total,
+                        node_info.active_ws_streams
+                    ),
+                });
+            }
+            if let Some(rt) = self.worker_runtimes.get(nid) {
+                total_shards += rt.worker_shards_count;
+                max_indexed_syms = max_indexed_syms.max(rt.indexed_symbols_count);
+                total_bindings += rt.indexed_strategy_bindings;
+
+                for sh in &rt.shards {
+                    let mut cloned = sh.clone();
+                    cloned.shard_id = agg_shards.len();
+                    if let Some(first_sym) = cloned.sample_symbols.first_mut() {
+                        *first_sym = format!("[{}] {}", nid, first_sym);
+                    }
+                    agg_shards.push(cloned);
+                }
+
+                for sb in &rt.sandboxes {
+                    let entry = sandbox_map
+                        .entry(sb.strategy_id.clone())
+                        .or_insert_with(|| StrategySandboxSnapshot {
+                            strategy_id: sb.strategy_id.clone(),
+                            label: sb.label.clone(),
+                            status: sb.status,
+                            evaluations_total: 0,
+                            panics_caught_total: 0,
+                            sla_breaches_total: 0,
+                            sla_budget_us: sb.sla_budget_us,
+                            last_eval_us: sb.last_eval_us,
+                            p99_eval_us: sb.p99_eval_us,
+                            max_eval_us: sb.max_eval_us,
+                            last_error: sb.last_error.clone(),
+                        });
+                    entry.evaluations_total += sb.evaluations_total;
+                    entry.panics_caught_total += sb.panics_caught_total;
+                    entry.sla_breaches_total += sb.sla_breaches_total;
+                    entry.last_eval_us = entry.last_eval_us.max(sb.last_eval_us);
+                    entry.p99_eval_us = entry.p99_eval_us.max(sb.p99_eval_us);
+                    entry.max_eval_us = entry.max_eval_us.max(sb.max_eval_us);
+                    if sb.status != crate::types::SandboxStatus::Healthy {
+                        entry.status = sb.status;
+                    }
+                    if sb.last_error.is_some() {
+                        entry.last_error = sb.last_error.clone();
+                    }
+                }
+            }
+        }
+
+        if !agg_shards.is_empty() {
+            base.worker_shards_count = total_shards;
+            base.indexed_symbols_count = max_indexed_syms;
+            base.indexed_strategy_bindings = total_bindings.max(base.indexed_strategy_bindings);
+            base.shards = agg_shards;
+        }
+        if !sandbox_map.is_empty() {
+            let mut sbs: Vec<StrategySandboxSnapshot> = sandbox_map.into_values().collect();
+            sbs.sort_by(|a, b| a.strategy_id.cmp(&b.strategy_id));
+            base.sandboxes = sbs;
+        }
+        if !planes.is_empty() {
+            base.planes.extend(planes);
+        }
+        base
+    }
+}

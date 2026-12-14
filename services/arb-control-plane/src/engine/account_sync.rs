@@ -1,0 +1,684 @@
+//! 交易所账户密钥金库同步、区域/NTP 自动探测、实时钱包余额拉取与实仓账本同步服务。
+
+use super::*;
+
+impl ArbitrageEngine {
+    /// 将账户注册表（`AccountRegistry`）中已启用的加密密钥及全部子账户同步至运行时内存 `CredentialVault`，支持后台保存或清空密钥后实时生效。
+    pub fn sync_registry_credentials_to_vault(&self) {
+        for ex in ExchangeId::ALL {
+            let found = self
+                .account_registry
+                .primary_for_exchange(ex)
+                .filter(|a| !a.encrypted_api_key.is_empty())
+                .and_then(|a| {
+                    self.account_registry
+                        .decrypt_credentials(&a.account_id)
+                        .ok()
+                });
+            let payload = Self::build_vault_sync_payload(ex, found);
+            self.credential_vault.update(payload);
+        }
+        self.credential_vault
+            .sync_sub_accounts(self.collect_active_subaccount_credentials());
+    }
+
+    fn collect_active_subaccount_credentials(
+        &self,
+    ) -> std::collections::HashMap<String, crate::execution::live::SubAccountCredential> {
+        let is_live = self.config_mgr.get().execution_mode == ExecutionMode::Live;
+        let mut sub_map = std::collections::HashMap::new();
+        for acc in self.account_registry.list() {
+            if !acc.enabled || !acc.has_api_credentials() {
+                continue;
+            }
+            if is_live && acc.withdraw_permission_warning {
+                continue;
+            }
+            let Ok((api_key, api_secret, passphrase)) =
+                self.account_registry.decrypt_credentials(&acc.account_id)
+            else {
+                continue;
+            };
+            sub_map.insert(
+                acc.account_id.clone(),
+                crate::execution::live::SubAccountCredential {
+                    account_id: acc.account_id,
+                    exchange: acc.exchange,
+                    is_testnet: acc.environment
+                        == crate::accounts::AccountEnvironment::ExchangeTestnet,
+                    api_key,
+                    api_secret,
+                    passphrase,
+                    clock_offset_ms: acc.clock_offset_ms,
+                },
+            );
+        }
+        sub_map
+    }
+
+    /// 组装单个交易所写入内存 `CredentialVault` 的更新或清空载荷（未配置环境变量兜底时清空内存旧密钥）。
+    fn build_vault_sync_payload(
+        ex: ExchangeId,
+        found: Option<(String, String, String)>,
+    ) -> crate::execution::live::UpdateCredentialsPayload {
+        let mut payload = crate::execution::live::UpdateCredentialsPayload::default();
+        match (ex, found) {
+            (ExchangeId::Binance, Some((k, s, _))) => {
+                payload.binance_key = Some(k);
+                payload.binance_secret = Some(s);
+            }
+            (ExchangeId::Okx, Some((k, s, p))) => {
+                payload.okx_key = Some(k);
+                payload.okx_secret = Some(s);
+                payload.okx_passphrase = Some(p);
+            }
+            (ExchangeId::Bybit, Some((k, s, _))) => {
+                payload.bybit_key = Some(k);
+                payload.bybit_secret = Some(s);
+            }
+            (ExchangeId::Astralx, Some((k, s, _))) => {
+                payload.astralx_key = Some(k);
+                payload.astralx_secret = Some(s).filter(|v| !v.trim().is_empty());
+            }
+            (ExchangeId::Hotcoin, Some((k, s, _))) => {
+                payload.hotcoin_key = Some(k);
+                payload.hotcoin_secret = Some(s);
+            }
+            (ExchangeId::Hyperliquid, Some((k, s, _))) => {
+                payload.hyperliquid_key = Some(k);
+                payload.hyperliquid_secret = Some(s);
+            }
+            (_, None) => {
+                let env_var = match ex {
+                    ExchangeId::Binance => "BINANCE_API_KEY",
+                    ExchangeId::Okx => "OKX_API_KEY",
+                    ExchangeId::Bybit => "BYBIT_API_KEY",
+                    ExchangeId::Astralx => "ASTRALX_API_KEY",
+                    ExchangeId::Hotcoin => "HOTCOIN_API_KEY",
+                    ExchangeId::Hyperliquid => "HYPERLIQUID_PRIVATE_KEY",
+                };
+                if std::env::var(env_var).map_or(true, |v| v.trim().is_empty()) {
+                    payload.clear_exchange = Some(ex);
+                }
+            }
+        }
+        payload
+    }
+
+    /// 解析指定交易所用于同步币种充提状态或鉴权行情目录的解密 API 凭证。
+    pub fn resolve_venue_sync_credentials(
+        &self,
+        exchange: ExchangeId,
+    ) -> Option<crate::catalog::sync::VenueSyncCredentials> {
+        if let Some(acc) = self.account_registry.primary_for_exchange(exchange) {
+            if !acc.encrypted_api_key.is_empty() {
+                if let Ok((k, s, p)) = self.account_registry.decrypt_credentials(&acc.account_id) {
+                    return Some(crate::catalog::sync::VenueSyncCredentials {
+                        api_key: k,
+                        api_secret: s,
+                        passphrase: p,
+                    });
+                }
+            }
+        }
+        let v = self.credential_vault.get();
+        let (k, s, p) = match exchange {
+            ExchangeId::Binance => (v.binance_key, v.binance_secret, None),
+            ExchangeId::Okx => (v.okx_key, v.okx_secret, v.okx_passphrase),
+            ExchangeId::Bybit => (v.bybit_key, v.bybit_secret, None),
+            ExchangeId::Astralx => (v.astralx_key, v.astralx_secret, None),
+            ExchangeId::Hotcoin => (v.hotcoin_key, v.hotcoin_secret, None),
+            ExchangeId::Hyperliquid => (v.hyperliquid_key, v.hyperliquid_secret, None),
+        };
+        k.map(|api_key| crate::catalog::sync::VenueSyncCredentials {
+            api_key,
+            api_secret: s.unwrap_or_default(),
+            passphrase: p.unwrap_or_default(),
+        })
+    }
+
+    /// 合并 `AccountRegistry` 主账户加密密钥、全部活跃子账户凭据与全局 `CredentialVault` 回退密钥。
+    pub fn build_effective_credential_vault(&self) -> CredentialVault {
+        let non_empty = |s: String| {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        };
+        let pick = |ex: ExchangeId| {
+            self.resolve_venue_sync_credentials(ex).map_or(
+                (None, None, None),
+                |c| (non_empty(c.api_key), non_empty(c.api_secret), non_empty(c.passphrase)),
+            )
+        };
+        let (bn_k, bn_s, _) = pick(ExchangeId::Binance);
+        let (okx_k, okx_s, okx_p) = pick(ExchangeId::Okx);
+        let (byb_k, byb_s, _) = pick(ExchangeId::Bybit);
+        let (ast_k, ast_s, _) = pick(ExchangeId::Astralx);
+        let (hot_k, hot_s, _) = pick(ExchangeId::Hotcoin);
+        let (hl_k, hl_s, _) = pick(ExchangeId::Hyperliquid);
+        let vault =
+            CredentialVault::from_credentials(crate::execution::live::ExchangeCredentials {
+                binance_key: bn_k,
+                binance_secret: bn_s,
+                okx_key: okx_k,
+                okx_secret: okx_s,
+                okx_passphrase: okx_p,
+                bybit_key: byb_k,
+                bybit_secret: byb_s,
+                astralx_key: ast_k,
+                astralx_secret: ast_s,
+                hotcoin_key: hot_k,
+                hotcoin_secret: hot_s,
+                hyperliquid_key: hl_k,
+                hyperliquid_secret: hl_s,
+            });
+        vault.sync_sub_accounts(self.collect_active_subaccount_credentials());
+        vault
+    }
+
+    /// 结合在线多节点集群延迟与 HTTP 时间端点响应头，自动检测单个交易所账户的服务器时区与推荐地区。
+    pub async fn probe_account_region(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<crate::accounts::AccountDiagnosticsReport> {
+        let fleet_hint = self
+            .account_registry
+            .get(account_id)
+            .and_then(|acc| self.fleet.lowest_rtt_region_for_exchange(acc.exchange));
+        self.account_registry
+            .run_diagnostics_with_fleet(account_id, fleet_hint)
+            .await
+    }
+
+    /// 并发探测当前已注册的全部交易所账户，自动刷新服务器所在时区、推荐部署地区与时钟同步状态并广播最新快照。
+    pub async fn auto_detect_all_accounts(&self) {
+        let account_ids: Vec<String> = self
+            .account_registry
+            .list()
+            .into_iter()
+            .map(|a| a.account_id)
+            .collect();
+        let tasks = account_ids
+            .iter()
+            .map(|id| self.probe_account_region(id.as_str()));
+        let _ = futures_util::future::join_all(tasks).await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 校时后并行同步余额和验证密钥访问，避免慢速鉴权推迟本轮持仓与风控同步。
+    pub async fn sync_calibrated_accounts(&self) {
+        self.auto_detect_all_accounts().await;
+        let accounts = self.account_registry.list();
+        let tasks = accounts.iter().map(|account| {
+            self.account_registry
+                .refresh_credential_access(&account.account_id)
+        });
+        tokio::join!(
+            self.sync_live_exchange_balances(),
+            futures_util::future::join_all(tasks)
+        );
+        self.publish_rcu_snapshot();
+    }
+
+    /// 同步所有已启用且配置了实盘/测试网密钥的交易所账户真实钱包余额；未配置有效账户的交易所余额在非演示模式下严格归零。
+    pub async fn sync_live_exchange_balances(&self) {
+        self.sync_live_exchange_balances_raw().await;
+        let _ = self.evaluate_all_strategies_loss_protection().await;
+    }
+
+    pub(super) async fn sync_live_exchange_balances_raw(&self) {
+        let cfg = self.config_mgr.get();
+        let accounts = self.account_registry.list();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(4500))
+            .build()
+            .unwrap_or_default();
+
+        for ex in ExchangeId::ALL {
+            let live_accs: Vec<_> = accounts
+                .iter()
+                .filter(|a| {
+                    a.exchange == ex
+                        && a.enabled
+                        && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                        && a.has_api_credentials()
+                })
+                .collect();
+
+            if live_accs.is_empty() {
+                if !cfg.seed_demo_data {
+                    self.portfolio
+                        .replace_exchange_spot_balances(ex, std::collections::HashMap::new());
+                }
+                continue;
+            }
+
+            let mut merged = std::collections::HashMap::new();
+            let mut all_succeeded = true;
+            let mut any_succeeded = false;
+            for acc in live_accs {
+                if let Some(acc_bal) = self.query_single_account_balances(&client, acc).await {
+                    any_succeeded = true;
+                    self.portfolio.replace_account_spot_balances(
+                        &acc.account_id,
+                        acc.exchange,
+                        acc_bal.clone(),
+                    );
+                    for (asset, qty) in acc_bal {
+                        *merged.entry(asset).or_insert(Decimal::ZERO) += qty;
+                    }
+                } else {
+                    all_succeeded = false;
+                }
+            }
+            if any_succeeded && all_succeeded {
+                self.portfolio.replace_exchange_spot_balances(ex, merged);
+            }
+        }
+        self.sync_live_exchange_ledger_with_client(&client).await;
+        self.treasury
+            .hlp_vault
+            .refresh_remote_telemetry(&self.account_registry)
+            .await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 立即同步所有已启用实盘/测试网账户的真实委托订单、成交明细与合约仓位，并广播最新快照。
+    pub async fn sync_live_exchange_ledger(&self) {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(6000))
+            .build()
+            .unwrap_or_default();
+        self.sync_live_exchange_ledger_with_client(&client).await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 使用共享 HTTP 客户端并发拉取所有有效实盘/测试网账户的真实委托订单、成交明细与合约仓位，并同步更新风控持仓敞口。
+    async fn sync_live_exchange_ledger_with_client(&self, client: &reqwest::Client) {
+        let accounts = self.account_registry.list();
+        let live_accs: Vec<crate::accounts::ExchangeAccount> = accounts
+            .into_iter()
+            .filter(|a| {
+                a.enabled
+                    && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                    && a.has_api_credentials()
+            })
+            .collect();
+
+        let active_ids: std::collections::HashSet<String> =
+            live_accs.iter().map(|a| a.account_id.clone()).collect();
+        self.exchange_ledger.retain_active_accounts(&active_ids);
+
+        let settlement = self.exchange_ledger.settlement_scope(&live_accs);
+        let exec_hint_syms = self.collect_recent_execution_symbols();
+        let wallet_views = self.portfolio.snapshot_wallets(&self.store);
+
+        let had_prior_sync = self.exchange_ledger.snapshot(0, 0).last_synced_at_ms > 0;
+        for acc in &live_accs {
+            let Ok((key, sec, pass)) = self.account_registry.decrypt_credentials(&acc.account_id)
+            else {
+                continue;
+            };
+            let mut hints = self.exchange_ledger.known_symbols_for_account(&acc.account_id);
+            for sym in &exec_hint_syms {
+                if !hints.contains(sym) {
+                    hints.push(sym.clone());
+                }
+            }
+            let spot_assets: Vec<String> = wallet_views
+                .iter()
+                .find(|w| w.exchange == acc.exchange)
+                .map(|w| w.spot_balances.keys().cloned().collect())
+                .unwrap_or_default();
+            let query = crate::execution::exchange_ledger::ExchangeLedgerQuery {
+                account_id: &acc.account_id,
+                wallet: crate::execution::live::WalletBalanceQuery {
+                    exchange: acc.exchange,
+                    is_testnet: acc.environment
+                        == crate::accounts::AccountEnvironment::ExchangeTestnet,
+                    api_key: &key,
+                    api_secret: &sec,
+                    passphrase: &pass,
+                    clock_offset_ms: acc.clock_offset_ms,
+                },
+                hint_symbols: &hints,
+                spot_assets: &spot_assets,
+            };
+            self.exchange_ledger
+                .sync_account(client, &query, &settlement)
+                .await;
+        }
+        self.exchange_ledger.publish_settlement(settlement);
+        let synced_status = self.exchange_ledger.snapshot(0, 0).account_statuses;
+        let live_exchanges: std::collections::HashSet<ExchangeId> = synced_status
+            .iter()
+            .filter(|s| s.sync_ok)
+            .map(|s| s.exchange)
+            .collect();
+        self.reconcile_portfolio_and_positions_from_ledger(&live_exchanges, had_prior_sync);
+    }
+
+    /// 构造下发给独立对账进程 `arb-reconciler` 的本轮待同步实盘账户与增量结算窗口（未绑定传输加密，仅限进程内测试）。
+    pub fn build_reconciler_targets(
+        &self,
+    ) -> crate::execution::exchange_ledger::ReconcilerTargetsResponse {
+        self.build_reconciler_targets_inner(None)
+    }
+
+    /// 构造并按已认证的 `reconciler_id` 身份执行 AES-256-GCM 凭据封装的对账同步目标清单（零明文密钥传输）。
+    pub fn build_reconciler_targets_for_principal(
+        &self,
+        reconciler_id: &str,
+    ) -> crate::execution::exchange_ledger::ReconcilerTargetsResponse {
+        self.build_reconciler_targets_inner(Some(reconciler_id))
+    }
+
+    fn build_reconciler_targets_inner(
+        &self,
+        seal_for_reconciler_id: Option<&str>,
+    ) -> crate::execution::exchange_ledger::ReconcilerTargetsResponse {
+        let live_accs: Vec<crate::accounts::ExchangeAccount> = self
+            .account_registry
+            .list()
+            .into_iter()
+            .filter(|a| {
+                a.enabled
+                    && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                    && a.has_api_credentials()
+            })
+            .collect();
+        let active_account_ids: Vec<String> =
+            live_accs.iter().map(|a| a.account_id.clone()).collect();
+        let settlement_scope = self.exchange_ledger.settlement_scope(&live_accs);
+        let exec_hint_syms = self.collect_recent_execution_symbols();
+        let wallet_views = self.portfolio.snapshot_wallets(&self.store);
+
+        let mut targets = Vec::with_capacity(live_accs.len());
+        for acc in &live_accs {
+            let Ok((api_key, api_secret, passphrase)) =
+                self.account_registry.decrypt_credentials(&acc.account_id)
+            else {
+                continue;
+            };
+            let mut hint_symbols = self.exchange_ledger.known_symbols_for_account(&acc.account_id);
+            for sym in &exec_hint_syms {
+                if !hint_symbols.contains(sym) {
+                    hint_symbols.push(sym.clone());
+                }
+            }
+            let spot_assets: Vec<String> = wallet_views
+                .iter()
+                .find(|w| w.exchange == acc.exchange)
+                .map(|w| w.spot_balances.keys().cloned().collect())
+                .unwrap_or_default();
+            let (sealed_secret, sealed_pass) = match seal_for_reconciler_id {
+                Some(rid) => {
+                    let s_res = self.fleet.seal_secret_for_reconciler_checked(rid, &api_secret);
+                    let p_res = self.fleet.seal_secret_for_reconciler_checked(rid, &passphrase);
+                    match (s_res, p_res) {
+                        (Ok(s), Ok(p)) => (s, p),
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::error!(
+                                reconciler_id = %rid,
+                                account_id = %acc.account_id,
+                                error = %e,
+                                "Fail-closed: skipping reconciler sync target due to v2 credential seal error"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                None => (api_secret, passphrase),
+            };
+            targets.push(crate::execution::exchange_ledger::ReconcilerSyncTarget {
+                account_id: acc.account_id.clone(),
+                exchange: acc.exchange,
+                is_testnet: acc.environment
+                    == crate::accounts::AccountEnvironment::ExchangeTestnet,
+                api_key,
+                api_secret: sealed_secret,
+                passphrase: sealed_pass,
+                clock_offset_ms: acc.clock_offset_ms,
+                hint_symbols,
+                spot_assets,
+                previous_settlement: self.exchange_ledger.account_settlement(&acc.account_id),
+            });
+        }
+        let catalog_sync_due = self
+            .catalog
+            .list_venue_sync_statuses()
+            .iter()
+            .any(|s| s.last_sync_ms == 0);
+        crate::execution::exchange_ledger::ReconcilerTargetsResponse {
+            ok: true,
+            active_account_ids,
+            settlement_scope,
+            targets,
+            catalog_sync_due,
+        }
+    }
+
+    /// 归并独立对账进程 `arb-reconciler` 上报的整轮账本、增量结算与现货余额快照。
+    pub async fn ingest_reconciler_report(
+        &self,
+        req: crate::execution::exchange_ledger::ReconcilerReportRequest,
+    ) -> crate::execution::exchange_ledger::ReconcilerReportAck {
+        let had_prior_sync = self.exchange_ledger.snapshot(0, 0).last_synced_at_ms > 0;
+        let active_set: std::collections::HashSet<String> =
+            req.active_account_ids.into_iter().collect();
+        self.exchange_ledger.retain_active_accounts(&active_set);
+
+        let mut live_exchanges = std::collections::HashSet::new();
+        let ingested_accounts = req.accounts.len();
+
+        for item in req.accounts {
+            if item.pull.sync_ok {
+                live_exchanges.insert(item.pull.exchange);
+                if let Some(spot_bal) = item.spot_balances {
+                    self.portfolio.replace_account_spot_balances(
+                        &item.pull.account_id,
+                        item.pull.exchange,
+                        spot_bal,
+                    );
+                }
+            }
+            self.exchange_ledger
+                .ingest_with_settlement(item.pull, item.settlement);
+        }
+        self.exchange_ledger.publish_settlement(req.settlement_scope);
+        self.reconcile_portfolio_and_positions_from_ledger(&live_exchanges, had_prior_sync);
+
+        if req.trigger_catalog_sync {
+            let _ = self.sync_exchange_catalog(None).await;
+        }
+        self.treasury
+            .hlp_vault
+            .refresh_remote_telemetry(&self.account_registry)
+            .await;
+        let _ = self.evaluate_all_strategies_loss_protection().await;
+        self.publish_rcu_snapshot();
+
+        let open_positions_count = self
+            .exchange_ledger
+            .snapshot(0, 0)
+            .open_positions_count;
+        crate::execution::exchange_ledger::ReconcilerReportAck {
+            ok: true,
+            ingested_accounts,
+            open_positions_count,
+            server_time_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// 在用最新 `exchange_ledger` 覆盖本地 `AccountPortfolio` 前先执行真实交叉对账（超差自动告警并暂停受影响策略新单），
+    /// 且在交易所/子账户同步失败（`sync_ok == false`）时绝不抹空内存已有永续持仓。
+    fn reconcile_portfolio_and_positions_from_ledger(
+        &self,
+        live_exchanges: &std::collections::HashSet<ExchangeId>,
+        had_prior_sync: bool,
+    ) {
+        let cfg = self.config_mgr.get();
+        let seed_demo = cfg.seed_demo_data;
+        let is_live_mode = cfg.execution_mode == ExecutionMode::Live;
+        let had_existing_positions = !self
+            .portfolio
+            .snapshot_wallets(&self.store)
+            .iter()
+            .all(|w| w.perp_positions.is_empty());
+
+        let pre_recon = self.treasury.record_pre_overwrite_reconciliation(
+            &self.portfolio,
+            &self.store,
+            &self.exchange_ledger,
+        );
+        let spot_drift_present = pre_recon
+            .drifts
+            .iter()
+            .any(|d| !d.asset.ends_with(":PERP"));
+        if (is_live_mode || spot_drift_present)
+            && (had_prior_sync || had_existing_positions || spot_drift_present)
+            && pre_recon.max_drift_usd > crate::treasury::LIVE_RECONCILIATION_DRIFT_TOLERANCE_USD
+        {
+            self.fence_strategies_on_reconciliation_drift(&pre_recon);
+        }
+
+        let ledger = self.exchange_ledger.position_evidence();
+        let ok_account_ids: std::collections::HashSet<&str> = ledger
+            .account_statuses
+            .iter()
+            .filter(|s| s.sync_ok)
+            .map(|s| s.account_id.as_str())
+            .collect();
+        for status in ledger.account_statuses.iter().filter(|s| s.sync_ok) {
+            let mut acc_perp = std::collections::HashMap::new();
+            for p in ledger
+                .positions
+                .iter()
+                .filter(|p| p.account_id == status.account_id)
+            {
+                let signed = if p.direction.eq_ignore_ascii_case("SHORT") {
+                    -p.quantity.abs()
+                } else {
+                    p.quantity.abs()
+                };
+                if !signed.is_zero() {
+                    *acc_perp
+                        .entry(p.symbol.trim().to_uppercase())
+                        .or_insert(Decimal::ZERO) += signed;
+                }
+            }
+            self.portfolio.replace_account_perp_positions(
+                &status.account_id,
+                status.exchange,
+                acc_perp,
+            );
+        }
+
+        let all_accounts = self.account_registry.list();
+        for ex in ExchangeId::ALL {
+            let configured_live: Vec<_> = all_accounts
+                .iter()
+                .filter(|a| {
+                    a.exchange == ex
+                        && a.enabled
+                        && a.environment != crate::accounts::AccountEnvironment::LocalPaper
+                        && a.has_api_credentials()
+                })
+                .collect();
+            let any_failed = ledger
+                .account_statuses
+                .iter()
+                .any(|s| s.exchange == ex && !s.sync_ok)
+                || configured_live
+                    .iter()
+                    .any(|a| !ok_account_ids.contains(a.account_id.as_str()));
+
+            if live_exchanges.contains(&ex) && !any_failed {
+                let perp_map = self.exchange_ledger.signed_perp_positions_by_exchange(ex);
+                self.portfolio.replace_exchange_perp_positions(ex, perp_map);
+            } else if configured_live.is_empty() && !seed_demo {
+                self.portfolio
+                    .replace_exchange_perp_positions(ex, std::collections::HashMap::new());
+            }
+        }
+
+        if is_live_mode {
+            self.apply_synced_funding_cashflows(&ledger);
+        }
+        self.position_mgr
+            .reconcile_with_live_portfolio(&self.portfolio);
+        if is_live_mode {
+            let reports = self.telemetry.read().recent_executions.clone();
+            self.position_mgr.reconcile_spatial(&ledger, &reports, |id| {
+                self.rule_engine
+                    .get_instance(id)
+                    .map(|inst| inst.archetype.as_key())
+            });
+        }
+        if self.fleet.online_worker_count() > 0 {
+            self.fleet.notify_control_change();
+        }
+    }
+
+    fn fence_strategies_on_reconciliation_drift(
+        &self,
+        report: &crate::treasury::ReconciliationReport,
+    ) {
+        let drifted_exchanges: std::collections::HashSet<ExchangeId> =
+            report.drifts.iter().map(|d| d.exchange).collect();
+        let mut paused_ids = Vec::new();
+        for inst in self.rule_engine.list_instances() {
+            if !inst.enabled || inst.pause_new_orders {
+                continue;
+            }
+            let inst_exs = self.resolve_instance_exchanges(&inst);
+            if inst_exs.iter().any(|ex| drifted_exchanges.contains(ex)) {
+                if self
+                    .rule_engine
+                    .set_instance_pause_new_orders(&inst.instance_id, true)
+                    .is_some()
+                {
+                    paused_ids.push(inst.instance_id);
+                }
+            }
+        }
+        if !paused_ids.is_empty() {
+            let _ = self.reconcile_subscriptions();
+            self.fleet.notify_control_change();
+        }
+        self.alert_mgr.emit_deduped(
+            "ledger_reconciliation_drift",
+            60_000,
+            crate::alerts::AlertSeverity::Critical,
+            "reconciliation",
+            "Ledger Reconciliation Drift — Auto-Paused Affected Strategies",
+            format!(
+                "Unattributed ledger drift max=${:.2} across {} item(s); auto-paused new orders on [{}]",
+                report.max_drift_usd,
+                report.drifts.len(),
+                paused_ids.join(", ")
+            ),
+        );
+    }
+
+    /// 将交易所实仓账本最新结算的资金费净现金流增量同步至对应策略实例与系统全局盈亏。
+    fn apply_synced_funding_cashflows(&self, ledger: &crate::types::ExchangeLedgerSnapshot) {
+        let deltas = self
+            .position_mgr
+            .sync_funding_cashflows_from_ledger(ledger, Some(&self.store));
+        if deltas.is_empty() {
+            return;
+        }
+        let mut total_delta = Decimal::ZERO;
+        for (strategy_ids, delta) in deltas {
+            total_delta += delta;
+            if let Some(primary_id) = strategy_ids.first() {
+                self.rule_engine
+                    .record_instance_funding_cashflow(primary_id, delta);
+            }
+        }
+        if !total_delta.is_zero() {
+            let mut guard = self.telemetry.write();
+            guard.cumulative_pnl_usd = (guard.cumulative_pnl_usd + total_delta).round_dp(4);
+        }
+    }
+}

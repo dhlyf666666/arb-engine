@@ -1,0 +1,21 @@
+[Unit]
+Description=ArbitrageOS Fault-Isolated 6-Venue Ledger Reconciler (arb-reconciler)
+After=network-online.target arb-control-plane.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/arbitrage/cluster.env
+WorkingDirectory=/opt/arbitrage
+ExecStart=/opt/arbitrage/bin/arb-reconciler \
+  --reconciler-id ${ARB_RECONCILER_ID} \
+  --control-url http://127.0.0.1:8080 \
+  --listen-host 127.0.0.1 \
+  --listen-port 9092 \
+  --poll-interval-secs 20
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+[package]
+name = "arb-desk-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ArbitrageOS Physically Isolated Read-Only Observation Desk Gateway (:8081) — Links ONLY arb-types"
+
+[lib]
+name = "arb_desk_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arb-desk-api"
+path = "src/main.rs"
+
+[dependencies]
+arb-types = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
+chrono = { workspace = true }
+clap = { workspace = true }
+dashmap = { workspace = true }
+dotenvy = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+snap = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
