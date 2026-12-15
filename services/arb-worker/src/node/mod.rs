@@ -133,6 +133,9 @@ pub struct WorkerExecutionNode {
     signal_dedup: Arc<DashMap<String, (i64, Decimal)>>,
     /// 单腿方向型策略止损后同 `(instance_id, symbol)` 冷却截止时间戳（仅拦截新开仓，不影响逃生平仓）。
     directional_stop_cooldowns: Arc<DashMap<(String, String), i64>>,
+    /// 实盘节点上纯 `shadow_paper` 核心扫描与跨洋发件箱节流时间戳，防止海量观测机会打满 2 核 CPU 与 Snappy 心跳流。
+    last_shadow_core_scan_ms: Arc<std::sync::atomic::AtomicI64>,
+    last_shadow_outbox_ms: Arc<std::sync::atomic::AtomicI64>,
     processed_command_acks: Arc<RwLock<BTreeMap<Uuid, WorkerControlCommandAck>>>,
     pending_command_acks: Arc<Mutex<Vec<WorkerControlCommandAck>>>,
     exec_actor_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -302,6 +305,8 @@ impl WorkerExecutionNode {
             realized_pnl_usd: Arc::new(RwLock::new(Decimal::ZERO)),
             signal_dedup: Arc::new(DashMap::new()),
             directional_stop_cooldowns: Arc::new(DashMap::new()),
+            last_shadow_core_scan_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            last_shadow_outbox_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             processed_command_acks: Arc::new(RwLock::new(BTreeMap::new())),
             pending_command_acks: Arc::new(Mutex::new(Vec::new())),
             exec_actor_handles: Arc::new(Mutex::new(Vec::new())),

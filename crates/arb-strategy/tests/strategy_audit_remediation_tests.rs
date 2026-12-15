@@ -1602,7 +1602,7 @@ fn build_targeted_tape_for_algorithm(algo: AlgorithmId) -> Vec<HistoricalMarketT
         }
         AlgorithmId::QuantMtfTrendTrailing => {
             let mut ticks = Vec::new();
-            for step in 0..45i64 {
+            for step in 0..70i64 {
                 let ts = t0 + step * 60_000;
                 let mid = dec!(150.00) + Decimal::from(step) * dec!(0.16);
                 ticks.push(HistoricalMarketTick {

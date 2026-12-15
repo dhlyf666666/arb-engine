@@ -53,7 +53,11 @@ const BB_FADE_MIN_OBI10_WALL: f32 = 0.20;
 const BB_FADE_MAX_ADVERSE_OFI: f32 = 0.38;
 const BB_FADE_MAX_BTC_1M_SHOCK_BPS: f32 = 11.5;
 const BB_FADE_ADVERSE_SELECTION_BPS: f32 = 3.8;
-const BB_FADE_MIN_NET_BPS: f32 = 5.5;
+const BB_FADE_MIN_NET_BPS: f32 = 7.5;
+const BB_FADE_MAX_TREND_ER_30M: f32 = 0.38;
+const BB_FADE_MAX_30M_TREND_MOVE_BPS: f32 = 75.0;
+/// 被动挂单允许的最大单跳粒度（bps）：超过 3.5 bps/tick（如 $0.097 的 ARB 一跳 10.3 bps）的粗粒度低价币直接跳过。
+const MAX_PASSIVE_SINGLE_TICK_BPS: f32 = 3.5;
 
 const AS_MM_MIN_WARM_BARS: usize = 6;
 const AS_MM_MAX_SPREAD_BPS: f32 = 4.2;
@@ -352,6 +356,7 @@ fn build_pair_mr_opportunity(
 /// 震荡策略 3 (`quant_bb_fade:`): 布林/肯特纳通道极值与十档挂单墙吸收共振被动接针反转（`Post-Only` Maker）。
 pub(crate) fn evaluate_bollinger_limit_fade(
     s: &SymbolFeatureSnapshot,
+    tracker: Option<&RollingFeatureTracker>,
     ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
     if s.bars_count < BB_FADE_MIN_WARM_BARS
@@ -361,6 +366,14 @@ pub(crate) fn evaluate_bollinger_limit_fade(
         || s.btc_lead_ret_1m_bps.abs() > BB_FADE_MAX_BTC_1M_SHOCK_BPS
     {
         return None;
+    }
+    let cur_mid = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
+    if let Some(sw) = tracker.and_then(|tr| tr.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)) {
+        if sw.efficiency_ratio_30m > BB_FADE_MAX_TREND_ER_30M
+            || sw.ret_30m_bps.abs() > BB_FADE_MAX_30M_TREND_MOVE_BPS
+        {
+            return None;
+        }
     }
     let (side, dir_key, reason_zh) = detect_bollinger_wall_fade_side(s)?;
     if ctx
@@ -658,6 +671,14 @@ fn quote_passive_maker_perp_leg(
         if (side == Side::Buy && limit_px >= best_ask)
             || (side == Side::Sell && limit_px <= best_bid)
         {
+            return None;
+        }
+    }
+    if let Some(sp) = spec.filter(|s| s.price_tick > Decimal::ZERO) {
+        let single_tick_bps = ((sp.price_tick / limit_px) * dec!(10000))
+            .to_f32()
+            .unwrap_or(0.0);
+        if single_tick_bps > MAX_PASSIVE_SINGLE_TICK_BPS {
             return None;
         }
     }
@@ -1126,12 +1147,12 @@ mod tests {
             spec_provider: None,
             now_ms,
         };
-        assert!(evaluate_bollinger_limit_fade(&bb_snap, &ctx_flat).is_none());
+        assert!(evaluate_bollinger_limit_fade(&bb_snap, None, &ctx_flat).is_none());
 
         bb_snap.obi_top10 = 0.34; // 十档厚买墙吸收确认 -> 准许被动接多
         bb_snap.book_pressure_bps = 0.25;
-        let bb_opp =
-            evaluate_bollinger_limit_fade(&bb_snap, &ctx_flat).expect("absorbed wick must fade");
+        let bb_opp = evaluate_bollinger_limit_fade(&bb_snap, None, &ctx_flat)
+            .expect("absorbed wick must fade");
         assert_eq!(bb_opp.legs[0].side, Side::Buy);
 
         // Avellaneda-Stoikov 库存偏斜测试：多头重仓 -> 自动倾斜为被动卖单减库存；空头重仓 -> 自动倾斜为被动买单

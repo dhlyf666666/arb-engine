@@ -339,6 +339,69 @@ impl RollingFeatureTracker {
         compute_residual_zscore_stats(&aligned, beta, return_corr, cur_mid_a_usd, cur_mid_b_usd)
     }
 
+    /// 启动时从本地 Parquet 特征库因果回填近 4 小时 1 分钟波段 K 线与 5 秒序列，消除进程重启后的 1h/4h 均线冷启动盲区。
+    pub fn hydrate_from_labeled_rows(
+        &mut self,
+        rows: &[crate::quant::parquet_writer::LabeledFeatureRow],
+        min_ts_ms: i64,
+    ) -> usize {
+        let mut hydrated = 0usize;
+        for s in rows {
+            let mid_usd = s.mid_price_usd as f64;
+            if s.timestamp_ms < min_ts_ms || mid_usd <= 1e-12 {
+                continue;
+            }
+            let s_ring = self.series.entry(s.symbol.clone()).or_default();
+            if s_ring.back().is_none_or(|last| s.timestamp_ms > last.ts_ms) {
+                if s_ring.len() >= MAX_SERIES_BARS {
+                    s_ring.pop_front();
+                }
+                s_ring.push_back(TimedBarPoint {
+                    ts_ms: s.timestamp_ms,
+                    mid: mid_usd,
+                });
+            }
+            let bucket_ms = s.timestamp_ms - s.timestamp_ms.rem_euclid(MINUTE_BUCKET_MS);
+            let depth_proxy = ((s.depth_top5_usd_log as f64).exp() - 1.0).clamp(500.0, 2_000_000.0);
+            let comp_ofi = (0.65_f64 * (s.ofi_top5_norm as f64)
+                + 0.35_f64 * (s.ofi_top1_norm as f64))
+                .clamp(-1.0_f64, 1.0_f64);
+            let d_signed = comp_ofi * depth_proxy * 0.08;
+            let d_abs = comp_ofi.abs().max(0.05) * depth_proxy * 0.08;
+            let m_ring = self.minute_bars.entry(s.symbol.clone()).or_default();
+            if let Some(last) = m_ring.back_mut() {
+                if bucket_ms < last.bucket_ms {
+                    continue;
+                }
+                if bucket_ms == last.bucket_ms {
+                    last.high = last.high.max(mid_usd);
+                    last.low = last.low.min(mid_usd);
+                    last.close = mid_usd;
+                    last.signed_flow_usd += d_signed;
+                    last.abs_flow_usd += d_abs;
+                    last.funding_bps = s.funding_rate_bps;
+                    hydrated += 1;
+                    continue;
+                }
+            }
+            if m_ring.len() >= MAX_MINUTE_SWING_BARS {
+                m_ring.pop_front();
+            }
+            m_ring.push_back(MinuteSwingBar {
+                bucket_ms,
+                high: mid_usd,
+                low: mid_usd,
+                close: mid_usd,
+                signed_flow_usd: d_signed,
+                abs_flow_usd: d_abs,
+                oi_base: 0.0,
+                funding_bps: s.funding_rate_bps,
+            });
+            hydrated += 1;
+        }
+        hydrated
+    }
+
     /// 计算单币对严格因果（仅使用已完成或当前 `<= now_ms` 1 分钟聚合桶）的 15m/1h/4h 多周期波段特征；预热不足时严格 Fail-Closed 返回 `None`。
     pub fn compute_swing_horizon_snapshot(
         &self,

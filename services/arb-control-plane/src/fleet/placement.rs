@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// 单腿方向型量化实盘策略（状态保存在本地 `redb` 三屏障表）的故障转移宽限窗（90 秒），
+/// 避免跨洋心跳短时抖动（5~15s）触发策略漂移至另一节点引发双节点持仓割裂。
+const STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS: i64 = 90_000;
+
 impl ClusterFleetCoordinator {
     pub fn determine_primary_affinity(archetype: StrategyArchetype) -> ExchangeId {
         match archetype {
@@ -356,21 +360,39 @@ impl ClusterFleetCoordinator {
 
             let prev_node = entry.assigned_node_id.clone();
             let forced = force_reevaluate_id == Some(inst.instance_id.as_str());
+            let is_stateful_directional_live = matches!(
+                inst.stage,
+                crate::rules::InstanceLifecycleStage::ProductionLive
+                    | crate::rules::InstanceLifecycleStage::CanaryLive
+            ) && inst.archetype.is_intentional_unhedged_perp_strategy();
             let needs_reassignment = forced
                 || match &prev_node {
                     Some(nid) => {
                         if !online_set.contains(nid) {
-                            auto_fo
-                                || self
-                                    .nodes
-                                    .get(nid)
-                                    .map(|n| n.status == WorkerNodeStatus::Draining)
-                                    .unwrap_or(false)
+                            let node_opt = self.nodes.get(nid);
+                            if node_opt
+                                .as_ref()
+                                .is_some_and(|n| n.status == WorkerNodeStatus::Draining)
+                            {
+                                true
+                            } else if !auto_fo {
+                                false
+                            } else if is_stateful_directional_live {
+                                node_opt.as_ref().is_none_or(|n| {
+                                    now_ms.saturating_sub(n.last_heartbeat_ms)
+                                        >= STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS
+                                })
+                            } else {
+                                true
+                            }
                         } else if entry.placement_policy == PlacementPolicy::ManualPin {
                             entry
                                 .pinned_node_id
                                 .as_deref()
                                 .is_some_and(|p| p != nid && online_set.contains(p))
+                        } else if is_stateful_directional_live {
+                            // 活跃有状态单腿方向性策略禁止因 5ms RTT 探测波动在节点间来回漂移
+                            false
                         } else if entry.placement_policy == PlacementPolicy::LatencyAffinity {
                             let cur_rtt = self
                                 .nodes
@@ -1394,5 +1416,136 @@ impl ClusterFleetCoordinator {
         );
         Ok(events)
     }
+}
 
+#[cfg(test)]
+mod stateful_directional_stickiness_tests {
+    use super::*;
+    use crate::rules::{InstanceLifecycleStage, StrategyArchetype, StrategyInstance};
+    use arb_types::{NodeRiskQuota, VenueLatencyProbe};
+    use rust_decimal_macros::dec;
+
+    fn make_test_worker(
+        node_id: &str,
+        hostname: &str,
+        region: &str,
+        listen_addr: &str,
+        now_ms: i64,
+        cpu_usage_pct: Decimal,
+        rtt_ms: u64,
+    ) -> WorkerNodeInfo {
+        WorkerNodeInfo {
+            node_id: node_id.to_string(),
+            hostname: hostname.to_string(),
+            region: region.to_string(),
+            zone: format!("{region}a"),
+            listen_addr: listen_addr.to_string(),
+            status: WorkerNodeStatus::Online,
+            worker_shards: 4,
+            cpu_usage_pct,
+            memory_mb: 80,
+            active_ws_streams: 20,
+            venue_latencies: vec![VenueLatencyProbe {
+                exchange: ExchangeId::Binance,
+                rtt_ms,
+            }],
+            tags: vec![],
+            assigned_instance_ids: vec![],
+            lease_epoch: 1,
+            lease_expires_at_ms: now_ms + 10_000,
+            last_heartbeat_ms: now_ms,
+            registered_at_ms: now_ms - 60_000,
+            risk_quota: NodeRiskQuota::default(),
+            processed_ticks_total: 100,
+            opportunities_total: 1,
+            fills_total: 1,
+            realized_pnl_usd: Decimal::ZERO,
+            current_exposure_usd: Decimal::ZERO,
+            outbox_buffered: 0,
+            binary_version: "1.0.0".to_string(),
+        }
+    }
+
+    #[test]
+    fn directional_live_strategy_resists_brief_offline_and_rtt_jitter_but_migrates_after_grace() {
+        let fleet = ClusterFleetCoordinator::new();
+        let now_ms = Utc::now().timestamp_millis();
+        fleet.nodes.insert(
+            "worker-tyo".to_string(),
+            make_test_worker(
+                "worker-tyo",
+                "tyo",
+                "ap-northeast-1",
+                "127.0.0.1:9091",
+                now_ms,
+                dec!(40),
+                15,
+            ),
+        );
+        fleet.nodes.insert(
+            "worker-sg".to_string(),
+            make_test_worker(
+                "worker-sg",
+                "sg",
+                "ap-southeast-1",
+                "127.0.0.1:9092",
+                now_ms,
+                dec!(20),
+                4,
+            ),
+        );
+
+        let inst = StrategyInstance {
+            instance_id: "live-swing".to_string(),
+            name: "Swing".to_string(),
+            archetype: StrategyArchetype::QuantMtfTrendTrailing,
+            stage: InstanceLifecycleStage::ProductionLive,
+            enabled: true,
+            allocated_capital_usd: dec!(50),
+            order_notional_usd: dec!(25),
+            ..StrategyInstance::default()
+        };
+        let risk_cfg = crate::config::SystemConfig::default().risk;
+        // 首次分配后固定到 worker-tyo
+        fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        fleet
+            .assignments
+            .write()
+            .get_mut("live-swing")
+            .unwrap()
+            .assigned_node_id = Some("worker-tyo".to_string());
+
+        // 1. RTT 波动（tyo 15ms vs sg 4ms）绝不触发有状态单腿策略漂移
+        let ev1 = fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        assert!(ev1.is_empty());
+        assert_eq!(
+            fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
+            Some("worker-tyo")
+        );
+
+        // 2. 短暂断连（12s < 90s 宽限窗）绝不漂移到新加坡
+        {
+            let mut n = fleet.nodes.get_mut("worker-tyo").unwrap();
+            n.status = WorkerNodeStatus::Offline;
+            n.last_heartbeat_ms = now_ms - 12_000;
+        }
+        let ev2 = fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        assert!(ev2.is_empty());
+        assert_eq!(
+            fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
+            Some("worker-tyo")
+        );
+
+        // 3. 持续失联 >= 90s 后允许安全接管至 worker-sg
+        {
+            let mut n = fleet.nodes.get_mut("worker-tyo").unwrap();
+            n.last_heartbeat_ms = now_ms - STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS - 1_000;
+        }
+        let ev3 = fleet.reconcile_assignments(&[inst], &risk_cfg, false, None, None);
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(
+            fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
+            Some("worker-sg")
+        );
+    }
 }

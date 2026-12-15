@@ -211,8 +211,25 @@ impl QuantAlphaEngine {
         self.inner.lock().ml_trainer = Some(trainer);
     }
 
-    /// 绑定特征与交易结果收集器句柄。
+    /// 绑定特征与交易结果收集器句柄，并自动从本地最新 Parquet 特征分片回填近 4 小时 1 分钟波段 K 线以消除重启冷启动盲区。
     pub fn bind_outcome_collector(&self, collector: QuantFeatureCollector) {
+        let storage_dir = collector.storage_dir().to_path_buf();
+        if storage_dir.exists() {
+            let files = crate::quant::parquet_writer::list_chronological_parquet_files(&storage_dir);
+            let start_idx = files.len().saturating_sub(48);
+            let mut rows = Vec::new();
+            for path in &files[start_idx..] {
+                if let Ok(part) = crate::quant::parquet_writer::read_parquet_historical_snapshots(path) {
+                    rows.extend(part);
+                }
+            }
+            if let Some(latest_ts) = rows.iter().map(|r| r.timestamp_ms).max() {
+                rows.sort_by_key(|r| r.timestamp_ms);
+                let min_ts = latest_ts.saturating_sub(260 * 60_000);
+                let mut guard = self.inner.lock();
+                let _ = guard.tracker.hydrate_from_labeled_rows(&rows, min_ts);
+            }
+        }
         self.inner.lock().outcome_collector = Some(collector);
     }
 
@@ -399,7 +416,7 @@ impl QuantAlphaEngine {
             }
             for passive_opp in [
                 evaluate_adaptive_atr_grid(snap, ctx),
-                evaluate_bollinger_limit_fade(snap, ctx),
+                evaluate_bollinger_limit_fade(snap, Some(&g.tracker), ctx),
                 evaluate_as_inventory_market_maker(snap, ctx),
                 evaluate_cvd_absorption_divergence(snap, &g.tracker, ctx),
             ]

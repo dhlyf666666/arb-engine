@@ -46,6 +46,9 @@ pub struct Settlement {
     pub(super) through_ms: i64,
     history: Amounts,
     recent: Amounts,
+    /// 本轮币安结算拉取期间缓存的 `BNBUSDT` 实时美元价，仅用于折算 `BNB` 抵扣手续费（不持久化）。
+    #[serde(skip)]
+    bnb_usd_price: Option<Decimal>,
 }
 
 /// 同一快照的账户必须拥有相同的时间范围。
@@ -241,6 +244,7 @@ impl Settlement {
             replay_ms: yesterday.max(scope.start_ms),
             history: old.map(|p| p.history).unwrap_or_default(),
             recent: Amounts::default(),
+            bnb_usd_price: None,
         };
         (value, from)
     }
@@ -259,6 +263,8 @@ impl Settlement {
                     scope.through_ms - from <= BINANCE_MAX_GAP_MS,
                     "超出收入查询期限"
                 );
+                value.bnb_usd_price =
+                    fetch_binance_bnb_usd_price(client, query.wallet.is_testnet).await;
                 value
                     .read_binance_income_windowed(client, query, from)
                     .await?;
@@ -429,6 +435,12 @@ impl Settlement {
                 let px = parse_json_decimal(row.get("price"));
                 ensure!(px > Decimal::ZERO, "Binance 现货买单基础币手续费缺少成交价");
                 fee_raw * px
+            } else if fee_asset == "BNB" {
+                if let Some(bnb_px) = self.bnb_usd_price.filter(|p| *p > Decimal::ZERO) {
+                    fee_raw * bnb_px
+                } else {
+                    ensure_usd_pegged_settlement_asset(&fee_asset, fee_raw)?
+                }
             } else {
                 ensure_usd_pegged_settlement_asset(&fee_asset, fee_raw)?
             };
@@ -967,7 +979,7 @@ impl Settlement {
     ) -> Result<()> {
         let time = row["time"].as_i64().context("缺少结算时间")?;
         ensure!(range.contains(&time), "结算时间超出请求区间");
-        let Some((id, amount)) = stream.parse(row)? else {
+        let Some((id, amount)) = stream.parse_with_bnb_price(row, self.bnb_usd_price)? else {
             return Ok(());
         };
         if seen.insert(id) {
@@ -1098,7 +1110,17 @@ impl Stream {
     }
 
     /// 严格读取十进制金额，缺失字段或无法折算的费用币种会使当批失效。
+    #[allow(dead_code)]
     fn parse(self, row: &Value) -> Result<Option<(String, Amounts)>> {
+        self.parse_with_bnb_price(row, None)
+    }
+
+    /// 严格读取十进制金额；当币安合约佣金以 `BNB` 抵扣且传入有效实时 `BNBUSDT` 价格时按实时美元价精确折算，否则严格 Fail-Closed。
+    fn parse_with_bnb_price(
+        self,
+        row: &Value,
+        bnb_usd_price: Option<Decimal>,
+    ) -> Result<Option<(String, Amounts)>> {
         let mut amount = Amounts::default();
         let key = match self {
             Self::Income => {
@@ -1120,7 +1142,17 @@ impl Stream {
                     .context("缺少结算币种")?
                     .trim()
                     .to_uppercase();
-                let usd_val = ensure_usd_pegged_settlement_asset(&asset, raw_val)?;
+                let is_bnb_commission = matches!(kind, "COMMISSION" | "COMMISSION_REBATE")
+                    && asset == "BNB";
+                let usd_val = if is_bnb_commission {
+                    if let Some(px) = bnb_usd_price.filter(|p| *p > Decimal::ZERO) {
+                        raw_val * px
+                    } else {
+                        ensure_usd_pegged_settlement_asset(&asset, raw_val)?
+                    }
+                } else {
+                    ensure_usd_pegged_settlement_asset(&asset, raw_val)?
+                };
                 match kind {
                     "REALIZED_PNL" | "INSURANCE_CLEAR" => amount.trading = usd_val,
                     "FUNDING_FEE" => amount.funding = usd_val,
@@ -1185,6 +1217,23 @@ impl Stream {
         };
         Ok(Some((key, amount)))
     }
+}
+
+/// 拉取币安公开 `BNBUSDT` 实时价格，供合约/现货 `BNB` 抵扣手续费精确折算为 USD；拉取失败时返回 `None` 维持 Fail-Closed。
+async fn fetch_binance_bnb_usd_price(client: &Client, is_testnet: bool) -> Option<Decimal> {
+    let base = if is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let url = format!("{base}/api/v3/ticker/price?symbol=BNBUSDT");
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let px = parse_json_decimal(val.get("price"));
+    (px > Decimal::ZERO).then_some(px)
 }
 
 /// 按原始小数字符串入账，防止空值被当成零。
@@ -1521,5 +1570,17 @@ mod tests {
         assert_eq!(reason, "网络请求失败");
         assert!(!detail.contains("secret123"));
         assert!(detail.contains("?<redacted>"));
+    }
+
+    #[test]
+    fn bnb_commission_converts_with_live_price_and_fails_closed_without_price() {
+        let bnb = json!({"incomeType":"COMMISSION","asset":"BNB","income":"-0.02","tranId":99});
+        assert!(Stream::Income.parse(&bnb).is_err());
+        let (_, amt) = Stream::Income
+            .parse_with_bnb_price(&bnb, Some(dec!(600)))
+            .unwrap()
+            .expect("bnb commission converted");
+        assert_eq!(amt.fees, dec!(12.0));
+        assert_eq!(amt.trading, Decimal::ZERO);
     }
 }

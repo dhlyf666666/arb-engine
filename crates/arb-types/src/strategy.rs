@@ -1,6 +1,7 @@
 use std::fmt;
 
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -216,6 +217,22 @@ impl AlgorithmId {
                 | AlgorithmId::QuantOiFundingSqueeze
                 | AlgorithmId::QuantCvdAbsorptionDivergence
         )
+    }
+
+    /// 返回中周期波段策略的统一三屏障与 Chandelier 追踪止盈规格 `(max_hold_ms, tp_bps, sl_bps, activation_bps, retrace_bps)`（实盘 OMS 与回测 1:1 严格同源）。
+    pub fn swing_trailing_barrier_spec(self) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
+        match self {
+            AlgorithmId::QuantMtfTrendTrailing => {
+                Some((7_200_000, dec!(260.0), -dec!(36.0), dec!(55.0), dec!(22.0)))
+            }
+            AlgorithmId::QuantOiFundingSqueeze => {
+                Some((5_400_000, dec!(220.0), -dec!(34.0), dec!(48.0), dec!(20.0)))
+            }
+            AlgorithmId::QuantCvdAbsorptionDivergence => {
+                Some((3_600_000, dec!(180.0), -dec!(28.0), dec!(36.0), dec!(15.0)))
+            }
+            _ => None,
+        }
     }
 
     /// 判断该算法是否为双币对等市值多空统计配对策略（双腿共享配对组联合三屏障退出）。

@@ -4,6 +4,33 @@ use super::*;
 use arb_oms::positions::PositionEntryContext;
 use arb_oms::risk::{InflightLegsGuard, LeaseRiskValidationContext};
 use arb_state::portfolio::PortfolioInflightReservationGuard;
+use arb_strategy::{MarketSpecProvider, StrategyMarketSpec};
+
+const SHADOW_CORE_SCAN_INTERVAL_MS: i64 = 1_000;
+const SHADOW_OUTBOX_THROTTLE_MS: i64 = 2_000;
+
+/// 零分配交易对规格只读适配器：将工作节点本地 `InstrumentCatalog` 桥接至 `arb-strategy` 的 `MarketSpecProvider` SSOT。
+struct CatalogMarketSpecAdapter<'a>(&'a InstrumentCatalog);
+
+impl MarketSpecProvider for CatalogMarketSpecAdapter<'_> {
+    fn market_spec(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Option<StrategyMarketSpec> {
+        let sp = self
+            .0
+            .get_or_micro_fallback(exchange, symbol, instrument)?;
+        Some(StrategyMarketSpec::new(
+            sp.price_tick,
+            sp.qty_step,
+            sp.min_qty,
+            sp.min_notional_usd,
+            sp.contract_multiplier,
+        ))
+    }
+}
 
 /// 已匹配实盘/金丝雀策略租约的执行配额上下文。
 #[derive(Debug, Clone)]
@@ -77,7 +104,7 @@ impl WorkerExecutionNode {
             return Vec::new();
         }
 
-        self.enqueue_detected_opportunities(&opps);
+        self.enqueue_detected_opportunities(&opps, active_leases_arc.as_deref(), now_ms);
         if self.is_new_entries_paused() {
             return Vec::new();
         }
@@ -322,19 +349,55 @@ impl WorkerExecutionNode {
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
         let cfg = self.config_mgr.get_arc();
-        let (mut opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
-            dirty_symbols,
-            &self.cluster,
-            &cfg.strategies.triangular.cycles,
-            &self.store,
-            Some(&self.portfolio),
-            now_ms,
-        );
+        let is_live_mode = cfg.execution_mode == crate::config::ExecutionMode::Live;
+        let run_core_scan = match active_leases_opt {
+            Some(leases) if is_live_mode && !leases.is_empty() => {
+                let has_live_core = leases.iter().any(|l| {
+                    l.enabled
+                        && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+                        && !l.archetype_key.starts_with("quant_")
+                });
+                let has_any_core = leases
+                    .iter()
+                    .any(|l| l.enabled && !l.archetype_key.starts_with("quant_"));
+                if has_live_core {
+                    true
+                } else if has_any_core {
+                    let prev = self.last_shadow_core_scan_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= SHADOW_CORE_SCAN_INTERVAL_MS {
+                        self.last_shadow_core_scan_ms.store(now_ms, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => true,
+        };
+        let mut opps = if run_core_scan {
+            let (core_opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+                dirty_symbols,
+                &self.cluster,
+                &cfg.strategies.triangular.cycles,
+                &self.store,
+                Some(&self.portfolio),
+                now_ms,
+            );
+            core_opps
+        } else {
+            Vec::new()
+        };
         let quant_universe = self.build_quant_universe(active_leases_opt, &cfg.symbols);
-        if let Some((feature_snaps, quant_signals)) =
-            self.quant_engine
-                .poll_cycle(&quant_universe, &self.store, &cfg.exchanges, now_ms)
-        {
+        let spec_adapter = CatalogMarketSpecAdapter(&self.catalog);
+        if let Some((feature_snaps, quant_signals)) = self.quant_engine.poll_cycle_with_specs(
+            &quant_universe,
+            &self.store,
+            &cfg.exchanges,
+            Some(&spec_adapter),
+            now_ms,
+        ) {
             self.feature_collector
                 .ingest_snapshots(&feature_snaps, now_ms);
             opps.extend(quant_signals);
@@ -433,12 +496,38 @@ impl WorkerExecutionNode {
         }
     }
 
-    /// 记录捕获到的候选机会计数并非阻塞移交遥测发件箱。
-    pub(super) fn enqueue_detected_opportunities(&self, opps: &[ArbitrageOpportunity]) {
+    /// 记录捕获到的候选机会计数并非阻塞移交遥测发件箱；实盘模式下对纯观测（`shadow_paper`）机会做 2s 节流以防拥堵跨洋 Snappy 流。
+    pub(super) fn enqueue_detected_opportunities(
+        &self,
+        opps: &[ArbitrageOpportunity],
+        active_leases_opt: Option<&Vec<StrategyAssignmentLease>>,
+        now_ms: i64,
+    ) {
         self.opportunities_detected
             .fetch_add(opps.len() as u64, Ordering::Relaxed);
+        let is_live_mode = self.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live;
+        let mut logged_shadow_this_batch = false;
         for opp in opps.iter().take(MAX_OUTBOX_LOGGED_OPPS_PER_BATCH) {
             self.quant_engine.record_accepted_quant_signal(opp);
+            let is_live_opp = match active_leases_opt {
+                Some(leases) if is_live_mode => leases.iter().any(|l| {
+                    l.enabled
+                        && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+                        && lease_matches_opportunity(l, opp)
+                }),
+                _ => true,
+            };
+            if !is_live_opp {
+                if logged_shadow_this_batch {
+                    continue;
+                }
+                let prev = self.last_shadow_outbox_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) < SHADOW_OUTBOX_THROTTLE_MS {
+                    continue;
+                }
+                self.last_shadow_outbox_ms.store(now_ms, Ordering::Relaxed);
+                logged_shadow_this_batch = true;
+            }
             let _ = self
                 .outbox
                 .try_enqueue_opportunity_with_probe(opp.clone(), self.store.clone());
@@ -616,6 +705,22 @@ impl WorkerExecutionNode {
                 if leg.expected_price <= Decimal::ZERO {
                     return false;
                 }
+                if let Some(cat_sp) = self.catalog.get(leg.exchange, &leg.symbol, leg.instrument) {
+                    let m_spec = StrategyMarketSpec::new(
+                        cat_sp.price_tick,
+                        cat_sp.qty_step,
+                        cat_sp.min_qty,
+                        cat_sp.min_notional_usd,
+                        cat_sp.contract_multiplier,
+                    );
+                    let q_floor = m_spec.floor_base_qty(leg.quantity);
+                    if q_floor <= Decimal::ZERO
+                        || !m_spec.meets_min_notional(q_floor * leg.expected_price * fx)
+                    {
+                        return false;
+                    }
+                    leg.quantity = q_floor;
+                }
                 leg_avg_prices.push(leg.expected_price);
                 match leg.side {
                     crate::types::Side::Buy => buy_avg_usd_opt = Some(leg.expected_price * fx),
@@ -624,12 +729,33 @@ impl WorkerExecutionNode {
                 continue;
             }
 
+            if let Some(cat_sp) = self.catalog.get(leg.exchange, &leg.symbol, leg.instrument) {
+                let m_spec = StrategyMarketSpec::new(
+                    cat_sp.price_tick,
+                    cat_sp.qty_step,
+                    cat_sp.min_qty,
+                    cat_sp.min_notional_usd,
+                    cat_sp.contract_multiplier,
+                );
+                let q_floor = m_spec.floor_base_qty(leg.quantity);
+                if q_floor <= Decimal::ZERO {
+                    return false;
+                }
+                leg.quantity = q_floor;
+            }
             let Some(vwap) = (match leg.side {
                 crate::types::Side::Buy => book.vwap_buy_base(leg.quantity),
                 crate::types::Side::Sell => book.vwap_sell_base(leg.quantity),
             }) else {
                 return false;
             };
+            if let Some(cat_sp) = self.catalog.get(leg.exchange, &leg.symbol, leg.instrument) {
+                if cat_sp.min_notional_usd > Decimal::ZERO
+                    && (leg.quantity * vwap.avg_price * fx) < cat_sp.min_notional_usd
+                {
+                    return false;
+                }
+            }
             let baseline_avg = pre_scale_legs
                 .and_then(|legs| legs.get(idx))
                 .and_then(|orig| match orig.side {

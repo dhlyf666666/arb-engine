@@ -1462,22 +1462,11 @@ fn simulate_single_leg_passive_maker_execution(
     (settled, exit_ts)
 }
 
-/// 中周期波段策略的 Chandelier 追踪止盈与三屏障规格（与实盘 `PositionManager` 1:1 严格同源）。
+/// 中周期波段策略的 Chandelier 追踪止盈与三屏障规格（直接委托 `AlgorithmId::swing_trailing_barrier_spec`，与实盘 `PositionManager` 1:1 严格同源）。
 fn swing_trailing_spec(
     algo: AlgorithmId,
 ) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
-    match algo {
-        AlgorithmId::QuantMtfTrendTrailing => {
-            Some((7_200_000, dec!(260.0), -dec!(36.0), dec!(26.0), dec!(14.0)))
-        }
-        AlgorithmId::QuantOiFundingSqueeze => {
-            Some((5_400_000, dec!(220.0), -dec!(34.0), dec!(24.0), dec!(13.0)))
-        }
-        AlgorithmId::QuantCvdAbsorptionDivergence => {
-            Some((3_600_000, dec!(180.0), -dec!(28.0), dec!(20.0), dec!(10.5)))
-        }
-        _ => None,
-    }
+    algo.swing_trailing_barrier_spec()
 }
 
 fn settle_passive_ranging_barrier_position(
@@ -1511,8 +1500,8 @@ fn settle_passive_ranging_barrier_position(
                 -(opp.gross_edge_bps * dec!(0.80)).clamp(dec!(12.0), dec!(32.0)),
             ),
             _ => (
-                (opp.gross_edge_bps * dec!(0.80)).max(dec!(8.0)),
-                -(opp.gross_edge_bps * dec!(0.85)).clamp(dec!(12.0), dec!(38.0)),
+                (opp.gross_edge_bps * dec!(0.85)).max(dec!(16.0)),
+                -(opp.gross_edge_bps * dec!(0.95)).clamp(dec!(24.0), dec!(38.0)),
             ),
         }
     };

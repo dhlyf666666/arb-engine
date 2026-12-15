@@ -16,9 +16,9 @@ use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
 use crate::types::{
-    ArbitrageOpportunity, ExchangeId, ExchangeLedgerSnapshot, ExecutionReport, ExecutionStatus,
-    InstrumentType, LegExecutionResult, OrderDeliveryCertainty, OrderRequest, OrderType, Side,
-    StrategyKind,
+    AlgorithmId, ArbitrageOpportunity, ExchangeId, ExchangeLedgerSnapshot, ExecutionReport,
+    ExecutionStatus, InstrumentType, LegExecutionResult, OrderDeliveryCertainty, OrderRequest,
+    OrderType, Side, StrategyKind,
 };
 use crate::wal::OrphanRecoveryReport;
 
@@ -924,18 +924,15 @@ impl PositionManager {
             return (600_000, tp, sl);
         }
         if route_key.starts_with("quant_bb_fade:") {
-            let tp = (gross_edge_bps * dec!(0.80)).max(dec!(8.0));
-            let sl = -(gross_edge_bps * dec!(0.85)).clamp(dec!(12.0), dec!(38.0));
+            let tp = (gross_edge_bps * dec!(0.85)).max(dec!(16.0));
+            let sl = -(gross_edge_bps * dec!(0.95)).clamp(dec!(24.0), dec!(38.0));
             return (600_000, tp, sl);
         }
-        if route_key.starts_with("quant_mtf_cta:") {
-            return (7_200_000, dec!(260.0), -dec!(36.0));
-        }
-        if route_key.starts_with("quant_oi_squeeze:") {
-            return (5_400_000, dec!(220.0), -dec!(34.0));
-        }
-        if route_key.starts_with("quant_cvd_div:") {
-            return (3_600_000, dec!(180.0), -dec!(28.0));
+        if let Some((hold_ms, tp, sl, _, _)) =
+            Self::resolve_swing_algo_by_route_key(route_key)
+                .and_then(AlgorithmId::swing_trailing_barrier_spec)
+        {
+            return (hold_ms as i64, tp, sl);
         }
         if route_key.starts_with("quant_pair_mr:") {
             let tp = (gross_edge_bps * dec!(0.68)).clamp(dec!(9.0), dec!(24.0));
@@ -957,16 +954,26 @@ impl PositionManager {
         (max_hold_ms, tp_bps, sl_bps)
     }
 
+    /// 按 `route_key` 前缀映射中周期波段策略算法枚举，确保实盘与回测共享 `AlgorithmId::swing_trailing_barrier_spec` 单一事实源。
+    fn resolve_swing_algo_by_route_key(route_key: &str) -> Option<AlgorithmId> {
+        if route_key.starts_with("quant_mtf_cta:") {
+            Some(AlgorithmId::QuantMtfTrendTrailing)
+        } else if route_key.starts_with("quant_oi_squeeze:") {
+            Some(AlgorithmId::QuantOiFundingSqueeze)
+        } else if route_key.starts_with("quant_cvd_div:") {
+            Some(AlgorithmId::QuantCvdAbsorptionDivergence)
+        } else {
+            None
+        }
+    }
+
     /// 返回中周期波段策略的 Chandelier 追踪止盈参数 `(启动阈值 bps, 最小回撤距离 bps)`；非波段策略返回 `(None, None)`。
     fn compute_directional_trailing_spec(route_key: &str) -> (Option<Decimal>, Option<Decimal>) {
-        if route_key.starts_with("quant_mtf_cta:") {
-            (Some(dec!(26.0)), Some(dec!(14.0)))
-        } else if route_key.starts_with("quant_oi_squeeze:") {
-            (Some(dec!(24.0)), Some(dec!(13.0)))
-        } else if route_key.starts_with("quant_cvd_div:") {
-            (Some(dec!(20.0)), Some(dec!(10.5)))
-        } else {
-            (None, None)
+        match Self::resolve_swing_algo_by_route_key(route_key)
+            .and_then(AlgorithmId::swing_trailing_barrier_spec)
+        {
+            Some((_, _, _, act, retrace)) => (Some(act), Some(retrace)),
+            None => (None, None),
         }
     }
 
@@ -2610,7 +2617,7 @@ mod tests {
         assert_eq!(mgr.all_directional_positions().len(), 1);
         assert_eq!(
             mgr.all_directional_positions()[0].trailing_activation_bps,
-            Some(dec!(26.0))
+            Some(dec!(55.0))
         );
 
         let exit_exec = Arc::new(TrailingExitExec);

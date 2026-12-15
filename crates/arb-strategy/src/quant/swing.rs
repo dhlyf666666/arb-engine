@@ -17,6 +17,9 @@ use crate::quant::strategy::{
 use crate::quant::{RollingFeatureTracker, SwingHorizonSnapshot, SymbolFeatureSnapshot};
 use crate::types::{AlgorithmId, ArbitrageOpportunity, ExchangeId, Side};
 
+const MTF_MIN_WARM_MINUTES: usize = 60;
+const MTF_MIN_1H_TREND_BPS: f32 = 20.0;
+const MTF_MAX_EMA15_EXTENSION_BPS: f32 = 95.0;
 const MTF_MIN_ER_30M: f32 = 0.34;
 const MTF_MIN_ATR_15M_BPS: f32 = 8.0;
 const MTF_MAX_SPREAD_BPS: f32 = 8.5;
@@ -68,7 +71,10 @@ pub(crate) fn evaluate_mtf_trend_trailing(
     }
     let cur_mid = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
     let sw = tracker.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)?;
-    if sw.efficiency_ratio_30m < MTF_MIN_ER_30M || sw.atr_15m_bps < MTF_MIN_ATR_15M_BPS {
+    if sw.warm_minutes < MTF_MIN_WARM_MINUTES
+        || sw.efficiency_ratio_30m < MTF_MIN_ER_30M
+        || sw.atr_15m_bps < MTF_MIN_ATR_15M_BPS
+    {
         return None;
     }
 
@@ -107,9 +113,15 @@ fn select_mtf_trend_side(
     sw: &SwingHorizonSnapshot,
     cur_mid: f64,
 ) -> Option<(Side, &'static str, &'static str)> {
+    let ema15_ext_bps =
+        (((cur_mid - sw.ema_15m).abs() / sw.ema_15m.max(1e-12)) * 10_000.0) as f32;
+    if ema15_ext_bps > MTF_MAX_EMA15_EXTENSION_BPS {
+        return None;
+    }
     let long_aligned = cur_mid > sw.ema_15m
         && sw.ema_15m >= sw.ema_1h * 0.9997
         && sw.ema_1h >= sw.ema_4h * 0.9990
+        && sw.ret_1h_bps >= MTF_MIN_1H_TREND_BPS
         && sw.ret_30m_bps >= MTF_MIN_30M_MOVE_BPS
         && (cur_mid >= sw.donchian_high_30m * 0.9998 || sw.ret_15m_bps >= 16.0)
         && (sw.cvd_5m_norm >= 0.06 || s.obi_top5 >= 0.10)
@@ -122,6 +134,7 @@ fn select_mtf_trend_side(
     let short_aligned = cur_mid < sw.ema_15m
         && sw.ema_15m <= sw.ema_1h * 1.0003
         && sw.ema_1h <= sw.ema_4h * 1.0010
+        && sw.ret_1h_bps <= -MTF_MIN_1H_TREND_BPS
         && sw.ret_30m_bps <= -MTF_MIN_30M_MOVE_BPS
         && (cur_mid <= sw.donchian_low_30m * 1.0002 || sw.ret_15m_bps <= -16.0)
         && (sw.cvd_5m_norm <= -0.06 || s.obi_top5 <= -0.10)
@@ -493,10 +506,10 @@ mod tests {
             "预热不足 12 分钟必须严格 Fail-Closed"
         );
 
-        // 2. 构造 35 分钟多头趋势 + 负费率 OI 增仓逼空，触发 MTF CTA 与 OI Squeeze
+        // 2. 构造 65 分钟多头趋势 + 负费率 OI 增仓逼空，校验 <60m 预热不误发 MTF CTA，>=60m 触发 MTF CTA 与 OI Squeeze
         let mut mtf_hits = 0usize;
         let mut oi_hits = 0usize;
-        for m in 3..38 {
+        for m in 3..68 {
             let ts = t0 + m * 60_000;
             let mid = 150.0 + ((m - 3) as f64) * 0.16;
             store.update_book(make_book(ExchangeId::Binance, sym, mid, 2.2, 0.7, ts));
@@ -536,7 +549,12 @@ mod tests {
                 now_ms: ts,
             };
             if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
-                if evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_some() {
+                if m < 59 {
+                    assert!(
+                        evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_none(),
+                        "MTF CTA 在真实预热不足 60 分钟时必须 Fail-Closed"
+                    );
+                } else if evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_some() {
                     mtf_hits += 1;
                 }
                 if evaluate_oi_funding_squeeze(s, &tracker, &ctx).is_some() {
@@ -550,8 +568,8 @@ mod tests {
         // 3. 构造 18 分钟下跌但后半段主动买盘 CVD 吸收 + 十档买墙，触发 QuantCvdAbsorptionDivergence
         let mut cvd_hits = 0usize;
         for step in 0..18 {
-            let ts = t0 + (38 + step) * 60_000;
-            let mid = 152.2 - (step as f64) * 0.055;
+            let ts = t0 + (68 + step) * 60_000;
+            let mid = 160.4 - (step as f64) * 0.065;
             let is_second_half = step >= 9;
             let (bm, am) = if is_second_half { (2.4, 0.8) } else { (0.8, 1.8) };
             store.update_book(make_book(ExchangeId::Binance, sym, mid, bm, am, ts));
@@ -587,19 +605,19 @@ mod tests {
         let sym = "SOL/USDT";
         let t0 = 1_750_100_000_000_i64;
         let mut ticks = Vec::new();
-        // 构造 160 分钟波段行情：20m 盘整 -> 45m 单边主升浪 (+2.2%) -> 35m 回撤 (-0.9%) -> 60m 企稳反弹
-        for m in 0..160i64 {
+        // 构造 200 分钟波段行情：60m 真实预热盘整 -> 45m 单边主升浪 (+4.8%) -> 35m 回撤 (-2.0%) -> 60m 企稳反弹
+        for m in 0..200i64 {
             let ts = t0 + m * 60_000;
-            let (mid_f, bm, am, oi, hr_fund, prem) = if m < 20 {
+            let (mid_f, bm, am, oi, hr_fund, prem) = if m < 60 {
                 (150.0 + ((m % 3) as f64 - 1.0) * 0.08, 1.0, 1.0, 10_000.0, 0.0, 0.0)
-            } else if m < 65 {
-                let k = (m - 20) as f64;
+            } else if m < 105 {
+                let k = (m - 60) as f64;
                 (150.0 + k * 0.16, 2.2, 0.7, 10_000.0 + k * 25.0, -0.55, -7.5)
-            } else if m < 100 {
-                let k = (m - 65) as f64;
+            } else if m < 140 {
+                let k = (m - 105) as f64;
                 (157.20 - k * 0.09, 0.8, 1.7, 11_125.0 - k * 10.0, 0.15, 2.0)
             } else {
-                let k = (m - 100) as f64;
+                let k = (m - 140) as f64;
                 (154.05 + k * 0.12, 2.0, 0.8, 10_800.0 + k * 10.0, -0.20, -3.0)
             };
             let mid = Decimal::from_f64(mid_f).unwrap().round_dp(4);
