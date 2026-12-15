@@ -45,19 +45,19 @@ const PAIR_MR_LEG_BASE_NOTIONAL_USD: f64 = 500.0;
 const PAIR_MR_MIN_NET_BPS: f32 = 5.5;
 
 const BB_FADE_MIN_WARM_BARS: usize = 8;
-const BB_FADE_ZSCORE_THRESHOLD: f32 = 2.20;
+const BB_FADE_ZSCORE_THRESHOLD: f32 = 2.30;
 const BB_FADE_MIN_5M_MOVE_BPS: f32 = 18.0;
 const BB_FADE_MAX_SPREAD_BPS: f32 = 8.5;
-const BB_FADE_MIN_DEPTH5_LOG: f32 = 8.5;
-const BB_FADE_MIN_OBI10_WALL: f32 = 0.20;
+const BB_FADE_MIN_DEPTH5_LOG: f32 = 9.2;
+const BB_FADE_MIN_OBI10_WALL: f32 = 0.22;
 const BB_FADE_MAX_ADVERSE_OFI: f32 = 0.38;
 const BB_FADE_MAX_BTC_1M_SHOCK_BPS: f32 = 11.5;
 const BB_FADE_ADVERSE_SELECTION_BPS: f32 = 3.8;
 const BB_FADE_MIN_NET_BPS: f32 = 7.5;
 const BB_FADE_MAX_TREND_ER_30M: f32 = 0.38;
 const BB_FADE_MAX_30M_TREND_MOVE_BPS: f32 = 75.0;
-/// 被动挂单允许的最大单跳粒度（bps）：超过 3.5 bps/tick（如 $0.097 的 ARB 一跳 10.3 bps）的粗粒度低价币直接跳过。
-const MAX_PASSIVE_SINGLE_TICK_BPS: f32 = 3.5;
+/// 被动挂单允许的最大单跳粒度（bps）：超过 2.5 bps/tick 的粗粒度低价币直接跳过，避免单跳磨损吞噬 Maker 边际。
+const MAX_PASSIVE_SINGLE_TICK_BPS: f32 = 2.5;
 
 const AS_MM_MIN_WARM_BARS: usize = 6;
 const AS_MM_MAX_SPREAD_BPS: f32 = 4.2;

@@ -219,7 +219,7 @@ impl AlgorithmId {
         )
     }
 
-    /// 返回中周期波段策略的统一三屏障与 Chandelier 追踪止盈规格 `(max_hold_ms, tp_bps, sl_bps, activation_bps, retrace_bps)`（实盘 OMS 与回测 1:1 严格同源）。
+    /// 返回单腿波段/接针/瀑布策略的统一三屏障与 Chandelier 追踪止盈规格 `(max_hold_ms, tp_bps, sl_bps, activation_bps, retrace_bps)`（实盘 OMS 与回测 1:1 严格同源）。
     pub fn swing_trailing_barrier_spec(self) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
         match self {
             AlgorithmId::QuantMtfTrendTrailing => {
@@ -230,6 +230,12 @@ impl AlgorithmId {
             }
             AlgorithmId::QuantCvdAbsorptionDivergence => {
                 Some((3_600_000, dec!(180.0), -dec!(28.0), dec!(36.0), dec!(15.0)))
+            }
+            AlgorithmId::QuantBollingerLimitFade => {
+                Some((1_800_000, dec!(36.0), -dec!(50.0), dec!(20.0), dec!(8.0)))
+            }
+            AlgorithmId::QuantHlCascade => {
+                Some((1_800_000, dec!(120.0), -dec!(45.0), dec!(28.0), dec!(11.0)))
             }
             _ => None,
         }

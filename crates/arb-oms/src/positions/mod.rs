@@ -923,11 +923,6 @@ impl PositionManager {
             let sl = -(gross_edge_bps * dec!(0.80)).clamp(dec!(12.0), dec!(32.0));
             return (600_000, tp, sl);
         }
-        if route_key.starts_with("quant_bb_fade:") {
-            let tp = (gross_edge_bps * dec!(0.85)).max(dec!(16.0));
-            let sl = -(gross_edge_bps * dec!(0.95)).clamp(dec!(24.0), dec!(38.0));
-            return (600_000, tp, sl);
-        }
         if let Some((hold_ms, tp, sl, _, _)) =
             Self::resolve_swing_algo_by_route_key(route_key)
                 .and_then(AlgorithmId::swing_trailing_barrier_spec)
@@ -940,7 +935,6 @@ impl PositionManager {
             return (900_000, tp, sl);
         }
         let max_hold_ms = if route_key.starts_with("quant_obi:")
-            || route_key.starts_with("quant_hl_cascade:")
             || route_key.starts_with("quant_snapback:")
             || route_key.starts_with("quant_ofi:")
         {
@@ -954,7 +948,7 @@ impl PositionManager {
         (max_hold_ms, tp_bps, sl_bps)
     }
 
-    /// 按 `route_key` 前缀映射中周期波段策略算法枚举，确保实盘与回测共享 `AlgorithmId::swing_trailing_barrier_spec` 单一事实源。
+    /// 按 `route_key` 前缀映射启用统一三屏障与追踪止盈的策略算法枚举，确保实盘与回测共享 `AlgorithmId::swing_trailing_barrier_spec` 单一事实源。
     fn resolve_swing_algo_by_route_key(route_key: &str) -> Option<AlgorithmId> {
         if route_key.starts_with("quant_mtf_cta:") {
             Some(AlgorithmId::QuantMtfTrendTrailing)
@@ -962,6 +956,10 @@ impl PositionManager {
             Some(AlgorithmId::QuantOiFundingSqueeze)
         } else if route_key.starts_with("quant_cvd_div:") {
             Some(AlgorithmId::QuantCvdAbsorptionDivergence)
+        } else if route_key.starts_with("quant_bb_fade:") {
+            Some(AlgorithmId::QuantBollingerLimitFade)
+        } else if route_key.starts_with("quant_hl_cascade:") {
+            Some(AlgorithmId::QuantHlCascade)
         } else {
             None
         }
@@ -2891,5 +2889,28 @@ mod tests {
             .notes
             .contains(&format!("[CLOSE_DIRECTIONAL:{pos_id}:FORCE_UNWIND]")));
         assert!(mgr.all_directional_positions().is_empty());
+    }
+
+    #[test]
+    fn bb_fade_and_hl_cascade_barriers_match_ssot_trailing_spec() {
+        let (bb_hold, bb_tp, bb_sl) =
+            PositionManager::compute_directional_barriers("quant_bb_fade:ETH/USDT:long:binance", dec!(20));
+        let (bb_act, bb_ret) =
+            PositionManager::compute_directional_trailing_spec("quant_bb_fade:ETH/USDT:long:binance");
+        assert_eq!(bb_hold, 1_800_000);
+        assert_eq!(bb_tp, dec!(36.0));
+        assert_eq!(bb_sl, -dec!(50.0));
+        assert_eq!(bb_act, Some(dec!(20.0)));
+        assert_eq!(bb_ret, Some(dec!(8.0)));
+
+        let (cas_hold, cas_tp, cas_sl) =
+            PositionManager::compute_directional_barriers("quant_hl_cascade:SOL/USDT:long:hyperliquid", dec!(25));
+        let (cas_act, cas_ret) =
+            PositionManager::compute_directional_trailing_spec("quant_hl_cascade:SOL/USDT:long:hyperliquid");
+        assert_eq!(cas_hold, 1_800_000);
+        assert_eq!(cas_tp, dec!(120.0));
+        assert_eq!(cas_sl, -dec!(45.0));
+        assert_eq!(cas_act, Some(dec!(28.0)));
+        assert_eq!(cas_ret, Some(dec!(11.0)));
     }
 }

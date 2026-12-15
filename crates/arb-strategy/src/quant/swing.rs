@@ -18,13 +18,15 @@ use crate::quant::{RollingFeatureTracker, SwingHorizonSnapshot, SymbolFeatureSna
 use crate::types::{AlgorithmId, ArbitrageOpportunity, ExchangeId, Side};
 
 const MTF_MIN_WARM_MINUTES: usize = 60;
-const MTF_MIN_1H_TREND_BPS: f32 = 20.0;
-const MTF_MAX_EMA15_EXTENSION_BPS: f32 = 95.0;
-const MTF_MIN_ER_30M: f32 = 0.34;
+const MTF_MIN_1H_TREND_BPS: f32 = 32.0;
+const MTF_MAX_EMA15_EXTENSION_BPS: f32 = 82.0;
+const MTF_MIN_ER_30M: f32 = 0.46;
 const MTF_MIN_ATR_15M_BPS: f32 = 8.0;
 const MTF_MAX_SPREAD_BPS: f32 = 8.5;
-const MTF_MIN_DEPTH5_LOG: f32 = 8.2;
-const MTF_MIN_30M_MOVE_BPS: f32 = 24.0;
+const MTF_MIN_DEPTH5_LOG: f32 = 9.0;
+const MTF_MIN_30M_MOVE_BPS: f32 = 30.0;
+const MTF_MIN_15M_CONFIRM_BPS: f32 = 18.0;
+const MTF_MIN_5M_CONFIRM_BPS: f32 = 4.0;
 const MTF_MAX_CROWDED_FUNDING_BPS: f32 = 12.0;
 const MTF_MAX_CROWDED_HOURLY_FUNDING_BPS: f32 = 2.0;
 const MTF_MIN_NET_BPS: f32 = 12.0;
@@ -119,12 +121,14 @@ fn select_mtf_trend_side(
         return None;
     }
     let long_aligned = cur_mid > sw.ema_15m
-        && sw.ema_15m >= sw.ema_1h * 0.9997
-        && sw.ema_1h >= sw.ema_4h * 0.9990
+        && sw.ema_15m > sw.ema_1h
+        && sw.ema_1h >= sw.ema_4h
         && sw.ret_1h_bps >= MTF_MIN_1H_TREND_BPS
         && sw.ret_30m_bps >= MTF_MIN_30M_MOVE_BPS
-        && (cur_mid >= sw.donchian_high_30m * 0.9998 || sw.ret_15m_bps >= 16.0)
-        && (sw.cvd_5m_norm >= 0.06 || s.obi_top5 >= 0.10)
+        && cur_mid >= sw.donchian_high_30m * 0.9998
+        && sw.ret_15m_bps >= MTF_MIN_15M_CONFIRM_BPS
+        && s.ret_5m_bps >= MTF_MIN_5M_CONFIRM_BPS
+        && (sw.cvd_5m_norm >= 0.08 || s.obi_top5 >= 0.12)
         && s.funding_rate_bps <= MTF_MAX_CROWDED_FUNDING_BPS
         && s.hl_hourly_funding_bps <= MTF_MAX_CROWDED_HOURLY_FUNDING_BPS;
     if long_aligned {
@@ -132,12 +136,14 @@ fn select_mtf_trend_side(
     }
 
     let short_aligned = cur_mid < sw.ema_15m
-        && sw.ema_15m <= sw.ema_1h * 1.0003
-        && sw.ema_1h <= sw.ema_4h * 1.0010
+        && sw.ema_15m < sw.ema_1h
+        && sw.ema_1h <= sw.ema_4h
         && sw.ret_1h_bps <= -MTF_MIN_1H_TREND_BPS
         && sw.ret_30m_bps <= -MTF_MIN_30M_MOVE_BPS
-        && (cur_mid <= sw.donchian_low_30m * 1.0002 || sw.ret_15m_bps <= -16.0)
-        && (sw.cvd_5m_norm <= -0.06 || s.obi_top5 <= -0.10)
+        && cur_mid <= sw.donchian_low_30m * 1.0002
+        && sw.ret_15m_bps <= -MTF_MIN_15M_CONFIRM_BPS
+        && s.ret_5m_bps <= -MTF_MIN_5M_CONFIRM_BPS
+        && (sw.cvd_5m_norm <= -0.08 || s.obi_top5 <= -0.12)
         && s.funding_rate_bps >= -MTF_MAX_CROWDED_FUNDING_BPS
         && s.hl_hourly_funding_bps >= -MTF_MAX_CROWDED_HOURLY_FUNDING_BPS;
     if short_aligned {
@@ -666,6 +672,45 @@ mod tests {
             "单边趋势段经追踪止盈后净收益应为正，实际 pnl={}",
             report.net_pnl_usd
         );
+    }
+
+    #[test]
+    fn mtf_cta_stays_flat_during_sideways_chop() {
+        let cfg = SystemConfig::default();
+        let store = MarketStore::new();
+        let mut tracker = RollingFeatureTracker::default();
+        let sym = "ETH/USDT";
+        let t0 = 1_750_200_000_000_i64;
+        let mut chop_hits = 0usize;
+        // 构造 80 分钟 ±35bps 锯齿震荡横盘，验证严格 EMA 排列与 ER>=0.46 过滤掉全部假突破
+        for m in 0..80i64 {
+            let ts = t0 + m * 60_000;
+            let wave = match m % 6 {
+                0 => 0.0,
+                1 => 0.0022,
+                2 => 0.0035,
+                3 => 0.0005,
+                4 => -0.0028,
+                _ => -0.0012,
+            };
+            let mid = 3000.0 * (1.0 + wave);
+            store.update_book(make_book(ExchangeId::Binance, sym, mid, 1.5, 1.0, ts));
+            store.update_book(make_book(ExchangeId::Hyperliquid, sym, mid, 1.5, 1.0, ts));
+            let snaps = tracker.sample_universe(&[sym.to_string()], &store, &cfg.exchanges, ts);
+            let ctx = RangingEvalContext {
+                store: &store,
+                exchanges: &cfg.exchanges,
+                portfolio: None,
+                spec_provider: None,
+                now_ms: ts,
+            };
+            if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
+                if evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_some() {
+                    chop_hits += 1;
+                }
+            }
+        }
+        assert_eq!(chop_hits, 0, "锯齿震荡横盘期 QuantMtfTrendTrailing 必须零假突破开仓");
     }
 
     #[test]

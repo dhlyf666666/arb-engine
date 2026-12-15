@@ -122,8 +122,10 @@ impl SymbolNormalizer {
 
 /// 单条 WebSocket 连接最大承载交易对数量上限，防止百级币对共用单条 TCP 流引发队头阻塞与帧限频。
 pub const MAX_SYMBOLS_PER_WS_SHARD: usize = 40;
-/// 币安永续单币对同时订阅 4 条高频流（bookTicker/depth5/aggTrade/markPrice），单分片限制在 12 币对（48 流）以防对端重置连接。
-const BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD: usize = 12;
+/// 币安永续普通币对单分片最大币对数上限（每币对拆分为盘口与逐笔成交双通道，单通道控制在 <= 12 条流防止对端发送缓冲溢出重置）。
+const BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD: usize = 6;
+/// 币安永续核心高吞吐主流币（BTC/ETH/SOL/BNB/XRP）单分片最大币对数上限，隔离多 MB/s 突发流量。
+const BINANCE_PERP_CORE_SYMBOLS_PER_WS_SHARD: usize = 2;
 /// 触发核心主流币独立快车道连接分片的最小总币对阈值。
 const FAST_LANE_SPLIT_THRESHOLD: usize = 12;
 /// 优先隔离至独立低延迟 WebSocket 连接的核心高流动性币对集合。
@@ -152,7 +154,7 @@ pub fn resolve_venue_event_timestamp_ms(venue_ts_opt: Option<i64>, local_recv_ms
     venue_ts_opt.filter(|&t| t > 0).unwrap_or(local_recv_ms)
 }
 
-/// 建立显式开启 `TCP_NODELAY`（禁用内核 Nagle 攒包算法）的低延迟 WebSocket TLS 长连接。
+/// 建立显式开启 `TCP_NODELAY`（禁用内核 Nagle 攒包算法）并放宽帧缓冲上限的低延迟 WebSocket TLS 长连接。
 pub async fn connect_low_latency_ws<R>(
     request: R,
 ) -> Result<
@@ -162,7 +164,40 @@ pub async fn connect_low_latency_ws<R>(
 where
     R: IntoClientRequest + Unpin,
 {
-    connect_async_with_config(request, None, true).await
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.write_buffer_size = 64 * 1024;
+    cfg.max_write_buffer_size = 512 * 1024;
+    cfg.max_message_size = Some(16 * 1024 * 1024);
+    cfg.max_frame_size = Some(4 * 1024 * 1024);
+    connect_async_with_config(request, Some(cfg), true).await
+}
+
+/// 为 Binance U 本位永续合约切分并行 WS 分片：核心高吞吐主流币按 `<= 2` 币对独立隔离，其余币对按 `<= 6` 币对分片。
+pub fn partition_binance_perp_ws_shards(
+    symbols: &[String],
+    regular_cap: usize,
+) -> Vec<Vec<String>> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    let reg_cap = regular_cap.clamp(1, BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD);
+    let mut core = Vec::new();
+    let mut regular = Vec::new();
+    for sym in symbols {
+        if PRIORITY_CORE_SYMBOLS.contains(&sym.as_str()) {
+            core.push(sym.clone());
+        } else {
+            regular.push(sym.clone());
+        }
+    }
+    let mut shards = Vec::new();
+    for chunk in core.chunks(BINANCE_PERP_CORE_SYMBOLS_PER_WS_SHARD) {
+        shards.push(chunk.to_vec());
+    }
+    for chunk in regular.chunks(reg_cap) {
+        shards.push(chunk.to_vec());
+    }
+    shards
 }
 
 /// 将单个市场的订阅币对列表切分为并行连接分片：币对较多时自动将核心大币隔离至独立快车道，并按上限切分长尾币对。
@@ -472,7 +507,7 @@ fn spawn_sharded_binance_feeds(
         )));
     }
     let perp_shard_cap = shard_cap.min(BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD);
-    for shard in partition_ws_symbol_shards_with_cap(&perp_s, perp_shard_cap) {
+    for shard in partition_binance_perp_ws_shards(&perp_s, perp_shard_cap) {
         handles.push(tokio::spawn(binance::run_binance_perp_feed(
             config.exchanges.binance.clone(),
             shard,

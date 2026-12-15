@@ -26,8 +26,10 @@ const PERP_INITIAL_BACKOFF_SECS: u64 = 3;
 const PERP_MAX_BACKOFF_SECS: u64 = 60;
 const FUNDING_POLL_INTERVAL_SECS: u64 = 20;
 const FUNDING_FRESHNESS_MAX_AGE_MS: i64 = 18_000;
-const BINANCE_WS_WATCHDOG_SECS: u64 = 15;
+const BINANCE_WS_WATCHDOG_SECS: u64 = 20;
 const BINANCE_WS_SEND_TIMEOUT_SECS: u64 = 5;
+/// 本地节流写入 `MarketStore` WS 心跳的最小间隔（避免高吞吐流每帧竞争全局 `DashMap` 写锁）。
+const WS_HEARTBEAT_MIN_INTERVAL_MS: i64 = 250;
 
 /// 零拷贝复合流行情外层信封：直接借用原始 WebSocket 文本切片，消除 `serde_json::Value` 树分配。
 #[derive(Debug, Deserialize)]
@@ -393,23 +395,25 @@ pub async fn run_binance_spot_feed(
     }
 }
 
-/// 启动 Binance U 本位永续低延迟行情流：同时订阅 `0ms` `@bookTicker`、`@depth5@100ms`、`@aggTrade`（逐笔主动成交 CVD）与资金费率流。
+/// 启动 Binance U 本位永续低延迟行情流：将「盘口快车道（`@bookTicker` + `@depth5@100ms`）」与「成交/资金费平面（`@aggTrade` + `@markPrice@1s`）」物理拆分为双条独立连接，防止大额成交突发流量阻塞 BBO 或触发对端发送缓冲溢出断连。
 pub async fn run_binance_perp_feed(
     cfg: ExchangeEndpointConfig,
     perp_symbols: Vec<String>,
     store: MarketStore,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
-    let mut streams = Vec::with_capacity(perp_symbols.len() * 4);
+    let mut book_streams = Vec::with_capacity(perp_symbols.len() * 2);
+    let mut flow_streams = Vec::with_capacity(perp_symbols.len() * 2);
     for sym in &perp_symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Perp).to_ascii_lowercase();
-        streams.push(format!("{}@bookTicker", ex_sym));
-        streams.push(format!("{}@depth5@100ms", ex_sym));
-        streams.push(format!("{}@aggTrade", ex_sym));
-        streams.push(format!("{}@markPrice@1s", ex_sym));
+        book_streams.push(format!("{}@bookTicker", ex_sym));
+        book_streams.push(format!("{}@depth5@100ms", ex_sym));
+        flow_streams.push(format!("{}@aggTrade", ex_sym));
+        flow_streams.push(format!("{}@markPrice@1s", ex_sym));
     }
-    let url = build_combined_url(&cfg.perp_ws_url, &streams);
+    let book_url = build_combined_url(&cfg.perp_ws_url, &book_streams);
+    let flow_url = build_combined_url(&cfg.perp_ws_url, &flow_streams);
     let symbol_map = build_binance_symbol_lookup(&perp_symbols, InstrumentType::Perp);
 
     let rest_url = cfg.perp_rest_url.clone();
@@ -426,6 +430,23 @@ pub async fn run_binance_perp_feed(
         .await;
     });
 
+    let flow_map = symbol_map.clone();
+    let flow_store = store.clone();
+    let flow_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        run_binance_perp_stream_loop("flow", flow_url, flow_map, flow_store, flow_shutdown).await;
+    });
+
+    run_binance_perp_stream_loop("book", book_url, symbol_map, store, shutdown).await;
+}
+
+async fn run_binance_perp_stream_loop(
+    plane: &'static str,
+    url: String,
+    symbol_map: HashMap<String, String>,
+    store: MarketStore,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut backoff_secs = PERP_INITIAL_BACKOFF_SECS;
     loop {
         if *shutdown.borrow() {
@@ -446,8 +467,9 @@ pub async fn run_binance_perp_feed(
                 if session_started.elapsed() >= Duration::from_secs(10) {
                     backoff_secs = PERP_INITIAL_BACKOFF_SECS;
                 }
-                store.record_feed_error(ExchangeId::Binance, format!("Perp WS: {}", err));
+                store.record_feed_error(ExchangeId::Binance, format!("Perp WS ({}): {}", plane, err));
                 warn!(
+                    plane,
                     "Binance Perp WS unavailable ({}), retrying in {}s",
                     err, backoff_secs
                 );
@@ -477,7 +499,9 @@ async fn connect_binance_stream_once(
 
     let mut watchdog = tokio::time::interval(Duration::from_secs(BINANCE_WS_WATCHDOG_SECS));
     watchdog.tick().await;
-    let mut received_since_last_ping = true;
+    let mut received_since_last_tick = true;
+    let mut awaiting_pong = false;
+    let mut last_hb_ms: i64 = 0;
 
     loop {
         tokio::select! {
@@ -486,45 +510,55 @@ async fn connect_binance_stream_once(
                 return Ok(());
             }
             _ = watchdog.tick() => {
-                if !received_since_last_ping {
+                if received_since_last_tick {
+                    received_since_last_tick = false;
+                    awaiting_pong = false;
+                } else if !awaiting_pong {
+                    awaiting_pong = true;
+                    tokio::time::timeout(
+                        Duration::from_secs(BINANCE_WS_SEND_TIMEOUT_SECS),
+                        ws.send(Message::Ping(Vec::new())),
+                    )
+                    .await??;
+                } else {
                     anyhow::bail!(
                         "Binance {} WS read watchdog timed out after {}s silence",
                         instrument,
-                        BINANCE_WS_WATCHDOG_SECS
+                        BINANCE_WS_WATCHDOG_SECS * 2
                     );
                 }
-                received_since_last_ping = false;
-                tokio::time::timeout(
-                    Duration::from_secs(BINANCE_WS_SEND_TIMEOUT_SECS),
-                    ws.send(Message::Ping(Vec::new())),
-                )
-                .await??;
             }
             msg = ws.next() => {
                 let Some(msg) = msg else {
                     anyhow::bail!("Binance {} WS stream closed", instrument);
                 };
-                received_since_last_ping = true;
+                received_since_last_tick = true;
                 match msg? {
                     Message::Text(text) => {
                         let now_ms = Utc::now().timestamp_millis();
-                        store.record_ws_heartbeat(ExchangeId::Binance, instrument, now_ms);
+                        if now_ms - last_hb_ms >= WS_HEARTBEAT_MIN_INTERVAL_MS {
+                            last_hb_ms = now_ms;
+                            store.record_ws_heartbeat(ExchangeId::Binance, instrument, now_ms);
+                        }
                         let _ = ingest_binance_combined_frame(&text, instrument, symbol_map, store, now_ms);
                     }
-                    Message::Ping(payload) => {
-                        store.record_ws_heartbeat(
-                            ExchangeId::Binance,
-                            instrument,
-                            Utc::now().timestamp_millis(),
-                        );
-                        ws.send(Message::Pong(payload)).await?;
+                    Message::Ping(_) => {
+                        let now_ms = Utc::now().timestamp_millis();
+                        last_hb_ms = now_ms;
+                        awaiting_pong = false;
+                        store.record_ws_heartbeat(ExchangeId::Binance, instrument, now_ms);
+                        // tokio-tungstenite 读取 Ping 时已自动入队 RFC 6455 Pong，此处仅立即 flush 避免发送重复 Pong 帧。
+                        tokio::time::timeout(
+                            Duration::from_secs(BINANCE_WS_SEND_TIMEOUT_SECS),
+                            ws.flush(),
+                        )
+                        .await??;
                     }
                     Message::Pong(_) => {
-                        store.record_ws_heartbeat(
-                            ExchangeId::Binance,
-                            instrument,
-                            Utc::now().timestamp_millis(),
-                        );
+                        let now_ms = Utc::now().timestamp_millis();
+                        last_hb_ms = now_ms;
+                        awaiting_pong = false;
+                        store.record_ws_heartbeat(ExchangeId::Binance, instrument, now_ms);
                     }
                     Message::Close(_) => anyhow::bail!("Binance {} WS server sent close", instrument),
                     _ => {}
@@ -606,5 +640,40 @@ async fn sync_binance_premium_index_once(
                 source: FeedSource::RestFallback,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod binance_perp_ws_tests {
+    use crate::market::partition_binance_perp_ws_shards;
+
+    #[test]
+    fn binance_perp_sharding_caps_core_at_two_and_regular_at_six() {
+        let syms: Vec<String> = [
+            "BTC/USDT",
+            "ETH/USDT",
+            "SOL/USDT",
+            "BNB/USDT",
+            "XRP/USDT",
+            "LINK/USDT",
+            "LTC/USDT",
+            "BCH/USDT",
+            "DOGE/USDT",
+            "SUI/USDT",
+            "AVAX/USDT",
+            "NEAR/USDT",
+            "AAVE/USDT",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let shards = partition_binance_perp_ws_shards(&syms, 12);
+        // 5 core symbols => 3 shards (2 + 2 + 1); 8 regular symbols => 2 shards (6 + 2)
+        assert_eq!(shards.len(), 5);
+        assert_eq!(shards[0].len(), 2);
+        assert_eq!(shards[1].len(), 2);
+        assert_eq!(shards[2].len(), 1);
+        assert_eq!(shards[3].len(), 6);
+        assert_eq!(shards[4].len(), 2);
     }
 }
