@@ -370,12 +370,12 @@ impl ArbitrageEngine {
         coordinator.attach_oms_accounting(oms.clone());
         coordinator.attach_catalog(catalog.clone());
 
-        let persisted_execs = db.query_executions(None, None, 60).unwrap_or_default();
+        let persisted_execs = db.query_executions(None, None, 2000).unwrap_or_default();
         for e in persisted_execs.iter().rev() {
             rule_engine.attribute_execution_to_instances(e, Some(&account_registry), None, false);
         }
         let mut recent_execs = VecDeque::with_capacity(80);
-        for e in persisted_execs {
+        for e in persisted_execs.into_iter().take(60) {
             recent_execs.push_back(e);
         }
 
@@ -1913,10 +1913,10 @@ impl ArbitrageEngine {
                 .build_live_monitor_views(&self.account_registry, &fleet_snap, true);
         for lv in &mut live_strategies {
             if let Some(inst) = self.rule_engine.get_instance(&lv.instance_id) {
-                let open_upnl = self.compute_instance_open_unrealized_pnl(&inst);
-                lv.current_tracked_loss_usd = inst.current_tracked_loss_usd(open_upnl);
+                self.enrich_instance_monitor_view(&inst, lv, &pool_conflicts);
+            } else {
+                self.enrich_instance_live_status(lv, &pool_conflicts);
             }
-            self.enrich_instance_live_status(lv, &pool_conflicts);
         }
 
         DashboardStatePayload {

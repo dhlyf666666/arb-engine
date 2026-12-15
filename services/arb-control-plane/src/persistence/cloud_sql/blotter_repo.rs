@@ -183,7 +183,7 @@ impl CloudSqlPool {
     pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
         let mut guard = self.cache.write();
         guard.recent_executions.insert(0, report.clone());
-        guard.recent_executions.truncate(200);
+        guard.recent_executions.truncate(2000);
         drop(guard);
         self.enqueue_mutation(AsyncPgMutation::InsertExecution {
             report: Box::new(report.clone()),

@@ -115,6 +115,13 @@ pub fn view_data_keys(view: &str) -> &'static [&'static str] {
             "venue_health",
             "treasury",
         ],
+        "desk-strategy-records" | "adm-strategy-records" => &[
+            "live_strategies",
+            "exchange_ledger",
+            "wallets",
+            "positions",
+            "recent_executions",
+        ],
         "desk-exchange-ledger" | "adm-exchange-ledger" => &[
             "exchange_ledger",
             "wallets",

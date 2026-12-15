@@ -76,7 +76,7 @@ impl CloudSqlPool {
                 .fetch_all(&self.pool),
             sqlx::query("SELECT state_key, payload::TEXT FROM arb_v7_governance_state ORDER BY state_key ASC")
                 .fetch_all(&self.pool),
-            sqlx::query("SELECT payload::TEXT FROM arb_v7_executions ORDER BY timestamp_ms DESC LIMIT 200")
+            sqlx::query("SELECT payload::TEXT FROM arb_v7_executions ORDER BY timestamp_ms DESC LIMIT 2000")
                 .fetch_all(&self.pool),
             sqlx::query("SELECT payload::TEXT FROM arb_v7_opportunities ORDER BY detected_at_ms DESC LIMIT 200")
                 .fetch_all(&self.pool),

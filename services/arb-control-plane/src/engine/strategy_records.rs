@@ -33,10 +33,10 @@ impl StrategyScope {
 }
 
 /// 订单号只在同一交易所、市场与币对内比较。冲突的回报不推断归属。
-type OrderKey = (ExchangeId, InstrumentType, String, String);
+pub(super) type OrderKey = (ExchangeId, InstrumentType, String, String);
 
 /// 根据实际回报建立委托与成交的归属索引，包含回滚订单。
-fn execution_owners<'a>(
+pub(super) fn execution_owners<'a>(
     reports: impl Iterator<Item = &'a ExecutionReport>,
 ) -> HashMap<OrderKey, Option<String>> {
     let mut owners = HashMap::new();
@@ -149,7 +149,7 @@ fn strategy_activity(view: InstanceLiveMonitorView) -> Value {
 }
 
 /// 同一订单键跨账户出现时取消归属，避免将另一账户的成交归给同一实例。
-fn disambiguate_order_owners(
+pub(super) fn disambiguate_order_owners(
     ledger: &ExchangeLedgerSnapshot,
     mut owners: HashMap<OrderKey, Option<String>>,
 ) -> HashMap<OrderKey, Option<String>> {
@@ -201,9 +201,9 @@ fn order_records(
 }
 
 /// 按 `(account_id, exchange, instrument, uppercase_symbol)` 索引同账户已核验成交归属，供单腿永续实仓与历史平仓精准归因。
-type MarketAccountKey = (String, ExchangeId, InstrumentType, String);
+pub(super) type MarketAccountKey = (String, ExchangeId, InstrumentType, String);
 
-fn collect_attributed_market_fills(
+pub(super) fn collect_attributed_market_fills(
     ledger: &ExchangeLedgerSnapshot,
     owners: &HashMap<OrderKey, Option<String>>,
 ) -> HashMap<MarketAccountKey, Vec<(i64, String)>> {
@@ -274,7 +274,7 @@ fn resolve_open_position_owner(
 }
 
 /// 为历史平仓归档记录推断归属策略：匹配同账户时间窗内已核验成交归属，避免跨账户串用。
-fn resolve_closed_position_owner(
+pub(super) fn resolve_closed_position_owner(
     account_id: &str,
     exchange: ExchangeId,
     instrument: InstrumentType,
@@ -326,7 +326,7 @@ const STRATEGY_RECORDS_CACHE_TTL_MS: i64 = 1_500;
 
 impl ArbitrageEngine {
     /// 按执行编号合并各实例与全局回报，返回脱敏流水和订单归属。
-    fn record_activity(
+    pub(super) fn record_activity(
         &self,
         views: &[InstanceLiveMonitorView],
     ) -> (Vec<Value>, HashMap<OrderKey, Option<String>>) {

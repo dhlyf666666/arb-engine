@@ -566,7 +566,52 @@ impl StrategyInstance {
 }
 
 const INSTANCE_RECENT_CANDIDATES_CAP: usize = 12;
-const INSTANCE_RECENT_EXECUTIONS_CAP: usize = 15;
+const INSTANCE_RECENT_EXECUTIONS_CAP: usize = 60;
+
+/// 单笔已闭环交易（含单腿开平、双腿配对平仓、期现平仓或原子套利）的复式损益归集器。
+#[derive(Debug, Clone, Default)]
+struct ClosedRoundTripAcc {
+    gross_pnl_usd: Decimal,
+    fees_usd: Decimal,
+    net_pnl_usd: Decimal,
+}
+
+/// 判断成交回报是否为崩溃恢复无资金变动的零损益审计占位记录。
+fn is_crash_recovery_noop(exec: &crate::types::ExecutionReport) -> bool {
+    exec.notes.starts_with("[CRASH_WAL_RECOVERY:")
+        && exec.realized_pnl_usd.is_zero()
+        && exec.total_fees_usd.is_zero()
+}
+
+/// 判断成交回报是否为持仓平仓或主动减仓回滚回报。
+fn is_close_execution_report(exec: &crate::types::ExecutionReport) -> bool {
+    exec.notes.starts_with("[CLOSE_DIRECTIONAL:")
+        || exec.notes.starts_with("[CLOSE_POSITION")
+        || exec.notes.starts_with("[UNWIND")
+        || (!exec.leg_results.is_empty() && exec.leg_results.iter().all(|l| l.is_rollback))
+}
+
+/// 从平仓回报的 `opportunity_id` 或结构化备注标签中提取对应的持仓/配对组唯一标识。
+fn resolve_close_round_trip_key(exec: &crate::types::ExecutionReport) -> uuid::Uuid {
+    if exec.opportunity_id != uuid::Uuid::nil() {
+        return exec.opportunity_id;
+    }
+    for prefix in ["[CLOSE_DIRECTIONAL:", "[CLOSE_POSITION:"] {
+        if let Some(rest) = exec.notes.strip_prefix(prefix) {
+            let token = rest
+                .split([':', ']'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if let Ok(parsed) = uuid::Uuid::parse_str(token) {
+                if parsed != uuid::Uuid::nil() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    exec.execution_id
+}
 
 /// 单套策略最近一次被风控或执行门禁拦截的诊断记录（由执行节点随遥测流上报或由控制面评估生成）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,7 +621,7 @@ pub struct StrategyGateNotice {
     pub updated_at_ms: i64,
 }
 
-/// 内存中维护的单策略实例运行态遥测累加器（追踪双所候选价差、距开单门槛进度及专属成交流水）。
+/// 内存中维护的单策略实例运行态遥测累加器（追踪双所候选价差、距开单门槛进度、复式已平仓盈亏、手续费盈亏及专属成交流水）。
 #[derive(Debug, Clone, Default)]
 pub(super) struct InstanceRuntimeAccumulator {
     candidates_scanned_count: u64,
@@ -589,14 +634,18 @@ pub(super) struct InstanceRuntimeAccumulator {
     last_candidate_at_ms: Option<i64>,
     filled_trades_count: u64,
     rolled_back_trades_count: u64,
+    rejected_trades_count: u64,
     cumulative_fees_usd: Decimal,
+    seen_execution_ids: std::collections::HashSet<uuid::Uuid>,
+    open_entry_fees_by_pos: HashMap<uuid::Uuid, Decimal>,
+    closed_round_trips: HashMap<uuid::Uuid, ClosedRoundTripAcc>,
     last_execution_at_ms: Option<i64>,
     last_gate_notice: Option<StrategyGateNotice>,
     recent_candidates: std::collections::VecDeque<crate::types::ArbitrageOpportunity>,
     recent_executions: std::collections::VecDeque<crate::types::ExecutionReport>,
 }
 
-/// 面向管理台与观测台的策略实例运行实况详情视图（让用户直观看到实盘策略当前运行节点、双所延迟、最近扫描差价距触发门槛的距离及每一笔成交）。
+/// 面向管理台与观测台的策略实例运行实况详情视图（包含运行节点、目标所延迟、胜率、已平仓盈亏、手续费盈亏、在途浮盈及成交候选流水）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceLiveMonitorView {
     pub instance_id: String,
@@ -627,10 +676,34 @@ pub struct InstanceLiveMonitorView {
     pub last_candidate_symbol: Option<String>,
     pub last_candidate_route: Option<String>,
     pub last_candidate_at_ms: Option<i64>,
+    #[serde(default)]
+    pub trades_count: u64,
     pub filled_trades_count: u64,
     pub rolled_back_trades_count: u64,
+    #[serde(default)]
+    pub rejected_trades_count: u64,
+    #[serde(default)]
+    pub closed_trades_count: u64,
+    #[serde(default)]
+    pub winning_trades_count: u64,
+    #[serde(default)]
+    pub losing_trades_count: u64,
+    #[serde(default)]
+    pub win_rate_pct: Option<Decimal>,
+    #[serde(default)]
+    pub profit_factor: Option<Decimal>,
+    #[serde(default)]
+    pub closed_pnl_usd: Decimal,
+    #[serde(default)]
+    pub closed_gross_pnl_usd: Decimal,
     pub realized_pnl_usd: Decimal,
     pub cumulative_fees_usd: Decimal,
+    #[serde(default)]
+    pub fee_pnl_usd: Decimal,
+    #[serde(default)]
+    pub open_positions_count: usize,
+    #[serde(default)]
+    pub unrealized_pnl_usd: Decimal,
     #[serde(default)]
     pub max_loss_usd: Decimal,
     #[serde(default)]
@@ -953,40 +1026,100 @@ impl RuleAndInstanceEngine {
         }
     }
 
-    /// 为指定策略实例记录一笔实盘或模拟成交明细，并可选同步累加实例累计成交笔数与落袋净盈亏。
+    /// 为指定策略实例幂等记录一笔实盘或模拟成交明细，核算复式已平仓盈亏、手续费盈亏与胜率，并可选累加实例持久化净盈亏。
     pub fn record_instance_execution(
         &self,
         instance_id: &str,
         exec: &crate::types::ExecutionReport,
         update_pnl_counter: bool,
     ) {
-        if update_pnl_counter {
+        let holds_pos = self
+            .instances
+            .read()
+            .get(instance_id)
+            .is_some_and(|i| i.archetype.holds_position_lifecycle());
+        let is_new_execution = {
+            let mut acc_guard = self.runtime_acc.write();
+            let entry = acc_guard.entry(instance_id.to_string()).or_default();
+            if !entry.seen_execution_ids.insert(exec.execution_id) {
+                false
+            } else {
+                match exec.status {
+                    crate::types::ExecutionStatus::Filled => {
+                        entry.filled_trades_count += 1;
+                        entry.last_gate_notice = None;
+                        entry.cumulative_fees_usd =
+                            (entry.cumulative_fees_usd + exec.total_fees_usd).round_dp(4);
+                        if !is_crash_recovery_noop(exec) {
+                            if holds_pos && !is_close_execution_report(exec) {
+                                entry
+                                    .open_entry_fees_by_pos
+                                    .insert(exec.execution_id, exec.total_fees_usd);
+                            } else {
+                                let rt_key = if holds_pos {
+                                    resolve_close_round_trip_key(exec)
+                                } else {
+                                    exec.execution_id
+                                };
+                                let paired_entry_fee = if holds_pos {
+                                    entry
+                                        .open_entry_fees_by_pos
+                                        .remove(&rt_key)
+                                        .unwrap_or(Decimal::ZERO)
+                                } else {
+                                    Decimal::ZERO
+                                };
+                                let gross_delta = exec.realized_pnl_usd + exec.total_fees_usd;
+                                let fee_delta = paired_entry_fee + exec.total_fees_usd;
+                                let net_delta = exec.realized_pnl_usd - paired_entry_fee;
+                                let slot = entry.closed_round_trips.entry(rt_key).or_default();
+                                slot.gross_pnl_usd = (slot.gross_pnl_usd + gross_delta).round_dp(4);
+                                slot.fees_usd = (slot.fees_usd + fee_delta).round_dp(4);
+                                slot.net_pnl_usd = (slot.net_pnl_usd + net_delta).round_dp(4);
+                            }
+                        }
+                    }
+                    crate::types::ExecutionStatus::RolledBack
+                    | crate::types::ExecutionStatus::RollbackFailed => {
+                        entry.rolled_back_trades_count += 1;
+                        entry.cumulative_fees_usd =
+                            (entry.cumulative_fees_usd + exec.total_fees_usd).round_dp(4);
+                        if !exec.realized_pnl_usd.is_zero() || !exec.total_fees_usd.is_zero() {
+                            entry.closed_round_trips.insert(
+                                exec.execution_id,
+                                ClosedRoundTripAcc {
+                                    gross_pnl_usd: (exec.realized_pnl_usd + exec.total_fees_usd)
+                                        .round_dp(4),
+                                    fees_usd: exec.total_fees_usd.round_dp(4),
+                                    net_pnl_usd: exec.realized_pnl_usd.round_dp(4),
+                                },
+                            );
+                        }
+                    }
+                    crate::types::ExecutionStatus::RejectedByRisk => {
+                        entry.rejected_trades_count += 1;
+                    }
+                }
+                entry.last_execution_at_ms = Some(
+                    entry
+                        .last_execution_at_ms
+                        .map_or(exec.timestamp_ms, |prev| prev.max(exec.timestamp_ms)),
+                );
+                if !entry
+                    .recent_executions
+                    .iter()
+                    .any(|e| e.execution_id == exec.execution_id)
+                {
+                    if entry.recent_executions.len() >= INSTANCE_RECENT_EXECUTIONS_CAP {
+                        entry.recent_executions.pop_back();
+                    }
+                    entry.recent_executions.push_front(exec.clone());
+                }
+                true
+            }
+        };
+        if is_new_execution && update_pnl_counter {
             self.record_instance_pnl(instance_id, exec.realized_pnl_usd, false);
-        }
-        let mut acc_guard = self.runtime_acc.write();
-        let entry = acc_guard.entry(instance_id.to_string()).or_default();
-        match exec.status {
-            crate::types::ExecutionStatus::Filled => {
-                entry.filled_trades_count += 1;
-                entry.last_gate_notice = None;
-            }
-            crate::types::ExecutionStatus::RolledBack
-            | crate::types::ExecutionStatus::RollbackFailed => {
-                entry.rolled_back_trades_count += 1;
-            }
-            crate::types::ExecutionStatus::RejectedByRisk => {}
-        }
-        entry.cumulative_fees_usd = (entry.cumulative_fees_usd + exec.total_fees_usd).round_dp(4);
-        entry.last_execution_at_ms = Some(exec.timestamp_ms);
-        if !entry
-            .recent_executions
-            .iter()
-            .any(|e| e.execution_id == exec.execution_id)
-        {
-            if entry.recent_executions.len() >= INSTANCE_RECENT_EXECUTIONS_CAP {
-                entry.recent_executions.pop_back();
-            }
-            entry.recent_executions.push_front(exec.clone());
         }
     }
 
@@ -1109,6 +1242,41 @@ impl RuleAndInstanceEngine {
 
         let tracked_loss = inst.current_tracked_loss_usd(Decimal::ZERO);
         let effective_target_lev = inst.effective_target_leverage();
+        let filled_trades_count = rt.filled_trades_count.max(inst.trades_count);
+        let closed_trades_count = rt.closed_round_trips.len() as u64;
+        let mut winning_trades_count = 0u64;
+        let mut losing_trades_count = 0u64;
+        let mut closed_pnl_usd = Decimal::ZERO;
+        let mut closed_gross_pnl_usd = Decimal::ZERO;
+        let mut gross_wins_usd = Decimal::ZERO;
+        let mut gross_losses_abs_usd = Decimal::ZERO;
+        for trip in rt.closed_round_trips.values() {
+            closed_pnl_usd += trip.net_pnl_usd;
+            closed_gross_pnl_usd += trip.gross_pnl_usd;
+            if trip.net_pnl_usd > Decimal::ZERO {
+                winning_trades_count += 1;
+                gross_wins_usd += trip.net_pnl_usd;
+            } else if trip.net_pnl_usd < Decimal::ZERO {
+                losing_trades_count += 1;
+                gross_losses_abs_usd += trip.net_pnl_usd.abs();
+            }
+        }
+        let win_rate_pct = if closed_trades_count > 0 {
+            Some(
+                ((Decimal::from(winning_trades_count) * dec!(100))
+                    / Decimal::from(closed_trades_count))
+                .round_dp(1),
+            )
+        } else {
+            None
+        };
+        let profit_factor = if gross_losses_abs_usd > Decimal::ZERO {
+            Some((gross_wins_usd / gross_losses_abs_usd).round_dp(2))
+        } else {
+            None
+        };
+        let cumulative_fees_usd = rt.cumulative_fees_usd.round_dp(4);
+        let fee_pnl_usd = (-cumulative_fees_usd).round_dp(4);
         InstanceLiveMonitorView {
             instance_id: inst.instance_id,
             name: inst.name,
@@ -1135,10 +1303,22 @@ impl RuleAndInstanceEngine {
             last_candidate_symbol: rt.last_candidate_symbol,
             last_candidate_route: rt.last_candidate_route,
             last_candidate_at_ms: rt.last_candidate_at_ms,
-            filled_trades_count: rt.filled_trades_count.max(inst.trades_count),
+            trades_count: filled_trades_count,
+            filled_trades_count,
             rolled_back_trades_count: rt.rolled_back_trades_count,
+            rejected_trades_count: rt.rejected_trades_count,
+            closed_trades_count,
+            winning_trades_count,
+            losing_trades_count,
+            win_rate_pct,
+            profit_factor,
+            closed_pnl_usd: closed_pnl_usd.round_dp(4),
+            closed_gross_pnl_usd: closed_gross_pnl_usd.round_dp(4),
             realized_pnl_usd: inst.realized_pnl_usd,
-            cumulative_fees_usd: rt.cumulative_fees_usd,
+            cumulative_fees_usd,
+            fee_pnl_usd,
+            open_positions_count: 0,
+            unrealized_pnl_usd: Decimal::ZERO,
             max_loss_usd: inst.max_loss_usd,
             loss_protection_action: inst.loss_protection_action,
             current_tracked_loss_usd: tracked_loss,
@@ -1179,5 +1359,199 @@ impl RuleAndInstanceEngine {
             }
         }
     }
+}
 
+#[cfg(test)]
+mod instance_accounting_tests {
+    use super::*;
+    use crate::types::{ExecutionReport, ExecutionStatus, FleetClusterSnapshot, StrategyKind};
+    use uuid::Uuid;
+
+    fn empty_fleet_snap() -> FleetClusterSnapshot {
+        FleetClusterSnapshot {
+            architecture_mode: "distributed".to_string(),
+            separated_frontend_ready: true,
+            admin_api_origin: String::new(),
+            desk_api_origin: String::new(),
+            online_workers_count: 0,
+            draining_workers_count: 0,
+            offline_workers_count: 0,
+            auto_failover_enabled: true,
+            global_trading_paused: false,
+            lease_ttl_ms: 10_000,
+            heartbeat_timeout_ms: 15_000,
+            cluster_exposure_used_usd: Decimal::ZERO,
+            cluster_exposure_limit_usd: dec!(10000),
+            cluster_realized_pnl_usd: Decimal::ZERO,
+            nodes: Vec::new(),
+            assignments: Vec::new(),
+            recent_failovers: Vec::new(),
+        }
+    }
+
+    fn mk_exec(
+        exec_id: Uuid,
+        opp_id: Uuid,
+        inst_id: &str,
+        status: ExecutionStatus,
+        realized_pnl_usd: Decimal,
+        total_fees_usd: Decimal,
+        notes: &str,
+        ts: i64,
+    ) -> ExecutionReport {
+        ExecutionReport {
+            execution_id: exec_id,
+            execution_instance_id: Some(inst_id.to_string()),
+            opportunity_id: opp_id,
+            strategy: StrategyKind::Dislocation,
+            summary: notes.to_string(),
+            status,
+            notional_usd: dec!(25),
+            expected_profit_usd: dec!(0.05),
+            realized_pnl_usd,
+            total_fees_usd,
+            leg_results: Vec::new(),
+            rollback_results: Vec::new(),
+            total_latency_us: 250,
+            timestamp_ms: ts,
+            notes: notes.to_string(),
+        }
+    }
+
+    #[test]
+    fn directional_round_trip_win_rate_closed_pnl_and_fee_pnl_conserve_and_dedup() {
+        let engine = RuleAndInstanceEngine::new_with_db_and_seed(None, false);
+        let reg = AccountRegistry::default();
+        let fleet = empty_fleet_snap();
+        let inst = StrategyInstance {
+            instance_id: "live-swing".to_string(),
+            name: "Swing".to_string(),
+            archetype: StrategyArchetype::QuantMtfTrendTrailing,
+            stage: InstanceLifecycleStage::ProductionLive,
+            enabled: true,
+            ..StrategyInstance::default()
+        };
+        engine.upsert_instance(inst);
+
+        // 1. 仅 1 笔在途开仓（尚未平仓）=> 胜率必须 Fail-Closed 为 None，不把开仓手续费错算成亏损平仓
+        let open_id = Uuid::new_v4();
+        let open_rep = mk_exec(
+            open_id,
+            Uuid::new_v4(),
+            "live-swing",
+            ExecutionStatus::Filled,
+            dec!(-0.0100),
+            dec!(0.0100),
+            "Directional quant Perp leg executed",
+            1_000,
+        );
+        engine.record_instance_execution("live-swing", &open_rep, true);
+        let v0 = engine
+            .get_instance_monitor_view("live-swing", &reg, &fleet)
+            .unwrap();
+        assert_eq!(v0.closed_trades_count, 0);
+        assert_eq!(v0.win_rate_pct, None);
+        assert_eq!(v0.closed_pnl_usd, Decimal::ZERO);
+        assert_eq!(v0.cumulative_fees_usd, dec!(0.0100));
+        assert_eq!(v0.fee_pnl_usd, dec!(-0.0100));
+
+        // 2. 2 胜 1 负平仓（含 1 笔重复重放检验幂等）
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let p3 = Uuid::new_v4();
+        let reps = [
+            mk_exec(p1, Uuid::new_v4(), "live-swing", ExecutionStatus::Filled, dec!(-0.0100), dec!(0.0100), "entry", 2_000),
+            mk_exec(Uuid::new_v4(), p1, "live-swing", ExecutionStatus::Filled, dec!(0.0900), dec!(0.0100), &format!("[CLOSE_DIRECTIONAL:{p1}:TRAILING_STOP]"), 3_000),
+            mk_exec(p2, Uuid::new_v4(), "live-swing", ExecutionStatus::Filled, dec!(-0.0100), dec!(0.0100), "entry", 4_000),
+            mk_exec(Uuid::new_v4(), p2, "live-swing", ExecutionStatus::Filled, dec!(0.0500), dec!(0.0100), &format!("[CLOSE_DIRECTIONAL:{p2}:TAKE_PROFIT]"), 5_000),
+            mk_exec(p3, Uuid::new_v4(), "live-swing", ExecutionStatus::Filled, dec!(-0.0100), dec!(0.0100), "entry", 6_000),
+            mk_exec(Uuid::new_v4(), p3, "live-swing", ExecutionStatus::Filled, dec!(-0.0500), dec!(0.0100), &format!("[CLOSE_DIRECTIONAL:{p3}:STOP_LOSS]"), 7_000),
+        ];
+        for r in &reps {
+            engine.record_instance_execution("live-swing", r, true);
+            // 重复投递同一 execution_id 必须完全幂等
+            engine.record_instance_execution("live-swing", r, true);
+        }
+
+        let v = engine
+            .get_instance_monitor_view("live-swing", &reg, &fleet)
+            .unwrap();
+        // p1 net = +0.09 - 0.01 = +0.08 (gross = +0.10, fees = 0.02)
+        // p2 net = +0.05 - 0.01 = +0.04 (gross = +0.06, fees = 0.02)
+        // p3 net = -0.05 - 0.01 = -0.06 (gross = -0.04, fees = 0.02)
+        assert_eq!(v.closed_trades_count, 3);
+        assert_eq!(v.winning_trades_count, 2);
+        assert_eq!(v.losing_trades_count, 1);
+        assert_eq!(v.win_rate_pct, Some(dec!(66.7)));
+        assert_eq!(v.profit_factor, Some(dec!(2.00)));
+        assert_eq!(v.closed_pnl_usd, dec!(0.0600));
+        assert_eq!(v.closed_gross_pnl_usd, dec!(0.1200));
+        // 含在途 open_rep 手续费 0.01 + 3 笔闭环双边手续费 0.06 = 0.07
+        assert_eq!(v.cumulative_fees_usd, dec!(0.0700));
+        assert_eq!(v.fee_pnl_usd, dec!(-0.0700));
+        // 累计已实现盈亏 = 闭环净盈亏 0.0600 - 在途开仓费 0.0100 = 0.0500
+        assert_eq!(v.realized_pnl_usd, dec!(0.0500));
+    }
+
+    #[test]
+    fn paired_two_leg_close_groups_into_single_round_trip_trade() {
+        let engine = RuleAndInstanceEngine::new_with_db_and_seed(None, false);
+        let reg = AccountRegistry::default();
+        let fleet = empty_fleet_snap();
+        let inst = StrategyInstance {
+            instance_id: "live-pair".to_string(),
+            name: "Pair".to_string(),
+            archetype: StrategyArchetype::QuantPairMeanReversion,
+            stage: InstanceLifecycleStage::ProductionLive,
+            enabled: true,
+            ..StrategyInstance::default()
+        };
+        engine.upsert_instance(inst);
+
+        let group_id = Uuid::new_v4();
+        let entry = mk_exec(
+            group_id,
+            Uuid::new_v4(),
+            "live-pair",
+            ExecutionStatus::Filled,
+            dec!(-0.0200),
+            dec!(0.0200),
+            "Pair entry",
+            1_000,
+        );
+        let close_leg1 = mk_exec(
+            Uuid::new_v4(),
+            group_id,
+            "live-pair",
+            ExecutionStatus::Filled,
+            dec!(0.0800),
+            dec!(0.0100),
+            &format!("[CLOSE_DIRECTIONAL:{group_id}:PAIR_TP]"),
+            2_000,
+        );
+        let close_leg2 = mk_exec(
+            Uuid::new_v4(),
+            group_id,
+            "live-pair",
+            ExecutionStatus::Filled,
+            dec!(-0.0300),
+            dec!(0.0100),
+            &format!("[CLOSE_DIRECTIONAL:{}:PAIR_TP]", Uuid::new_v4()),
+            2_001,
+        );
+        for r in [&entry, &close_leg1, &close_leg2] {
+            engine.record_instance_execution("live-pair", r, true);
+        }
+        let v = engine
+            .get_instance_monitor_view("live-pair", &reg, &fleet)
+            .unwrap();
+        assert_eq!(v.closed_trades_count, 1);
+        assert_eq!(v.winning_trades_count, 1);
+        assert_eq!(v.losing_trades_count, 0);
+        assert_eq!(v.win_rate_pct, Some(dec!(100.0)));
+        // 0.08 - 0.03 - 0.02(entry fee) = +0.0300
+        assert_eq!(v.closed_pnl_usd, dec!(0.0300));
+        assert_eq!(v.cumulative_fees_usd, dec!(0.0400));
+        assert_eq!(v.fee_pnl_usd, dec!(-0.0400));
+    }
 }

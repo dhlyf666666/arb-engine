@@ -288,6 +288,18 @@ impl StrategyArchetype {
         )
     }
 
+    /// 判断该策略模型是否跨时间持有头寸并在后续触发平仓回报（区别于单次原子闭环的跨所现价差/三角/稳定币桥模型）。
+    pub fn holds_position_lifecycle(self) -> bool {
+        self.is_intentional_unhedged_perp_strategy()
+            || matches!(
+                self,
+                Self::PerpBasisMeanReversion
+                    | Self::LeadLagMakerBasisMr
+                    | Self::DerivativesFundingLifecycle
+                    | Self::CrossPerpFundingArb
+            )
+    }
+
     /// 返回该策略模型推荐的默认最优永续合约杠杆倍数（纯现货模型返回 `1x`）。
     pub fn default_optimal_leverage(self) -> Decimal {
         match self {

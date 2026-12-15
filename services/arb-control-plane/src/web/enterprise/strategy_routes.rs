@@ -302,9 +302,7 @@ fn assemble_instance_detail_response(
         &engine.account_registry,
         &fleet_snap,
     )?;
-    let open_upnl = engine.compute_instance_open_unrealized_pnl(&inst);
-    detail.current_tracked_loss_usd = inst.current_tracked_loss_usd(open_upnl);
-    engine.enrich_instance_live_status(&mut detail, &pool_conflicts);
+    engine.enrich_instance_monitor_view(&inst, &mut detail, &pool_conflicts);
     let strategy_ledger = engine.build_strategy_detail_ledger(&inst);
     Some(json!({
         "ok": true,

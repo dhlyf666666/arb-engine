@@ -1530,7 +1530,7 @@ impl PositionManager {
         ExecutionReport {
             execution_id: Uuid::new_v4(),
             execution_instance_id: pos.opening_strategy_id.clone(),
-            opportunity_id: pos.id,
+            opportunity_id: pos.pair_group_id.unwrap_or(pos.id),
             strategy: pos.strategy,
             summary: format!(
                 "{} Directional Unwind [{}] {:?} {} @ {} (PnL {:+.4} USD)",
