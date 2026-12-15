@@ -578,16 +578,16 @@ struct ClosedRoundTripAcc {
 
 /// 判断成交回报是否为崩溃恢复无资金变动的零损益审计占位记录。
 fn is_crash_recovery_noop(exec: &crate::types::ExecutionReport) -> bool {
-    exec.notes.starts_with("[CRASH_WAL_RECOVERY:")
+    exec.notes.contains("[CRASH_WAL_RECOVERY:")
         && exec.realized_pnl_usd.is_zero()
         && exec.total_fees_usd.is_zero()
 }
 
-/// 判断成交回报是否为持仓平仓或主动减仓回滚回报。
+/// 判断成交回报是否为持仓平仓或主动减仓回滚回报（兼容工作节点遥测附加的 `[node:<id>] ` 前缀）。
 fn is_close_execution_report(exec: &crate::types::ExecutionReport) -> bool {
-    exec.notes.starts_with("[CLOSE_DIRECTIONAL:")
-        || exec.notes.starts_with("[CLOSE_POSITION")
-        || exec.notes.starts_with("[UNWIND")
+    exec.notes.contains("[CLOSE_DIRECTIONAL:")
+        || exec.notes.contains("[CLOSE_POSITION")
+        || exec.notes.contains("[UNWIND")
         || (!exec.leg_results.is_empty() && exec.leg_results.iter().all(|l| l.is_rollback))
 }
 
@@ -597,7 +597,7 @@ fn resolve_close_round_trip_key(exec: &crate::types::ExecutionReport) -> uuid::U
         return exec.opportunity_id;
     }
     for prefix in ["[CLOSE_DIRECTIONAL:", "[CLOSE_POSITION:"] {
-        if let Some(rest) = exec.notes.strip_prefix(prefix) {
+        if let Some((_, rest)) = exec.notes.split_once(prefix) {
             let token = rest
                 .split([':', ']'])
                 .next()
@@ -1551,6 +1551,81 @@ mod instance_accounting_tests {
         assert_eq!(v.win_rate_pct, Some(dec!(100.0)));
         // 0.08 - 0.03 - 0.02(entry fee) = +0.0300
         assert_eq!(v.closed_pnl_usd, dec!(0.0300));
+        assert_eq!(v.cumulative_fees_usd, dec!(0.0400));
+        assert_eq!(v.fee_pnl_usd, dec!(-0.0400));
+    }
+
+    #[test]
+    fn worker_node_prefixed_close_notes_attribute_win_rate_and_closed_pnl() {
+        let engine = RuleAndInstanceEngine::new_with_db_and_seed(None, false);
+        let reg = AccountRegistry::default();
+        let fleet = empty_fleet_snap();
+        let inst = StrategyInstance {
+            instance_id: "live-bb-fade".to_string(),
+            name: "BB Fade".to_string(),
+            archetype: StrategyArchetype::QuantBollingerLimitFade,
+            stage: InstanceLifecycleStage::ProductionLive,
+            enabled: true,
+            ..StrategyInstance::default()
+        };
+        engine.upsert_instance(inst);
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let entry1 = mk_exec(
+            p1,
+            Uuid::new_v4(),
+            "live-bb-fade",
+            ExecutionStatus::Filled,
+            dec!(-0.0100),
+            dec!(0.0100),
+            "[node:worker-tyo-prod-01] Directional entry",
+            1_000,
+        );
+        // 含 [node:...] 前缀且 opportunity_id 为 nil，验证 split_once 提取 UUID 配对开仓手续费
+        let close1 = mk_exec(
+            Uuid::new_v4(),
+            Uuid::nil(),
+            "live-bb-fade",
+            ExecutionStatus::Filled,
+            dec!(0.0600),
+            dec!(0.0100),
+            &format!("[node:worker-tyo-prod-01] [CLOSE_DIRECTIONAL:{p1}:TAKE_PROFIT] LTC/USDT"),
+            2_000,
+        );
+        let entry2 = mk_exec(
+            p2,
+            Uuid::new_v4(),
+            "live-bb-fade",
+            ExecutionStatus::Filled,
+            dec!(-0.0100),
+            dec!(0.0100),
+            "[node:worker-tyo-prod-01] Directional entry",
+            3_000,
+        );
+        let close2 = mk_exec(
+            Uuid::new_v4(),
+            p2,
+            "live-bb-fade",
+            ExecutionStatus::Filled,
+            dec!(-0.0400),
+            dec!(0.0100),
+            &format!("[node:worker-tyo-prod-01] [CLOSE_DIRECTIONAL:{p2}:STOP_LOSS] LTC/USDT"),
+            4_000,
+        );
+        for r in [&entry1, &close1, &entry2, &close2] {
+            engine.record_instance_execution("live-bb-fade", r, true);
+        }
+
+        let v = engine
+            .get_instance_monitor_view("live-bb-fade", &reg, &fleet)
+            .unwrap();
+        assert_eq!(v.closed_trades_count, 2);
+        assert_eq!(v.winning_trades_count, 1);
+        assert_eq!(v.losing_trades_count, 1);
+        assert_eq!(v.win_rate_pct, Some(dec!(50.0)));
+        // p1 net = +0.06 - 0.01 = +0.05; p2 net = -0.04 - 0.01 = -0.05 => closed_pnl = 0.0000
+        assert_eq!(v.closed_pnl_usd, dec!(0.0000));
         assert_eq!(v.cumulative_fees_usd, dec!(0.0400));
         assert_eq!(v.fee_pnl_usd, dec!(-0.0400));
     }

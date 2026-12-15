@@ -360,32 +360,82 @@ pub async fn toggle_instance_enabled(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let Some(updated) = engine
-        .rule_engine
-        .set_instance_enabled(&instance_id, req.enabled)
-    else {
+    let Some(inst) = engine.rule_engine.get_instance(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Strategy instance not found" })),
         )
             .into_response();
     };
-    let _ = engine.reconcile_subscriptions();
-    engine.fleet.notify_control_change();
     let mut close_report = None;
     let mut sell_report = None;
-    if !req.enabled && req.auto_close_positions {
-        close_report = Some(
-            engine
-                .close_strategy_positions(&updated, None, None, None, "停止策略并一键平仓止损")
-                .await,
-        );
+    let stop_with_unwind = !req.enabled && (req.auto_close_positions || req.auto_sell_spot);
+    if stop_with_unwind {
+        let _ = engine
+            .rule_engine
+            .set_instance_pause_new_orders(&instance_id, true);
+        let _ = engine.reconcile_subscriptions();
+        engine.fleet.notify_control_change();
+        let mut all_verified = true;
+        if req.auto_close_positions {
+            let rep = engine
+                .close_strategy_positions(&inst, None, None, None, "停止策略并一键平仓止损")
+                .await;
+            if !rep["verified_flat"].as_bool().unwrap_or(false) {
+                all_verified = false;
+            }
+            close_report = Some(rep);
+        }
+        if req.auto_sell_spot && inst.archetype.uses_spot() {
+            let rep = engine
+                .sell_strategy_spot_inventory(&inst, None, None)
+                .await;
+            let sell_ok = rep
+                .get("verified_flat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    rep["errors"].as_array().is_none_or(Vec::is_empty)
+                });
+            if !sell_ok {
+                all_verified = false;
+            }
+            sell_report = Some(rep);
+        }
+        if all_verified {
+            let _ = engine.rule_engine.set_instance_enabled(&instance_id, false);
+            if let Some(ref mut rep) = close_report {
+                rep["strategy_stopped"] = json!(true);
+            }
+        } else if let Some(ref mut rep) = close_report {
+            rep["strategy_stopped"] = json!(false);
+        }
+    } else if engine
+        .rule_engine
+        .set_instance_enabled(&instance_id, req.enabled)
+        .is_none()
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+        )
+            .into_response();
     }
-    if !req.enabled && req.auto_sell_spot && updated.archetype.uses_spot() {
-        sell_report = Some(engine.sell_strategy_spot_inventory(&updated, None, None).await);
-    }
+    let updated = engine
+        .rule_engine
+        .get_instance(&instance_id)
+        .unwrap_or(inst);
+    let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
     engine.publish_rcu_snapshot();
-    let action_desc = if req.enabled { "已启动策略" } else { "已停止策略" };
+    let action_desc = if updated.enabled {
+        if stop_with_unwind {
+            "已冻结新开仓但平仓尚未完全确认，暂缓停用策略"
+        } else {
+            "已启动策略"
+        }
+    } else {
+        "已停止策略"
+    };
     engine.audit_store.record(
         sess.username,
         "instances",
@@ -482,19 +532,13 @@ pub async fn close_instance_positions(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let Some(mut inst) = engine.rule_engine.get_instance(&instance_id) else {
+    let Some(inst) = engine.rule_engine.get_instance(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Strategy instance not found" })),
         )
             .into_response();
     };
-    if req.also_stop_strategy && inst.enabled {
-        if let Some(stopped) = engine.rule_engine.set_instance_enabled(&instance_id, false) {
-            inst = stopped;
-            let _ = engine.reconcile_subscriptions();
-        }
-    }
     let reason = if req.also_stop_strategy {
         "策略止损停跑并平仓"
     } else if req.symbol.is_some() || req.hedged_position_id.is_some() {
@@ -502,7 +546,7 @@ pub async fn close_instance_positions(
     } else {
         "策略一键平仓"
     };
-    let report = engine
+    let mut report = engine
         .close_strategy_positions(
             &inst,
             req.exchange,
@@ -511,13 +555,28 @@ pub async fn close_instance_positions(
             reason,
         )
         .await;
+    let verified_flat = report["verified_flat"].as_bool().unwrap_or(false);
+    if req.also_stop_strategy && verified_flat {
+        if engine
+            .rule_engine
+            .set_instance_enabled(&instance_id, false)
+            .is_some()
+        {
+            let _ = engine.reconcile_subscriptions();
+            engine.fleet.notify_control_change();
+            engine.publish_rcu_snapshot();
+        }
+        report["strategy_stopped"] = json!(true);
+    } else {
+        report["strategy_stopped"] = json!(!inst.enabled);
+    }
     engine.audit_store.record(
         sess.username,
         "positions",
         "close_instance_positions",
         format!(
-            "Instance '{}' close positions (stop={}, ex={:?}, sym={:?}): {}",
-            instance_id, req.also_stop_strategy, req.exchange, req.symbol, report
+            "Instance '{}' close positions (stop={}, verified_flat={}, ex={:?}, sym={:?}): {}",
+            instance_id, req.also_stop_strategy, verified_flat, req.exchange, req.symbol, report
         ),
         engine.config_mgr.version(),
     );
@@ -546,22 +605,32 @@ pub async fn sell_instance_spot(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let Some(mut inst) = engine.rule_engine.get_instance(&instance_id) else {
+    let Some(inst) = engine.rule_engine.get_instance(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Strategy instance not found" })),
         )
             .into_response();
     };
-    if req.also_stop_strategy && inst.enabled {
-        if let Some(stopped) = engine.rule_engine.set_instance_enabled(&instance_id, false) {
-            inst = stopped;
-            let _ = engine.reconcile_subscriptions();
-        }
-    }
-    let report = engine
+    let mut report = engine
         .sell_strategy_spot_inventory(&inst, req.exchange, req.asset.as_deref())
         .await;
+    let sell_verified = report
+        .get("verified_flat")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| report["errors"].as_array().is_none_or(Vec::is_empty));
+    if req.also_stop_strategy && inst.enabled && sell_verified {
+        if engine
+            .rule_engine
+            .set_instance_enabled(&instance_id, false)
+            .is_some()
+        {
+            let _ = engine.reconcile_subscriptions();
+            engine.fleet.notify_control_change();
+            engine.publish_rcu_snapshot();
+        }
+        report["strategy_stopped"] = json!(true);
+    }
     engine.audit_store.record(
         sess.username,
         "portfolio",

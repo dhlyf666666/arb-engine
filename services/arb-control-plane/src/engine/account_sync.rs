@@ -511,7 +511,7 @@ impl ArbitrageEngine {
 
     /// 在用最新 `exchange_ledger` 覆盖本地 `AccountPortfolio` 前先执行真实交叉对账（超差自动告警并暂停受影响策略新单），
     /// 且在交易所/子账户同步失败（`sync_ok == false`）时绝不抹空内存已有永续持仓。
-    fn reconcile_portfolio_and_positions_from_ledger(
+    pub(super) fn reconcile_portfolio_and_positions_from_ledger(
         &self,
         live_exchanges: &std::collections::HashSet<ExchangeId>,
         had_prior_sync: bool,

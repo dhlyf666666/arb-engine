@@ -650,6 +650,113 @@ impl WorkerExecutionNode {
         }
     }
 
+    /// 为强制平仓解析策略关联的子账户映射以及可安全执行交易所级直连撤单/清仓的独占 `(交易所, 子账户, 币对列表)` 作用域。
+    fn resolve_exclusive_unwind_scopes(
+        &self,
+        instance_id: Option<&str>,
+        account_id: Option<&str>,
+        exchange_filter: Option<ExchangeId>,
+        symbol_filter: Option<&str>,
+    ) -> (
+        std::collections::BTreeMap<ExchangeId, String>,
+        Vec<(ExchangeId, String, Vec<String>)>,
+    ) {
+        let mut fallback_scoped = std::collections::BTreeMap::new();
+        let mut exclusive_scopes: Vec<(ExchangeId, String, Vec<String>)> = Vec::new();
+        let leases_arc = self.leased_instances.load_full();
+        let leases_slice: &[StrategyAssignmentLease] =
+            leases_arc.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+
+        if let Some(inst) = instance_id {
+            let target_lease = leases_slice.iter().find(|l| l.instance_id == inst);
+            let mut ex_to_acc: std::collections::BTreeMap<ExchangeId, String> =
+                std::collections::BTreeMap::new();
+            let mut candidate_syms: Vec<String> = Vec::new();
+            if let Some(lease) = target_lease {
+                candidate_syms = lease.symbols.clone();
+                for (k, acc) in &lease.claimed_accounts {
+                    if let Some((ex_raw, _)) = k.split_once(':') {
+                        if let Some(ex) = ExchangeId::ALL
+                            .iter()
+                            .copied()
+                            .find(|e| e.as_str().eq_ignore_ascii_case(ex_raw))
+                        {
+                            ex_to_acc.entry(ex).or_insert_with(|| acc.clone());
+                        }
+                    }
+                }
+                for acc in &lease.account_ids {
+                    for ex in &lease.allowed_exchanges {
+                        if self
+                            .credential_vault
+                            .all_configured_accounts_for(*ex)
+                            .iter()
+                            .any(|c| c.account_id == *acc)
+                        {
+                            ex_to_acc.entry(*ex).or_insert_with(|| acc.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(explicit_acc) = account_id.filter(|s| !s.trim().is_empty()) {
+                for ex in ExchangeId::ALL {
+                    if exchange_filter.is_none_or(|f| f == ex)
+                        && self
+                            .credential_vault
+                            .all_configured_accounts_for(ex)
+                            .iter()
+                            .any(|c| c.account_id == explicit_acc)
+                    {
+                        ex_to_acc.insert(ex, explicit_acc.to_string());
+                    }
+                }
+            }
+            if let Some(sym) = symbol_filter.filter(|s| !s.trim().is_empty()) {
+                candidate_syms = vec![sym.to_uppercase()];
+            }
+            for (ex, acc) in &ex_to_acc {
+                if exchange_filter.is_some_and(|f| f != *ex) {
+                    continue;
+                }
+                fallback_scoped.insert(*ex, acc.clone());
+                let exclusive_syms: Vec<String> = candidate_syms
+                    .iter()
+                    .filter(|sym| {
+                        !leases_slice.iter().any(|other| {
+                            other.instance_id != inst
+                                && other.enabled
+                                && other.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym))
+                                && (other.account_ids.iter().any(|a| a == acc)
+                                    || other.claimed_accounts.values().any(|a| a == acc))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if !exclusive_syms.is_empty() {
+                    exclusive_scopes.push((*ex, acc.clone(), exclusive_syms));
+                }
+            }
+        } else if let Some(explicit_acc) = account_id.filter(|s| !s.trim().is_empty()) {
+            let syms = symbol_filter
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| vec![s.to_uppercase()])
+                .unwrap_or_default();
+            for ex in ExchangeId::ALL {
+                if exchange_filter.is_none_or(|f| f == ex)
+                    && self
+                        .credential_vault
+                        .all_configured_accounts_for(ex)
+                        .iter()
+                        .any(|c| c.account_id == explicit_acc)
+                {
+                    fallback_scoped.insert(ex, explicit_acc.to_string());
+                    exclusive_scopes.push((ex, explicit_acc.to_string(), syms.clone()));
+                }
+            }
+        }
+        (fallback_scoped, exclusive_scopes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_unwind_positions_command(
         &self,
@@ -666,10 +773,33 @@ impl WorkerExecutionNode {
             // 管控面下发平仓指令前已在数据库将 pause_new_orders 置为 true；此处仅做瞬态本地围栏，绝不写入永久故障锁以免阻断后续恢复接单。
             self.pause_instance_new_orders_transient(inst);
         }
-        let canceled = self.cancel_all_resting_orders(instance_id).await;
+        let is_live = self.config_mgr.get().execution_mode == arb_config::ExecutionMode::Live;
+        let (fallback_scoped, exclusive_scopes) = self.resolve_exclusive_unwind_scopes(
+            instance_id,
+            account_id,
+            exchange_filter,
+            symbol_filter,
+        );
+        let mut canceled = self.cancel_all_resting_orders(instance_id).await;
+        if is_live && instance_id.is_some() {
+            for (ex, acc_id, syms) in &exclusive_scopes {
+                let scope_map = HashMap::from([(*ex, acc_id.clone())]);
+                for sym in syms {
+                    canceled += self
+                        .credential_vault
+                        .with_scoped_accounts(
+                            scope_map.clone(),
+                            self.live_executor
+                                .cancel_all_open_orders(Some(*ex), Some(sym.as_str())),
+                        )
+                        .await;
+                }
+            }
+        }
         let dyn_exec: Arc<dyn ExchangeExecutor> = Arc::new(self.dynamic_executor());
         let mut closed_legs = 0usize;
         let mut all_ok = true;
+        let mut err_notes: Vec<String> = Vec::new();
 
         let open_hedged = self.position_mgr.all_positions();
         for pos in open_hedged {
@@ -725,25 +855,63 @@ impl WorkerExecutionNode {
                     closed_legs += rep.leg_results.len();
                     self.record_closed_position_outcome(&closed, rep);
                 }
-                Err(_) => {
+                Err(err) => {
                     all_ok = false;
+                    err_notes.push(format!("hedged {}: {}", pos.symbol, err));
                 }
             }
         }
 
-        let dir_reports = self
+        let (dir_reports, remaining_dir) = self
             .position_mgr
-            .settle_due_directional_positions_with_vault(
+            .force_close_directional_positions_with_vault(
+                instance_id,
+                exchange_filter,
+                symbol_filter,
+                (close_perp, liquidate_spot),
                 &self.store,
-                dyn_exec,
+                Arc::clone(&dyn_exec),
                 Some(&self.credential_vault),
+                &fallback_scoped,
+                "FORCE_UNWIND",
             )
             .await;
         for rep in dir_reports {
             closed_legs += rep.leg_results.len();
             self.record_closed_directional_outcome(rep);
         }
+        if remaining_dir > 0 {
+            all_ok = false;
+            err_notes.push(format!("remaining_directional_positions={}", remaining_dir));
+        }
 
+        if is_live && close_perp {
+            for (ex, acc_id, syms) in &exclusive_scopes {
+                let sym_allow = (!syms.is_empty()).then_some(syms.as_slice());
+                let scope_map = HashMap::from([(*ex, acc_id.clone())]);
+                let flatten_rep = self
+                    .credential_vault
+                    .with_scoped_accounts(
+                        scope_map,
+                        self.live_executor
+                            .flatten_scoped_live_perp_positions(&[*ex], sym_allow, &[]),
+                    )
+                    .await;
+                closed_legs += flatten_rep.binance_closed
+                    + flatten_rep.hyperliquid_closed
+                    + flatten_rep.other_closed;
+                if !flatten_rep.errors.is_empty() {
+                    all_ok = false;
+                    err_notes.extend(flatten_rep.errors);
+                }
+            }
+        }
+
+        let detail_suffix = if err_notes.is_empty() {
+            String::new()
+        } else {
+            format!("; errors=[{}]", err_notes.join(" | "))
+        };
         WorkerControlCommandAck {
             command_id,
             node_id: node_id.to_string(),
@@ -754,8 +922,8 @@ impl WorkerExecutionNode {
             closed_legs_count: closed_legs,
             canceled_orders_count: canceled,
             message: format!(
-                "UnwindPositions finished (closed_legs={}, canceled_orders={}, ok={})",
-                closed_legs, canceled, all_ok
+                "UnwindPositions finished (closed_legs={}, canceled_orders={}, remaining_dir={}, ok={}){}",
+                closed_legs, canceled, remaining_dir, all_ok, detail_suffix
             ),
             completed_at_ms: Utc::now().timestamp_millis(),
         }

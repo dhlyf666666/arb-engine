@@ -5,7 +5,7 @@ use super::*;
 impl PositionManager {
     /// 接收工作节点上报的资金费率或基差均值回归双腿平仓回报，更新退出均价、已实现基差损益并归档持仓。
     pub fn apply_worker_funding_close(&self, report: &ExecutionReport, store: &MarketStore) {
-        let is_close_report = report.notes.starts_with("[CLOSE_POSITION:")
+        let is_close_report = report.notes.contains("[CLOSE_POSITION")
             || report.leg_results.iter().all(|l| l.is_rollback);
         if report.leg_results.len() < 2 || !is_close_report {
             return;

@@ -1234,6 +1234,147 @@ impl PositionManager {
         reports
     }
 
+    fn matches_directional_unwind_scope(
+        pos: &DirectionalLivePosition,
+        instance_id: Option<&str>,
+        exchange_filter: Option<ExchangeId>,
+        symbol_filter: Option<&str>,
+        (close_perp, liquidate_spot): (bool, bool),
+    ) -> bool {
+        let inst_ok = instance_id
+            .is_none_or(|inst| pos.opening_strategy_id.as_deref() == Some(inst));
+        let ex_ok = exchange_filter.is_none_or(|ex| pos.exchange == ex);
+        let sym_ok = symbol_filter.is_none_or(|sym| pos.symbol.eq_ignore_ascii_case(sym));
+        let kind_ok = (pos.instrument == InstrumentType::Perp && close_perp)
+            || (pos.instrument == InstrumentType::Spot && liquidate_spot);
+        inst_ok && ex_ok && sym_ok && kind_ok
+    }
+
+    /// 无视止盈/止损/时间屏障，立即以有界滑点 `IocLimit` 强制平掉匹配范围内的全部单腿及配对方向型持仓，返回 `(已成交平仓回报列表, 仍残留未平仓数量)`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn force_close_directional_positions_with_vault(
+        &self,
+        instance_id: Option<&str>,
+        exchange_filter: Option<ExchangeId>,
+        symbol_filter: Option<&str>,
+        (close_perp, liquidate_spot): (bool, bool),
+        store: &MarketStore,
+        executor: Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        fallback_scoped_accounts: &BTreeMap<ExchangeId, String>,
+        reason_tag: &str,
+    ) -> (Vec<ExecutionReport>, usize) {
+        let targets: Vec<DirectionalLivePosition> = {
+            let guard = self.directional_positions.read();
+            let mut matched_groups: Vec<Uuid> = Vec::new();
+            let mut out: Vec<DirectionalLivePosition> = Vec::new();
+            for pos in guard.iter() {
+                if Self::matches_directional_unwind_scope(
+                    pos,
+                    instance_id,
+                    exchange_filter,
+                    symbol_filter,
+                    (close_perp, liquidate_spot),
+                ) {
+                    if exchange_filter.is_none() && symbol_filter.is_none() {
+                        if let Some(gid) = pos.pair_group_id {
+                            if !matched_groups.contains(&gid) {
+                                matched_groups.push(gid);
+                            }
+                        }
+                    }
+                    out.push(pos.clone());
+                }
+            }
+            if !matched_groups.is_empty() {
+                for pos in guard.iter() {
+                    if pos
+                        .pair_group_id
+                        .is_some_and(|gid| matched_groups.contains(&gid))
+                        && !out.iter().any(|existing| existing.id == pos.id)
+                    {
+                        out.push(pos.clone());
+                    }
+                }
+            }
+            out
+        };
+
+        let mut reports = Vec::new();
+        for pos in targets {
+            let exit_side = pos.side.opposite();
+            let ref_px = store
+                .get_book(pos.exchange, &pos.symbol, pos.instrument)
+                .and_then(|b| match pos.side {
+                    Side::Buy => b.best_bid().map(|l| l.price),
+                    Side::Sell => b.best_ask().map(|l| l.price),
+                })
+                .filter(|px| *px > Decimal::ZERO)
+                .unwrap_or(pos.entry_price);
+            let collar_px = self.compute_bounded_exit_limit_price(
+                pos.exchange,
+                &pos.symbol,
+                pos.instrument,
+                exit_side,
+                ref_px,
+            );
+            let close_req = OrderRequest {
+                client_order_id: crate::execution::next_neutral_client_order_id('u'),
+                exchange: pos.exchange,
+                symbol: pos.symbol.clone(),
+                instrument: pos.instrument,
+                side: exit_side,
+                order_type: OrderType::IocLimit,
+                quantity: pos.base_qty,
+                limit_price: Some(collar_px),
+                is_rollback: false,
+                reduce_only: pos.instrument == InstrumentType::Perp,
+            };
+            let chosen_accounts = if pos.scoped_accounts.is_empty() {
+                fallback_scoped_accounts
+            } else {
+                &pos.scoped_accounts
+            };
+            let exit_res = Self::execute_scoped_exit_leg(
+                &executor,
+                vault,
+                chosen_accounts,
+                0,
+                close_req,
+            )
+            .await;
+            if !exit_res.success || exit_res.is_ambiguous() || exit_res.filled_qty <= Decimal::ZERO
+            {
+                continue;
+            }
+            let filled = exit_res.filled_qty.min(pos.base_qty);
+            let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
+            let closed_slice = self.apply_directional_exit_fill(&pos, filled, remaining);
+            reports.push(Self::build_directional_close_report(
+                &closed_slice,
+                exit_res,
+                store,
+                reason_tag,
+            ));
+        }
+
+        let remaining_count = self
+            .directional_positions
+            .read()
+            .iter()
+            .filter(|pos| {
+                Self::matches_directional_unwind_scope(
+                    pos,
+                    instance_id,
+                    exchange_filter,
+                    symbol_filter,
+                    (close_perp, liquidate_spot),
+                )
+            })
+            .count();
+        (reports, remaining_count)
+    }
+
     fn apply_directional_exit_fill(
         &self,
         pos: &DirectionalLivePosition,
@@ -2656,6 +2797,99 @@ mod tests {
         assert_eq!(reps_trail.len(), 1);
         assert!(reps_trail[0].summary.contains("[TRAILING_STOP]"));
         assert!(reps_trail[0].realized_pnl_usd > Decimal::ZERO);
+        assert!(mgr.all_directional_positions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn force_close_directional_positions_exits_immediately_before_barrier() {
+        struct ForceExitExec;
+        #[async_trait::async_trait]
+        impl ExchangeExecutor for ForceExitExec {
+            async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+                LegExecutionResult {
+                    leg_index,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: req.quantity,
+                    avg_fill_price: dec!(80.00),
+                    fee_usd: dec!(0.01),
+                    fee_in_base_qty: Decimal::ZERO,
+                    exchange_order_id: Some("force-exit-1".to_string()),
+                    success: true,
+                    certainty: OrderDeliveryCertainty::Confirmed,
+                    is_rollback: false,
+                    error: None,
+                    latency_us: 1000,
+                }
+            }
+        }
+
+        let store = MarketStore::new();
+        let mgr = PositionManager::new_in_memory();
+        let now_ms = Utc::now().timestamp_millis();
+        store.update_book(sample_book(
+            ExchangeId::Hyperliquid,
+            "LTC/USDT",
+            dec!(80.00),
+            dec!(80.02),
+            now_ms,
+        ));
+        let pos_id = Uuid::new_v4();
+        let pos = DirectionalLivePosition {
+            id: pos_id,
+            pair_group_id: None,
+            opening_strategy_id: Some("live-tyo-hl-quant-bb-fade".to_string()),
+            scoped_accounts: BTreeMap::new(),
+            strategy: StrategyKind::Dislocation,
+            route_key: "quant_bb_fade:hyperliquid:LTC/USDT:LONG".to_string(),
+            exchange: ExchangeId::Hyperliquid,
+            symbol: "LTC/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            base_qty: dec!(0.30),
+            entry_price: dec!(80.01),
+            notional_usd: dec!(24.00),
+            take_profit_bps: dec!(25.0),
+            stop_loss_bps: dec!(-20.0),
+            max_hold_ms: 600_000,
+            trailing_activation_bps: None,
+            trailing_retrace_bps: None,
+            peak_favorable_bps: Decimal::ZERO,
+            opened_at_ms: now_ms,
+            exchange_sighted: true,
+        };
+        mgr.directional_positions.write().push(pos);
+
+        let exit_exec: Arc<dyn ExchangeExecutor> = Arc::new(ForceExitExec);
+        // 价格与时间均未触及任何屏障：settle_due 不会平仓
+        let due_reps = mgr
+            .settle_due_directional_positions(&store, Arc::clone(&exit_exec))
+            .await;
+        assert!(due_reps.is_empty());
+        assert_eq!(mgr.all_directional_positions().len(), 1);
+
+        // force_close_directional_positions_with_vault 必须无视屏障立即平掉该单腿持仓
+        let (force_reps, remaining) = mgr
+            .force_close_directional_positions_with_vault(
+                Some("live-tyo-hl-quant-bb-fade"),
+                None,
+                None,
+                (true, false),
+                &store,
+                exit_exec,
+                None,
+                &BTreeMap::new(),
+                "FORCE_UNWIND",
+            )
+            .await;
+        assert_eq!(remaining, 0);
+        assert_eq!(force_reps.len(), 1);
+        assert!(force_reps[0]
+            .notes
+            .contains(&format!("[CLOSE_DIRECTIONAL:{pos_id}:FORCE_UNWIND]")));
         assert!(mgr.all_directional_positions().is_empty());
     }
 }

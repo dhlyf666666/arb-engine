@@ -73,6 +73,7 @@ pub struct ClusterFleetCoordinator {
     deferred_strategy_commands: Arc<RwLock<Vec<(String, WorkerControlCommand)>>>,
     pending_handoffs: Arc<DashMap<String, PendingLeaseHandoff>>,
     recent_command_acks: Arc<RwLock<VecDeque<WorkerControlCommandAck>>>,
+    ack_waiters: Arc<DashMap<Uuid, Vec<tokio::sync::oneshot::Sender<WorkerControlCommandAck>>>>,
     recent_execution_ids: Arc<Mutex<(VecDeque<Uuid>, HashSet<Uuid>)>>,
     recent_instance_leases: Arc<DashMap<(String, String), i64>>,
     cluster_lease_epoch: Arc<AtomicU64>,
@@ -125,6 +126,7 @@ impl ClusterFleetCoordinator {
             recent_command_acks: Arc::new(RwLock::new(VecDeque::with_capacity(
                 RECENT_COMMAND_ACKS_CAP,
             ))),
+            ack_waiters: Arc::new(DashMap::new()),
             recent_execution_ids: Arc::new(Mutex::new((
                 VecDeque::with_capacity(1024),
                 HashSet::with_capacity(1024),
@@ -411,16 +413,60 @@ impl ClusterFleetCoordinator {
                 self.pending_handoffs.remove(&inst_id);
                 unlocked_handoff = true;
             }
-            let mut recent = self.recent_command_acks.write();
-            if !recent.iter().any(|x| x.command_id == ack.command_id) {
-                if recent.len() >= RECENT_COMMAND_ACKS_CAP {
-                    recent.pop_back();
+            {
+                let mut recent = self.recent_command_acks.write();
+                if !recent.iter().any(|x| x.command_id == ack.command_id) {
+                    if recent.len() >= RECENT_COMMAND_ACKS_CAP {
+                        recent.pop_back();
+                    }
+                    recent.push_front(ack.clone());
                 }
-                recent.push_front(ack.clone());
+            }
+            if let Some((_, waiters)) = self.ack_waiters.remove(&ack.command_id) {
+                for tx in waiters {
+                    let _ = tx.send(ack.clone());
+                }
             }
         }
         if unlocked_handoff {
             self.notify_control_change();
+        }
+    }
+
+    /// 异步等待指定控制指令 `command_id` 的工作节点执行回执，超时后清理等待者并返回 `None`。
+    pub async fn await_command_ack(
+        &self,
+        command_id: Uuid,
+        timeout: Duration,
+    ) -> Option<WorkerControlCommandAck> {
+        if let Some(found) = self
+            .recent_command_acks
+            .read()
+            .iter()
+            .find(|a| a.command_id == command_id)
+            .cloned()
+        {
+            return Some(found);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.ack_waiters.entry(command_id).or_default().push(tx);
+        // 注册后再复查一次，消除与并发 process_command_acks 之间的竞态窗口
+        if let Some(found) = self
+            .recent_command_acks
+            .read()
+            .iter()
+            .find(|a| a.command_id == command_id)
+            .cloned()
+        {
+            self.ack_waiters.remove(&command_id);
+            return Some(found);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(ack)) => Some(ack),
+            _ => {
+                self.ack_waiters.remove(&command_id);
+                None
+            }
         }
     }
 
@@ -1249,5 +1295,42 @@ impl ClusterFleetCoordinator {
             base.planes.extend(planes);
         }
         base
+    }
+}
+
+#[cfg(test)]
+mod command_ack_waiter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn await_command_ack_resolves_immediately_on_worker_ack() {
+        let fleet = ClusterFleetCoordinator::new();
+        let cmd_id = Uuid::new_v4();
+        let fleet_bg = fleet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fleet_bg.process_command_acks(
+                "worker-tyo-01",
+                &[WorkerControlCommandAck {
+                    command_id: cmd_id,
+                    node_id: "worker-tyo-01".to_string(),
+                    node_lease_epoch: 1001,
+                    instance_id: Some("live-bb-fade".to_string()),
+                    revoked_lease_epoch: None,
+                    success: true,
+                    closed_legs_count: 1,
+                    canceled_orders_count: 2,
+                    message: "UnwindPositions finished".to_string(),
+                    completed_at_ms: Utc::now().timestamp_millis(),
+                }],
+            );
+        });
+        let ack = fleet
+            .await_command_ack(cmd_id, Duration::from_secs(2))
+            .await
+            .expect("must receive worker ack");
+        assert!(ack.success);
+        assert_eq!(ack.closed_legs_count, 1);
+        assert_eq!(ack.canceled_orders_count, 2);
     }
 }

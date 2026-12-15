@@ -441,14 +441,16 @@ impl ArbitrageEngine {
         reason: &str,
     ) -> serde_json::Value {
         if self.should_delegate_instance_orders_to_worker(&inst.instance_id) {
-            return self.delegate_strategy_unwind_to_worker(
-                inst,
-                target_ex,
-                target_sym.map(str::to_uppercase),
-                true,
-                false,
-                reason,
-            );
+            return self
+                .delegate_strategy_unwind_to_worker(
+                    inst,
+                    target_ex,
+                    target_sym.map(str::to_uppercase),
+                    true,
+                    false,
+                    reason,
+                )
+                .await;
         }
 
         let exchanges: Vec<ExchangeId> = match target_ex {
@@ -482,6 +484,10 @@ impl ArbitrageEngine {
             closed_orders.extend(paper_notes);
         }
         self.publish_rcu_snapshot();
+        let (remaining_open_positions, remaining_open_orders) =
+            self.count_scoped_open_positions_and_orders(inst, target_ex, target_sym, true);
+        let verified_flat =
+            errors.is_empty() && remaining_open_positions == 0 && remaining_open_orders == 0;
         serde_json::json!({
             "perp_closed": perp_closed,
             "hedged_closed": hedged_closed,
@@ -489,6 +495,10 @@ impl ArbitrageEngine {
             "closed_orders": closed_orders,
             "errors": errors,
             "delegated_to_worker": false,
+            "verified_flat": verified_flat,
+            "strategy_stopped": false,
+            "remaining_open_positions": remaining_open_positions,
+            "remaining_open_orders": remaining_open_orders,
         })
     }
 
@@ -496,7 +506,220 @@ impl ArbitrageEngine {
         self.should_delegate_live_orders_to_worker()
     }
 
-    pub(super) fn delegate_strategy_unwind_to_worker(
+    /// 统计策略实例在可选 `(交易所, 币对)` 过滤范围内的剩余在途实仓/对冲仓数量与交易所未结挂单数量。
+    fn count_scoped_open_positions_and_orders(
+        &self,
+        inst: &StrategyInstance,
+        target_ex: Option<ExchangeId>,
+        target_sym: Option<&str>,
+        check_perp: bool,
+    ) -> (usize, usize) {
+        let detail_ledger = self.build_strategy_detail_ledger(inst);
+        let matches_filter = |item: &serde_json::Value| -> bool {
+            let ex_ok = target_ex.is_none_or(|ex| {
+                item.get("exchange")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(ex.as_str()))
+            });
+            let sym_ok = target_sym
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|sym| {
+                    item.get("symbol")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(sym))
+                });
+            ex_ok && sym_ok
+        };
+        let open_positions = if check_perp {
+            let perps = detail_ledger["open_perp_positions"]
+                .as_array()
+                .map(|arr| arr.iter().filter(|item| matches_filter(item)).count())
+                .unwrap_or(0);
+            let hedges = detail_ledger["open_hedged_positions"]
+                .as_array()
+                .map(|arr| arr.iter().filter(|item| matches_filter(item)).count())
+                .unwrap_or(0);
+            perps + hedges
+        } else {
+            0
+        };
+        let open_orders = detail_ledger["order_history"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|item| {
+                        if !matches_filter(item) {
+                            return false;
+                        }
+                        let st = item
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_ascii_uppercase();
+                        matches!(
+                            st.as_str(),
+                            "NEW"
+                                | "OPEN"
+                                | "PARTIALLY_FILLED"
+                                | "LIVE"
+                                | "RESTING"
+                                | "ACCEPTED"
+                                | "PENDING"
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        (open_positions, open_orders)
+    }
+
+    /// 立即向策略绑定的实盘交易所账户拉取权威仓位与未结挂单状态，验证策略范围内持仓与挂单均已归零（存在短时最终一致性延迟时自动重试一次）。
+    async fn sync_scoped_instance_ledger_and_verify_flat(
+        &self,
+        inst: &StrategyInstance,
+        target_ex: Option<ExchangeId>,
+        target_sym: Option<&str>,
+        check_perp: bool,
+    ) -> (bool, usize, usize, Vec<String>) {
+        let (scoped_accounts, exclusively_owned_by_others) =
+            self.resolve_instance_account_boundaries(inst);
+        let exchanges = match target_ex {
+            Some(ex) => vec![ex],
+            None => self.resolve_instance_exchanges(inst),
+        };
+        let live_accs: Vec<crate::accounts::ExchangeAccount> = self
+            .account_registry
+            .list()
+            .into_iter()
+            .filter(|a| {
+                if !a.enabled
+                    || a.environment == crate::accounts::AccountEnvironment::LocalPaper
+                    || !a.has_api_credentials()
+                    || !exchanges.contains(&a.exchange)
+                {
+                    return false;
+                }
+                let norm = a.account_id.trim().to_lowercase();
+                if !scoped_accounts.is_empty() {
+                    scoped_accounts.contains(&norm)
+                } else {
+                    !exclusively_owned_by_others.contains(&norm)
+                }
+            })
+            .collect();
+
+        if live_accs.is_empty() {
+            let (open_pos, open_ord) =
+                self.count_scoped_open_positions_and_orders(inst, target_ex, target_sym, check_perp);
+            return (open_pos == 0 && open_ord == 0, open_pos, open_ord, Vec::new());
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(4500))
+            .build()
+            .unwrap_or_default();
+        let exec_hint_syms = self.collect_recent_execution_symbols();
+        let wallet_views = self.portfolio.snapshot_wallets(&self.store);
+        let mut last_sync_errors = Vec::new();
+        let mut last_open_pos = 0usize;
+        let mut last_open_ord = 0usize;
+
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            let had_prior_sync = self.exchange_ledger.snapshot(0, 0).last_synced_at_ms > 0;
+            let settlement = self.exchange_ledger.settlement_scope(&live_accs);
+            let mut sync_errors = Vec::new();
+            let mut synced_exchanges = std::collections::HashSet::new();
+            for acc in &live_accs {
+                let Ok((key, sec, pass)) =
+                    self.account_registry.decrypt_credentials(&acc.account_id)
+                else {
+                    sync_errors.push(format!("账户 {} 凭据解密失败，无法向交易所确认空仓", acc.account_id));
+                    continue;
+                };
+                let mut hints = self.exchange_ledger.known_symbols_for_account(&acc.account_id);
+                for sym in inst.symbols.iter().chain(exec_hint_syms.iter()) {
+                    if !hints.contains(sym) {
+                        hints.push(sym.clone());
+                    }
+                }
+                let spot_assets: Vec<String> = wallet_views
+                    .iter()
+                    .find(|w| w.exchange == acc.exchange)
+                    .map(|w| w.spot_balances.keys().cloned().collect())
+                    .unwrap_or_default();
+                let query = crate::execution::exchange_ledger::ExchangeLedgerQuery {
+                    account_id: &acc.account_id,
+                    wallet: crate::execution::live::WalletBalanceQuery {
+                        exchange: acc.exchange,
+                        is_testnet: acc.environment
+                            == crate::accounts::AccountEnvironment::ExchangeTestnet,
+                        api_key: &key,
+                        api_secret: &sec,
+                        passphrase: &pass,
+                        clock_offset_ms: acc.clock_offset_ms,
+                    },
+                    hint_symbols: &hints,
+                    spot_assets: &spot_assets,
+                };
+                self.exchange_ledger
+                    .sync_account(&client, &query, &settlement)
+                    .await;
+            }
+            self.exchange_ledger.publish_settlement(settlement);
+            let snap = self.exchange_ledger.snapshot(0, 0);
+            for acc in &live_accs {
+                match snap
+                    .account_statuses
+                    .iter()
+                    .find(|s| s.account_id == acc.account_id)
+                {
+                    Some(st) if st.sync_ok => {
+                        synced_exchanges.insert(acc.exchange);
+                    }
+                    Some(st) => {
+                        sync_errors.push(format!(
+                            "交易所账本确认失败 ({} / {}): {}",
+                            acc.exchange.as_str().to_uppercase(),
+                            acc.account_id,
+                            st.error_message.as_deref().unwrap_or("sync_ok=false")
+                        ));
+                    }
+                    None => {
+                        sync_errors.push(format!(
+                            "交易所账本无状态回执 ({} / {})",
+                            acc.exchange.as_str().to_uppercase(),
+                            acc.account_id
+                        ));
+                    }
+                }
+            }
+            if !synced_exchanges.is_empty() {
+                self.reconcile_portfolio_and_positions_from_ledger(
+                    &synced_exchanges,
+                    had_prior_sync,
+                );
+            }
+            self.publish_rcu_snapshot();
+            let (open_pos, open_ord) =
+                self.count_scoped_open_positions_and_orders(inst, target_ex, target_sym, check_perp);
+            last_open_pos = open_pos;
+            last_open_ord = open_ord;
+            last_sync_errors = sync_errors;
+            if last_sync_errors.is_empty() && open_pos == 0 && open_ord == 0 {
+                return (true, 0, 0, Vec::new());
+            }
+            if !last_sync_errors.is_empty() {
+                break;
+            }
+        }
+        (false, last_open_pos, last_open_ord, last_sync_errors)
+    }
+
+    pub(super) async fn delegate_strategy_unwind_to_worker(
         &self,
         inst: &StrategyInstance,
         target_ex: Option<ExchangeId>,
@@ -533,29 +756,101 @@ impl ArbitrageEngine {
             reason,
         );
         self.publish_rcu_snapshot();
-        let note = match &target_node {
-            Some(nid) => format!(
-                "已冻结新单并向工作节点 {} 下发 UnwindPositions 指令 ({})",
-                nid, cmd_id
-            ),
-            None => format!(
-                "已冻结新单并挂起 UnwindPositions 指令 ({})，待工作节点重连即刻执行",
-                cmd_id
-            ),
+
+        let ack_opt = if target_node.is_some() {
+            self.fleet
+                .await_command_ack(cmd_id, std::time::Duration::from_secs(10))
+                .await
+        } else {
+            None
+        };
+        let (exchange_flat, remaining_open_positions, remaining_open_orders, mut errors) = self
+            .sync_scoped_instance_ledger_and_verify_flat(
+                inst,
+                target_ex,
+                target_sym.as_deref(),
+                close_perp,
+            )
+            .await;
+
+        let worker_ack_received = ack_opt.is_some();
+        let worker_ack_success = ack_opt.as_ref().is_some_and(|a| a.success);
+        let closed_legs = ack_opt.as_ref().map(|a| a.closed_legs_count).unwrap_or(0);
+        let canceled_orders = ack_opt
+            .as_ref()
+            .map(|a| a.canceled_orders_count)
+            .unwrap_or(0);
+
+        let verified_flat = match &target_node {
+            Some(nid) => {
+                if !worker_ack_received {
+                    errors.push(format!(
+                        "等待工作节点 {} 平仓执行回执超时 ({})",
+                        nid, cmd_id
+                    ));
+                } else if !worker_ack_success {
+                    let msg = ack_opt
+                        .as_ref()
+                        .map(|a| a.message.as_str())
+                        .unwrap_or("worker reported failure");
+                    errors.push(format!("工作节点 {} 平仓未完全成功: {}", nid, msg));
+                }
+                worker_ack_success && exchange_flat
+            }
+            None => {
+                if inst.enabled || !exchange_flat {
+                    errors.push(format!(
+                        "当前无在线执行节点持有该策略租约，已冻结新开仓并挂起平仓指令 ({})",
+                        cmd_id
+                    ));
+                }
+                !inst.enabled && exchange_flat
+            }
+        };
+        if remaining_open_positions > 0 || remaining_open_orders > 0 {
+            errors.push(format!(
+                "交易所账本核验仍有未清空头寸或挂单（剩余实仓 {} 笔 / 活跃挂单 {} 笔）",
+                remaining_open_positions, remaining_open_orders
+            ));
+        }
+
+        let note = if verified_flat {
+            format!(
+                "交易所已确认策略范围内持仓与挂单归零（节点平仓腿 {}，撤单 {}）",
+                closed_legs, canceled_orders
+            )
+        } else {
+            match &target_node {
+                Some(nid) => format!(
+                    "已冻结新单并向工作节点 {} 下发 UnwindPositions 指令 ({})，但尚未确认完全空仓",
+                    nid, cmd_id
+                ),
+                None => format!(
+                    "已冻结新单并挂起 UnwindPositions 指令 ({})，待工作节点重连即刻执行",
+                    cmd_id
+                ),
+            }
         };
         serde_json::json!({
             "delegated_to_worker": true,
             "target_worker_node_id": target_node,
             "command_id": cmd_id,
-            "perp_closed": 0,
+            "worker_ack_received": worker_ack_received,
+            "worker_ack_success": worker_ack_success,
+            "verified_flat": verified_flat,
+            "strategy_stopped": false,
+            "remaining_open_positions": remaining_open_positions,
+            "remaining_open_orders": remaining_open_orders,
+            "canceled_orders_count": canceled_orders,
+            "perp_closed": closed_legs,
             "hedged_closed": 0,
-            "total_closed": 0,
+            "total_closed": closed_legs,
             "sold_count": 0,
             "total_sold_usd": Decimal::ZERO,
             "closed_orders": [note.clone()],
             "sold_items": [],
             "skipped_notes": [note],
-            "errors": [],
+            "errors": errors,
         })
     }
 
@@ -737,14 +1032,16 @@ impl ArbitrageEngine {
                 .map(str::to_uppercase)
                 .filter(|up| !STABLE_QUOTES.contains(&up.as_str()))
                 .map(|up| format!("{up}/USDT"));
-            return self.delegate_strategy_unwind_to_worker(
-                inst,
-                target_ex,
-                sym_opt,
-                false,
-                true,
-                "Manual operator spot inventory unwind via Admin Console",
-            );
+            return self
+                .delegate_strategy_unwind_to_worker(
+                    inst,
+                    target_ex,
+                    sym_opt,
+                    false,
+                    true,
+                    "Manual operator spot inventory unwind via Admin Console",
+                )
+                .await;
         }
 
         let exchanges: Vec<ExchangeId> = match target_ex {
@@ -1048,6 +1345,18 @@ impl ArbitrageEngine {
                 "触发单策略亏损保护：本周期净亏损 -${:.4}（已实现 ${:.4} + 在途浮盈亏 ${:.4}）达到保护阈值 ${:.2}，{}",
                 cur_loss, realized_cycle, open_upnl, inst.max_loss_usd, action_note
             );
+            if do_unwind && self.should_delegate_instance_orders_to_worker(&inst.instance_id) {
+                let _ = self
+                    .delegate_strategy_unwind_to_worker(
+                        &inst,
+                        None,
+                        None,
+                        inst.archetype.uses_perp(),
+                        inst.archetype.uses_spot(),
+                        "触发单策略亏损保护自动平仓",
+                    )
+                    .await;
+            }
             let Some(tripped_inst) =
                 self.rule_engine
                     .trip_instance_loss_guard(&inst.instance_id, reason.clone(), now_ms)
@@ -1055,35 +1364,23 @@ impl ArbitrageEngine {
                 continue;
             };
             let _ = self.reconcile_subscriptions();
-            if do_unwind {
-                if self.should_delegate_instance_orders_to_worker(&tripped_inst.instance_id) {
-                    let _ = self.delegate_strategy_unwind_to_worker(
+            if do_unwind && !self.should_delegate_instance_orders_to_worker(&tripped_inst.instance_id) {
+                let _ = self
+                    .close_strategy_positions(
                         &tripped_inst,
                         None,
                         None,
-                        tripped_inst.archetype.uses_perp(),
-                        tripped_inst.archetype.uses_spot(),
+                        None,
                         "触发单策略亏损保护自动平仓",
-                    );
-                } else {
+                    )
+                    .await;
+                if tripped_inst.archetype.uses_spot() {
                     let _ = self
-                        .close_strategy_positions(
-                            &tripped_inst,
-                            None,
-                            None,
-                            None,
-                            "触发单策略亏损保护自动平仓",
-                        )
+                        .sell_strategy_spot_inventory(&tripped_inst, None, None)
                         .await;
-                    if tripped_inst.archetype.uses_spot() {
-                        let _ = self
-                            .sell_strategy_spot_inventory(&tripped_inst, None, None)
-                            .await;
-                    }
                 }
-            } else {
-                self.fleet.notify_control_change();
             }
+            self.fleet.notify_control_change();
             self.audit_store.record(
                 "system_risk_guard",
                 "risk",
