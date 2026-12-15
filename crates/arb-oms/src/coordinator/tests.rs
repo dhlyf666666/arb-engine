@@ -783,3 +783,88 @@ async fn cross_quote_partial_fill_trims_base_delta_with_bounded_collar_and_sell_
         "Sell over-fill deficit must NEVER be recorded as positive sweepable spot dust!"
     );
 }
+
+#[tokio::test]
+async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_trip_circuit_breaker() {
+    struct GtxRejectExecutor {
+        seen_requests: Mutex<Vec<OrderRequest>>,
+    }
+
+    #[async_trait]
+    impl ExchangeExecutor for GtxRejectExecutor {
+        async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+            self.seen_requests.lock().push(req.clone());
+            LegExecutionResult {
+                leg_index,
+                exchange: req.exchange,
+                symbol: req.symbol,
+                instrument: req.instrument,
+                side: req.side,
+                requested_qty: req.quantity,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: Decimal::ZERO,
+                fee_usd: Decimal::ZERO,
+                fee_in_base_qty: Decimal::ZERO,
+                success: false,
+                is_rollback: false,
+                certainty: OrderDeliveryCertainty::RejectedZeroExposure,
+                exchange_order_id: None,
+                error: Some("GTX Post-Only order would cross book".to_string()),
+                latency_us: 850,
+            }
+        }
+    }
+
+    let exec = Arc::new(GtxRejectExecutor {
+        seen_requests: Mutex::new(Vec::new()),
+    });
+    let sys = SystemConfig::default();
+    let risk = RiskEngine::new(sys.risk.clone(), ExecutionMode::Paper);
+    let store = MarketStore::new();
+    let coord = ExecutionCoordinator::new_with_manager(
+        exec.clone(),
+        risk.clone(),
+        store,
+        ConfigManager::new(sys, None),
+    );
+
+    let opp = ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        algorithm: Some(AlgorithmId::QuantAdaptiveGrid),
+        route_key: "quant_grid:SOL/USDT:long:binance".to_string(),
+        summary: "ATR grid passive buy".to_string(),
+        gross_edge_bps: dec!(22.0),
+        estimated_fees_bps: dec!(6.5),
+        net_edge_bps: dec!(15.5),
+        notional_usd: dec!(100.0),
+        expected_profit_usd: dec!(0.155),
+        annualized_yield_pct: None,
+        legs: vec![PlannedLeg {
+            leg_index: 0,
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            expected_price: dec!(100.00),
+            quantity: dec!(1.0),
+            client_order_id: None,
+            reduce_only: false,
+        }],
+        detected_at_ms: Utc::now().timestamp_millis(),
+    };
+
+    // 连续 5 次 GTX 拒单：必须走 PostOnly 且绝不触发 3 次连续失败熔断器！
+    for _ in 0..5 {
+        let mut each = opp.clone();
+        each.id = Uuid::new_v4();
+        let rep = coord.execute_opportunity(&each).await;
+        assert_eq!(rep.status, ExecutionStatus::RejectedByRisk);
+    }
+    let reqs = exec.seen_requests.lock();
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs.iter().all(|r| r.order_type == OrderType::PostOnly));
+    let snap = risk.status_snapshot();
+    assert!(!snap.circuit_breaker_active);
+    assert_eq!(snap.consecutive_failures, 0);
+}

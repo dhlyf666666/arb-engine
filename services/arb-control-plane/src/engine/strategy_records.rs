@@ -74,30 +74,46 @@ fn ledger_record(mut row: Value, owner: Option<&String>) -> Value {
     row
 }
 
-/// 生成单腿对账字段，按回报中的分组标明回滚，保留失败时的实际成交量。
+/// 生成单腿对账字段，按回报中的分组标明回滚，保留失败时的实际成交量与手续费/耗时。
 pub(super) fn execution_leg(leg: &crate::types::LegExecutionResult, rollback: bool) -> Value {
     json!({
-        "exchange": leg.exchange, "instrument": leg.instrument,
-        "symbol": leg.symbol, "side": leg.side, "success": leg.success,
-        "avg_fill_price": leg.avg_fill_price, "filled_qty": leg.filled_qty,
-        "is_rollback": rollback || leg.is_rollback, "exchange_order_id": leg.exchange_order_id,
+        "exchange": leg.exchange,
+        "instrument": leg.instrument,
+        "symbol": leg.symbol,
+        "side": leg.side,
+        "success": leg.success,
+        "requested_qty": leg.requested_qty,
+        "avg_fill_price": leg.avg_fill_price,
+        "filled_qty": leg.filled_qty,
+        "fee_usd": leg.fee_usd,
+        "latency_us": leg.latency_us,
+        "is_rollback": rollback || leg.is_rollback,
+        "exchange_order_id": leg.exchange_order_id,
     })
 }
 
-/// 按执行顺序返回成交和回滚腿，只保留可展示的市场数据与订单关联信息。
+/// 按执行顺序返回成交和回滚腿，保留完整展示摘要、名义金额与订单关联信息。
 fn execution_record(execution: &ExecutionReport) -> Value {
     let fills = execution.leg_results.iter().map(|leg| execution_leg(leg, false));
     let rollbacks = execution.rollback_results.iter().map(|leg| execution_leg(leg, true));
     let legs: Vec<_> = fills.chain(rollbacks).collect();
     json!({
         "execution_instance_id": execution.execution_instance_id,
-        "execution_id": execution.execution_id, "timestamp_ms": execution.timestamp_ms,
-        "legs": legs, "status": execution.status, "total_latency_us": execution.total_latency_us,
-        "total_fees_usd": execution.total_fees_usd, "realized_pnl_usd": execution.realized_pnl_usd,
+        "execution_id": execution.execution_id,
+        "timestamp_ms": execution.timestamp_ms,
+        "strategy": execution.strategy,
+        "summary": execution.summary,
+        "notional_usd": execution.notional_usd,
+        "expected_profit_usd": execution.expected_profit_usd,
+        "legs": legs,
+        "status": execution.status,
+        "total_latency_us": execution.total_latency_us,
+        "total_fees_usd": execution.total_fees_usd,
+        "realized_pnl_usd": execution.realized_pnl_usd,
     })
 }
 
-/// 汇总单策略运行记录，候选保留各腿和判断触发条件所需的数值。
+/// 汇总单策略运行记录，候选完整保留标识、路由、摘要、毛/净差价与各腿行情。
 fn strategy_activity(view: InstanceLiveMonitorView) -> Value {
     let executions: Vec<_> = view
         .recent_executions
@@ -110,8 +126,18 @@ fn strategy_activity(view: InstanceLiveMonitorView) -> Value {
         .iter()
         .map(|candidate| {
             json!({
-                "legs": candidate.legs, "detected_at_ms": candidate.detected_at_ms,
-                "net_edge_bps": candidate.net_edge_bps, "notional_usd": candidate.notional_usd,
+                "id": candidate.id,
+                "strategy": candidate.strategy,
+                "algorithm": candidate.algorithm,
+                "route_key": candidate.route_key,
+                "summary": candidate.summary,
+                "legs": candidate.legs,
+                "detected_at_ms": candidate.detected_at_ms,
+                "gross_edge_bps": candidate.gross_edge_bps,
+                "estimated_fees_bps": candidate.estimated_fees_bps,
+                "net_edge_bps": candidate.net_edge_bps,
+                "notional_usd": candidate.notional_usd,
+                "expected_profit_usd": candidate.expected_profit_usd,
             })
         })
         .collect();
@@ -123,46 +149,167 @@ fn strategy_activity(view: InstanceLiveMonitorView) -> Value {
 }
 
 /// 同一订单键跨账户出现时取消归属，避免将另一账户的成交归给同一实例。
-fn order_records(
+fn disambiguate_order_owners(
     ledger: &ExchangeLedgerSnapshot,
     mut owners: HashMap<OrderKey, Option<String>>,
-) -> (Vec<Value>, Vec<Value>) {
+) -> HashMap<OrderKey, Option<String>> {
     let mut accounts = HashMap::new();
-    let orders = ledger.orders.iter().map(|row| {
-        let key = (
-            row.exchange,
-            row.instrument,
-            row.symbol.clone(),
-            row.order_id.clone(),
-        );
-        (key, &row.account_id, row)
+    let order_keys = ledger.orders.iter().map(|row| {
+        (
+            (row.exchange, row.instrument, row.symbol.clone(), row.order_id.clone()),
+            &row.account_id,
+        )
     });
-    let trades = ledger.trades.iter().map(|row| {
-        let key = (
-            row.exchange,
-            row.instrument,
-            row.symbol.clone(),
-            row.order_id.clone(),
-        );
-        (key, &row.account_id, row)
+    let trade_keys = ledger.trades.iter().map(|row| {
+        (
+            (row.exchange, row.instrument, row.symbol.clone(), row.order_id.clone()),
+            &row.account_id,
+        )
     });
-    let keys = orders
-        .clone()
-        .map(|(key, account, _)| (key, account))
-        .chain(trades.clone().map(|(key, account, _)| (key, account)));
-    for (key, account) in keys {
+    for (key, account) in order_keys.chain(trade_keys) {
         if owners.contains_key(&key) && *accounts.entry(key.clone()).or_insert(account) != account {
             owners.remove(&key);
         }
     }
-    let owner = |key: &OrderKey| owners.get(key).and_then(Option::as_ref);
-    let orders = orders
-        .map(|(key, _, row)| ledger_record(json!(row), owner(&key)))
+    owners
+}
+
+/// 同一订单键跨账户出现时取消归属，避免将另一账户的成交归给同一实例。
+fn order_records(
+    ledger: &ExchangeLedgerSnapshot,
+    owners: HashMap<OrderKey, Option<String>>,
+) -> (Vec<Value>, Vec<Value>) {
+    let disambiguated = disambiguate_order_owners(ledger, owners);
+    let owner = |key: &OrderKey| disambiguated.get(key).and_then(Option::as_ref);
+    let orders = ledger
+        .orders
+        .iter()
+        .map(|row| {
+            let key = (row.exchange, row.instrument, row.symbol.clone(), row.order_id.clone());
+            ledger_record(json!(row), owner(&key))
+        })
         .collect();
-    let trades = trades
-        .map(|(key, _, row)| ledger_record(json!(row), owner(&key)))
+    let trades = ledger
+        .trades
+        .iter()
+        .map(|row| {
+            let key = (row.exchange, row.instrument, row.symbol.clone(), row.order_id.clone());
+            ledger_record(json!(row), owner(&key))
+        })
         .collect();
     (orders, trades)
+}
+
+/// 按 `(account_id, exchange, instrument, uppercase_symbol)` 索引同账户已核验成交归属，供单腿永续实仓与历史平仓精准归因。
+type MarketAccountKey = (String, ExchangeId, InstrumentType, String);
+
+fn collect_attributed_market_fills(
+    ledger: &ExchangeLedgerSnapshot,
+    owners: &HashMap<OrderKey, Option<String>>,
+) -> HashMap<MarketAccountKey, Vec<(i64, String)>> {
+    let mut fills: HashMap<MarketAccountKey, Vec<(i64, String)>> = HashMap::new();
+    for tr in &ledger.trades {
+        let key = (tr.exchange, tr.instrument, tr.symbol.clone(), tr.order_id.clone());
+        let Some(owner_id) = owners.get(&key).and_then(Option::as_ref) else {
+            continue;
+        };
+        let mkey = (
+            tr.account_id.clone(),
+            tr.exchange,
+            tr.instrument,
+            tr.symbol.trim().to_uppercase(),
+        );
+        fills.entry(mkey).or_default().push((tr.timestamp_ms, owner_id.clone()));
+    }
+    for list in fills.values_mut() {
+        list.sort_by_key(|(ts, _)| *ts);
+    }
+    fills
+}
+
+/// 为当前活跃永续实仓推断唯一归属策略：优先采用同账户最新已核验成交归属，其次采用唯一绑定该 `(account_id, symbol)` 的在跑实盘策略。
+fn resolve_open_position_owner(
+    account_id: &str,
+    exchange: ExchangeId,
+    instrument: InstrumentType,
+    symbol: &str,
+    market_fills: &HashMap<MarketAccountKey, Vec<(i64, String)>>,
+    live_instances: &[StrategyInstance],
+) -> Option<String> {
+    let sym_up = symbol.trim().to_uppercase();
+    let mkey = (account_id.to_string(), exchange, instrument, sym_up.clone());
+    if let Some(list) = market_fills.get(&mkey) {
+        if let Some((latest_ts, latest_owner)) = list.last() {
+            let conflict = list
+                .iter()
+                .any(|(ts, id)| ts == latest_ts && id != latest_owner);
+            if !conflict {
+                return Some(latest_owner.clone());
+            }
+        }
+    }
+    if account_id.is_empty() {
+        return None;
+    }
+    let matched: Vec<&str> = live_instances
+        .iter()
+        .filter(|inst| {
+            inst.enabled
+                && matches!(
+                    inst.stage,
+                    crate::rules::InstanceLifecycleStage::ProductionLive
+                        | crate::rules::InstanceLifecycleStage::CanaryLive
+                )
+                && inst.account_ids.iter().any(|a| a == account_id)
+                && (inst.symbols.is_empty()
+                    || inst.symbols.iter().any(|s| s.trim().eq_ignore_ascii_case(&sym_up)))
+        })
+        .map(|inst| inst.instance_id.as_str())
+        .collect();
+    if matched.len() == 1 {
+        Some(matched[0].to_string())
+    } else {
+        None
+    }
+}
+
+/// 为历史平仓归档记录推断归属策略：匹配同账户时间窗内已核验成交归属，避免跨账户串用。
+fn resolve_closed_position_owner(
+    account_id: &str,
+    exchange: ExchangeId,
+    instrument: InstrumentType,
+    symbol: &str,
+    opened_at_ms: i64,
+    closed_at_ms: i64,
+    market_fills: &HashMap<MarketAccountKey, Vec<(i64, String)>>,
+) -> Option<String> {
+    let mkey = (
+        account_id.to_string(),
+        exchange,
+        instrument,
+        symbol.trim().to_uppercase(),
+    );
+    let list = market_fills.get(&mkey)?;
+    let window_start = if opened_at_ms > 0 {
+        opened_at_ms.saturating_sub(60_000)
+    } else {
+        closed_at_ms.saturating_sub(6 * 3_600_000)
+    };
+    let window_end = closed_at_ms.saturating_add(60_000);
+    let mut in_window: Vec<&str> = list
+        .iter()
+        .filter(|(ts, _)| *ts >= window_start && *ts <= window_end)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    in_window.sort_unstable();
+    in_window.dedup();
+    if in_window.len() == 1 {
+        return Some(in_window[0].to_string());
+    }
+    list.iter()
+        .rev()
+        .find(|(ts, _)| *ts <= window_end)
+        .map(|(_, id)| id.clone())
 }
 
 /// 仅提供核对持仓所需的交易所同步状态，避免暴露账户标识和错误详情。
@@ -248,19 +395,43 @@ impl ArbitrageEngine {
         }
         let strategies: Vec<_> = views.into_iter().map(strategy_activity).collect();
         let ledger = self.exchange_ledger.snapshot(limit, limit);
+        let disambiguated_owners = disambiguate_order_owners(&ledger, owners);
+        let market_fills = collect_attributed_market_fills(&ledger, &disambiguated_owners);
+        let all_instances = self.rule_engine.list_instances();
         let positions: Vec<_> = ledger
             .positions
             .iter()
             .take(limit)
-            .map(|p| ledger_record(json!(p), None))
+            .map(|p| {
+                let owner = resolve_open_position_owner(
+                    &p.account_id,
+                    p.exchange,
+                    p.instrument,
+                    &p.symbol,
+                    &market_fills,
+                    &all_instances,
+                );
+                ledger_record(json!(p), owner.as_ref())
+            })
             .collect();
         let history: Vec<_> = ledger
             .closed_positions
             .iter()
             .take(limit)
-            .map(|p| ledger_record(json!(p), None))
+            .map(|p| {
+                let owner = resolve_closed_position_owner(
+                    &p.account_id,
+                    p.exchange,
+                    p.instrument,
+                    &p.symbol,
+                    p.opened_at_ms,
+                    p.closed_at_ms,
+                    &market_fills,
+                );
+                ledger_record(json!(p), owner.as_ref())
+            })
             .collect();
-        let (orders, trades) = order_records(&ledger, owners);
+        let (orders, trades) = order_records(&ledger, disambiguated_owners);
         let hedges: Vec<_> = self
             .position_mgr
             .all_positions()
@@ -351,5 +522,70 @@ mod tests {
         ledger.trades.push(trade("second"));
         let (_, trades) = order_records(&ledger, owners);
         assert!(trades.iter().all(|row| row["strategy_ids"] == json!([])));
+    }
+
+    /// 核验单腿永续实仓与历史平仓按同账户已核验成交归属，不串用其他账户，且执行/候选摘要字段完整保留。
+    #[test]
+    fn single_leg_position_attribution_and_rich_records_preserve_fields() {
+        let report: ExecutionReport = serde_json::from_value(json!({
+            "execution_id": uuid::Uuid::new_v4(),
+            "execution_instance_id": "live-bb-fade",
+            "opportunity_id": uuid::Uuid::new_v4(),
+            "strategy": "dislocation",
+            "summary": "[通道极值接针] ARB/USDT Buy Hyperliquid",
+            "status": "filled",
+            "notional_usd": "25.00",
+            "expected_profit_usd": "0.05",
+            "realized_pnl_usd": "-0.01",
+            "total_fees_usd": "0.01",
+            "leg_results": [{
+                "leg_index": 0, "exchange": "hyperliquid", "symbol": "ARB/USDT", "instrument": "perp",
+                "side": "buy", "requested_qty": "80", "filled_qty": "80", "avg_fill_price": "0.3125",
+                "fee_usd": "0.01", "success": true, "is_rollback": false,
+                "exchange_order_id": "hl-99", "latency_us": 420
+            }],
+            "rollback_results": [],
+            "total_latency_us": 420,
+            "timestamp_ms": 1_760_000_010_000_i64,
+            "notes": ""
+        }))
+        .unwrap();
+        let exec_json = execution_record(&report);
+        assert_eq!(exec_json["summary"], "[通道极值接针] ARB/USDT Buy Hyperliquid");
+        assert_eq!(exec_json["notional_usd"], "25.00");
+        assert_eq!(exec_json["legs"][0]["fee_usd"], "0.01");
+
+        let mut ledger = ExchangeLedgerSnapshot::default();
+        ledger.trades.push(
+            serde_json::from_value(json!({
+                "uid": "t1", "account_id": "hl-main", "exchange": "hyperliquid", "symbol": "ARB/USDT",
+                "instrument": "perp", "trade_id": "t1", "order_id": "hl-99", "side": "buy", "role": "maker",
+                "price": "0.3125", "qty": "80", "quote_qty_usd": "25", "fee": "0.00375", "fee_asset": "USDC",
+                "realized_pnl_usd": "0", "timestamp_ms": 1_760_000_010_000_i64
+            }))
+            .unwrap(),
+        );
+        let owners = disambiguate_order_owners(&ledger, execution_owners([&report].into_iter()));
+        let fills = collect_attributed_market_fills(&ledger, &owners);
+        assert_eq!(
+            resolve_open_position_owner("hl-main", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills, &[]),
+            Some("live-bb-fade".to_string())
+        );
+        assert_eq!(
+            resolve_open_position_owner("other-acc", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills, &[]),
+            None
+        );
+        assert_eq!(
+            resolve_closed_position_owner(
+                "hl-main",
+                ExchangeId::Hyperliquid,
+                InstrumentType::Perp,
+                "ARB/USDT",
+                1_760_000_005_000_i64,
+                1_760_000_050_000_i64,
+                &fills
+            ),
+            Some("live-bb-fade".to_string())
+        );
     }
 }

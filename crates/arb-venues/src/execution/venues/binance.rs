@@ -1,7 +1,6 @@
 //! Binance 现货与 U 本位永续合约协议适配器：负责 HMAC-SHA256 签名、步长精度缓存对齐、实盘发单、按 `orderId`/`origClientOrderId` 对账查单及钱包资产解析。
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -267,8 +266,8 @@ pub async fn place_binance_order(
     let url = format!("{}{}?{}&signature={}", base_url, path, query, sig);
 
     let resp = send_order_http("Binance", client.post(&url).header("X-MBX-APIKEY", api_key)).await?;
-    let (ord_id, exec_qty, avg_px, has_sync_qty) = parse_binance_place_response(&req, &resp)?;
-    if req.order_type != OrderType::PostOnly && !has_sync_qty {
+    let (ord_id, exec_qty, avg_px, is_sync_settled) = parse_binance_place_response(&req, &resp)?;
+    if req.order_type != OrderType::PostOnly && !is_sync_settled {
         return await_binance_taker_settlement(client, vault, cfg, ws_trade, (&req, &ord_id)).await;
     }
     Ok((ord_id, exec_qty, avg_px))
@@ -287,7 +286,7 @@ async fn await_binance_taker_settlement(
         if let Ok(prog) =
             binance_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, false).await
         {
-            if prog.is_terminal {
+            if is_settled_taker_progress(&prog) {
                 return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
             }
         }
@@ -295,14 +294,20 @@ async fn await_binance_taker_settlement(
     if let Ok(prog) =
         binance_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, true).await
     {
-        if prog.is_terminal {
+        if is_settled_taker_progress(&prog) {
             return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
-        "Binance taker order {} settlement unconfirmed after micro-polls",
+        "Binance taker order {} settlement or authoritative avgPrice unconfirmed after micro-polls",
         order_id
     )))
+}
+
+/// 校验吃单查单结果是否已进入终态且具备权威成交均价（零成交或真实 `avg_fill_price > 0`）。
+#[inline]
+fn is_settled_taker_progress(prog: &MakerOrderProgress) -> bool {
+    prog.is_terminal && (prog.filled_qty <= Decimal::ZERO || prog.avg_fill_price > Decimal::ZERO)
 }
 
 fn build_binance_order_query(
@@ -356,6 +361,47 @@ fn build_binance_order_query(
     }
 }
 
+/// 判断 Binance 订单状态字符串是否已进入不可逆终态。
+#[inline]
+pub(crate) fn is_binance_terminal_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH"
+    )
+}
+
+/// 从 Binance 订单响应中提取交易所权威成交均价（依次解析 `fills` 逐笔 VWAP、`max(cumQuote, cummulativeQuoteQty) / executedQty` 与 `avgPrice`；严禁回退吃单滑点保护限价）。
+pub(crate) fn extract_binance_authoritative_fill_price(
+    resp: &Value,
+    executed_qty: Decimal,
+) -> Decimal {
+    if let Some(fills) = resp.get("fills").and_then(Value::as_array) {
+        let mut total_notional = Decimal::ZERO;
+        let mut total_qty = Decimal::ZERO;
+        for fill in fills {
+            let px = parse_json_decimal(fill.get("price"));
+            let qty = parse_json_decimal(fill.get("qty"));
+            if px > Decimal::ZERO && qty > Decimal::ZERO {
+                total_notional += px * qty;
+                total_qty += qty;
+            }
+        }
+        if total_qty > Decimal::ZERO {
+            return total_notional / total_qty;
+        }
+    }
+    let cum_quote = parse_json_decimal(resp.get("cumQuote"))
+        .max(parse_json_decimal(resp.get("cummulativeQuoteQty")));
+    if executed_qty > Decimal::ZERO && cum_quote > Decimal::ZERO {
+        return cum_quote / executed_qty;
+    }
+    let avg_px = parse_json_decimal(resp.get("avgPrice"));
+    if avg_px > Decimal::ZERO {
+        return avg_px;
+    }
+    Decimal::ZERO
+}
+
 fn parse_binance_place_response(
     req: &OrderRequest,
     resp: &Value,
@@ -380,29 +426,21 @@ fn parse_binance_place_response(
         .as_i64()
         .map(|id| id.to_string())
         .unwrap_or_else(|| "binance-live".to_string());
-    let parsed_exec = resp
-        .get("executedQty")
-        .and_then(Value::as_str)
-        .and_then(|s| Decimal::from_str(s).ok());
-    let (executed_qty, has_sync_qty) = match parsed_exec {
-        Some(q) => (q, true),
-        None => (Decimal::ZERO, false),
-    };
-    let quote_qty = resp["cummulativeQuoteQty"]
-        .as_str()
-        .or_else(|| resp["cumQuote"].as_str())
-        .and_then(|s| Decimal::from_str(s).ok())
-        .unwrap_or(Decimal::ZERO);
-    let avg_price = if executed_qty > Decimal::ZERO && quote_qty > Decimal::ZERO {
-        quote_qty / executed_qty
-    } else {
-        resp["avgPrice"]
-            .as_str()
-            .and_then(|s| Decimal::from_str(s).ok())
-            .filter(|p| *p > Decimal::ZERO)
-            .unwrap_or_else(|| req.limit_price.unwrap_or(Decimal::ZERO))
-    };
-    Ok((order_id, executed_qty, avg_price, has_sync_qty))
+    let executed_qty = parse_json_decimal(resp.get("executedQty"));
+    let auth_avg_px = extract_binance_authoritative_fill_price(resp, executed_qty);
+    if req.order_type == OrderType::PostOnly {
+        let maker_px = if auth_avg_px > Decimal::ZERO {
+            auth_avg_px
+        } else {
+            req.limit_price.unwrap_or(Decimal::ZERO)
+        };
+        return Ok((order_id, executed_qty, maker_px, true));
+    }
+    let status = resp.get("status").and_then(Value::as_str).unwrap_or_default();
+    let is_terminal = is_binance_terminal_order_status(status);
+    let is_sync_settled =
+        is_terminal && (executed_qty == Decimal::ZERO || auth_avg_px > Decimal::ZERO);
+    Ok((order_id, executed_qty, auth_avg_px, is_sync_settled))
 }
 
 fn parse_binance_order_progress(
@@ -426,36 +464,71 @@ fn parse_binance_order_progress(
         .as_i64()
         .map(|id| id.to_string())
         .unwrap_or_else(|| fallback_id.to_string());
-    let filled = resp["executedQty"]
-        .as_str()
-        .and_then(|s| Decimal::from_str(s).ok())
-        .unwrap_or(Decimal::ZERO);
-    let quote_qty = resp["cummulativeQuoteQty"]
-        .as_str()
-        .or_else(|| resp["cumQuote"].as_str())
-        .and_then(|s| Decimal::from_str(s).ok())
-        .unwrap_or(Decimal::ZERO);
-    let avg_px = if filled > Decimal::ZERO && quote_qty > Decimal::ZERO {
-        quote_qty / filled
+    let filled = parse_json_decimal(resp.get("executedQty"));
+    let auth_avg_px = extract_binance_authoritative_fill_price(resp, filled);
+    let avg_px = if auth_avg_px > Decimal::ZERO {
+        auth_avg_px
+    } else if req.order_type == OrderType::PostOnly {
+        req.limit_price.unwrap_or(Decimal::ZERO)
     } else {
-        resp["avgPrice"]
-            .as_str()
-            .and_then(|s| Decimal::from_str(s).ok())
-            .filter(|p| *p > Decimal::ZERO)
-            .or(req.limit_price)
-            .unwrap_or(Decimal::ZERO)
+        Decimal::ZERO
     };
     let status = resp["status"].as_str().unwrap_or_default();
-    let is_terminal = matches!(
-        status,
-        "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH"
-    );
+    let is_terminal = is_binance_terminal_order_status(status);
     Ok(MakerOrderProgress {
         exchange_order_id: ord_id,
         filled_qty: filled,
         avg_fill_price: avg_px,
         is_terminal,
     })
+}
+
+/// 当订单查询尚未回填 `avgPrice`/`cumQuote` 但 `executedQty > 0` 时，按 `orderId` 拉取 `userTrades`/`myTrades` 计算精确逐笔成交 VWAP。
+async fn fetch_binance_order_trades_vwap(
+    client: &Client,
+    base_url: &str,
+    instrument: InstrumentType,
+    symbol: &str,
+    order_id: &str,
+    offset_ms: i64,
+    creds: (&str, &str),
+) -> Option<Decimal> {
+    if order_id.parse::<i64>().is_err() {
+        return None;
+    }
+    let (api_key, secret) = creds;
+    let trades_path = match instrument {
+        InstrumentType::Perp => "/fapi/v1/userTrades",
+        InstrumentType::Spot => "/api/v3/myTrades",
+    };
+    let ts = Utc::now().timestamp_millis() + offset_ms;
+    let query = format!(
+        "symbol={}&orderId={}&recvWindow=5000&timestamp={}",
+        symbol, order_id, ts
+    );
+    let sig = sign_binance_query(secret, &query);
+    let url = format!("{}{}?{}&signature={}", base_url, trades_path, query, sig);
+    let resp: Value = client
+        .get(&url)
+        .header("X-MBX-APIKEY", api_key)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let trades = resp.as_array()?;
+    let mut total_notional = Decimal::ZERO;
+    let mut total_qty = Decimal::ZERO;
+    for trade in trades {
+        let px = parse_json_decimal(trade.get("price"));
+        let qty = parse_json_decimal(trade.get("qty"));
+        if px > Decimal::ZERO && qty > Decimal::ZERO {
+            total_notional += px * qty;
+            total_qty += qty;
+        }
+    }
+    (total_qty > Decimal::ZERO).then(|| total_notional / total_qty)
 }
 
 /// 按 `orderId` 查询或撤销 Binance 挂单并返回最新成交进度（撤单遇到 `-2011` 自动紧跟 `GET` 查回已成终态，绝不伪造 `is_terminal`）。
@@ -509,8 +582,27 @@ pub async fn binance_order_lifecycle(
             .await?;
         // 若 DELETE 已直接返回合法的终态订单详情（无错误码），直接返回真实状态；若返回 -2011（可能刚满额成交），紧跟 GET 查单
         if del_resp.get("code").is_none() {
-            if let Ok(prog) = parse_binance_order_progress(req, &del_resp, order_id, false) {
-                if prog.is_terminal {
+            if let Ok(mut prog) = parse_binance_order_progress(req, &del_resp, order_id, false) {
+                if prog.filled_qty > Decimal::ZERO && prog.avg_fill_price <= Decimal::ZERO {
+                    if let Some(vwap) = fetch_binance_order_trades_vwap(
+                        client,
+                        &base_url,
+                        req.instrument,
+                        &symbol,
+                        &prog.exchange_order_id,
+                        offset_ms,
+                        (api_key, secret),
+                    )
+                    .await
+                    {
+                        prog.avg_fill_price = vwap;
+                    }
+                }
+                if prog.is_terminal
+                    && (req.order_type == OrderType::PostOnly
+                        || prog.filled_qty <= Decimal::ZERO
+                        || prog.avg_fill_price > Decimal::ZERO)
+                {
                     return Ok(prog);
                 }
             }
@@ -531,7 +623,26 @@ pub async fn binance_order_lifecycle(
         .await?
         .json()
         .await?;
-    parse_binance_order_progress(req, &resp, order_id, false)
+    let mut prog = parse_binance_order_progress(req, &resp, order_id, false)?;
+    if req.order_type != OrderType::PostOnly
+        && prog.filled_qty > Decimal::ZERO
+        && prog.avg_fill_price <= Decimal::ZERO
+    {
+        if let Some(vwap) = fetch_binance_order_trades_vwap(
+            client,
+            &base_url,
+            req.instrument,
+            &symbol,
+            &prog.exchange_order_id,
+            offset_ms,
+            (api_key, secret),
+        )
+        .await
+        {
+            prog.avg_fill_price = vwap;
+        }
+    }
+    Ok(prog)
 }
 
 /// 凭幂等 `origClientOrderId` 向 Binance 反查超时状态未知的订单真实成交数量（`-2013` 确认未落库）。
@@ -553,7 +664,8 @@ pub async fn reconcile_binance_by_client_id(
         vault.active_is_testnet(ExchangeId::Binance),
     );
     let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
-    let ts = Utc::now().timestamp_millis() + vault.active_clock_offset_ms(ExchangeId::Binance);
+    let offset_ms = vault.active_clock_offset_ms(ExchangeId::Binance);
+    let ts = Utc::now().timestamp_millis() + offset_ms;
     let query = format!(
         "symbol={}&origClientOrderId={}&recvWindow=5000&timestamp={}",
         symbol, req.client_order_id, ts
@@ -567,7 +679,26 @@ pub async fn reconcile_binance_by_client_id(
         .await?
         .json()
         .await?;
-    parse_binance_order_progress(req, &resp, &req.client_order_id, true)
+    let mut prog = parse_binance_order_progress(req, &resp, &req.client_order_id, true)?;
+    if req.order_type != OrderType::PostOnly
+        && prog.filled_qty > Decimal::ZERO
+        && prog.avg_fill_price <= Decimal::ZERO
+    {
+        if let Some(vwap) = fetch_binance_order_trades_vwap(
+            client,
+            &base_url,
+            req.instrument,
+            &symbol,
+            &prog.exchange_order_id,
+            offset_ms,
+            (api_key, secret),
+        )
+        .await
+        {
+            prog.avg_fill_price = vwap;
+        }
+    }
+    Ok(prog)
 }
 
 /// 解析 Binance 现货 `/api/v3/account` 返回的可用与冻结资产余额。

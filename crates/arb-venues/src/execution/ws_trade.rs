@@ -927,39 +927,34 @@ fn classify_ws_order_ack_payload(req: &OrderRequest, val: &Value) -> WsPlaceOutc
                 .as_i64()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "binance-ws-live".to_string());
-            let Some(exec_qty) = res
-                .get("executedQty")
-                .and_then(Value::as_str)
-                .and_then(|s| Decimal::from_str(s).ok())
-            else {
-                if req.order_type == OrderType::PostOnly {
-                    return WsPlaceOutcome::ConfirmedFill {
-                        order_id: ord_id,
-                        filled_qty: Decimal::ZERO,
-                        avg_price: fallback_px,
-                    };
-                }
-                return WsPlaceOutcome::AsyncQueued { order_id: ord_id };
-            };
-            let quote_qty = res["cummulativeQuoteQty"]
-                .as_str()
-                .or_else(|| res["cumQuote"].as_str())
-                .and_then(|s| Decimal::from_str(s).ok())
-                .unwrap_or(Decimal::ZERO);
-            let avg_px = if exec_qty > Decimal::ZERO && quote_qty > Decimal::ZERO {
-                quote_qty / exec_qty
-            } else {
-                res["avgPrice"]
-                    .as_str()
-                    .and_then(|s| Decimal::from_str(s).ok())
-                    .filter(|p| *p > Decimal::ZERO)
-                    .unwrap_or(fallback_px)
-            };
-            WsPlaceOutcome::ConfirmedFill {
-                order_id: ord_id,
-                filled_qty: exec_qty,
-                avg_price: avg_px,
+            let exec_qty = crate::execution::venues::parse_json_decimal(res.get("executedQty"));
+            let auth_avg_px =
+                crate::execution::venues::binance::extract_binance_authoritative_fill_price(
+                    res, exec_qty,
+                );
+            if req.order_type == OrderType::PostOnly {
+                let maker_px = if auth_avg_px > Decimal::ZERO {
+                    auth_avg_px
+                } else {
+                    fallback_px
+                };
+                return WsPlaceOutcome::ConfirmedFill {
+                    order_id: ord_id,
+                    filled_qty: exec_qty,
+                    avg_price: maker_px,
+                };
             }
+            let status = res.get("status").and_then(Value::as_str).unwrap_or_default();
+            let is_terminal =
+                crate::execution::venues::binance::is_binance_terminal_order_status(status);
+            if is_terminal && (exec_qty == Decimal::ZERO || auth_avg_px > Decimal::ZERO) {
+                return WsPlaceOutcome::ConfirmedFill {
+                    order_id: ord_id,
+                    filled_qty: exec_qty,
+                    avg_price: auth_avg_px,
+                };
+            }
+            WsPlaceOutcome::AsyncQueued { order_id: ord_id }
         }
         ExchangeId::Okx => {
             let ord_id = val["data"][0]["ordId"]

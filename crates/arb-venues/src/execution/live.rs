@@ -300,12 +300,13 @@ impl LiveRestExecutor {
         }
     }
 
-    /// 在实盘发单前将双腿同币对套利单统一向下对齐至双所共同粗粒度步长，并预检最小名义金额门槛。
+    /// 在实盘发单前对全拓扑委托（单腿量化、双腿同币对套利、异币对截面多空、三腿闭环）强制执行最小步长向下取整与交易所 `min_notional` 门槛预检。
     pub async fn align_live_opportunity_lots(&self, opp: &mut ArbitrageOpportunity) -> bool {
         if opp.legs.is_empty() {
             return false;
         }
         let sys_cfg = self.config_mgr.get_arc();
+        let mut leg_constraints = Vec::with_capacity(opp.legs.len());
         let mut common_step = dec!(0.000001);
         let mut min_qty_floor = Decimal::ZERO;
         let mut min_notional_floor = Decimal::ZERO;
@@ -317,6 +318,7 @@ impl LiveRestExecutor {
             common_step = common_step.max(step);
             min_qty_floor = min_qty_floor.max(min_qty);
             min_notional_floor = min_notional_floor.max(min_notional);
+            leg_constraints.push((step, min_qty, min_notional));
         }
 
         if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
@@ -326,16 +328,50 @@ impl LiveRestExecutor {
                 return false;
             }
             for leg in &mut opp.legs {
-                if leg.expected_price > Decimal::ZERO
-                    && aligned_qty * leg.expected_price < min_notional_floor
-                {
-                    return false;
+                if leg.expected_price > Decimal::ZERO {
+                    let leg_usd = self
+                        .store
+                        .quote_to_usd(&leg.symbol, aligned_qty * leg.expected_price);
+                    if leg_usd < min_notional_floor {
+                        return false;
+                    }
                 }
                 leg.quantity = aligned_qty;
             }
             if opp.legs[0].expected_price > Decimal::ZERO {
-                opp.notional_usd = (aligned_qty * opp.legs[0].expected_price).round_dp(2);
+                opp.notional_usd = self
+                    .store
+                    .quote_to_usd(&opp.legs[0].symbol, aligned_qty * opp.legs[0].expected_price)
+                    .round_dp(2);
             }
+            return true;
+        }
+
+        for (leg, (step, min_qty, min_notional)) in
+            opp.legs.iter_mut().zip(leg_constraints.into_iter())
+        {
+            let aligned_qty = quantize_down_to_step(leg.quantity, step.max(dec!(0.00000001)));
+            if aligned_qty <= Decimal::ZERO || aligned_qty < min_qty {
+                return false;
+            }
+            if leg.expected_price > Decimal::ZERO {
+                let leg_usd = self
+                    .store
+                    .quote_to_usd(&leg.symbol, aligned_qty * leg.expected_price);
+                if leg_usd < min_notional {
+                    return false;
+                }
+            }
+            leg.quantity = aligned_qty;
+        }
+        if opp.legs.len() == 1 && opp.legs[0].expected_price > Decimal::ZERO {
+            opp.notional_usd = self
+                .store
+                .quote_to_usd(
+                    &opp.legs[0].symbol,
+                    opp.legs[0].quantity * opp.legs[0].expected_price,
+                )
+                .round_dp(2);
         }
         true
     }
@@ -469,6 +505,27 @@ impl LiveRestExecutor {
         }
     }
 
+    /// 在极端缺少交易所成交均价时按委托类型解析安全参考价（`PostOnly` 优先挂单限价；吃单优先实时对手盘 BBO 而非滑点保护领口价）。
+    fn resolve_degraded_fill_price(&self, req: &OrderRequest, raw_fill_px: Decimal) -> Decimal {
+        if raw_fill_px > Decimal::ZERO {
+            return raw_fill_px;
+        }
+        let book_px = self
+            .store
+            .get_book(req.exchange, &req.symbol, req.instrument)
+            .and_then(|b| match req.side {
+                Side::Buy => b.best_ask().map(|l| l.price).or_else(|| b.mid_price()),
+                Side::Sell => b.best_bid().map(|l| l.price).or_else(|| b.mid_price()),
+            })
+            .filter(|p| *p > Decimal::ZERO);
+        let limit_px = req.limit_price.filter(|p| *p > Decimal::ZERO);
+        if req.order_type == OrderType::PostOnly {
+            limit_px.or(book_px).unwrap_or(Decimal::ONE)
+        } else {
+            book_px.or(limit_px).unwrap_or(Decimal::ONE)
+        }
+    }
+
     /// 以单调递增游标对订单累计成交量执行幂等差额入账（兼容 `execute_order` / `query` / `cancel` / `reconcile` / 私有 WS 推送，绝不重复扣加）。
     ///
     /// 返回 `(total_fee_usd, total_fee_in_base_qty)`。
@@ -485,18 +542,7 @@ impl LiveRestExecutor {
         } else {
             sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
         };
-        let fill_px = if raw_fill_px > Decimal::ZERO {
-            raw_fill_px
-        } else {
-            req.limit_price
-                .filter(|p| *p > Decimal::ZERO)
-                .or_else(|| {
-                    self.store
-                        .get_book(req.exchange, &req.symbol, req.instrument)
-                        .and_then(|b| b.mid_price())
-                })
-                .unwrap_or(Decimal::ONE)
-        };
+        let fill_px = self.resolve_degraded_fill_price(req, raw_fill_px);
         let is_spot_buy = req.instrument == InstrumentType::Spot
             && req.side == Side::Buy
             && fee_rate > Decimal::ZERO;
@@ -678,20 +724,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                     };
                 }
 
-                let fallback_px = req
-                    .limit_price
-                    .filter(|p| *p > Decimal::ZERO)
-                    .or_else(|| {
-                        self.store
-                            .get_book(req.exchange, &req.symbol, req.instrument)
-                            .and_then(|b| b.mid_price())
-                    })
-                    .unwrap_or(Decimal::ONE);
-                let fill_px = if raw_avg_px > Decimal::ZERO {
-                    raw_avg_px
-                } else {
-                    fallback_px
-                };
+                let fill_px = self.resolve_degraded_fill_price(&req, raw_avg_px);
                 let (fee_usd, fee_in_base_qty) =
                     self.settle_monotonic_order_fill(&req, &order_id, filled_qty, fill_px);
 
@@ -890,5 +923,44 @@ mod tests {
             portfolio.perp_position(ExchangeId::Hyperliquid, "BTC/USDT"),
             dec!(1.5)
         );
+    }
+
+    #[tokio::test]
+    async fn single_leg_quant_align_live_lots_rejects_sub_minimum_dust_orders() {
+        let (exec, _) = build_test_live_executor();
+        let mut dust_bn = ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: crate::types::StrategyKind::Spatial,
+            algorithm: Some(crate::types::AlgorithmId::QuantOfiLeadLag),
+            route_key: "quant_ofi:ARB/USDT:binance:short".to_string(),
+            summary: "dust order".to_string(),
+            gross_edge_bps: dec!(18),
+            estimated_fees_bps: dec!(9),
+            net_edge_bps: dec!(9),
+            expected_profit_usd: dec!(0.01),
+            notional_usd: dec!(0.65),
+            annualized_yield_pct: None,
+            legs: vec![crate::types::PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "ARB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(0.10),
+                quantity: dec!(6.5),
+                client_order_id: None,
+                reduce_only: false,
+            }],
+            detected_at_ms: 1_780_000_000_000,
+        };
+        assert!(
+            !exec.align_live_opportunity_lots(&mut dust_bn).await,
+            "Single-leg $0.65 dust order must be rejected before exchange HTTP call"
+        );
+
+        let mut valid_bn = dust_bn;
+        valid_bn.notional_usd = dec!(25.0);
+        valid_bn.legs[0].quantity = dec!(250.0);
+        assert!(exec.align_live_opportunity_lots(&mut valid_bn).await);
     }
 }

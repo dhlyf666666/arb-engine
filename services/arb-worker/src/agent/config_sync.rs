@@ -271,6 +271,9 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
             | "perp_basis_mean_reversion"
             | "lead_lag_maker_basis_mr"
             | "quant_ofi_lead_lag"
+            | "quant_adaptive_grid"
+            | "quant_pair_mean_reversion"
+            | "quant_as_market_maker"
             | "vip_volume_rebalance_assist" => {
                 has_spatial = true;
                 if lease.min_net_spread_bps > rust_decimal::Decimal::ZERO {
@@ -315,7 +318,11 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
             | "quant_obi_reversal"
             | "quant_micro_obi_reversal"
             | "quant_vol_breakout"
-            | "quant_volatility_breakout" => {
+            | "quant_volatility_breakout"
+            | "quant_bollinger_limit_fade"
+            | "quant_mtf_trend_trailing"
+            | "quant_oi_funding_squeeze"
+            | "quant_cvd_absorption_divergence" => {
                 has_dislocation = true;
             }
             _ => {

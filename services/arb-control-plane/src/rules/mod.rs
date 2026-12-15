@@ -197,6 +197,27 @@ pub enum StrategyArchetype {
     /// Cont-Kukanov-Stoikov multi-level OFI + hftbacktest VAMP microprice + cross-venue leader-follower lag
     #[serde(rename = "quant_ofi_lead_lag")]
     QuantOfiLeadLag,
+    /// Dynamic ATR volatility range passive Post-Only Maker grid with hard trend-breakout circuit breaker
+    #[serde(rename = "quant_adaptive_grid")]
+    QuantAdaptiveGrid,
+    /// Same-venue cointegrated sector Perp pair Z-Score statistical mean-reversion
+    #[serde(rename = "quant_pair_mean_reversion")]
+    QuantPairMeanReversion,
+    /// Bollinger/Keltner extreme + 10-level orderbook passive wall absorption Post-Only limit fade
+    #[serde(rename = "quant_bollinger_limit_fade")]
+    QuantBollingerLimitFade,
+    /// Avellaneda-Stoikov reservation-price & inventory-skewed calm-regime passive Post-Only market maker
+    #[serde(rename = "quant_as_market_maker")]
+    QuantAsMarketMaker,
+    /// Multi-timeframe (15m/1h/4h) EMA trend alignment + Kaufman ER + 30m Donchian breakout with Chandelier trailing stop
+    #[serde(rename = "quant_mtf_trend_trailing")]
+    QuantMtfTrendTrailing,
+    /// Medium-horizon (15m~1h) OI expansion & crowded funding/oracle premium divergence squeeze with Chandelier trailing stop
+    #[serde(rename = "quant_oi_funding_squeeze")]
+    QuantOiFundingSqueeze,
+    /// Active taker CVD absorption divergence + 10-level L2 wall passive Post-Only reversal with Chandelier trailing stop
+    #[serde(rename = "quant_cvd_absorption_divergence")]
+    QuantCvdAbsorptionDivergence,
 }
 
 impl StrategyArchetype {
@@ -254,13 +275,21 @@ impl StrategyArchetype {
             | Self::DerivativesFundingLifecycle
             | Self::PerpBasisMeanReversion
             | Self::LeadLagMakerBasisMr => dec!(3),
-            Self::DislocationWickSniper | Self::QuantOnchainLiquidationCascade => dec!(2),
+            Self::DislocationWickSniper
+            | Self::QuantOnchainLiquidationCascade
+            | Self::QuantBollingerLimitFade
+            | Self::QuantAsMarketMaker => dec!(2),
             Self::QuantCrossSectionalMomentum
             | Self::QuantMicroObiReversal
             | Self::QuantVolatilityBreakout
             | Self::QuantSelfEvolvingMl
             | Self::QuantFundingSnapback
-            | Self::QuantOfiLeadLag => dec!(3),
+            | Self::QuantOfiLeadLag
+            | Self::QuantAdaptiveGrid
+            | Self::QuantPairMeanReversion
+            | Self::QuantMtfTrendTrailing
+            | Self::QuantOiFundingSqueeze
+            | Self::QuantCvdAbsorptionDivergence => dec!(3),
             Self::SpatialTakerTaker
             | Self::AutoGraphTriangular
             | Self::StablecoinBridgeFx
@@ -289,6 +318,13 @@ impl StrategyArchetype {
             Self::LeadLagMakerBasisMr => "lead_lag_maker_basis_mr",
             Self::QuantFundingSnapback => "quant_funding_snapback",
             Self::QuantOfiLeadLag => "quant_ofi_lead_lag",
+            Self::QuantAdaptiveGrid => "quant_adaptive_grid",
+            Self::QuantPairMeanReversion => "quant_pair_mean_reversion",
+            Self::QuantBollingerLimitFade => "quant_bollinger_limit_fade",
+            Self::QuantAsMarketMaker => "quant_as_market_maker",
+            Self::QuantMtfTrendTrailing => "quant_mtf_trend_trailing",
+            Self::QuantOiFundingSqueeze => "quant_oi_funding_squeeze",
+            Self::QuantCvdAbsorptionDivergence => "quant_cvd_absorption_divergence",
         }
     }
 }
@@ -690,7 +726,14 @@ impl RuleAndInstanceEngine {
                 | "quant_ml_gbdt"
                 | "quant_hl_cascade"
                 | "quant_funding_snapback"
-                | "quant_ofi_lead_lag" => (!perp_ex.is_empty(), perp_ex),
+                | "quant_ofi_lead_lag"
+                | "quant_adaptive_grid"
+                | "quant_pair_mean_reversion"
+                | "quant_bollinger_limit_fade"
+                | "quant_as_market_maker"
+                | "quant_mtf_trend_trailing"
+                | "quant_oi_funding_squeeze"
+                | "quant_cvd_absorption_divergence" => (!perp_ex.is_empty(), perp_ex),
                 "auto_graph_triangular" | "stablecoin_bridge_fx" => (!spot_ex.is_empty(), spot_ex),
                 "derivatives_funding_lifecycle" => {
                     let both: Vec<ExchangeId> = spot_ex

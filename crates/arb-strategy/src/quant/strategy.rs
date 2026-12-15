@@ -19,6 +19,13 @@ use crate::quant::feature_store::QuantFeatureCollector;
 use crate::quant::ml_trainer::{
     extract_ml_features_from_snapshot, QuantAutoTrainer, QuantGbdtModel,
 };
+use crate::quant::ranging::{
+    evaluate_adaptive_atr_grid, evaluate_as_inventory_market_maker, evaluate_bollinger_limit_fade,
+    evaluate_cointegrated_pair_mr, RangingEvalContext,
+};
+use crate::quant::swing::{
+    evaluate_cvd_absorption_divergence, evaluate_mtf_trend_trailing, evaluate_oi_funding_squeeze,
+};
 use crate::quant::{
     QuantPaperStrategyStat, RollingFeatureTracker, SymbolFeatureSnapshot,
     FEATURE_SAMPLE_INTERVAL_MS, LABEL_HORIZON_15M_MS, LABEL_HORIZON_5M_MS,
@@ -29,10 +36,10 @@ use crate::types::{
 };
 
 const MIN_WARM_BARS_FOR_SIGNALS: usize = 4;
-const DEFAULT_QUANT_NOTIONAL_USD: f64 = 1000.0;
+pub(super) const DEFAULT_QUANT_NOTIONAL_USD: f64 = 1000.0;
 /// Hyperliquid 链上强平瀑布与拥挤反转策略在中市值合约前 5 档盘口下的严格 L2 VWAP 最低探测名义金额（美元，严禁回退 BBO；下游实盘租约缩放阶段会按策略真实 `order_notional_usd` 二次穿透复核）。
 const MIN_HL_CASCADE_L2_NOTIONAL_USD: f64 = 100.0;
-const CROSS_STABLE_QUANT_FX_CUSHION_BPS: f32 = 0.5;
+pub(super) const CROSS_STABLE_QUANT_FX_CUSHION_BPS: f32 = 0.5;
 const XS_MIN_SCORE_GAP: f32 = 2.1;
 const XS_MIN_NET_BPS: f32 = 6.0;
 const OBI_ZSCORE_THRESHOLD: f32 = 2.15;
@@ -69,7 +76,7 @@ const MAX_OPEN_PAPER_TICKETS: usize = 512;
 const GBDT_TOXIC_VETO_NET_BPS: f32 = 10.0;
 const GBDT_TOXIC_OBI5_CONFIRM: f32 = 0.35;
 const GBDT_SHIELD_MAX_FEATURE_AGE_MS: i64 = 30_000;
-const BPS_SCALE_F64: f64 = 10_000.0;
+pub(super) const BPS_SCALE_F64: f64 = 10_000.0;
 
 struct PaperMarkoutTicket {
     algo_key: &'static str,
@@ -102,18 +109,18 @@ struct QuantEngineInner {
 }
 
 /// 经真实多档 L2 VWAP 穿透与交易规格步长校验后的量化执行报价。
-struct QuantExecVenueQuote {
-    exchange: ExchangeId,
-    limit_px_dec: Decimal,
-    avg_px_dec: Decimal,
-    qty_dec: Decimal,
-    quote_fx_dec: Decimal,
-    fee_bps: f32,
-    spread_bps: f32,
-    tick_drag_bps: f32,
+pub(super) struct QuantExecVenueQuote {
+    pub(super) exchange: ExchangeId,
+    pub(super) limit_px_dec: Decimal,
+    pub(super) avg_px_dec: Decimal,
+    pub(super) qty_dec: Decimal,
+    pub(super) quote_fx_dec: Decimal,
+    pub(super) fee_bps: f32,
+    pub(super) spread_bps: f32,
+    pub(super) tick_drag_bps: f32,
 }
 
-fn venue_settles_in_usdc(ex: ExchangeId, symbol: &str) -> bool {
+pub(super) fn venue_settles_in_usdc(ex: ExchangeId, symbol: &str) -> bool {
     ex == ExchangeId::Hyperliquid
         || split_symbol(symbol).is_some_and(|(_, q)| q.eq_ignore_ascii_case("USDC"))
 }
@@ -127,12 +134,19 @@ fn quant_algo_bit(algo: AlgorithmId) -> Option<u32> {
         AlgorithmId::QuantHlCascade => Some(1 << 4),
         AlgorithmId::QuantFundingSnapback => Some(1 << 5),
         AlgorithmId::QuantOfiLeadLag => Some(1 << 6),
+        AlgorithmId::QuantAdaptiveGrid => Some(1 << 7),
+        AlgorithmId::QuantPairMeanReversion => Some(1 << 8),
+        AlgorithmId::QuantBollingerLimitFade => Some(1 << 9),
+        AlgorithmId::QuantAsMarketMaker => Some(1 << 10),
+        AlgorithmId::QuantMtfTrendTrailing => Some(1 << 11),
+        AlgorithmId::QuantOiFundingSqueeze => Some(1 << 12),
+        AlgorithmId::QuantCvdAbsorptionDivergence => Some(1 << 13),
         _ => None,
     }
 }
 
 /// 构造保留完整 `Decimal` / `price_tick` 精度的量化执行腿（禁止 `.round_dp(6)` 截断低价币）。
-fn build_quant_leg(
+pub(super) fn build_quant_leg(
     leg_index: usize,
     exchange: ExchangeId,
     symbol: &str,
@@ -228,8 +242,14 @@ impl QuantAlphaEngine {
         {
             return None;
         }
-        let (snapshots, signals) =
-            self.advance_cycle_locked(&mut g, symbols, store, exchanges, spec_provider, now_ms);
+        let ranging_ctx = RangingEvalContext {
+            store,
+            exchanges,
+            portfolio: None,
+            spec_provider,
+            now_ms,
+        };
+        let (snapshots, signals) = self.advance_cycle_locked(&mut g, symbols, &ranging_ctx);
         Some((snapshots, signals))
     }
 
@@ -255,21 +275,31 @@ impl QuantAlphaEngine {
         spec_provider: Option<&dyn MarketSpecProvider>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
+        let ranging_ctx = RangingEvalContext {
+            store,
+            exchanges,
+            portfolio: None,
+            spec_provider,
+            now_ms,
+        };
+        self.evaluate_for_algorithm_in_context(algo, symbols, &ranging_ctx)
+    }
+
+    /// 支持注入账户实时合约库存（供 A-S 库存偏斜做市与动态网格饱和抑制读取）及交易规格目录的单插件量化评估入口。
+    pub(crate) fn evaluate_for_algorithm_in_context(
+        &self,
+        algo: AlgorithmId,
+        symbols: &[String],
+        ctx: &RangingEvalContext<'_>,
+    ) -> Vec<ArbitrageOpportunity> {
         let Some(bit) = quant_algo_bit(algo) else {
             return Vec::new();
         };
         let mut g = self.inner.lock();
         let cycle_due = g.last_eval_ms == 0
-            || now_ms.saturating_sub(g.last_eval_ms) >= FEATURE_SAMPLE_INTERVAL_MS - 200;
+            || ctx.now_ms.saturating_sub(g.last_eval_ms) >= FEATURE_SAMPLE_INTERVAL_MS - 200;
         if cycle_due {
-            let _ = self.advance_cycle_locked(
-                &mut g,
-                symbols,
-                store,
-                exchanges,
-                spec_provider,
-                now_ms,
-            );
+            let _ = self.advance_cycle_locked(&mut g, symbols, ctx);
         }
         if (g.consumed_plugin_mask & bit) != 0 {
             return Vec::new();
@@ -286,11 +316,10 @@ impl QuantAlphaEngine {
         &self,
         g: &mut QuantEngineInner,
         symbols: &[String],
-        store: &MarketStore,
-        exchanges: &ExchangesConfig,
-        spec_provider: Option<&dyn MarketSpecProvider>,
-        now_ms: i64,
+        ctx: &RangingEvalContext<'_>,
     ) -> (Vec<SymbolFeatureSnapshot>, Vec<ArbitrageOpportunity>) {
+        let (store, exchanges, spec_provider, now_ms) =
+            (ctx.store, ctx.exchanges, ctx.spec_provider, ctx.now_ms);
         g.last_eval_ms = now_ms;
         g.consumed_plugin_mask = 0;
         self.settle_due_tickets_locked(g, store, now_ms);
@@ -304,6 +333,7 @@ impl QuantAlphaEngine {
             g.latest_features.insert(snap.symbol.clone(), snap.clone());
         }
 
+        let active_ml = g.ml_trainer.as_ref().and_then(|t| t.active_model());
         let mut signals = Vec::new();
         if let Some(xs_opp) = evaluate_cross_sectional_momentum(
             &snapshots,
@@ -313,6 +343,9 @@ impl QuantAlphaEngine {
             now_ms,
         ) {
             signals.push(xs_opp);
+        }
+        if let Some(pair_opp) = evaluate_cointegrated_pair_mr(&snapshots, &g.tracker, ctx) {
+            signals.push(pair_opp);
         }
         for snap in &snapshots {
             if snap.bars_count < MIN_WARM_BARS_FOR_SIGNALS {
@@ -358,11 +391,30 @@ impl QuantAlphaEngine {
             {
                 signals.push(ofi_opp);
             }
+            if let Some(mtf_opp) = evaluate_mtf_trend_trailing(snap, &g.tracker, ctx) {
+                signals.push(mtf_opp);
+            }
+            if let Some(oi_opp) = evaluate_oi_funding_squeeze(snap, &g.tracker, ctx) {
+                signals.push(oi_opp);
+            }
+            for passive_opp in [
+                evaluate_adaptive_atr_grid(snap, ctx),
+                evaluate_bollinger_limit_fade(snap, ctx),
+                evaluate_as_inventory_market_maker(snap, ctx),
+                evaluate_cvd_absorption_divergence(snap, &g.tracker, ctx),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !is_passive_quote_vetoed_by_gbdt(snap, &passive_opp, active_ml.as_deref()) {
+                    signals.push(passive_opp);
+                }
+            }
         }
-        if let Some(active_ml) = g.ml_trainer.as_ref().and_then(|t| t.active_model()) {
+        if let Some(ref ml_model) = active_ml {
             signals.extend(evaluate_gbdt_ml_signals(
                 &snapshots,
-                &active_ml,
+                ml_model,
                 store,
                 spec_provider,
                 now_ms,
@@ -423,7 +475,13 @@ impl QuantAlphaEngine {
         }
         let horizon = if matches!(
             algo_key,
-            "quant_obi" | "quant_hl_cascade" | "quant_snapback" | "quant_ofi"
+            "quant_obi"
+                | "quant_hl_cascade"
+                | "quant_snapback"
+                | "quant_ofi"
+                | "quant_grid"
+                | "quant_bb_fade"
+                | "quant_as_mm"
         ) {
             self.horizon_obi_ms
         } else {
@@ -490,6 +548,48 @@ impl QuantAlphaEngine {
                 "量化-多档订单流与主从领航 (OFI)",
                 "Quant CKS Multi-Level OFI Lead-Lag",
                 (self.horizon_obi_ms / 1000) as u64,
+            ),
+            (
+                "quant_grid",
+                "震荡-ATR动态波动率熔断网格",
+                "Quant Adaptive ATR Maker Grid",
+                (self.horizon_obi_ms / 1000) as u64,
+            ),
+            (
+                "quant_pair_mr",
+                "震荡-同板块协整配对均值回归",
+                "Quant Cointegrated Pair Stat-Arb",
+                (self.horizon_trend_ms / 1000) as u64,
+            ),
+            (
+                "quant_bb_fade",
+                "震荡-通道极值挂单墙被动接针",
+                "Quant Bollinger Passive Limit Fade",
+                (self.horizon_obi_ms / 1000) as u64,
+            ),
+            (
+                "quant_as_mm",
+                "震荡-A-S库存偏斜被动做市",
+                "Quant Avellaneda-Stoikov Passive MM",
+                (self.horizon_obi_ms / 1000) as u64,
+            ),
+            (
+                "quant_mtf_cta",
+                "波段-多周期趋势共振追踪止盈",
+                "Quant MTF Trend Trailing CTA",
+                7_200,
+            ),
+            (
+                "quant_oi_squeeze",
+                "波段-OI持仓异动与资金费逼空",
+                "Quant OI & Funding Squeeze Swing",
+                5_400,
+            ),
+            (
+                "quant_cvd_div",
+                "波段-CVD主动成交吸收背离(Maker)",
+                "Quant CVD Absorption Divergence Maker",
+                3_600,
             ),
         ];
 
@@ -590,8 +690,37 @@ fn classify_quant_algo_key(route_key: &str) -> Option<&'static str> {
         Some("quant_snapback")
     } else if route_key.starts_with("quant_ofi:") {
         Some("quant_ofi")
+    } else if route_key.starts_with("quant_grid:") {
+        Some("quant_grid")
+    } else if route_key.starts_with("quant_pair_mr:") {
+        Some("quant_pair_mr")
+    } else if route_key.starts_with("quant_bb_fade:") {
+        Some("quant_bb_fade")
+    } else if route_key.starts_with("quant_as_mm:") {
+        Some("quant_as_mm")
+    } else if route_key.starts_with("quant_mtf_cta:") {
+        Some("quant_mtf_cta")
+    } else if route_key.starts_with("quant_oi_squeeze:") {
+        Some("quant_oi_squeeze")
+    } else if route_key.starts_with("quant_cvd_div:") {
+        Some("quant_cvd_div")
     } else {
         None
+    }
+}
+
+fn is_passive_quote_vetoed_by_gbdt(
+    snap: &SymbolFeatureSnapshot,
+    opp: &ArbitrageOpportunity,
+    model: Option<&QuantGbdtModel>,
+) -> bool {
+    let (Some(m), Some(leg)) = (model, opp.legs.first()) else {
+        return false;
+    };
+    let feats = extract_ml_features_from_snapshot(snap);
+    match leg.side {
+        Side::Buy => m.predict_short_bps(&feats) >= GBDT_TOXIC_VETO_NET_BPS,
+        Side::Sell => m.predict_long_bps(&feats) >= GBDT_TOXIC_VETO_NET_BPS,
     }
 }
 
@@ -625,7 +754,7 @@ fn compute_ticket_exit_gross_bps(ticket: &PaperMarkoutTicket, store: &MarketStor
 }
 
 /// 严格 L2 VWAP 深度校验报价：若盘口过期、汇率脱锚或 L2 深度不足以吃满目标名义金额，立即 Fail-Closed 返回 `None`（绝不静默回退第 1 档 BBO！）。
-fn quote_venue_perp_leg_strict(
+pub(super) fn quote_venue_perp_leg_strict(
     exchange: ExchangeId,
     symbol: &str,
     side: Side,
@@ -1193,7 +1322,35 @@ fn select_fx_aware_exec_venue(
     Some(hl_quote)
 }
 
-/// 规则量化策略 6 (`quant_snapback:`): 整点资金费结算瞬时回吐（无 `15 bps` 保底钳位、薄盘口严格阻断）。
+fn quote_hyperliquid_laggard_perp_leg(
+    s: &SymbolFeatureSnapshot,
+    side: Side,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    spec_provider: Option<&dyn MarketSpecProvider>,
+    now_ms: i64,
+) -> Option<QuantExecVenueQuote> {
+    if !exchanges.get(ExchangeId::Hyperliquid).enabled {
+        return None;
+    }
+    let hl_fee = exchanges
+        .get(ExchangeId::Hyperliquid)
+        .perp_taker_fee_bps
+        .to_f32()
+        .unwrap_or(4.5);
+    quote_venue_perp_leg_strict(
+        ExchangeId::Hyperliquid,
+        &s.symbol,
+        side,
+        MIN_HL_CASCADE_L2_NOTIONAL_USD,
+        hl_fee,
+        store,
+        spec_provider,
+        now_ms,
+    )
+}
+
+/// 规则量化策略 6 (`quant_snapback:`): 整点资金费结算瞬时回吐（按实际拥挤结算所严格对齐执行通道，禁止跨所错配回退）。
 pub fn evaluate_post_funding_snapback(
     s: &SymbolFeatureSnapshot,
     store: &MarketStore,
@@ -1206,30 +1363,39 @@ pub fn evaluate_post_funding_snapback(
     if !in_post_window {
         return None;
     }
-    let neg_crowded = s.funding_rate_bps <= -SNAPBACK_MIN_8H_FUNDING_BPS
-        || s.hl_hourly_funding_bps <= -SNAPBACK_MIN_1H_HL_FUNDING_BPS;
-    let pos_crowded = s.funding_rate_bps >= SNAPBACK_MIN_8H_FUNDING_BPS
-        || s.hl_hourly_funding_bps >= SNAPBACK_MIN_1H_HL_FUNDING_BPS;
-    let long_harvester_dump = neg_crowded
+    let primary_neg = s.funding_rate_bps <= -SNAPBACK_MIN_8H_FUNDING_BPS;
+    let hl_neg = s.hl_hourly_funding_bps <= -SNAPBACK_MIN_1H_HL_FUNDING_BPS;
+    let primary_pos = s.funding_rate_bps >= SNAPBACK_MIN_8H_FUNDING_BPS;
+    let hl_pos = s.hl_hourly_funding_bps >= SNAPBACK_MIN_1H_HL_FUNDING_BPS;
+    let long_harvester_dump = (primary_neg || hl_neg)
         && s.ofi_top5_norm <= -SNAPBACK_MIN_OFI_CONFIRM
         && s.ret_15s_bps <= -SNAPBACK_MIN_15S_MOVE_BPS;
-    let short_harvester_cover = pos_crowded
+    let short_harvester_cover = (primary_pos || hl_pos)
         && s.ofi_top5_norm >= SNAPBACK_MIN_OFI_CONFIRM
         && s.ret_15s_bps >= SNAPBACK_MIN_15S_MOVE_BPS;
 
-    let equiv_8h_bps = s
-        .funding_rate_bps
-        .abs()
-        .max(s.hl_hourly_funding_bps.abs() * 4.0);
-    let (side, dir_key, reason_zh) = if long_harvester_dump {
-        (Side::Sell, "short", "负费率结算后吃息多头砸盘回吐做空")
+    let (side, dir_key, reason_zh, primary_crowded) = if long_harvester_dump {
+        (Side::Sell, "short", "负费率结算后吃息多头砸盘回吐做空", primary_neg)
     } else if short_harvester_cover {
-        (Side::Buy, "long", "高正费率结算后吃息空头回补反抽做多")
+        (Side::Buy, "long", "高正费率结算后吃息空头回补反抽做多", primary_pos)
     } else {
         return None;
     };
+    let quote = if primary_crowded {
+        select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?
+    } else {
+        quote_hyperliquid_laggard_perp_leg(s, side, store, exchanges, spec_provider, now_ms)?
+    };
+    let equiv_8h_bps = if quote.exchange == ExchangeId::Hyperliquid {
+        (s.hl_hourly_funding_bps.abs() * 4.0).max(if primary_crowded {
+            s.funding_rate_bps.abs()
+        } else {
+            0.0
+        })
+    } else {
+        s.funding_rate_bps.abs()
+    };
     let raw_gross_bps = (equiv_8h_bps * 1.6 + s.ret_15s_bps.abs() * 0.70).clamp(0.0, 75.0);
-    let quote = select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?;
     let fx_cushion = if venue_settles_in_usdc(quote.exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
@@ -1282,7 +1448,7 @@ pub fn evaluate_post_funding_snapback(
     })
 }
 
-/// 规则量化策略 7 (`quant_ofi:`): 多档订单流失衡（OFI）+ VAMP 微观价格 + 主从跨所领航因子（无 `15 bps` 保底钳位）。
+/// 规则量化策略 7 (`quant_ofi:`): 多档订单流失衡（OFI）+ VAMP 微观价格 + 主从跨所领航因子（跨所滞后信号严格锁定滞后从所执行，严禁把从所基差套在已走完行情的主所追单）。
 pub fn evaluate_ofi_lead_lag_alpha(
     s: &SymbolFeatureSnapshot,
     store: &MarketStore,
@@ -1309,28 +1475,40 @@ pub fn evaluate_ofi_lead_lag_alpha(
         && s.vamp_pressure_bps <= -1.1
         && s.btc_lead_ret_1m_bps <= -6.0;
 
-    let (side, dir_key, reason_zh, lag_bonus) = if cross_lag_long || pure_ofi_long {
+    let (side, dir_key, reason_zh, is_pure_ofi) = if cross_lag_long || pure_ofi_long {
         (
             Side::Buy,
             "long",
             "多档买方OFI与主所领航共振做多",
-            (-s.hl_vs_binance_basis_bps).max(0.0),
+            pure_ofi_long,
         )
     } else if cross_lag_short || pure_ofi_short {
         (
             Side::Sell,
             "short",
             "多档卖方OFI与主所领航共振做空",
-            s.hl_vs_binance_basis_bps.max(0.0),
+            pure_ofi_short,
         )
     } else {
         return None;
     };
 
+    let quote = if is_pure_ofi {
+        select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?
+    } else {
+        quote_hyperliquid_laggard_perp_leg(s, side, store, exchanges, spec_provider, now_ms)?
+    };
+    let lag_bonus = if quote.exchange == ExchangeId::Hyperliquid {
+        match side {
+            Side::Buy => (-s.hl_vs_binance_basis_bps).max(0.0),
+            Side::Sell => s.hl_vs_binance_basis_bps.max(0.0),
+        }
+    } else {
+        0.0
+    };
     let raw_gross_bps =
         (lag_bonus * 0.75 + composite_ofi.abs() * 14.0 + s.vamp_pressure_bps.abs() * 2.0)
             .clamp(0.0, 72.0);
-    let quote = select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?;
     let fx_cushion = if venue_settles_in_usdc(quote.exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
@@ -1490,7 +1668,7 @@ fn decimal_to_f64(d: Decimal) -> f64 {
     d.to_f64().unwrap_or(0.0)
 }
 
-fn f64_to_dec(v: f64, dp: u32) -> Decimal {
+pub(super) fn f64_to_dec(v: f64, dp: u32) -> Decimal {
     if !v.is_finite() {
         return Decimal::ZERO;
     }
@@ -1640,5 +1818,110 @@ mod tests {
                 .is_none(),
             "Thin <$100 Hyperliquid book must strictly Fail-Closed instead of falling back to Binance"
         );
+    }
+
+    #[test]
+    fn ofi_cross_lag_signal_pins_strictly_to_laggard_hyperliquid_and_never_chases_binance() {
+        let now_ms = 1_780_000_000_000;
+        let store = MarketStore::new();
+        store.update_book(make_usdc_peg_book(now_ms));
+        // Binance 深盘口（$2500），已先跌至 5.672；Hyperliquid 中等盘口（$300 < 旧版 $1000 探测阈值），滞后停在 5.678 (+10.6 bps)
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "AVAX/USDT",
+            dec!(5.672),
+            dec!(5.673),
+            dec!(450),
+            now_ms,
+        ));
+        store.update_book(make_perp_book(
+            ExchangeId::Hyperliquid,
+            "AVAX/USDT",
+            dec!(5.678),
+            dec!(5.679),
+            dec!(55),
+            now_ms,
+        ));
+
+        let mut snap = SymbolFeatureSnapshot {
+            timestamp_ms: now_ms,
+            symbol: "AVAX/USDT".to_string(),
+            primary_exchange: ExchangeId::Binance,
+            quote_to_usdt_fx: 1.0,
+            best_bid: 5.672,
+            best_ask: 5.673,
+            mid_price_usd: 5.6725,
+            perp_taker_fee_bps: 4.0,
+            spread_bps: 1.8,
+            obi_top1: -0.3,
+            obi_top5: -0.4,
+            obi_top10: -0.35,
+            book_pressure_bps: -0.9,
+            depth_top5_usd_log: 5.5,
+            ret_15s_bps: -5.0,
+            ret_1m_bps: -9.0,
+            ret_5m_bps: -8.0,
+            ret_15m_bps: -6.0,
+            realized_vol_5m_bps: 7.0,
+            zscore_5m: -1.1,
+            xs_momentum_rank: 0.3,
+            lead_lag_div_bps: 0.0,
+            spot_perp_basis_bps: 0.0,
+            funding_rate_bps: 0.5,
+            cross_funding_spread_bps: 0.5,
+            hl_oi_change_1m_pct: 0.0,
+            hl_oi_change_5m_pct: 0.0,
+            hl_oracle_premium_bps: 0.0,
+            hl_hourly_funding_bps: 0.1,
+            hl_impact_spread_bps: 1.8,
+            ofi_top1_norm: -0.65,
+            ofi_top5_norm: -0.72,
+            vamp_pressure_bps: -0.85,
+            book_slope_asymmetry: 0.0,
+            depth_top10_usd_log: 5.8,
+            quote_intensity_log: 2.0,
+            hl_vs_binance_basis_bps: 10.6,
+            hl_vs_binance_zscore: 1.9,
+            btc_lead_ret_1m_bps: -2.0,
+            minutes_to_next_funding: 30.0,
+            minutes_since_last_funding: 30.0,
+            prev_high_15m: 5.72,
+            prev_low_15m: 5.66,
+            consensus_venues: 2,
+            bars_count: 10,
+        };
+
+        let exchanges = crate::config::SystemConfig::default().exchanges;
+        let opp = evaluate_ofi_lead_lag_alpha(&snap, &store, &exchanges, None, now_ms)
+            .expect("Cross-lag OFI signal with $312 HL L2 depth must route to lagging Hyperliquid");
+        assert_eq!(opp.legs[0].exchange, ExchangeId::Hyperliquid);
+        assert_eq!(opp.route_key, "quant_ofi:AVAX/USDT:hyperliquid:short");
+
+        // 若 Hyperliquid 盘口过期或深度不足 <$100，跨所滞后信号必须严格 Fail-Closed，严禁回退去已经跌完的 Binance 追空！
+        store.update_book(make_perp_book(
+            ExchangeId::Hyperliquid,
+            "AVAX/USDT",
+            dec!(5.678),
+            dec!(5.679),
+            dec!(10),
+            now_ms + 10,
+        ));
+        assert!(
+            evaluate_ofi_lead_lag_alpha(&snap, &store, &exchanges, None, now_ms + 10).is_none(),
+            "Cross-lag OFI signal must NOT fall back to Binance when Hyperliquid depth is insufficient"
+        );
+
+        // 纯 OFI 强趋势分支（pure_ofi_short）若在 Binance 执行，严禁叠加 HL-BN 跨所滞后基差虚增毛空间
+        snap.ofi_top1_norm = -0.80;
+        snap.ofi_top5_norm = -0.85;
+        snap.vamp_pressure_bps = -1.5;
+        snap.btc_lead_ret_1m_bps = -8.0;
+        if let Some(bn_opp) =
+            evaluate_ofi_lead_lag_alpha(&snap, &store, &exchanges, None, now_ms + 10)
+        {
+            assert_eq!(bn_opp.legs[0].exchange, ExchangeId::Binance);
+            // composite_ofi = 0.8275 -> 0.8275*14 + 1.5*2 = 14.585 bps (无 10.6*0.75 = 7.95 bps 虚增)
+            assert!(bn_opp.gross_edge_bps <= dec!(15.0));
+        }
     }
 }

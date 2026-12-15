@@ -397,16 +397,24 @@ impl WorkerExecutionNode {
     /// 根据机会强类型 `AlgorithmId` 枚举返回去重滑窗毫秒数与最小边际跳变阈值（bps）。
     pub(super) fn dedup_window_for_opportunity(opp: &ArbitrageOpportunity) -> (i64, Decimal) {
         match opp.resolved_algorithm() {
-            AlgorithmId::QuantXsMomentum => (DEDUP_WINDOW_QUANT_XS_MS, dec!(4.0)),
+            AlgorithmId::QuantXsMomentum | AlgorithmId::QuantPairMeanReversion => {
+                (DEDUP_WINDOW_QUANT_XS_MS, dec!(3.5))
+            }
             AlgorithmId::QuantVolBreakout | AlgorithmId::QuantMlGbdt => {
                 (DEDUP_WINDOW_QUANT_BREAKOUT_MS, dec!(3.5))
             }
-            AlgorithmId::QuantHlCascade | AlgorithmId::QuantFundingSnapback => {
+            AlgorithmId::QuantHlCascade
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantBollingerLimitFade => {
                 (DEDUP_WINDOW_QUANT_HL_CASCADE_MS, dec!(3.0))
             }
-            AlgorithmId::QuantObiReversal | AlgorithmId::QuantOfiLeadLag => {
-                (DEDUP_WINDOW_QUANT_OBI_MS, dec!(2.5))
-            }
+            AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid => (DEDUP_WINDOW_QUANT_OBI_MS, dec!(2.5)),
+            AlgorithmId::QuantAsMarketMaker => (6_000, dec!(2.0)),
+            AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => (60_000, dec!(5.0)),
             AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
                 (DEDUP_WINDOW_FUNDING_MS, dec!(3.0))
             }
@@ -448,6 +456,25 @@ impl WorkerExecutionNode {
                 && lease_matches_opportunity(l, opp)
                 && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
         }) else {
+            if let Some(paused_lease) = leases.iter().find(|l| {
+                self.is_lease_new_orders_paused(&l.instance_id)
+                    && lease_matches_opportunity(l, opp)
+                    && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+            }) {
+                if self
+                    .instance_gate_notices
+                    .read()
+                    .get(&paused_lease.instance_id)
+                    .is_none()
+                {
+                    self.record_instance_gate_notice(
+                        &paused_lease.instance_id,
+                        "new_orders_paused",
+                        "策略处于暂停接收新单状态（仅维护存量仓位与挂单）",
+                        opp.detected_at_ms,
+                    );
+                }
+            }
             return Err(());
         };
         if self.is_lease_loss_budget_exhausted(&lease.instance_id) {
@@ -564,7 +591,9 @@ impl WorkerExecutionNode {
         let mut sell_avg_usd_opt: Option<Decimal> = None;
         let mut total_incremental_drag_bps = Decimal::ZERO;
 
-        let is_maker_first_algo = opp.resolved_algorithm().is_maker_first_hedge();
+        let algo = opp.resolved_algorithm();
+        let is_maker_first_algo = algo.is_maker_first_hedge();
+        let is_single_passive_maker = algo.is_single_leg_passive_maker();
         for (idx, leg) in opp.legs.iter_mut().enumerate() {
             if leg.quantity <= Decimal::ZERO {
                 return false;
@@ -579,7 +608,7 @@ impl WorkerExecutionNode {
             else {
                 return false;
             };
-            let is_passive_maker = idx == 0 && is_maker_first_algo;
+            let is_passive_maker = idx == 0 && (is_maker_first_algo || is_single_passive_maker);
             if is_passive_maker {
                 if leg.expected_price <= Decimal::ZERO {
                     return false;
@@ -650,11 +679,14 @@ impl WorkerExecutionNode {
         total_incremental_drag_bps: Decimal,
     ) -> bool {
         let min_req = lease.min_net_spread_bps.max(Decimal::ZERO);
-        let is_basis_mr = opp.route_key.starts_with("basis_mr:")
-            || opp.route_key.starts_with("lead_basis_mr:");
+        let is_basis_or_pair = opp.route_key.starts_with("basis_mr:")
+            || opp.route_key.starts_with("lead_basis_mr:")
+            || opp.resolved_algorithm().is_pair_stat_arb();
 
         let (scaled_gross_bps, scaled_net_bps) = match opp.strategy {
-            StrategyKind::Spatial | StrategyKind::Dislocation if opp.legs.len() == 2 && !is_basis_mr => {
+            StrategyKind::Spatial | StrategyKind::Dislocation
+                if opp.legs.len() == 2 && !is_basis_or_pair =>
+            {
                 let (Some(b_avg), Some(s_avg)) = (buy_avg_usd_opt, sell_avg_usd_opt) else {
                     return false;
                 };
@@ -705,7 +737,34 @@ impl WorkerExecutionNode {
         true
     }
 
-    /// 在实盘模式下对单笔目标名义金额施加 `±3%` 同比例微抖动，并严格夹紧在 `(cap_usd - used_usd).min(base_target_usd)` 剩余配额内！
+    /// 计算候选机会在各腿目标交易所满足最小下单名义金额（`min_notional_usd`）所需的最低可行金额下限。
+    fn resolve_min_viable_notional_floor(
+        &self,
+        opp: &ArbitrageOpportunity,
+        base_target_usd: Decimal,
+        is_live: bool,
+    ) -> Decimal {
+        let mut floor = if is_live {
+            Decimal::new(LIVE_MIN_JITTERED_NOTIONAL_USD, 0).min(base_target_usd)
+        } else {
+            dec!(5).min(base_target_usd)
+        };
+        if let Some(cat) = self.live_executor.catalog_snapshot() {
+            for leg in &opp.legs {
+                if let Some(spec) = cat.get(leg.exchange, &leg.symbol, leg.instrument) {
+                    let leg_min = if leg.exchange == ExchangeId::Hyperliquid {
+                        spec.min_notional_usd.max(dec!(10.5))
+                    } else {
+                        spec.min_notional_usd
+                    };
+                    floor = floor.max(leg_min);
+                }
+            }
+        }
+        floor
+    }
+
+    /// 在实盘模式下对单笔目标名义金额施加 `±3%` 同比例微抖动，严格夹紧在剩余配额内，并在剩余配额不足交易所最小下单金额时返回 `0` 阻断碎单拒单熔断！
     pub(super) fn apply_live_notional_micro_jitter(
         &self,
         lease: &StrategyAssignmentLease,
@@ -716,13 +775,14 @@ impl WorkerExecutionNode {
             return Decimal::ZERO;
         }
         let is_live = self.config_mgr.get_arc().execution_mode == ExecutionMode::Live;
+        let min_floor = self.resolve_min_viable_notional_floor(opp, base_target_usd, is_live);
         let mut candidate = if is_live {
             let seed = (opp.id.as_u128() as u64) ^ (opp.detected_at_ms as u64);
             let span = (LIVE_NOTIONAL_JITTER_MAX_BPS * 2 + 1) as u64;
             let offset_bps = (seed % span) as i64 - LIVE_NOTIONAL_JITTER_MAX_BPS;
             let factor = Decimal::ONE + Decimal::new(offset_bps, 4);
-            let min_floor = Decimal::new(LIVE_MIN_JITTERED_NOTIONAL_USD, 0).min(base_target_usd);
-            let mut jittered = (base_target_usd * factor).round_dp(2).max(min_floor);
+            let jitter_floor = Decimal::new(LIVE_MIN_JITTERED_NOTIONAL_USD, 0).min(base_target_usd);
+            let mut jittered = (base_target_usd * factor).round_dp(2).max(jitter_floor);
             if lease.stage_key == "canary_live" {
                 jittered = jittered.min(Decimal::new(CANARY_LIVE_MAX_NOTIONAL_USD, 0));
             }
@@ -734,6 +794,9 @@ impl WorkerExecutionNode {
         if let Some((used_usd, cap_usd)) = self.check_lease_capital_overflow(lease, candidate) {
             let remaining = (cap_usd - used_usd).max(Decimal::ZERO);
             candidate = remaining.min(base_target_usd).round_dp(2);
+        }
+        if candidate < min_floor {
+            return Decimal::ZERO;
         }
         candidate
     }
@@ -955,6 +1018,7 @@ impl WorkerExecutionNode {
         opp.strategy == StrategyKind::FundingRate
             || opp.route_key.starts_with("basis_mr:")
             || opp.route_key.starts_with("lead_basis_mr:")
+            || opp.resolved_algorithm().is_pair_stat_arb()
             || (opp.legs.len() == 1 && opp.route_key.starts_with("quant_"))
     }
 

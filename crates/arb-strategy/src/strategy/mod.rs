@@ -1,4 +1,4 @@
-//! 顶层策略引擎调度器：统一委托 `StrategyPluginRegistry` 作为全量 18 套算法的唯一执行事实源（SSOT）。
+//! 顶层策略引擎调度器：统一委托 `StrategyPluginRegistry` 作为全量 22 套算法的唯一执行事实源（SSOT）。
 
 pub mod dislocation;
 pub mod funding;
@@ -43,9 +43,9 @@ pub struct StrategyEngine {
 }
 
 impl StrategyEngine {
-    /// 使用默认预装 18 套算法的 `StrategyPluginRegistry` 初始化策略引擎（实例级隔离 Z-Score 历史）。
+    /// 使用默认预装 25 套算法的 `StrategyPluginRegistry` 初始化策略引擎（实例级隔离 Z-Score 历史）。
     pub fn new(config_mgr: ConfigManager) -> Self {
-        Self::with_registry(config_mgr, StrategyPluginRegistry::with_builtin_18())
+        Self::with_registry(config_mgr, StrategyPluginRegistry::with_builtin_25())
     }
 
     /// 使用指定插件注册中心初始化策略引擎（支持注入自定义扩展策略插件）。
@@ -354,7 +354,14 @@ impl StrategyEngine {
             | AlgorithmId::QuantMlGbdt
             | AlgorithmId::QuantHlCascade
             | AlgorithmId::QuantFundingSnapback
-            | AlgorithmId::QuantOfiLeadLag => has_quant_engine,
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => has_quant_engine,
             AlgorithmId::SpatialTakerTaker
             | AlgorithmId::SpatialMakerTaker
             | AlgorithmId::PerpSpatialTaker

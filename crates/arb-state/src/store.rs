@@ -275,6 +275,15 @@ impl HotBookSlot {
     }
 }
 
+/// 单交易所单币对逐笔主动成交累计流量计数器（供中周期 CVD 吸收背离与趋势策略消费）。
+#[derive(Debug, Clone, Copy, Default)]
+struct TakerFlowAccumulator {
+    cum_buy_usd: f64,
+    cum_sell_usd: f64,
+    trade_count: u64,
+    last_ts_ms: i64,
+}
+
 /// 直通分片路由器绑定信息：盘口更新时无需经过 `broadcast::channel` 中转协程，直接推入对应分片合并邮箱。
 type DirectShardRouter = (ClusterRuntime, Arc<AtomicU64>);
 
@@ -291,6 +300,7 @@ pub struct MarketStore {
     funding_ema: Arc<DashMap<(ExchangeId, String), (Decimal, i64)>>,
     funding_intervals: Arc<DashMap<(ExchangeId, String), u32>>,
     onchain_metrics: Arc<DashMap<(ExchangeId, String), Arc<OnchainPerpTelemetry>>>,
+    taker_flows: Arc<DashMap<(ExchangeId, String), TakerFlowAccumulator>>,
     venue_last_frame_ms: Arc<[CachePadded<AtomicI64>; NUM_VENUE_SLOTS * NUM_INSTRUMENT_SLOTS]>,
     venue_counters: Arc<[CachePadded<AtomicU64>; NUM_VENUE_SLOTS]>,
     venue_disconnects: Arc<[CachePadded<AtomicU64>; NUM_VENUE_SLOTS]>,
@@ -326,6 +336,7 @@ impl MarketStore {
             funding_ema: Arc::new(DashMap::new()),
             funding_intervals: Arc::new(DashMap::new()),
             onchain_metrics: Arc::new(DashMap::new()),
+            taker_flows: Arc::new(DashMap::new()),
             venue_last_frame_ms: Arc::new(std::array::from_fn(|_| {
                 CachePadded::new(AtomicI64::new(0))
             })),
@@ -345,6 +356,45 @@ impl MarketStore {
             total_updates: Arc::new(AtomicU64::new(0)),
             write_revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 记录交易所永续逐笔主动成交（`@aggTrade` / Hyperliquid `trades`），单调累计主动买/卖美元成交额供 CVD 因子计算。
+    pub fn record_taker_trade(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        taker_side: Side,
+        price: Decimal,
+        qty: Decimal,
+        quote_fx: Decimal,
+        timestamp_ms: i64,
+    ) {
+        use rust_decimal::prelude::ToPrimitive;
+        if price <= Decimal::ZERO || qty <= Decimal::ZERO || quote_fx <= Decimal::ZERO {
+            return;
+        }
+        let Some(usd) = (price * qty * quote_fx).to_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+            return;
+        };
+        let key = (exchange, symbol.to_string());
+        let mut entry = self.taker_flows.entry(key).or_default();
+        match taker_side {
+            Side::Buy => entry.cum_buy_usd += usd,
+            Side::Sell => entry.cum_sell_usd += usd,
+        }
+        entry.trade_count = entry.trade_count.saturating_add(1);
+        entry.last_ts_ms = entry.last_ts_ms.max(timestamp_ms);
+    }
+
+    /// 读取指定交易所与币对的单调累计主动买卖美元成交额、成交笔数与最新成交时间戳。
+    pub fn taker_flow_totals(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<(f64, f64, u64, i64)> {
+        let key = (exchange, symbol.to_string());
+        let r = self.taker_flows.get(&key)?;
+        Some((r.cum_buy_usd, r.cum_sell_usd, r.trade_count, r.last_ts_ms))
     }
 
     /// 无锁记录指定交易所与品种的底层 WebSocket 活跃帧时间戳，自动钳位异常未来时间戳防止永久致盲新鲜度看门狗。

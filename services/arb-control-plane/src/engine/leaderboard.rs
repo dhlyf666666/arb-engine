@@ -1,4 +1,4 @@
-//! 17 大套利、规则量化与机器学习算法机会排行榜聚合统计器。
+//! 21 大套利、震荡做市、规则量化与机器学习算法机会排行榜聚合统计器。
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -31,7 +31,7 @@ struct AlgorithmDescriptor {
     archetype_key: &'static str,
 }
 
-const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 17] = [
+const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 24] = [
     AlgorithmDescriptor {
         key: "cross_funding",
         label_zh: "跨所双永续费率差",
@@ -133,6 +133,48 @@ const CANONICAL_ALGORITHMS: [AlgorithmDescriptor; 17] = [
         label_zh: "量化-CKS多档OFI领航",
         label_en: "Quant CKS Multi-Level OFI",
         archetype_key: "quant_ofi_lead_lag",
+    },
+    AlgorithmDescriptor {
+        key: "quant_grid",
+        label_zh: "震荡-ATR动态波动率网格",
+        label_en: "Quant Adaptive ATR Grid",
+        archetype_key: "quant_adaptive_grid",
+    },
+    AlgorithmDescriptor {
+        key: "quant_pair_mr",
+        label_zh: "震荡-同板块协整配对回归",
+        label_en: "Quant Cointegrated Pair MR",
+        archetype_key: "quant_pair_mean_reversion",
+    },
+    AlgorithmDescriptor {
+        key: "quant_bb_fade",
+        label_zh: "震荡-通道极值挂单墙接针",
+        label_en: "Quant Bollinger Limit Fade",
+        archetype_key: "quant_bollinger_limit_fade",
+    },
+    AlgorithmDescriptor {
+        key: "quant_as_mm",
+        label_zh: "震荡-A-S库存偏斜做市",
+        label_en: "Quant A-S Inventory MM",
+        archetype_key: "quant_as_market_maker",
+    },
+    AlgorithmDescriptor {
+        key: "quant_mtf_cta",
+        label_zh: "波段-多周期趋势追踪CTA",
+        label_en: "Quant MTF Trend Trailing",
+        archetype_key: "quant_mtf_trend_trailing",
+    },
+    AlgorithmDescriptor {
+        key: "quant_oi_squeeze",
+        label_zh: "波段-OI持仓资金费逼空",
+        label_en: "Quant OI Funding Squeeze",
+        archetype_key: "quant_oi_funding_squeeze",
+    },
+    AlgorithmDescriptor {
+        key: "quant_cvd_div",
+        label_zh: "波段-CVD吸收背离(Maker)",
+        label_en: "Quant CVD Absorption Div",
+        archetype_key: "quant_cvd_absorption_divergence",
     },
 ];
 

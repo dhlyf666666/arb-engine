@@ -674,3 +674,39 @@ async fn reconcile_execution_list_archive_lag_hotcoin_history_hl_reject_and_uta_
     assert_eq!(hype_usdt.0, 10_008);
     assert_eq!(btc_usdc, (10_042, 5));
 }
+
+/// 验证 Binance U 本位合约 `IocLimit` 吃单在 `POST /fapi/v1/order` 同步返回 `avgPrice="0.00000"` 且 `cumQuote="0.00000"` 时绝不误用滑点保护领口价 `req.limit_price`，而是微轮询并回退 `userTrades` 解析真实多笔成交 VWAP。
+#[tokio::test]
+async fn binance_perp_ioc_zero_sync_avg_price_never_uses_collar_and_resolves_user_trades_vwap() {
+    let (base_url, _) = spawn_mock_http_server(|raw| {
+        if raw.starts_with("POST /fapi/v1/order") {
+            r#"{"orderId":100117333727,"symbol":"BNBUSDT","status":"FILLED","origQty":"0.05","executedQty":"0.05","cumQuote":"0.00000","cummulativeQuoteQty":"0.00","avgPrice":"0.00000"}"#.to_string()
+        } else if raw.starts_with("GET /fapi/v1/userTrades") {
+            r#"[{"orderId":100117333727,"price":"446.160","qty":"0.02"},{"orderId":100117333727,"price":"446.170","qty":"0.02"},{"orderId":100117333727,"price":"446.170","qty":"0.01"}]"#.to_string()
+        } else if raw.starts_with("GET /fapi/v1/order") {
+            r#"{"orderId":100117333727,"symbol":"BNBUSDT","status":"FILLED","origQty":"0.05","executedQty":"0.05","cumQuote":"0.00000","avgPrice":"0.00000"}"#.to_string()
+        } else {
+            r#"{}"#.to_string()
+        }
+    })
+    .await;
+    let (exec, _, _) = build_test_live_executor(&base_url);
+    let req = OrderRequest {
+        client_order_id: "arb02ec8e4e001344e27b7".into(),
+        exchange: ExchangeId::Binance,
+        symbol: "BNB/USDT".into(),
+        instrument: InstrumentType::Perp,
+        side: Side::Buy,
+        order_type: OrderType::IocLimit,
+        quantity: dec!(0.05),
+        // +25 bps 激进吃单保护领口价，严禁被当作真实成交均价！
+        limit_price: Some(dec!(447.29)),
+        is_rollback: false,
+        reduce_only: false,
+    };
+    let res = exec.execute_order(0, req).await;
+    assert!(res.success);
+    assert_eq!(res.certainty, OrderDeliveryCertainty::Confirmed);
+    assert_eq!(res.filled_qty, dec!(0.05));
+    assert_eq!(res.avg_fill_price, dec!(446.166));
+}

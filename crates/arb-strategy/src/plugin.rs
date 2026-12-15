@@ -1,4 +1,4 @@
-//! 统一 18 套算法开闭原则策略插件抽象（`StrategyPlugin` + `StrategyPluginRegistry` + `MarketSpecProvider` 全局单一事实源 SSOT）。
+//! 统一 22 套算法开闭原则策略插件抽象（`StrategyPlugin` + `StrategyPluginRegistry` + `MarketSpecProvider` 全局单一事实源 SSOT）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::config::{SystemConfig, TriangularCycleConfig};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
+use crate::quant::ranging::RangingEvalContext;
 use crate::quant::strategy::QuantAlphaEngine;
 use crate::strategy::dislocation::DislocationWickSniperStrategy;
 use crate::strategy::funding::FundingRateStrategy;
@@ -365,10 +366,18 @@ pub trait StrategyPlugin: Send + Sync {
 /// 按强类型 `AlgorithmId` 返回信号去重时间窗（ms）与最小边际跳变（bps）。
 pub fn dedup_policy_for_algorithm(algo: AlgorithmId) -> (i64, Decimal) {
     match algo {
-        AlgorithmId::QuantXsMomentum => (30_000, dec!(4.0)),
+        AlgorithmId::QuantXsMomentum | AlgorithmId::QuantPairMeanReversion => (25_000, dec!(3.5)),
         AlgorithmId::QuantVolBreakout | AlgorithmId::QuantMlGbdt => (20_000, dec!(3.5)),
-        AlgorithmId::QuantHlCascade | AlgorithmId::QuantFundingSnapback => (15_000, dec!(3.0)),
-        AlgorithmId::QuantObiReversal | AlgorithmId::QuantOfiLeadLag => (10_000, dec!(2.5)),
+        AlgorithmId::QuantHlCascade
+        | AlgorithmId::QuantFundingSnapback
+        | AlgorithmId::QuantBollingerLimitFade => (15_000, dec!(3.0)),
+        AlgorithmId::QuantObiReversal
+        | AlgorithmId::QuantOfiLeadLag
+        | AlgorithmId::QuantAdaptiveGrid => (10_000, dec!(2.5)),
+        AlgorithmId::QuantAsMarketMaker => (6_000, dec!(2.0)),
+        AlgorithmId::QuantMtfTrendTrailing
+        | AlgorithmId::QuantOiFundingSqueeze
+        | AlgorithmId::QuantCvdAbsorptionDivergence => (60_000, dec!(5.0)),
         AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
             (12_000, dec!(3.0))
         }
@@ -515,18 +524,25 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
             | AlgorithmId::QuantMlGbdt
             | AlgorithmId::QuantHlCascade
             | AlgorithmId::QuantFundingSnapback
-            | AlgorithmId::QuantOfiLeadLag => ctx
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => ctx
                 .quant_engine
                 .map(|qe| {
                     let quant_universe = Self::build_quant_universe(ctx, &linear_syms);
-                    qe.evaluate_for_algorithm_with_specs(
-                        self.algo,
-                        &quant_universe,
-                        ctx.store,
-                        &ctx.sys_cfg.exchanges,
-                        ctx.spec_provider,
-                        ctx.now_ms,
-                    )
+                    let ranging_ctx = RangingEvalContext {
+                        store: ctx.store,
+                        exchanges: &ctx.sys_cfg.exchanges,
+                        portfolio: ctx.portfolio,
+                        spec_provider: ctx.spec_provider,
+                        now_ms: ctx.now_ms,
+                    };
+                    qe.evaluate_for_algorithm_in_context(self.algo, &quant_universe, &ranging_ctx)
                 })
                 .unwrap_or_default(),
         };
@@ -541,7 +557,7 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
     }
 }
 
-/// 线程安全策略插件注册中心：默认预装全量 18 套标准算法，并持有实例隔离的空间基差 Z-Score 统计状态（彻底消除全局静态变量跨回测污染）。
+/// 线程安全策略插件注册中心：默认预装全量 25 套标准算法，并持有实例隔离的空间基差 Z-Score 统计状态（彻底消除全局静态变量跨回测污染）。
 #[derive(Clone)]
 pub struct StrategyPluginRegistry {
     plugins: Arc<RwLock<HashMap<AlgorithmId, Arc<dyn StrategyPlugin>>>>,
@@ -550,15 +566,15 @@ pub struct StrategyPluginRegistry {
 
 impl Default for StrategyPluginRegistry {
     fn default() -> Self {
-        Self::with_builtin_18()
+        Self::with_builtin_25()
     }
 }
 
 impl StrategyPluginRegistry {
-    /// 构造预注册全量 18 种套利与量化策略插件的标准注册中心（每个注册中心拥有物理隔离的空间基差历史窗口）。
-    pub fn with_builtin_18() -> Self {
+    /// 构造预注册全量 25 种套利、被动做市、中周期波段与量化策略插件的标准注册中心（每个注册中心拥有物理隔离的空间基差历史窗口）。
+    pub fn with_builtin_25() -> Self {
         let spatial_detector = Arc::new(SpatialArbitrageStrategy::dynamic());
-        let builtins: [(AlgorithmId, &'static str); 18] = [
+        let builtins: [(AlgorithmId, &'static str); 25] = [
             (
                 AlgorithmId::SpatialTakerTaker,
                 "Cross-CEX Spot Spatial Taker-Taker",
@@ -627,6 +643,34 @@ impl StrategyPluginRegistry {
             (
                 AlgorithmId::QuantOfiLeadLag,
                 "Order-Flow Imbalance Lead-Lag Alpha",
+            ),
+            (
+                AlgorithmId::QuantAdaptiveGrid,
+                "Adaptive ATR Maker Grid with Trend Circuit-Breaker",
+            ),
+            (
+                AlgorithmId::QuantPairMeanReversion,
+                "Cointegrated Sector Pair Mean-Reversion Stat-Arb",
+            ),
+            (
+                AlgorithmId::QuantBollingerLimitFade,
+                "Bollinger & L2 Wall Absorption Passive Limit Fade",
+            ),
+            (
+                AlgorithmId::QuantAsMarketMaker,
+                "Avellaneda-Stoikov Inventory-Skewed Passive MM",
+            ),
+            (
+                AlgorithmId::QuantMtfTrendTrailing,
+                "Multi-Timeframe Trend & Chandelier Trailing CTA",
+            ),
+            (
+                AlgorithmId::QuantOiFundingSqueeze,
+                "Medium-Horizon OI & Funding Squeeze Swing",
+            ),
+            (
+                AlgorithmId::QuantCvdAbsorptionDivergence,
+                "CVD Absorption Divergence Passive Maker Swing",
             ),
         ];
         let mut map: HashMap<AlgorithmId, Arc<dyn StrategyPlugin>> =
@@ -701,9 +745,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn all_18_algorithms_are_registered_and_validate_params() {
-        let registry = StrategyPluginRegistry::with_builtin_18();
-        assert_eq!(registry.len(), 18);
+    fn all_25_algorithms_are_registered_and_validate_params() {
+        let registry = StrategyPluginRegistry::with_builtin_25();
+        assert_eq!(registry.len(), 25);
         for algo in AlgorithmId::ALL {
             let plugin = registry
                 .get(algo)

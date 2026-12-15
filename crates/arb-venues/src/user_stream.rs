@@ -468,7 +468,12 @@ fn parse_binance_user_ws(
             let symbol = from_exchange_symbol(ExchangeId::Binance, raw_sym, InstrumentType::Perp)
                 .unwrap_or_else(|| raw_sym.to_string());
             let status_up = o["X"].as_str().unwrap_or_default().to_uppercase();
-            let avg_px = dec_field(o, "ap");
+            let ap = dec_field(o, "ap");
+            let avg_px = if ap > Decimal::ZERO {
+                ap
+            } else {
+                dec_field(o, "L")
+            };
             let fee_usd = fee_ctx.resolve_fee_usd(
                 dec_field(o, "n"),
                 o.get("N").and_then(Value::as_str),
@@ -1012,7 +1017,12 @@ fn parse_generic_cex_user_ws(
     let raw_filled = dec_field(obj, "executedQty")
         .max(dec_field(obj, "executeQty"))
         .max(dec_field(obj, "filled_qty"));
-    let avg_px = dec_field(obj, "avgPrice").max(dec_field(obj, "price"));
+    let raw_avg_px = dec_field(obj, "avgPrice");
+    let avg_px = if raw_avg_px > Decimal::ZERO {
+        raw_avg_px
+    } else {
+        dec_field(obj, "price")
+    };
     let fee_usd = fee_ctx.resolve_fee_usd(
         dec_field(obj, "fee"),
         obj.get("feeAsset")

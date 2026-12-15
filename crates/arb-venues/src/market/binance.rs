@@ -17,7 +17,7 @@ use crate::market::{connect_low_latency_ws, resolve_venue_event_timestamp_ms};
 use crate::market::store::{BboUpdate, MarketStore};
 use crate::types::{
     normalize_exchange_symbol, to_exchange_symbol, ExchangeId, FeedSource, FundingRateTick,
-    InstrumentType, OrderBookSnapshot, PriceLevel,
+    InstrumentType, OrderBookSnapshot, PriceLevel, Side,
 };
 
 const SPOT_INITIAL_BACKOFF_SECS: u64 = 2;
@@ -75,6 +75,19 @@ struct FuturesDepthBorrowed<'a> {
     bids: Vec<[&'a str; 2]>,
     #[serde(borrow, rename = "a", default)]
     asks: Vec<[&'a str; 2]>,
+}
+
+/// 零拷贝逐笔归集主动成交（`@aggTrade`）载荷：`m == true` 表示买方挂单成交（主动卖单），`m == false` 表示主动买单。
+#[derive(Debug, Deserialize)]
+struct AggTradeBorrowed<'a> {
+    #[serde(rename = "E", default)]
+    event_time: Option<i64>,
+    #[serde(borrow, rename = "p")]
+    price: &'a str,
+    #[serde(borrow, rename = "q")]
+    qty: &'a str,
+    #[serde(rename = "m", default)]
+    buyer_is_maker: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,10 +177,46 @@ pub fn ingest_binance_combined_frame(
         };
         return apply_binance_depth(wrapper.data.get(), symbol, instrument, store, now_ms);
     }
+    if let Some(raw_sym) = wrapper.stream.strip_suffix("@aggTrade") {
+        let Some(symbol) = symbol_map.get(raw_sym) else {
+            return false;
+        };
+        return apply_binance_agg_trade(wrapper.data.get(), symbol, store, now_ms);
+    }
     if instrument == InstrumentType::Perp && wrapper.stream.contains("markPrice") {
         return ingest_binance_mark_price(wrapper.data.get(), symbol_map, store, now_ms);
     }
     false
+}
+
+fn apply_binance_agg_trade(
+    raw_json: &str,
+    symbol: &str,
+    store: &MarketStore,
+    now_ms: i64,
+) -> bool {
+    let Ok(tr) = serde_json::from_str::<AggTradeBorrowed<'_>>(raw_json) else {
+        return false;
+    };
+    let (Ok(px), Ok(qty)) = (Decimal::from_str(tr.price), Decimal::from_str(tr.qty)) else {
+        return false;
+    };
+    let taker_side = if tr.buyer_is_maker {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    let ts_ms = resolve_venue_event_timestamp_ms(tr.event_time, now_ms);
+    store.record_taker_trade(
+        ExchangeId::Binance,
+        symbol,
+        taker_side,
+        px,
+        qty,
+        Decimal::ONE,
+        ts_ms,
+    );
+    true
 }
 
 fn apply_binance_book_ticker(
@@ -340,19 +389,20 @@ pub async fn run_binance_spot_feed(
     }
 }
 
-/// 启动 Binance U 本位永续低延迟行情流：同时订阅 `0ms` `@bookTicker`、`@depth5@100ms` 与资金费率流。
+/// 启动 Binance U 本位永续低延迟行情流：同时订阅 `0ms` `@bookTicker`、`@depth5@100ms`、`@aggTrade`（逐笔主动成交 CVD）与资金费率流。
 pub async fn run_binance_perp_feed(
     cfg: ExchangeEndpointConfig,
     perp_symbols: Vec<String>,
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut streams = Vec::with_capacity(perp_symbols.len() * 3 + 1);
+    let mut streams = Vec::with_capacity(perp_symbols.len() * 4 + 1);
     for sym in &perp_symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Perp).to_ascii_lowercase();
         streams.push(format!("{}@bookTicker", ex_sym));
         streams.push(format!("{}@depth5@100ms", ex_sym));
+        streams.push(format!("{}@aggTrade", ex_sym));
         streams.push(format!("{}@markPrice@1s", ex_sym));
     }
     streams.push("!markPrice@arr@1s".to_string());

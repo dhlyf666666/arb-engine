@@ -105,7 +105,9 @@ pub struct WorkerExecutionNode {
     resident_exec_tx: Arc<RwLock<Option<mpsc::Sender<tick_evaluator::PreparedExecutionPlan>>>>,
     verified_perps: Arc<RwLock<VerifiedPerps>>,
     paused_new_order_instances: Arc<RwLock<HashSet<String>>>,
-    locally_fault_paused_instances: Arc<RwLock<HashSet<String>>>,
+    /// 本地故障触发的新单暂停锁（`instance_id -> acked_by_control_plane`）：
+    /// 管控面尚未感知前保持锁定，管控面确认暂停后再收到恢复接单同步（或策略停用/撤销）时干净解锁。
+    locally_fault_paused_instances: Arc<RwLock<HashMap<String, bool>>>,
     revoked_lease_instances: Arc<RwLock<HashSet<String>>>,
     account_fee_overrides: Arc<RwLock<HashMap<(String, ExchangeId), AccountFeeOverride>>>,
     lease_claimed_accounts: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
@@ -275,7 +277,7 @@ impl WorkerExecutionNode {
             resident_exec_tx: Arc::new(RwLock::new(None)),
             verified_perps: Arc::default(),
             paused_new_order_instances: Arc::new(RwLock::new(HashSet::new())),
-            locally_fault_paused_instances: Arc::new(RwLock::new(HashSet::new())),
+            locally_fault_paused_instances: Arc::new(RwLock::new(HashMap::new())),
             revoked_lease_instances: Arc::new(RwLock::new(HashSet::new())),
             account_fee_overrides: Arc::new(RwLock::new(HashMap::new())),
             lease_claimed_accounts: Arc::new(RwLock::new(HashMap::new())),
@@ -572,6 +574,9 @@ impl WorkerExecutionNode {
                 self.revoked_lease_instances
                     .write()
                     .insert(instance_id.clone());
+                self.locally_fault_paused_instances
+                    .write()
+                    .remove(instance_id);
                 self.paused_new_order_instances
                     .write()
                     .insert(instance_id.clone());
@@ -648,7 +653,8 @@ impl WorkerExecutionNode {
         reason: &str,
     ) -> WorkerControlCommandAck {
         if let Some(inst) = instance_id {
-            self.pause_instance_new_orders(inst);
+            // 管控面下发平仓指令前已在数据库将 pause_new_orders 置为 true；此处仅做瞬态本地围栏，绝不写入永久故障锁以免阻断后续恢复接单。
+            self.pause_instance_new_orders_transient(inst);
         }
         let canceled = self.cancel_all_resting_orders(instance_id).await;
         let dyn_exec: Arc<dyn ExchangeExecutor> = Arc::new(self.dynamic_executor());
@@ -1450,6 +1456,30 @@ mod leverage_tests {
         node.sync_paused_new_order_instances(HashSet::from(["funding".to_string()]));
         assert!(node.is_lease_new_orders_paused("funding"));
         assert!(!node.is_lease_new_orders_paused("maker"));
+
+        // 1. 管控面 UnwindPositions 瞬态暂停在收到恢复接单空集合同步后必须立即解锁
+        node.pause_instance_new_orders_transient("live-ofi");
+        assert!(node.is_lease_new_orders_paused("live-ofi"));
+        node.sync_paused_new_order_instances(HashSet::new());
+        assert!(
+            !node.is_lease_new_orders_paused("live-ofi"),
+            "Transient pause from UnwindPositions must clear once control-plane syncs pause_new_orders=false"
+        );
+
+        // 2. 本地故障锁在管控面未确认前抵御陈旧空同步；待管控面确认暂停后再收到恢复接单同步时干净解锁
+        node.pause_instance_new_orders("fault-inst");
+        node.sync_paused_new_order_instances(HashSet::new());
+        assert!(
+            node.is_lease_new_orders_paused("fault-inst"),
+            "Unacknowledged local fault pause must survive stale pre-ack empty sync"
+        );
+        node.sync_paused_new_order_instances(HashSet::from(["fault-inst".to_string()]));
+        assert!(node.is_lease_new_orders_paused("fault-inst"));
+        node.sync_paused_new_order_instances(HashSet::new());
+        assert!(
+            !node.is_lease_new_orders_paused("fault-inst"),
+            "Acknowledged local fault pause must unlatch when operator resumes new orders on control-plane"
+        );
 
         node.credential_vault.sync_sub_accounts(HashMap::from([(
             "bn-sub1".to_string(),

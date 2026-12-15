@@ -778,14 +778,27 @@ impl ArbitrageEngine {
         let now_ms = Utc::now().timestamp_millis();
         {
             let rk = opp.route_key.as_str();
-            let (win_ms, jump_bps) = if rk.starts_with("quant_xs:") {
-                (180_000i64, dec!(4.0))
+            let (win_ms, jump_bps) = if rk.starts_with("quant_xs:") || rk.starts_with("quant_pair_mr:") {
+                (180_000i64, dec!(3.5))
             } else if rk.starts_with("quant_breakout:") || rk.starts_with("quant_ml:") {
                 (60_000i64, dec!(3.5))
-            } else if rk.starts_with("quant_hl_cascade:") || rk.starts_with("quant_snapback:") {
+            } else if rk.starts_with("quant_hl_cascade:")
+                || rk.starts_with("quant_snapback:")
+                || rk.starts_with("quant_bb_fade:")
+            {
                 (45_000i64, dec!(3.0))
-            } else if rk.starts_with("quant_obi:") || rk.starts_with("quant_ofi:") {
+            } else if rk.starts_with("quant_obi:")
+                || rk.starts_with("quant_ofi:")
+                || rk.starts_with("quant_grid:")
+            {
                 (20_000i64, dec!(2.5))
+            } else if rk.starts_with("quant_as_mm:") {
+                (12_000i64, dec!(2.0))
+            } else if rk.starts_with("quant_mtf_cta:")
+                || rk.starts_with("quant_oi_squeeze:")
+                || rk.starts_with("quant_cvd_div:")
+            {
+                (60_000i64, dec!(5.0))
             } else if opp.strategy == StrategyKind::FundingRate {
                 (FUNDING_SIGNAL_DEDUP_WINDOW_MS, FUNDING_SIGNAL_EDGE_JUMP_BPS)
             } else {

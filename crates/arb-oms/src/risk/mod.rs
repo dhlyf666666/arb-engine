@@ -32,6 +32,10 @@ const ROUTE_COOLDOWN_RETENTION_MS: i64 = 600_000;
 const DAILY_DRAWDOWN_WINDOW_MS: i64 = 86_400_000;
 /// 稳定币锚定盘口允许的最大有效点差阈值（120 bps）。
 const MAX_VALID_PEG_BOOK_SPREAD_BPS: Decimal = dec!(120);
+/// 非 FDUSD 策略触发 FDUSD 系统性传染全局脱锚熔断的最低偏离阈值（55 bps）：
+/// 直接涉及 FDUSD 的交易腿仍严守 `max_stablecoin_depeg_bps`（默认 35 bps）；
+/// 不涉及 FDUSD 的纯 USDT/USDC 策略仅在 FDUSD 偏离超过 55 bps 黑天鹅时才连坐拦截，避免日常 36~45 bps 折价误杀。
+const FDUSD_SYSTEMIC_CONTAGION_DEPEG_BPS: Decimal = dec!(55);
 /// 永续合约允许的最小有效杠杆倍数（未显式指定时保守按 `1x` 全额保证金核算，绝不硬编码 `4x`）。
 const MIN_EFFECTIVE_PERP_LEVERAGE: Decimal = Decimal::ONE;
 /// 永续合约允许的最大有效杠杆倍数上限（`20x`）。
@@ -769,6 +773,18 @@ impl RiskEngine {
         })
     }
 
+    fn effective_stablecoin_depeg_ceiling_bps(
+        coin: &str,
+        opp_touches_coin: bool,
+        base_max_depeg_bps: Decimal,
+    ) -> Decimal {
+        if coin.eq_ignore_ascii_case("FDUSD") && !opp_touches_coin {
+            base_max_depeg_bps.max(FDUSD_SYSTEMIC_CONTAGION_DEPEG_BPS)
+        } else {
+            base_max_depeg_bps
+        }
+    }
+
     fn check_stablecoin_pegs(
         &self,
         opp: &ArbitrageOpportunity,
@@ -779,34 +795,36 @@ impl RiskEngine {
     ) -> Result<(), RiskRejectionReason> {
         for (pair, coin) in [("USDC/USDT", "USDC"), ("FDUSD/USDT", "FDUSD")] {
             let snap = Self::inspect_tier1_stablecoin_books(store, pair, now_ms, max_staleness_ms);
+            let opp_touches_coin =
+                Self::opportunity_involves_stablecoin(opp, coin, snap.present_count > 0);
+            let eff_max_bps =
+                Self::effective_stablecoin_depeg_ceiling_bps(coin, opp_touches_coin, max_depeg_bps);
             match snap.fresh_median_opt {
                 Some(mid) => {
                     let dev_bps = ((mid - dec!(1)).abs() * dec!(10000)).round_dp(2);
-                    if dev_bps > max_depeg_bps {
+                    if dev_bps > eff_max_bps {
                         return Err(RiskRejectionReason::StablecoinDepegDetected {
                             pair: pair.to_string(),
                             mid_price: mid.round_dp(4),
                             deviation_bps: dev_bps,
-                            max_bps: max_depeg_bps,
+                            max_bps: eff_max_bps,
                         });
                     }
                 }
                 None => {
                     let fallback_dev_bps = ((snap.fallback_mid - dec!(1)).abs() * dec!(10000)).round_dp(2);
                     let active_anomaly =
-                        snap.has_pathological_spread || fallback_dev_bps > max_depeg_bps;
-                    let opp_touches_coin =
-                        Self::opportunity_involves_stablecoin(opp, coin, snap.present_count > 0);
+                        snap.has_pathological_spread || fallback_dev_bps > eff_max_bps;
                     if active_anomaly || opp_touches_coin {
                         let synthetic_dev = snap
                             .worst_spread_bps
                             .max(fallback_dev_bps)
-                            .max(max_depeg_bps + dec!(1));
+                            .max(eff_max_bps + dec!(1));
                         return Err(RiskRejectionReason::StablecoinDepegDetected {
                             pair: pair.to_string(),
                             mid_price: snap.fallback_mid.round_dp(4),
                             deviation_bps: synthetic_dev,
-                            max_bps: max_depeg_bps,
+                            max_bps: eff_max_bps,
                         });
                     }
                 }
@@ -1477,8 +1495,11 @@ impl RiskEngine {
             let u_healthy = !u_snap.has_pathological_spread
                 && (u_snap.present_count == 0 || u_snap.fresh_median_opt.is_some())
                 && ((usdc - dec!(1)).abs() * dec!(10000)) <= ceiling.max_stablecoin_depeg_bps;
+            let fdusd_global_limit = ceiling
+                .max_stablecoin_depeg_bps
+                .max(FDUSD_SYSTEMIC_CONTAGION_DEPEG_BPS);
             let f_healthy = !f_snap.has_pathological_spread
-                && ((fdusd - dec!(1)).abs() * dec!(10000)) <= ceiling.max_stablecoin_depeg_bps;
+                && ((fdusd - dec!(1)).abs() * dec!(10000)) <= fdusd_global_limit;
             let live_v = st
                 .peak_anchor_velocity_bps_per_sec(now_snap_ms)
                 .unwrap_or(Decimal::ZERO);
@@ -1858,7 +1879,7 @@ mod tests {
         let risk = RiskEngine::new(SystemConfig::default().risk, ExecutionMode::Live);
         let store = MarketStore::new();
         let pf = AccountPortfolio::new_live();
-        let now_ms = 1_750_000_000_000i64;
+        let now_ms = Utc::now().timestamp_millis();
 
         for ex in [ExchangeId::Binance, ExchangeId::Okx] {
             pf.replace_exchange_spot_balances(
@@ -1961,7 +1982,33 @@ mod tests {
             Err(RiskRejectionReason::StablecoinDepegDetected { ref pair, .. }) if pair == "FDUSD/USDT"
         ));
 
-        // 当 FDUSD/USDT 真实跌破 35bps 阈值（如 0.9940 = 60bps）时，必须触发全局黑天鹅脱锚护盾拦截一切新开仓
+        // 新鲜 FDUSD/USDT 处于日常 36 bps 折价（0.9964）时：不涉及 FDUSD 的纯 USDT/USDC 交易正常放行且全局健康度为 true；
+        // 但直接涉及 FDUSD 的交易腿仍按 35 bps 严守 Fail-Closed 拦截！
+        risk.clear_cooldown();
+        store.update_book(make_book(
+            ExchangeId::Binance,
+            "FDUSD/USDT",
+            InstrumentType::Spot,
+            dec!(0.9963),
+            dec!(0.9965),
+            now_ms,
+        ));
+        assert!(
+            risk.validate_opportunity(&non_fdusd_opp, &store, &pf, now_ms)
+                .is_ok(),
+            "Non-FDUSD USDT/USDC trade must NOT be false-blocked by routine 36bps FDUSD discount"
+        );
+        assert!(
+            risk.status_snapshot_with_store(Some(&store))
+                .stablecoin_peg_healthy,
+            "Global health snapshot must stay healthy during routine 36bps FDUSD drift when USDC is pegged"
+        );
+        assert!(matches!(
+            risk.validate_opportunity(&fdusd_opp, &store, &pf, now_ms),
+            Err(RiskRejectionReason::StablecoinDepegDetected { ref pair, .. }) if pair == "FDUSD/USDT"
+        ));
+
+        // 当 FDUSD/USDT 真实跌破 55bps 系统性脱锚阈值（如 0.9940 = 60bps）时，必须触发全局黑天鹅脱锚护盾拦截一切新开仓
         risk.clear_cooldown();
         store.update_book(make_book(
             ExchangeId::Binance,
@@ -1975,5 +2022,10 @@ mod tests {
             risk.validate_opportunity(&non_fdusd_opp, &store, &pf, now_ms),
             Err(RiskRejectionReason::StablecoinDepegDetected { ref pair, .. }) if pair == "FDUSD/USDT"
         ));
+        assert!(
+            !risk
+                .status_snapshot_with_store(Some(&store))
+                .stablecoin_peg_healthy
+        );
     }
 }

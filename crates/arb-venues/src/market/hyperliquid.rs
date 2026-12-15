@@ -20,7 +20,7 @@ use crate::market::{connect_low_latency_ws, resolve_venue_event_timestamp_ms};
 use crate::market::store::MarketStore;
 use crate::types::{
     split_symbol, ExchangeId, FeedSource, FundingRateTick, InstrumentType, OnchainPerpTelemetry,
-    OrderBookSnapshot, PriceLevel,
+    OrderBookSnapshot, PriceLevel, Side,
 };
 
 const HL_WS_PING_INTERVAL_SECS: u64 = 5;
@@ -126,6 +126,11 @@ async fn stream_hyperliquid_l2_session(
             "subscription": { "type": "l2Book", "coin": coin }
         });
         write.send(Message::Text(sub_msg.to_string())).await?;
+        let trade_sub = json!({
+            "method": "subscribe",
+            "subscription": { "type": "trades", "coin": coin }
+        });
+        write.send(Message::Text(trade_sub.to_string())).await?;
         subscribed += 1;
     }
     info!(
@@ -221,7 +226,22 @@ struct HlLevelBorrowed<'a> {
     sz: &'a str,
 }
 
-/// 零拷贝解析 Hyperliquid `l2Book` JSON 帧并写入内存 `MarketStore`（保留原生 `USDC` 订单簿价格供精确挂单；成功处理业务帧返回 `true`）。
+/// 零拷贝 Hyperliquid 逐笔主动成交条目（`side == "B"` 为主动买，`"A"` 为主动卖）。
+#[derive(Debug, Deserialize)]
+struct HlTradeBorrowed<'a> {
+    #[serde(borrow)]
+    coin: &'a str,
+    #[serde(borrow)]
+    side: &'a str,
+    #[serde(borrow)]
+    px: &'a str,
+    #[serde(borrow)]
+    sz: &'a str,
+    #[serde(default)]
+    time: Option<i64>,
+}
+
+/// 零拷贝解析 Hyperliquid `l2Book` 与 `trades` 帧并写入内存 `MarketStore`（仅 `l2Book` 成功刷新返回 `true`，维持订单簿断流看门狗语义）。
 pub fn handle_hyperliquid_ws_text(
     raw_json: &str,
     coin_to_unified: &HashMap<String, String>,
@@ -231,12 +251,16 @@ pub fn handle_hyperliquid_ws_text(
     let Ok(env) = serde_json::from_str::<HlWsEnvelopeBorrowed<'_>>(raw_json) else {
         return false;
     };
-    if env.channel != "l2Book" {
-        return false;
-    }
     let Some(raw_data) = env.data else {
         return false;
     };
+    if env.channel == "trades" {
+        ingest_hyperliquid_trades(raw_data.get(), coin_to_unified, store);
+        return false;
+    }
+    if env.channel != "l2Book" {
+        return false;
+    }
     let Ok(data) = serde_json::from_str::<HlL2BookBorrowed<'_>>(raw_data.get()) else {
         return false;
     };
@@ -272,6 +296,44 @@ pub fn handle_hyperliquid_ws_text(
         source: FeedSource::LiveWs,
     });
     true
+}
+
+fn ingest_hyperliquid_trades(
+    raw_json: &str,
+    coin_to_unified: &HashMap<String, String>,
+    store: &MarketStore,
+) {
+    let Ok(items) = serde_json::from_str::<Vec<HlTradeBorrowed<'_>>>(raw_json) else {
+        return;
+    };
+    let local_recv_ms = Utc::now().timestamp_millis();
+    for tr in items {
+        let Some(unified_sym) = lookup_hl_coin_zero_alloc(coin_to_unified, tr.coin) else {
+            continue;
+        };
+        let (Ok(px), Ok(sz)) = (
+            Decimal::from_str(tr.px.trim()),
+            Decimal::from_str(tr.sz.trim()),
+        ) else {
+            continue;
+        };
+        let taker_side = if tr.side.eq_ignore_ascii_case("B") {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let ts_ms = resolve_venue_event_timestamp_ms(tr.time, local_recv_ms);
+        let fx = store.venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, unified_sym, ts_ms);
+        store.record_taker_trade(
+            ExchangeId::Hyperliquid,
+            unified_sym,
+            taker_side,
+            px,
+            sz,
+            fx,
+            ts_ms,
+        );
+    }
 }
 
 /// 零堆分配查询 Hyperliquid 币种标识（优先原样大写 `O(1)` 命中，非常规大小写时走栈缓冲回退）。

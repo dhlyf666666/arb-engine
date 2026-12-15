@@ -813,7 +813,7 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
     lab.bind_ml_trainer(trainer.clone());
 
     // 3. Verify StrategyPluginRegistry evaluates multiple Quant* plugins in the SAME batch with ZERO poll_cycle starvation (across full 15m span)!
-    let registry = StrategyPluginRegistry::with_builtin_18();
+    let registry = StrategyPluginRegistry::with_builtin_25();
     let store = MarketStore::new();
     let cfg = SystemConfig::paper_sandbox_default();
     let quant_engine = QuantAlphaEngine::new();
@@ -951,7 +951,7 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
     );
 
     let cfg_mgr = ConfigManager::new_in_memory(SystemConfig::paper_sandbox_default());
-    let custom_reg = StrategyPluginRegistry::with_builtin_18();
+    let custom_reg = StrategyPluginRegistry::with_builtin_25();
     struct CustomMarkerPlugin;
     impl arb_strategy::plugin::StrategyPlugin for CustomMarkerPlugin {
         fn algorithm_id(&self) -> AlgorithmId {
@@ -998,7 +998,7 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
     let _ = fs::remove_dir_all(&ml_dir);
 }
 
-/// 为全量 18 种 `AlgorithmId` 构造对应的真实多帧微观行情回放序列，验证回测引擎在零旁路短路下覆盖全部 18 种策略。
+/// 为全量 22 种 `AlgorithmId` 构造对应的真实多帧微观行情回放序列，验证回测引擎在零旁路短路下覆盖全部 22 种策略。
 fn build_targeted_tape_for_algorithm(algo: AlgorithmId) -> Vec<HistoricalMarketTick> {
     let t0 = 1_780_100_000_000i64;
     match algo {
@@ -1403,6 +1403,311 @@ fn build_targeted_tape_for_algorithm(algo: AlgorithmId) -> Vec<HistoricalMarketT
                     sell_ask: bn_px + dec!(0.03),
                     sell_bid_qty: bq,
                     sell_ask_qty: aq,
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantAdaptiveGrid => {
+            let mut ticks = Vec::new();
+            for step in 0..36i64 {
+                let ts = t0 + step * 5_000;
+                let (mid, bq, aq) = match step % 12 {
+                    0..=2 => (dec!(100.00), dec!(520), dec!(480)),
+                    3..=4 => (dec!(100.22), dec!(450), dec!(550)),
+                    5 => (dec!(100.02), dec!(500), dec!(500)),
+                    6..=7 => (dec!(99.74), dec!(580), dec!(420)),
+                    8 => (dec!(99.66), dec!(620), dec!(380)),
+                    _ => (dec!(100.08), dec!(500), dec!(500)),
+                };
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.02),
+                    buy_ask: mid + dec!(0.02),
+                    buy_bid_qty: bq,
+                    buy_ask_qty: aq,
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.02),
+                    sell_ask: mid + dec!(0.02),
+                    sell_bid_qty: bq,
+                    sell_ask_qty: aq,
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantPairMeanReversion => {
+            let mut ticks = Vec::new();
+            let op_path = [
+                dec!(2.000),
+                dec!(2.016),
+                dec!(1.992),
+                dec!(2.012),
+                dec!(1.994),
+                dec!(2.018),
+                dec!(1.990),
+                dec!(2.014),
+                dec!(1.996),
+                dec!(2.010),
+                dec!(1.993),
+                dec!(2.012),
+                dec!(1.988),
+            ];
+            let arb_path = [
+                dec!(1.000),
+                dec!(1.007),
+                dec!(0.997),
+                dec!(1.005),
+                dec!(0.998),
+                dec!(1.008),
+                dec!(0.996),
+                dec!(1.006),
+                dec!(0.999),
+                dec!(1.004),
+                dec!(0.997),
+                dec!(1.005),
+                dec!(1.008),
+            ];
+            for (step, (&op_mid, &arb_mid)) in op_path.iter().zip(arb_path.iter()).enumerate() {
+                let ts = t0 + (step as i64) * 5_500;
+                for (sym, mid) in [("OP/USDT", op_mid), ("ARB/USDT", arb_mid)] {
+                    let hs = mid * dec!(0.0002);
+                    ticks.push(HistoricalMarketTick {
+                        timestamp_ms: ts,
+                        symbol: sym.to_string(),
+                        buy_exchange: ExchangeId::Okx,
+                        buy_instrument: InstrumentType::Perp,
+                        buy_bid: mid - hs,
+                        buy_ask: mid + hs,
+                        buy_bid_qty: dec!(8000),
+                        buy_ask_qty: dec!(8000),
+                        sell_exchange: ExchangeId::Binance,
+                        sell_instrument: InstrumentType::Perp,
+                        sell_bid: mid - hs,
+                        sell_ask: mid + hs,
+                        sell_bid_qty: dec!(8000),
+                        sell_ask_qty: dec!(8000),
+                        ..Default::default()
+                    });
+                }
+            }
+            let rev_ts = t0 + 12 * 5_500 + 30_000;
+            for (sym, mid) in [("OP/USDT", dec!(2.014)), ("ARB/USDT", dec!(1.004))] {
+                let hs = mid * dec!(0.0002);
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: rev_ts,
+                    symbol: sym.to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - hs,
+                    buy_ask: mid + hs,
+                    buy_bid_qty: dec!(8000),
+                    buy_ask_qty: dec!(8000),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - hs,
+                    sell_ask: mid + hs,
+                    sell_bid_qty: dec!(8000),
+                    sell_ask_qty: dec!(8000),
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantBollingerLimitFade => {
+            let mut ticks = Vec::new();
+            for step in 0..61i64 {
+                let ts = t0 + step * 5_500;
+                let (mid, bq, aq) = if step < 60 {
+                    let m = if step % 2 == 0 {
+                        dec!(100.06)
+                    } else {
+                        dec!(99.94)
+                    };
+                    (m, dec!(400), dec!(400))
+                } else {
+                    (dec!(99.48), dec!(1600), dec!(260))
+                };
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.02),
+                    buy_ask: mid + dec!(0.02),
+                    buy_bid_qty: bq,
+                    buy_ask_qty: aq,
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.02),
+                    sell_ask: mid + dec!(0.02),
+                    sell_bid_qty: bq,
+                    sell_ask_qty: aq,
+                    ..Default::default()
+                });
+            }
+            let sig_ts = t0 + 60 * 5_500;
+            for (dt, mid) in [(2_000i64, dec!(99.41)), (30_000i64, dec!(99.92))] {
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: sig_ts + dt,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.02),
+                    buy_ask: mid + dec!(0.02),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.02),
+                    sell_ask: mid + dec!(0.02),
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantAsMarketMaker => {
+            let mut ticks = Vec::new();
+            for step in 0..24i64 {
+                let ts = t0 + step * 5_000;
+                let phase = step % 8;
+                let (mid, bq, aq) = match phase {
+                    0..=1 => (dec!(100.05), dec!(470), dec!(480)),
+                    2 => (dec!(99.98), dec!(510), dec!(440)),
+                    3..=4 => (dec!(99.86), dec!(610), dec!(350)),
+                    5 => (dec!(99.80), dec!(620), dec!(340)),
+                    _ => (dec!(100.06), dec!(460), dec!(490)),
+                };
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.02),
+                    buy_ask: mid + dec!(0.02),
+                    buy_bid_qty: bq,
+                    buy_ask_qty: aq,
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.02),
+                    sell_ask: mid + dec!(0.02),
+                    sell_bid_qty: bq,
+                    sell_ask_qty: aq,
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantMtfTrendTrailing => {
+            let mut ticks = Vec::new();
+            for step in 0..45i64 {
+                let ts = t0 + step * 60_000;
+                let mid = dec!(150.00) + Decimal::from(step) * dec!(0.16);
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Hyperliquid,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.015),
+                    buy_ask: mid + dec!(0.015),
+                    buy_bid_qty: dec!(900),
+                    buy_ask_qty: dec!(250),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.015),
+                    sell_ask: mid + dec!(0.015),
+                    sell_bid_qty: dec!(900),
+                    sell_ask_qty: dec!(250),
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantOiFundingSqueeze => {
+            let mut ticks = Vec::new();
+            for step in 0..40i64 {
+                let ts = t0 + step * 60_000;
+                let mid = dec!(150.00) + Decimal::from(step) * dec!(0.16);
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Hyperliquid,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.015),
+                    buy_ask: mid + dec!(0.015),
+                    buy_bid_qty: dec!(900),
+                    buy_ask_qty: dec!(250),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.015),
+                    sell_ask: mid + dec!(0.015),
+                    sell_bid_qty: dec!(900),
+                    sell_ask_qty: dec!(250),
+                    funding_rate_bps: dec!(-4.5),
+                    open_interest_base: Some(dec!(10000) + Decimal::from(step) * dec!(35)),
+                    hl_oracle_premium_bps: Some(dec!(-9.5)),
+                    hl_hourly_funding_bps: Some(dec!(-0.65)),
+                    ..Default::default()
+                });
+            }
+            ticks
+        }
+        AlgorithmId::QuantCvdAbsorptionDivergence => {
+            let mut ticks = Vec::new();
+            // 先温和震荡拉升再回踩低点（1h 非单边瀑布，ER < 0.42），后半段价格微创新低但主动买盘 OFI/十档买墙持续转强吸收
+            for step in 0..24i64 {
+                let ts = t0 + step * 60_000;
+                let mid = if step < 8 {
+                    dec!(149.85) + Decimal::from(step) * dec!(0.05)
+                } else if step < 16 {
+                    dec!(150.25) - Decimal::from(step - 8) * dec!(0.055)
+                } else if step == 16 {
+                    dec!(149.70)
+                } else {
+                    dec!(149.70) + Decimal::from(step - 16) * dec!(0.008)
+                };
+                let (bq, aq) = if step < 16 {
+                    (dec!(240), dec!(900))
+                } else {
+                    (dec!(1400) + Decimal::from(step - 16) * dec!(180), dec!(200))
+                };
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Hyperliquid,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.015),
+                    buy_ask: mid + dec!(0.015),
+                    buy_bid_qty: bq,
+                    buy_ask_qty: aq,
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.015),
+                    sell_ask: mid + dec!(0.015),
+                    sell_bid_qty: bq,
+                    sell_ask_qty: aq,
+                    ..Default::default()
+                });
+            }
+            let sig_ts = t0 + 23 * 60_000;
+            for (dt, mid) in [(5_000i64, dec!(149.65)), (60_000i64, dec!(150.25))] {
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: sig_ts + dt,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Hyperliquid,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: mid - dec!(0.015),
+                    buy_ask: mid + dec!(0.015),
+                    buy_bid_qty: dec!(1000),
+                    buy_ask_qty: dec!(300),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: mid - dec!(0.015),
+                    sell_ask: mid + dec!(0.015),
+                    sell_bid_qty: dec!(1000),
+                    sell_ask_qty: dec!(300),
                     ..Default::default()
                 });
             }

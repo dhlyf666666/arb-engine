@@ -401,6 +401,9 @@ impl StrategyInstance {
                 StrategyArchetype::QuantCrossSectionalMomentum => rk.starts_with("quant_xs:"),
                 StrategyArchetype::QuantOfiLeadLag => rk.starts_with("quant_ofi:"),
                 StrategyArchetype::QuantSelfEvolvingMl => rk.starts_with("quant_ml:"),
+                StrategyArchetype::QuantAdaptiveGrid => rk.starts_with("quant_grid:"),
+                StrategyArchetype::QuantPairMeanReversion => rk.starts_with("quant_pair_mr:"),
+                StrategyArchetype::QuantAsMarketMaker => rk.starts_with("quant_as_mm:"),
                 StrategyArchetype::VipVolumeRebalanceAssist => {
                     !rk.starts_with("maker_taker:")
                         && !rk.starts_with("basis_mr:")
@@ -427,6 +430,10 @@ impl StrategyInstance {
                     rk.starts_with("quant_hl_cascade:")
                 }
                 StrategyArchetype::QuantFundingSnapback => rk.starts_with("quant_snapback:"),
+                StrategyArchetype::QuantBollingerLimitFade => rk.starts_with("quant_bb_fade:"),
+                StrategyArchetype::QuantMtfTrendTrailing => rk.starts_with("quant_mtf_cta:"),
+                StrategyArchetype::QuantOiFundingSqueeze => rk.starts_with("quant_oi_squeeze:"),
+                StrategyArchetype::QuantCvdAbsorptionDivergence => rk.starts_with("quant_cvd_div:"),
                 _ => false,
             },
         };
@@ -437,9 +444,7 @@ impl StrategyInstance {
         let sym_matches = if opp.strategy == StrategyKind::Triangular {
             opp.legs.iter().any(|l| self.symbols.contains(&l.symbol))
         } else {
-            opp.legs
-                .first()
-                .is_some_and(|l| self.symbols.contains(&l.symbol))
+            !opp.legs.is_empty() && opp.legs.iter().all(|l| self.symbols.contains(&l.symbol))
         };
         if !sym_matches {
             return false;
@@ -516,6 +521,9 @@ impl StrategyInstance {
                     | StrategyArchetype::QuantCrossSectionalMomentum
                     | StrategyArchetype::QuantOfiLeadLag
                     | StrategyArchetype::QuantSelfEvolvingMl
+                    | StrategyArchetype::QuantAdaptiveGrid
+                    | StrategyArchetype::QuantPairMeanReversion
+                    | StrategyArchetype::QuantAsMarketMaker
             ),
             StrategyKind::FundingRate => matches!(
                 self.archetype,
@@ -533,6 +541,10 @@ impl StrategyInstance {
                     | StrategyArchetype::QuantVolatilityBreakout
                     | StrategyArchetype::QuantOnchainLiquidationCascade
                     | StrategyArchetype::QuantFundingSnapback
+                    | StrategyArchetype::QuantBollingerLimitFade
+                    | StrategyArchetype::QuantMtfTrendTrailing
+                    | StrategyArchetype::QuantOiFundingSqueeze
+                    | StrategyArchetype::QuantCvdAbsorptionDivergence
             ),
         };
         if !kind_ok {

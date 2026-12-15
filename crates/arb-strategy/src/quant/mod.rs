@@ -6,7 +6,9 @@
 pub mod feature_store;
 pub mod ml_trainer;
 pub mod parquet_writer;
+pub mod ranging;
 pub mod strategy;
+pub mod swing;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -44,6 +46,13 @@ pub const MIN_FULL_1M_SPAN_MS: i64 = 55_000;
 const MIN_FULL_15S_SPAN_MS: i64 = 12_000;
 
 const MAX_SERIES_BARS: usize = 216;
+/// 中周期波段 1 分钟聚合 K 线环形窗口上限（256 根 = 4 小时 16 分钟，原生支撑 15m/1h/4h 多周期共振）。
+const MAX_MINUTE_SWING_BARS: usize = 256;
+/// 中周期波段信号最小预热 1 分钟 K 线根数（12 根 = 12 分钟）。
+const MIN_SWING_WARM_MINUTES: usize = 12;
+/// 中周期波段信号最小预热真实时间跨度（11 分钟 = `660_000ms`）。
+const MIN_SWING_WARM_SPAN_MS: i64 = 660_000;
+const MINUTE_BUCKET_MS: i64 = 60_000;
 const MAX_BOOK_STALENESS_MS: i64 = 25_000;
 const MAX_ONCHAIN_TELEMETRY_STALENESS_MS: i64 = 90_000;
 /// 区分逐笔高频事件 OFI 与多秒聚合截面 OFI 的采样时间阈值（毫秒）。
@@ -178,7 +187,60 @@ struct OrderbookMicroFeatures {
     quote_intensity_log: f32,
 }
 
-/// 维护全币池最近 18 分钟（216 个 5 秒高频切片）的价格、订单流、跨所基差与链上持仓量（OI）序列。
+/// 时间对齐双币对滚动对数价差与协整回归统计快照。
+#[derive(Debug, Clone, Copy)]
+pub struct PairCointegrationStats {
+    /// 基于历史增量对数收益率估计并有界钳位的对冲弹性系数 `beta`。
+    pub beta: f64,
+    /// 双币对滚动增量对数收益率皮尔逊相关系数 `[-1, 1]`。
+    pub return_corr: f64,
+    /// 滚动协整残差标准差（基点 `bps`）。
+    pub spread_std_bps: f32,
+    /// 当前残差相对历史均值的偏离幅度（基点 `bps`，正值表示 `sym_a` 相对 `sym_b` 高估）。
+    pub spread_dev_bps: f32,
+    /// 当前残差的无前视标准化 `Z-Score`。
+    pub zscore: f32,
+    /// 时间对齐成功的历史先验样本点数。
+    pub aligned_bars: usize,
+}
+
+/// 单币对 1 分钟聚合 K 线与主动成交流/持仓量因果桶（用于 15m/1h/4h 波段共振与 CVD 背离核算）。
+#[derive(Debug, Clone, Copy)]
+struct MinuteSwingBar {
+    bucket_ms: i64,
+    high: f64,
+    low: f64,
+    close: f64,
+    signed_flow_usd: f64,
+    abs_flow_usd: f64,
+    oi_base: f64,
+    funding_bps: f32,
+}
+
+/// 中周期（15m / 1h / 4h）严格因果无前视多周期波段特征快照。
+#[derive(Debug, Clone, Copy)]
+pub struct SwingHorizonSnapshot {
+    pub ema_15m: f64,
+    pub ema_1h: f64,
+    pub ema_4h: f64,
+    pub ret_15m_bps: f32,
+    pub ret_30m_bps: f32,
+    pub ret_1h_bps: f32,
+    pub ret_4h_bps: f32,
+    pub atr_15m_bps: f32,
+    pub efficiency_ratio_30m: f32,
+    pub donchian_high_30m: f64,
+    pub donchian_low_30m: f64,
+    pub oi_change_15m_pct: f32,
+    pub oi_change_1h_pct: f32,
+    pub cvd_5m_norm: f32,
+    pub cvd_15m_norm: f32,
+    /// 前半段与后半段 15m 价格动量与 CVD 净流入背离度（正值表示价格新低但主动买盘吸收，负值表示价格新高但主动卖盘派发）。
+    pub cvd_half_divergence: f32,
+    pub warm_minutes: usize,
+}
+
+/// 维护全币池最近 18 分钟（216 个 5 秒高频切片）与 4.2 小时（256 根 1 分钟聚合桶）的价格、订单流、主动成交 CVD 与链上持仓量（OI）序列。
 #[derive(Default)]
 pub struct RollingFeatureTracker {
     tracked_order: Vec<String>,
@@ -187,6 +249,8 @@ pub struct RollingFeatureTracker {
     oi_series: HashMap<String, VecDeque<TimedBarPoint>>,
     basis_series: HashMap<String, VecDeque<TimedBarPoint>>,
     prev_lob: HashMap<String, PrevLobMicroState>,
+    minute_bars: HashMap<String, VecDeque<MinuteSwingBar>>,
+    prev_taker_flow: HashMap<(ExchangeId, String), (f64, f64)>,
 }
 
 impl RollingFeatureTracker {
@@ -250,6 +314,123 @@ impl RollingFeatureTracker {
             .is_some_and(|ring| is_ring_15m_warmed(ring, now_ms))
     }
 
+    /// 计算双币对严格无前视（仅使用 `< now_ms` 先验对齐切片）协整残差均值、标准差、相关系数与当前 `Z-Score`；样本不足或退化零方差时严格 Fail-Closed 返回 `None`。
+    pub fn compute_pair_cointegration_stats(
+        &self,
+        sym_a: &str,
+        sym_b: &str,
+        cur_mid_a_usd: f64,
+        cur_mid_b_usd: f64,
+        now_ms: i64,
+    ) -> Option<PairCointegrationStats> {
+        if sym_a == sym_b || cur_mid_a_usd <= 1e-12 || cur_mid_b_usd <= 1e-12 {
+            return None;
+        }
+        let ring_a = self.series.get(sym_a)?;
+        let ring_b = self.series.get(sym_b)?;
+        let aligned = align_prior_log_price_series(ring_a, ring_b, now_ms);
+        let first_ts = aligned.first()?.0;
+        let last_ts = aligned.last()?.0;
+        if aligned.len() < 10 || (last_ts - first_ts) < 35_000 {
+            return None;
+        }
+        let (raw_beta, return_corr) = estimate_log_return_beta_and_corr(&aligned)?;
+        let beta = (0.55 * raw_beta + 0.45).clamp(0.45, 2.25);
+        compute_residual_zscore_stats(&aligned, beta, return_corr, cur_mid_a_usd, cur_mid_b_usd)
+    }
+
+    /// 计算单币对严格因果（仅使用已完成或当前 `<= now_ms` 1 分钟聚合桶）的 15m/1h/4h 多周期波段特征；预热不足时严格 Fail-Closed 返回 `None`。
+    pub fn compute_swing_horizon_snapshot(
+        &self,
+        symbol: &str,
+        cur_mid_usd: f64,
+        now_ms: i64,
+    ) -> Option<SwingHorizonSnapshot> {
+        if cur_mid_usd <= 1e-12 {
+            return None;
+        }
+        let ring = self.minute_bars.get(symbol)?;
+        let first_bucket = ring.front()?.bucket_ms;
+        let span_ms = now_ms.saturating_sub(first_bucket);
+        if ring.len() < MIN_SWING_WARM_MINUTES && span_ms < MIN_SWING_WARM_SPAN_MS {
+            return None;
+        }
+        Some(build_swing_horizon_snapshot(ring, cur_mid_usd))
+    }
+
+    fn update_minute_swing_bar(
+        &mut self,
+        primary_ex: ExchangeId,
+        symbol: &str,
+        mid_usd: f64,
+        micro: OrderbookMicroFeatures,
+        cur_oi: f64,
+        funding_bps: f32,
+        store: &MarketStore,
+        now_ms: i64,
+    ) {
+        let (delta_signed_usd, delta_abs_usd) =
+            self.compute_causal_cvd_delta(primary_ex, symbol, micro, store);
+        let bucket_ms = now_ms - now_ms.rem_euclid(MINUTE_BUCKET_MS);
+        let ring = self.minute_bars.entry(symbol.to_string()).or_default();
+        if let Some(last) = ring.back_mut().filter(|b| b.bucket_ms == bucket_ms) {
+            last.high = last.high.max(mid_usd);
+            last.low = last.low.min(mid_usd);
+            last.close = mid_usd;
+            last.signed_flow_usd += delta_signed_usd;
+            last.abs_flow_usd += delta_abs_usd;
+            if cur_oi > 0.0 {
+                last.oi_base = cur_oi;
+            }
+            last.funding_bps = funding_bps;
+            return;
+        }
+        if ring.len() >= MAX_MINUTE_SWING_BARS {
+            ring.pop_front();
+        }
+        let fallback_oi = if cur_oi > 0.0 {
+            cur_oi
+        } else {
+            ring.back().map_or(0.0, |b| b.oi_base)
+        };
+        ring.push_back(MinuteSwingBar {
+            bucket_ms,
+            high: mid_usd,
+            low: mid_usd,
+            close: mid_usd,
+            signed_flow_usd: delta_signed_usd,
+            abs_flow_usd: delta_abs_usd,
+            oi_base: fallback_oi,
+            funding_bps,
+        });
+    }
+
+    /// 计算因果主动成交量差（CVD）：实盘存在 `@aggTrade`/`trades` 增量时直接采用真实主买/主卖成交额，Parquet 历史回测或无逐笔流时无缝回退至 L2 多档 OFI × 盘口周转估计（Sim-Live 同源）。
+    fn compute_causal_cvd_delta(
+        &mut self,
+        primary_ex: ExchangeId,
+        symbol: &str,
+        micro: OrderbookMicroFeatures,
+        store: &MarketStore,
+    ) -> (f64, f64) {
+        let key = (primary_ex, symbol.to_string());
+        if let Some((buy_tot, sell_tot, _cnt, _ts)) = store.taker_flow_totals(primary_ex, symbol) {
+            let (prev_b, prev_s) = self.prev_taker_flow.get(&key).copied().unwrap_or((buy_tot, sell_tot));
+            self.prev_taker_flow.insert(key, (buy_tot, sell_tot));
+            let db = (buy_tot - prev_b).max(0.0);
+            let ds = (sell_tot - prev_s).max(0.0);
+            if db + ds > 1e-6 {
+                return (db - ds, db + ds);
+            }
+        }
+        let depth_proxy_usd = ((micro.depth5_log as f64).exp() - 1.0).clamp(500.0, 2_000_000.0);
+        let composite_ofi = (0.65 * (micro.ofi5_norm as f64) + 0.35 * (micro.ofi1_norm as f64))
+            .clamp(-1.0, 1.0);
+        let signed = composite_ofi * depth_proxy_usd * 0.08;
+        let abs_v = (composite_ofi.abs().max(0.05)) * depth_proxy_usd * 0.08;
+        (signed, abs_v)
+    }
+
     fn sample_single_symbol(
         &mut self,
         symbol: &str,
@@ -306,6 +487,21 @@ impl RollingFeatureTracker {
         let bars_count = ring.len();
         let (hl_oi_1m, hl_oi_5m, hl_prem_bps, hl_hourly_bps, hl_impact_bps) =
             self.sample_hyperliquid_onchain_features(symbol, store, now_ms);
+        let cur_oi_base = store
+            .get_onchain_telemetry(ExchangeId::Hyperliquid, symbol)
+            .filter(|t| now_ms.saturating_sub(t.timestamp_ms) <= MAX_ONCHAIN_TELEMETRY_STALENESS_MS)
+            .and_then(|t| t.open_interest_base.to_f64())
+            .unwrap_or(0.0);
+        self.update_minute_swing_bar(
+            primary_ex,
+            symbol,
+            mid_usd,
+            micro,
+            cur_oi_base,
+            funding_bps,
+            store,
+            now_ms,
+        );
         let perp_fee_bps = exchanges
             .get(primary_ex)
             .perp_taker_fee_bps
@@ -945,5 +1141,323 @@ fn assign_cross_sectional_ranks(snaps: &mut [SymbolFeatureSnapshot]) {
     let denom = (n - 1) as f32;
     for (rank, (orig_idx, _)) in scored.into_iter().enumerate() {
         snaps[orig_idx].xs_momentum_rank = (rank as f32) / denom;
+    }
+}
+
+/// 双指针时间对齐两币对在 `now_ms` 之前的对数中间价序列（容忍 `<= 3,000ms` 采样抖动，剔除当前帧防止均值自稀释前视泄漏）。
+fn align_prior_log_price_series(
+    ring_a: &VecDeque<TimedBarPoint>,
+    ring_b: &VecDeque<TimedBarPoint>,
+    now_ms: i64,
+) -> Vec<(i64, f64, f64)> {
+    const PAIR_ALIGN_TOLERANCE_MS: i64 = 3_000;
+    let vec_a: Vec<TimedBarPoint> = ring_a
+        .iter()
+        .copied()
+        .filter(|p| p.ts_ms < now_ms && p.mid > 1e-12)
+        .collect();
+    let vec_b: Vec<TimedBarPoint> = ring_b
+        .iter()
+        .copied()
+        .filter(|p| p.ts_ms < now_ms && p.mid > 1e-12)
+        .collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut out = Vec::with_capacity(vec_a.len().min(vec_b.len()));
+    while i < vec_a.len() && j < vec_b.len() {
+        let dt = vec_a[i].ts_ms - vec_b[j].ts_ms;
+        if dt.abs() <= PAIR_ALIGN_TOLERANCE_MS {
+            let ts = vec_a[i].ts_ms.max(vec_b[j].ts_ms);
+            out.push((ts, vec_a[i].mid.ln(), vec_b[j].mid.ln()));
+            i += 1;
+            j += 1;
+        } else if dt < 0 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// 基于对齐后的对数价格差分估计 OLS 对冲系数 `beta` 与收益率相关系数；任一腿出现零方差横盘时 Fail-Closed 返回 `None`。
+fn estimate_log_return_beta_and_corr(aligned: &[(i64, f64, f64)]) -> Option<(f64, f64)> {
+    if aligned.len() < 4 {
+        return None;
+    }
+    let m = (aligned.len() - 1) as f64;
+    let mut diffs = Vec::with_capacity(aligned.len() - 1);
+    let (mut sum_a, mut sum_b) = (0.0f64, 0.0f64);
+    for win in aligned.windows(2) {
+        let da = win[1].1 - win[0].1;
+        let db = win[1].2 - win[0].2;
+        sum_a += da;
+        sum_b += db;
+        diffs.push((da, db));
+    }
+    let (mean_a, mean_b) = (sum_a / m, sum_b / m);
+    let (mut var_a, mut var_b, mut cov_ab) = (0.0f64, 0.0f64, 0.0f64);
+    for (da, db) in diffs {
+        let ca = da - mean_a;
+        let cb = db - mean_b;
+        var_a += ca * ca;
+        var_b += cb * cb;
+        cov_ab += ca * cb;
+    }
+    if var_a <= 1e-14 || var_b <= 1e-14 {
+        return None;
+    }
+    let beta = (cov_ab / var_b).clamp(0.35, 2.80);
+    let corr = (cov_ab / (var_a.sqrt() * var_b.sqrt())).clamp(-1.0, 1.0);
+    Some((beta, corr))
+}
+
+/// 计算协整残差 `ln(A) - beta * ln(B)` 的历史均值、标准差与当前样本外 `Z-Score`。
+fn compute_residual_zscore_stats(
+    aligned: &[(i64, f64, f64)],
+    beta: f64,
+    return_corr: f64,
+    cur_mid_a_usd: f64,
+    cur_mid_b_usd: f64,
+) -> Option<PairCointegrationStats> {
+    let n = aligned.len();
+    if n < 2 {
+        return None;
+    }
+    let n_f = n as f64;
+    let residuals: Vec<f64> = aligned.iter().map(|(_, la, lb)| la - beta * lb).collect();
+    let mean_s = residuals.iter().sum::<f64>() / n_f;
+    let mut mean_crossings = 0usize;
+    for win in residuals.windows(2) {
+        let d0 = win[0] - mean_s;
+        let d1 = win[1] - mean_s;
+        if (d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0) {
+            mean_crossings += 1;
+        }
+    }
+    if mean_crossings < 2 {
+        return None;
+    }
+    let var_s = residuals
+        .iter()
+        .map(|s| (s - mean_s) * (s - mean_s))
+        .sum::<f64>()
+        / ((n - 1) as f64);
+    let std_s = var_s.sqrt();
+    if !std_s.is_finite() {
+        return None;
+    }
+    // 紧密协整币对在平静期残差标准差可低至 1~3 bps；使用 3.5 bps 最小分母避免微噪放大 Z-Score，绝不错误剔除强协整币对。
+    let eff_std_s = std_s.max(0.00035);
+    let spread_std_bps = (eff_std_s * 10_000.0) as f32;
+    let cur_s = cur_mid_a_usd.ln() - beta * cur_mid_b_usd.ln();
+    let spread_dev_bps = ((cur_s - mean_s) * 10_000.0) as f32;
+    let zscore = ((cur_s - mean_s) / eff_std_s).clamp(-10.0, 10.0) as f32;
+    Some(PairCointegrationStats {
+        beta,
+        return_corr,
+        spread_std_bps,
+        spread_dev_bps,
+        zscore,
+        aligned_bars: n,
+    })
+}
+
+fn build_swing_horizon_snapshot(
+    ring: &VecDeque<MinuteSwingBar>,
+    cur_mid_usd: f64,
+) -> SwingHorizonSnapshot {
+    let ema_15m = compute_ema_over_minutes(ring, 15, cur_mid_usd);
+    let ema_1h = compute_ema_over_minutes(ring, 60, cur_mid_usd);
+    let ema_4h = compute_ema_over_minutes(ring, 240, cur_mid_usd);
+    let ret_15m_bps = minute_return_bps(ring, 15, cur_mid_usd);
+    let ret_30m_bps = minute_return_bps(ring, 30, cur_mid_usd);
+    let ret_1h_bps = minute_return_bps(ring, 60, cur_mid_usd);
+    let ret_4h_bps = minute_return_bps(ring, 240, cur_mid_usd);
+    let atr_15m_bps = compute_minute_atr_bps(ring, 15, cur_mid_usd);
+    let efficiency_ratio_30m = compute_kaufman_er(ring, 30);
+    let (donchian_high_30m, donchian_low_30m) = compute_prior_donchian(ring, 30, cur_mid_usd);
+    let oi_change_15m_pct = compute_minute_oi_change_pct(ring, 15);
+    let oi_change_1h_pct = compute_minute_oi_change_pct(ring, 60);
+    let cvd_5m_norm = compute_minute_cvd_norm(ring, 5);
+    let cvd_15m_norm = compute_minute_cvd_norm(ring, 15);
+    let cvd_half_divergence = compute_cvd_half_divergence(ring);
+
+    SwingHorizonSnapshot {
+        ema_15m,
+        ema_1h,
+        ema_4h,
+        ret_15m_bps,
+        ret_30m_bps,
+        ret_1h_bps,
+        ret_4h_bps,
+        atr_15m_bps,
+        efficiency_ratio_30m,
+        donchian_high_30m,
+        donchian_low_30m,
+        oi_change_15m_pct,
+        oi_change_1h_pct,
+        cvd_5m_norm,
+        cvd_15m_norm,
+        cvd_half_divergence,
+        warm_minutes: ring.len(),
+    }
+}
+
+fn compute_ema_over_minutes(
+    ring: &VecDeque<MinuteSwingBar>,
+    period: usize,
+    fallback: f64,
+) -> f64 {
+    let Some(first) = ring.front() else {
+        return fallback;
+    };
+    let alpha = 2.0 / ((period.max(2) as f64) + 1.0);
+    let mut ema = first.close;
+    for bar in ring.iter().skip(1) {
+        ema = alpha * bar.close + (1.0 - alpha) * ema;
+    }
+    ema
+}
+
+fn minute_return_bps(ring: &VecDeque<MinuteSwingBar>, lookback: usize, cur_mid: f64) -> f32 {
+    let idx = ring.len().saturating_sub(lookback.max(1) + 1);
+    let Some(anchor) = ring.get(idx) else {
+        return 0.0;
+    };
+    if anchor.close <= 1e-12 {
+        return 0.0;
+    }
+    (((cur_mid - anchor.close) / anchor.close) * 10_000.0).clamp(-3_000.0, 3_000.0) as f32
+}
+
+fn compute_minute_atr_bps(ring: &VecDeque<MinuteSwingBar>, period: usize, cur_mid: f64) -> f32 {
+    let n = ring.len();
+    if n < 2 || cur_mid <= 1e-12 {
+        return 0.0;
+    }
+    let start = n.saturating_sub(period.max(2));
+    let mut tr_sum = 0.0;
+    let mut cnt = 0usize;
+    for i in start.max(1)..n {
+        let cur = &ring[i];
+        let prev = &ring[i - 1];
+        let tr = (cur.high - cur.low)
+            .max((cur.high - prev.close).abs())
+            .max((cur.low - prev.close).abs());
+        tr_sum += tr;
+        cnt += 1;
+    }
+    if cnt == 0 {
+        return 0.0;
+    }
+    let atr_usd = tr_sum / (cnt as f64);
+    ((atr_usd / cur_mid) * 10_000.0).clamp(0.0, 1_000.0) as f32
+}
+
+fn compute_kaufman_er(ring: &VecDeque<MinuteSwingBar>, period: usize) -> f32 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let start = n.saturating_sub(period.max(3));
+    let net_move = (ring[n - 1].close - ring[start].close).abs();
+    let mut path_len = 0.0;
+    for i in (start + 1)..n {
+        path_len += (ring[i].close - ring[i - 1].close).abs();
+    }
+    if path_len <= 1e-12 {
+        return 0.0;
+    }
+    (net_move / path_len).clamp(0.0, 1.0) as f32
+}
+
+/// 严格排除最新 1 根进行中分钟桶，仅计算前 `period` 根已闭合历史分钟桶的 Donchian 通道上下轨（杜绝自包含前视）。
+fn compute_prior_donchian(ring: &VecDeque<MinuteSwingBar>, period: usize, fallback: f64) -> (f64, f64) {
+    let n = ring.len();
+    if n < 2 {
+        return (fallback, fallback);
+    }
+    let end = n - 1;
+    let start = end.saturating_sub(period.max(2));
+    let mut hi = f64::MIN;
+    let mut lo = f64::MAX;
+    for bar in ring.iter().take(end).skip(start) {
+        hi = hi.max(bar.high);
+        lo = lo.min(bar.low);
+    }
+    if hi <= f64::MIN / 2.0 || lo >= f64::MAX / 2.0 {
+        (fallback, fallback)
+    } else {
+        (hi, lo)
+    }
+}
+
+fn compute_minute_oi_change_pct(ring: &VecDeque<MinuteSwingBar>, lookback: usize) -> f32 {
+    let Some(cur) = ring.back() else {
+        return 0.0;
+    };
+    if cur.oi_base <= 1e-12 {
+        return 0.0;
+    }
+    let idx = ring.len().saturating_sub(lookback.max(1) + 1);
+    let Some(anchor) = ring.get(idx) else {
+        return 0.0;
+    };
+    if anchor.oi_base <= 1e-12 {
+        return 0.0;
+    }
+    (((cur.oi_base - anchor.oi_base) / anchor.oi_base) * 100.0).clamp(-60.0, 60.0) as f32
+}
+
+fn compute_minute_cvd_norm(ring: &VecDeque<MinuteSwingBar>, lookback: usize) -> f32 {
+    let n = ring.len();
+    let start = n.saturating_sub(lookback.max(1));
+    let mut signed = 0.0;
+    let mut abs_v = 0.0;
+    for bar in ring.iter().skip(start) {
+        signed += bar.signed_flow_usd;
+        abs_v += bar.abs_flow_usd;
+    }
+    if abs_v <= 1e-9 {
+        return 0.0;
+    }
+    (signed / abs_v).clamp(-1.0, 1.0) as f32
+}
+
+/// 计算 16 分钟两段式价格与 CVD 吸收背离度：
+/// - 价格在后半段创出更低点但后半段 CVD 明显转强（正值）=> 买盘暗中吸收（看多背离）；
+/// - 价格在后半段创出更高点但后半段 CVD 明显转弱（负值）=> 卖盘暗中派发（看空背离）。
+fn compute_cvd_half_divergence(ring: &VecDeque<MinuteSwingBar>) -> f32 {
+    let n = ring.len();
+    if n < 10 {
+        return 0.0;
+    }
+    let win = n.min(16);
+    let half = win / 2;
+    let start = n - win;
+    let mid_idx = start + half;
+    let (mut low1, mut high1, mut s1, mut a1) = (f64::MAX, f64::MIN, 0.0, 0.0);
+    let (mut low2, mut high2, mut s2, mut a2) = (f64::MAX, f64::MIN, 0.0, 0.0);
+    for bar in ring.iter().take(mid_idx).skip(start) {
+        low1 = low1.min(bar.low);
+        high1 = high1.max(bar.high);
+        s1 += bar.signed_flow_usd;
+        a1 += bar.abs_flow_usd;
+    }
+    for bar in ring.iter().take(n).skip(mid_idx) {
+        low2 = low2.min(bar.low);
+        high2 = high2.max(bar.high);
+        s2 += bar.signed_flow_usd;
+        a2 += bar.abs_flow_usd;
+    }
+    let cvd1 = if a1 > 1e-9 { s1 / a1 } else { 0.0 };
+    let cvd2 = if a2 > 1e-9 { s2 / a2 } else { 0.0 };
+    let cvd_shift = cvd2 - cvd1;
+    if low2 < low1 && cvd_shift > 0.12 {
+        cvd_shift.clamp(0.0, 2.0) as f32
+    } else if high2 > high1 && cvd_shift < -0.12 {
+        cvd_shift.clamp(-2.0, 0.0) as f32
+    } else {
+        0.0
     }
 }

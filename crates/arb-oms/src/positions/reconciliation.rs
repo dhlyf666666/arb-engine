@@ -309,19 +309,38 @@ impl PositionManager {
         }
 
         let mut removed_dir_ids = Vec::new();
+        let mut sighted_updates = Vec::new();
         {
+            const DIRECTIONAL_RECONCILE_SIGHTING_GRACE_MS: i64 = 60_000;
             let mut dir_guard = self.directional_positions.write();
-            dir_guard.retain(|d| {
+            dir_guard.retain_mut(|d| {
                 if d.instrument != InstrumentType::Perp {
                     return true;
                 }
-                let still_open = by_sym
-                    .get(&d.symbol)
-                    .is_some_and(|v| v.iter().any(|(e, q)| *e == d.exchange && !q.is_zero()));
-                if !still_open {
-                    removed_dir_ids.push(d.id);
+                let still_open = by_sym.get(&d.symbol).is_some_and(|v| {
+                    v.iter().any(|(e, q)| {
+                        *e == d.exchange
+                            && match d.side {
+                                Side::Buy => *q > Decimal::ZERO,
+                                Side::Sell => *q < Decimal::ZERO,
+                            }
+                    })
+                });
+                if still_open {
+                    if !d.exchange_sighted {
+                        d.exchange_sighted = true;
+                        sighted_updates.push(d.clone());
+                    }
+                    return true;
                 }
-                still_open
+                if !d.exchange_sighted
+                    && now_ms.saturating_sub(d.opened_at_ms)
+                        < DIRECTIONAL_RECONCILE_SIGHTING_GRACE_MS
+                {
+                    return true;
+                }
+                removed_dir_ids.push(d.id);
+                false
             });
         }
 
@@ -330,6 +349,9 @@ impl PositionManager {
         }
         for pos in &persisted_hedged {
             let _ = self.persist_position(pos);
+        }
+        for pos in &sighted_updates {
+            let _ = self.persist_directional_position(pos);
         }
         for id in removed_dir_ids {
             let _ = self.delete_directional_position(id);

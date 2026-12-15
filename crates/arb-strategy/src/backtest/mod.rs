@@ -1,7 +1,7 @@
 //! 真实历史盘口事件驱动回测引擎与 `50ms / 150ms` 信号存活率衰减实验室。
 //! 1. 彻底删除一切硬编码正弦波或随机伪造行情生成器：空历史输入诚实返回 `0` 帧、`0` 交易报告；
 //! 2. Parquet 还原 `HistoricalMarketTick` 保留有符号 `lead_lag_div_bps` 真实市场方向（禁止 `.abs()` 伪造 100% 倒挂套利）；
-//! 3. 删除 `||` 旁路短路，100% 统一经由 `StrategyPluginRegistry` 驱动全量 18 套算法评估；
+//! 3. 删除 `||` 旁路短路，100% 统一经由 `StrategyPluginRegistry` 驱动全量 22 套算法评估；
 //! 4. 在 `t + network_latency_ms` 延迟盘口逐腿检验可成交性：单腿踏空触发已成腿市价紧急平仓计入真实滑点+双倍手续费亏损，绝不将负收益交易篡改隐藏进 `missed_by_latency_decay`；
 //! 5. 全链路采用 `Decimal` 精确核算毛利、手续费、净利、净值曲线、最大回撤，并按真实回放时间跨度归一化年化夏普比率。
 
@@ -52,8 +52,14 @@ const REPLAY_LIFECYCLE_HOLD_HORIZON_MS: u64 = 15_000;
 const REPLAY_SINGLE_FUNDING_HOLD_MS: u64 = 24 * 3_600_000;
 /// 跨所永续资金费率套利在回测中的目标持仓窗口（36 小时，仅跨越真实离散结算时刻才计息）。
 const REPLAY_CROSS_FUNDING_HOLD_MS: u64 = 36 * 3_600_000;
-/// 被动 Maker 限价挂单在回测中的最长驻留等待成交窗口（毫秒）。
+/// 被动 Maker 限价挂单在跨所对冲回测中的最长驻留等待成交窗口（毫秒）。
 const REPLAY_MAKER_RESTING_WINDOW_MS: i64 = 5_000;
+/// 单腿震荡/被动做市 `Post-Only` 挂单在 5s 切片回测中的最长有效驻留窗口（毫秒）。
+const REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS: i64 = 20_000;
+/// 震荡均值回归策略在回测中的标准持仓评估窗口（5 分钟，对齐实盘三屏障周期）。
+const REPLAY_RANGING_HOLD_HORIZON_MS: u64 = 300_000;
+/// 同板块双币协整配对回归在回测中的标准持仓评估窗口（10 分钟，对齐实盘 15m 配对收敛周期）。
+const REPLAY_PAIR_MR_HOLD_HORIZON_MS: u64 = 600_000;
 /// 同一路由两次触发之间的最小冷却间隔（毫秒）。
 const REPLAY_SIGNAL_COOLDOWN_MS: i64 = 250;
 /// Parquet 回测样本外（OOS）切分前的训练集 + 验证集占比百分数（前 80% 严禁回测泄漏）。
@@ -97,6 +103,8 @@ pub struct HistoricalMarketTick {
     pub hl_oracle_premium_bps: Option<Decimal>,
     #[serde(default)]
     pub hl_impact_spread_bps: Option<Decimal>,
+    #[serde(default)]
+    pub hl_hourly_funding_bps: Option<Decimal>,
 }
 
 impl Default for HistoricalMarketTick {
@@ -122,6 +130,7 @@ impl Default for HistoricalMarketTick {
             open_interest_base: None,
             hl_oracle_premium_bps: None,
             hl_impact_spread_bps: None,
+            hl_hourly_funding_bps: None,
         }
     }
 }
@@ -333,8 +342,17 @@ impl BacktestAndDecayLab {
             | AlgorithmId::QuantMlGbdt
             | AlgorithmId::QuantHlCascade
             | AlgorithmId::QuantFundingSnapback
-            | AlgorithmId::QuantOfiLeadLag => {
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze => {
                 Self::measure_quant_entry_survival_net_bps(store, opp, now_ms)
+            }
+            AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantCvdAbsorptionDivergence => {
+                Self::measure_passive_maker_quant_survival_net_bps(store, opp, now_ms)
             }
             AlgorithmId::CrossPerpFundingArb => {
                 Self::measure_cross_funding_net_bps(store, opp, now_ms)
@@ -457,6 +475,37 @@ impl BacktestAndDecayLab {
             sum_drift += drift_bps;
         }
         Some(opp.net_edge_bps + (sum_drift / Decimal::from(opp.legs.len() as u64)))
+    }
+
+    /// 评估单腿 `Post-Only` 被动挂单在当前盘口是否仍满足不穿价挂单条件并扣除同侧最优报价漂移损耗。
+    fn measure_passive_maker_quant_survival_net_bps(
+        store: &MarketStore,
+        opp: &ArbitrageOpportunity,
+        now_ms: i64,
+    ) -> Option<Decimal> {
+        let leg = opp.legs.first()?;
+        if leg.expected_price <= Decimal::ZERO {
+            return None;
+        }
+        let (book, _fx) = Self::fresh_leg_book_and_fx(store, leg, now_ms, false)?;
+        let (best_bid, best_ask) = (book.best_bid()?.price, book.best_ask()?.price);
+        let drift_bps = match leg.side {
+            Side::Buy => {
+                if best_ask <= leg.expected_price {
+                    return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+                }
+                -((best_bid - leg.expected_price).max(Decimal::ZERO) / leg.expected_price)
+                    * BPS_SCALE
+            }
+            Side::Sell => {
+                if best_bid >= leg.expected_price {
+                    return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+                }
+                -((leg.expected_price - best_ask).max(Decimal::ZERO) / leg.expected_price)
+                    * BPS_SCALE
+            }
+        };
+        Some(opp.net_edge_bps + drift_bps)
     }
 
     /// 基于单个基准结算周期（`min(long_hrs, short_hrs)`）评估跨所双永续净资金费差（扣除摊销双边四腿成本与额外恶化的贴水，严禁乘 48h 或把正价差当即时利润）。
@@ -807,9 +856,13 @@ impl BacktestAndDecayLab {
         let algo = AlgorithmId::from_archetype_key(&req.archetype)
             .unwrap_or(AlgorithmId::SpatialTakerTaker);
         let max_ticks = if req.ticks_count == 0 {
-            10_000
+            if algo.is_swing_trailing_signal() {
+                60_000
+            } else {
+                10_000
+            }
         } else {
-            req.ticks_count.min(50_000)
+            req.ticks_count.min(250_000)
         };
         let pq_ticks = load_ticks_from_parquet_dir(parquet_dir, &req.symbol, max_ticks, algo);
         if self.ml_trainer.read().is_none() && parquet_dir.is_dir() {
@@ -835,7 +888,7 @@ impl BacktestAndDecayLab {
         }
 
         let store = MarketStore::new();
-        let registry = StrategyPluginRegistry::with_builtin_18();
+        let registry = StrategyPluginRegistry::with_builtin_25();
         let Some(algo) = AlgorithmId::from_archetype_key(&req.archetype) else {
             let empty =
                 ReplayDecimalAccumulator::new(req.initial_capital_usd, 0).finalize(req, 0, 0);
@@ -865,7 +918,14 @@ impl BacktestAndDecayLab {
             for (sub_i, tick) in frame_ticks.iter().enumerate() {
                 let seq = ((frame_idx as u64) << 16) + (sub_i as u64) + 1;
                 apply_historical_tick_to_store(&store, tick, seq);
-                if !active_symbols.contains(&tick.symbol) {
+                let include_in_eval = req.symbol.trim().is_empty()
+                    || algo.is_pair_stat_arb()
+                    || matches!(
+                        algo,
+                        AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx
+                    )
+                    || tick.symbol.eq_ignore_ascii_case(&req.symbol);
+                if include_in_eval && !active_symbols.contains(&tick.symbol) {
                     active_symbols.push(tick.symbol.clone());
                     added_new_symbol = true;
                 }
@@ -893,11 +953,13 @@ impl BacktestAndDecayLab {
                 now_ms: *frame_ts,
             };
             let opps = registry.evaluate_algorithm(algo, &ctx);
-            if let Some(opp) = opps.first() {
+            if let Some(raw_opp) = opps.first() {
+                let mut scaled_opp = raw_opp.clone();
+                scale_replay_opportunity_notional(&mut scaled_opp, req.order_notional_usd);
                 let exec_frame_idx =
                     find_latest_frame_at_or_before(&frames, frame_idx, req.network_latency_ms);
                 let (outcome, done_ts) = simulate_delayed_opportunity_execution(
-                    opp,
+                    &scaled_opp,
                     algo,
                     &store,
                     &sys_cfg,
@@ -1174,6 +1236,17 @@ fn simulate_delayed_opportunity_execution(
             exec_frame_idx,
         );
     }
+    if algo.is_single_leg_passive_maker() && opp.legs.len() == 1 {
+        return simulate_single_leg_passive_maker_execution(
+            opp,
+            algo,
+            store,
+            sys_cfg,
+            frames,
+            timeline_books,
+            exec_frame_idx,
+        );
+    }
 
     let mut filled_legs: Vec<LegFillDetail> = Vec::with_capacity(opp.legs.len());
     for leg in &opp.legs {
@@ -1204,7 +1277,7 @@ fn simulate_delayed_opportunity_execution(
         return (broken, exec_ts);
     }
 
-    let settled = settle_fully_filled_opportunity(
+    let (settled, settle_done_ts) = settle_fully_filled_opportunity(
         opp,
         algo,
         &filled_legs,
@@ -1214,7 +1287,7 @@ fn simulate_delayed_opportunity_execution(
         timeline_books,
         exec_frame_idx,
     );
-    (settled, exec_ts)
+    (settled, settle_done_ts)
 }
 
 /// 模拟被动 Maker 首腿挂单：严格要求驻留窗口内对手盘击穿挂单价（买挂单要求 `delayed_ask < maker_bid`，卖挂单要求 `delayed_bid > maker_ask`），严禁在静止盘口上虚构 100% 即时被动成交。
@@ -1253,7 +1326,6 @@ fn simulate_maker_first_execution(
         return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
     };
 
-    let fill_ts = frames[fill_frame_idx].0;
     let fill_books = &timeline_books[fill_frame_idx];
     let fx0 = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store);
     let maker_fee = maker_leg.expected_price
@@ -1277,7 +1349,7 @@ fn simulate_maker_first_execution(
     });
     let Some(anchor_px) = anchor_px_opt else {
         let broken = unwind_broken_hedge_immediately(&[maker_detail], fill_books, sys_cfg);
-        return (broken, fill_ts);
+        return (broken, frames[fill_frame_idx].0);
     };
 
     let fx1 = resolve_quote_usd_rate(&anchor_leg.symbol, anchor_leg.exchange, fill_books, store);
@@ -1292,7 +1364,7 @@ fn simulate_maker_first_execution(
             entry_fee_usd: anchor_fee,
         },
     ];
-    let settled = settle_fully_filled_opportunity(
+    let (settled, settle_done_ts) = settle_fully_filled_opportunity(
         opp,
         algo,
         &filled,
@@ -1302,7 +1374,226 @@ fn simulate_maker_first_execution(
         timeline_books,
         fill_frame_idx,
     );
-    (settled, fill_ts)
+    (settled, settle_done_ts)
+}
+
+/// 模拟单腿 `Post-Only` 被动震荡/做市挂单：在 `exec_frame_idx` 校验不穿价入簿（否则按 `GTX` 拒单记未成交），随后仅当驻留窗口内未来行情触及/击穿挂单价且未发生毒流暴跌时才按 Maker 费率成交，并在持仓期内检验三屏障（被动止盈 / 主动止损 / 到期平仓）。
+fn simulate_single_leg_passive_maker_execution(
+    opp: &ArbitrageOpportunity,
+    algo: AlgorithmId,
+    store: &MarketStore,
+    sys_cfg: &SystemConfig,
+    frames: &[(i64, &[HistoricalMarketTick])],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    exec_frame_idx: usize,
+) -> (DelayedExecutionOutcome, i64) {
+    let exec_ts = frames[exec_frame_idx].0;
+    let maker_leg = &opp.legs[0];
+    let key = MarketKey::new(
+        maker_leg.exchange,
+        maker_leg.symbol.clone(),
+        maker_leg.instrument,
+    );
+    let Some(entry_book) = timeline_books[exec_frame_idx].get(&key) else {
+        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
+    };
+    let rests_valid = match maker_leg.side {
+        Side::Buy => entry_book
+            .best_ask()
+            .is_some_and(|a| a.price > maker_leg.expected_price),
+        Side::Sell => entry_book
+            .best_bid()
+            .is_some_and(|b| b.price < maker_leg.expected_price),
+    };
+    if !rests_valid {
+        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
+    }
+
+    let deadline_ts = exec_ts.saturating_add(REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS);
+    let mut fill_idx_opt = None;
+    for (offset, (ts, _)) in frames[exec_frame_idx..].iter().enumerate().skip(1) {
+        if *ts > deadline_ts {
+            break;
+        }
+        let idx = exec_frame_idx + offset;
+        let Some(b) = timeline_books[idx].get(&key) else {
+            continue;
+        };
+        let touched = match maker_leg.side {
+            Side::Buy => b
+                .best_ask()
+                .is_some_and(|a| a.price <= maker_leg.expected_price),
+            Side::Sell => b
+                .best_bid()
+                .is_some_and(|bd| bd.price >= maker_leg.expected_price),
+        };
+        if touched {
+            fill_idx_opt = Some(idx);
+            break;
+        }
+    }
+    let Some(fill_frame_idx) = fill_idx_opt else {
+        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
+    };
+
+    let fill_books = &timeline_books[fill_frame_idx];
+    let fx = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store);
+    let maker_fee = maker_leg.expected_price
+        * maker_leg.quantity
+        * fx
+        * sys_cfg
+            .exchanges
+            .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
+    let detail = LegFillDetail {
+        leg: maker_leg.clone(),
+        fill_price_native: maker_leg.expected_price,
+        quote_fx: fx,
+        entry_fee_usd: maker_fee,
+    };
+    let (settled, exit_ts) = settle_passive_ranging_barrier_position(
+        opp,
+        algo,
+        &detail,
+        sys_cfg,
+        frames,
+        timeline_books,
+        fill_frame_idx,
+    );
+    (settled, exit_ts)
+}
+
+/// 中周期波段策略的 Chandelier 追踪止盈与三屏障规格（与实盘 `PositionManager` 1:1 严格同源）。
+fn swing_trailing_spec(
+    algo: AlgorithmId,
+) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
+    match algo {
+        AlgorithmId::QuantMtfTrendTrailing => {
+            Some((7_200_000, dec!(260.0), -dec!(36.0), dec!(26.0), dec!(14.0)))
+        }
+        AlgorithmId::QuantOiFundingSqueeze => {
+            Some((5_400_000, dec!(220.0), -dec!(34.0), dec!(24.0), dec!(13.0)))
+        }
+        AlgorithmId::QuantCvdAbsorptionDivergence => {
+            Some((3_600_000, dec!(180.0), -dec!(28.0), dec!(20.0), dec!(10.5)))
+        }
+        _ => None,
+    }
+}
+
+fn settle_passive_ranging_barrier_position(
+    opp: &ArbitrageOpportunity,
+    algo: AlgorithmId,
+    d: &LegFillDetail,
+    sys_cfg: &SystemConfig,
+    frames: &[(i64, &[HistoricalMarketTick])],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    fill_frame_idx: usize,
+) -> (DelayedExecutionOutcome, i64) {
+    let trailing_spec = swing_trailing_spec(algo);
+    let horizon_ms = if let Some((h, _, _, _, _)) = trailing_spec {
+        h
+    } else if algo == AlgorithmId::QuantAsMarketMaker {
+        360_000
+    } else {
+        REPLAY_RANGING_HOLD_HORIZON_MS
+    };
+    let end_idx = find_latest_frame_at_or_before(frames, fill_frame_idx, horizon_ms);
+    let (tp_bps, sl_bps) = if let Some((_, tp, sl, _, _)) = trailing_spec {
+        (tp, sl)
+    } else {
+        match algo {
+            AlgorithmId::QuantAsMarketMaker => (
+                (opp.gross_edge_bps * dec!(0.78)).clamp(dec!(8.5), dec!(22.0)),
+                -dec!(22.0),
+            ),
+            AlgorithmId::QuantAdaptiveGrid => (
+                (opp.gross_edge_bps * dec!(0.78)).clamp(dec!(8.0), dec!(26.0)),
+                -(opp.gross_edge_bps * dec!(0.80)).clamp(dec!(12.0), dec!(32.0)),
+            ),
+            _ => (
+                (opp.gross_edge_bps * dec!(0.80)).max(dec!(8.0)),
+                -(opp.gross_edge_bps * dec!(0.85)).clamp(dec!(12.0), dec!(38.0)),
+            ),
+        }
+    };
+    let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
+    let exit_side = d.leg.side.opposite();
+    let mut peak_bps = Decimal::ZERO;
+
+    for idx in (fill_frame_idx + 1)..=end_idx {
+        let Some(book) = timeline_books[idx].get(&key) else {
+            continue;
+        };
+        let Some(mark_px) = pessimistic_market_sweep_price(book, exit_side, d.leg.quantity) else {
+            continue;
+        };
+        let ret_bps = match d.leg.side {
+            Side::Buy => ((mark_px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
+            Side::Sell => ((d.fill_price_native - mark_px) / d.fill_price_native) * BPS_SCALE,
+        };
+        if ret_bps > peak_bps {
+            peak_bps = ret_bps;
+        }
+        let trailing_hit = trailing_spec.is_some_and(|(_, _, _, act_bps, retrace_bps)| {
+            if peak_bps < act_bps {
+                return false;
+            }
+            let dynamic_retrace = retrace_bps.max((peak_bps * dec!(0.36)).round_dp(2));
+            let trail_floor = (peak_bps - dynamic_retrace).max(dec!(6.0));
+            ret_bps <= trail_floor
+        });
+        if ret_bps <= sl_bps || trailing_hit {
+            let pnl = (ret_bps / BPS_SCALE) * d.fill_price_native * d.leg.quantity * d.quote_fx;
+            let exit_fee =
+                mark_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
+            return (
+                DelayedExecutionOutcome::Executed {
+                    gross_pnl_usd: pnl,
+                    fees_usd: d.entry_fee_usd + exit_fee,
+                },
+                frames[idx].0,
+            );
+        }
+        if ret_bps >= tp_bps {
+            let is_maker_tp = matches!(
+                algo,
+                AlgorithmId::QuantAdaptiveGrid | AlgorithmId::QuantAsMarketMaker
+            );
+            let exit_fee_rate = if is_maker_tp {
+                sys_cfg
+                    .exchanges
+                    .maker_fee_rate(d.leg.exchange, d.leg.instrument)
+            } else {
+                taker_fee_rate_for_leg(sys_cfg, &d.leg)
+            };
+            let pnl = (ret_bps / BPS_SCALE) * d.fill_price_native * d.leg.quantity * d.quote_fx;
+            let exit_fee = mark_px * d.leg.quantity * d.quote_fx * exit_fee_rate;
+            return (
+                DelayedExecutionOutcome::Executed {
+                    gross_pnl_usd: pnl,
+                    fees_usd: d.entry_fee_usd + exit_fee,
+                },
+                frames[idx].0,
+            );
+        }
+    }
+
+    let exit_px = timeline_books[end_idx]
+        .get(&key)
+        .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
+        .unwrap_or(d.fill_price_native);
+    let pnl = match d.leg.side {
+        Side::Buy => (exit_px - d.fill_price_native) * d.leg.quantity * d.quote_fx,
+        Side::Sell => (d.fill_price_native - exit_px) * d.leg.quantity * d.quote_fx,
+    };
+    let exit_fee = exit_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
+    (
+        DelayedExecutionOutcome::Executed {
+            gross_pnl_usd: pnl,
+            fees_usd: d.entry_fee_usd + exit_fee,
+        },
+        frames[end_idx].0,
+    )
 }
 
 /// 在被动挂单驻留窗口 `[exec_frame_idx, deadline_ts]` 内检索严格击穿（Trade-Through）的真实成交帧。
@@ -1426,9 +1717,24 @@ fn unwind_broken_hedge_immediately(
     }
 }
 
+fn scale_replay_opportunity_notional(opp: &mut ArbitrageOpportunity, target_usd: Decimal) {
+    if target_usd <= Decimal::ZERO || opp.notional_usd <= Decimal::ZERO {
+        return;
+    }
+    if !opp.route_key.starts_with("quant_") {
+        return;
+    }
+    let ratio = target_usd / opp.notional_usd;
+    opp.notional_usd = target_usd.round_dp(2);
+    opp.expected_profit_usd = (opp.expected_profit_usd * ratio).round_dp(4);
+    for leg in &mut opp.legs {
+        leg.quantity = (leg.quantity * ratio).round_dp(8).normalize();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settle_fully_filled_opportunity(
-    _opp: &ArbitrageOpportunity,
+    opp: &ArbitrageOpportunity,
     algo: AlgorithmId,
     filled_legs: &[LegFillDetail],
     store: &MarketStore,
@@ -1436,17 +1742,19 @@ fn settle_fully_filled_opportunity(
     frames: &[(i64, &[HistoricalMarketTick])],
     timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
     exec_frame_idx: usize,
-) -> DelayedExecutionOutcome {
+) -> (DelayedExecutionOutcome, i64) {
+    let exec_ts = frames[exec_frame_idx].0;
     match algo {
         AlgorithmId::SpatialTakerTaker | AlgorithmId::VipVolumeRebalanceAssist => {
-            settle_one_way_spot_spatial(filled_legs)
+            (settle_one_way_spot_spatial(filled_legs), exec_ts)
         }
         AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
-            if filled_legs.len() == 2 {
+            let out = if filled_legs.len() == 2 {
                 settle_one_way_spot_spatial(filled_legs)
             } else {
                 settle_three_leg_spot_cycle(filled_legs, sys_cfg)
-            }
+            };
+            (out, exec_ts)
         }
         AlgorithmId::SpatialMakerTaker
         | AlgorithmId::PerpSpatialTaker
@@ -1461,7 +1769,15 @@ fn settle_fully_filled_opportunity(
         | AlgorithmId::QuantMlGbdt
         | AlgorithmId::QuantHlCascade
         | AlgorithmId::QuantFundingSnapback
-        | AlgorithmId::QuantOfiLeadLag => settle_round_trip_markout_position(
+        | AlgorithmId::QuantOfiLeadLag
+        | AlgorithmId::QuantAdaptiveGrid
+        | AlgorithmId::QuantPairMeanReversion
+        | AlgorithmId::QuantBollingerLimitFade
+        | AlgorithmId::QuantAsMarketMaker
+        | AlgorithmId::QuantMtfTrendTrailing
+        | AlgorithmId::QuantOiFundingSqueeze
+        | AlgorithmId::QuantCvdAbsorptionDivergence => settle_round_trip_markout_position(
+            opp,
             algo,
             filled_legs,
             store,
@@ -1527,7 +1843,9 @@ fn settle_three_leg_spot_cycle(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_round_trip_markout_position(
+    opp: &ArbitrageOpportunity,
     algo: AlgorithmId,
     filled_legs: &[LegFillDetail],
     store: &MarketStore,
@@ -1535,13 +1853,44 @@ fn settle_round_trip_markout_position(
     frames: &[(i64, &[HistoricalMarketTick])],
     timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
     exec_frame_idx: usize,
-) -> DelayedExecutionOutcome {
-    let hold_horizon_ms = match algo {
-        AlgorithmId::DerivativesFundingLifecycle => REPLAY_SINGLE_FUNDING_HOLD_MS,
-        AlgorithmId::CrossPerpFundingArb => REPLAY_CROSS_FUNDING_HOLD_MS,
-        _ => REPLAY_LIFECYCLE_HOLD_HORIZON_MS,
+) -> (DelayedExecutionOutcome, i64) {
+    let swing_spec = swing_trailing_spec(algo);
+    let hold_horizon_ms = if let Some((h, _, _, _, _)) = swing_spec {
+        h
+    } else {
+        match algo {
+            AlgorithmId::DerivativesFundingLifecycle => REPLAY_SINGLE_FUNDING_HOLD_MS,
+            AlgorithmId::CrossPerpFundingArb => REPLAY_CROSS_FUNDING_HOLD_MS,
+            AlgorithmId::QuantPairMeanReversion => REPLAY_PAIR_MR_HOLD_HORIZON_MS,
+            AlgorithmId::QuantAdaptiveGrid | AlgorithmId::QuantBollingerLimitFade => {
+                REPLAY_RANGING_HOLD_HORIZON_MS
+            }
+            _ => REPLAY_LIFECYCLE_HOLD_HORIZON_MS,
+        }
     };
-    let exit_frame_idx = find_latest_frame_at_or_before(frames, exec_frame_idx, hold_horizon_ms);
+    let max_exit_idx = find_latest_frame_at_or_before(frames, exec_frame_idx, hold_horizon_ms);
+    let exit_frame_idx = if let Some((_, tp_bps, sl_bps, act_bps, retrace_bps)) = swing_spec {
+        find_swing_trailing_exit_frame(
+            filled_legs,
+            timeline_books,
+            exec_frame_idx,
+            max_exit_idx,
+            tp_bps,
+            sl_bps,
+            act_bps,
+            retrace_bps,
+        )
+    } else if algo == AlgorithmId::QuantPairMeanReversion {
+        find_pair_barrier_exit_frame(
+            opp,
+            filled_legs,
+            timeline_books,
+            exec_frame_idx,
+            max_exit_idx,
+        )
+    } else {
+        max_exit_idx
+    };
     let exit_books = &timeline_books[exit_frame_idx];
     let mut price_pnl_usd = Decimal::ZERO;
     let mut total_fees_usd = Decimal::ZERO;
@@ -1578,10 +1927,105 @@ fn settle_round_trip_markout_position(
         Decimal::ZERO
     };
 
-    DelayedExecutionOutcome::Executed {
-        gross_pnl_usd: price_pnl_usd + funding_pnl_usd,
-        fees_usd: total_fees_usd,
+    let done_ts = if algo == AlgorithmId::QuantPairMeanReversion || swing_spec.is_some() {
+        frames[exit_frame_idx].0
+    } else {
+        frames[exec_frame_idx].0
+    };
+    (
+        DelayedExecutionOutcome::Executed {
+            gross_pnl_usd: price_pnl_usd + funding_pnl_usd,
+            fees_usd: total_fees_usd,
+        },
+        done_ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_swing_trailing_exit_frame(
+    filled_legs: &[LegFillDetail],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    exec_frame_idx: usize,
+    max_exit_idx: usize,
+    tp_bps: Decimal,
+    sl_bps: Decimal,
+    act_bps: Decimal,
+    retrace_bps: Decimal,
+) -> usize {
+    let Some(d) = filled_legs.first() else {
+        return max_exit_idx;
+    };
+    let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
+    let exit_side = d.leg.side.opposite();
+    let mut peak_bps = Decimal::ZERO;
+    for idx in (exec_frame_idx + 1)..=max_exit_idx {
+        let Some(book) = timeline_books[idx].get(&key) else {
+            continue;
+        };
+        let Some(px) = pessimistic_market_sweep_price(book, exit_side, d.leg.quantity) else {
+            continue;
+        };
+        let ret_bps = match d.leg.side {
+            Side::Buy => ((px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
+            Side::Sell => ((d.fill_price_native - px) / d.fill_price_native) * BPS_SCALE,
+        };
+        if ret_bps > peak_bps {
+            peak_bps = ret_bps;
+        }
+        if ret_bps >= tp_bps || ret_bps <= sl_bps {
+            return idx;
+        }
+        if peak_bps >= act_bps {
+            let dynamic_retrace = retrace_bps.max((peak_bps * dec!(0.36)).round_dp(2));
+            let trail_floor = (peak_bps - dynamic_retrace).max(dec!(6.0));
+            if ret_bps <= trail_floor {
+                return idx;
+            }
+        }
     }
+    max_exit_idx
+}
+
+fn find_pair_barrier_exit_frame(
+    opp: &ArbitrageOpportunity,
+    filled_legs: &[LegFillDetail],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    exec_frame_idx: usize,
+    max_exit_idx: usize,
+) -> usize {
+    let tp_bps = (opp.gross_edge_bps * dec!(0.68)).clamp(dec!(9.0), dec!(24.0));
+    let sl_bps = -(opp.gross_edge_bps * dec!(0.70)).clamp(dec!(12.0), dec!(30.0));
+    for idx in (exec_frame_idx + 1)..=max_exit_idx {
+        let books = &timeline_books[idx];
+        let mut weighted_bps = Decimal::ZERO;
+        let mut total_notional = Decimal::ZERO;
+        let mut all_ok = true;
+        for d in filled_legs {
+            let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
+            let exit_side = d.leg.side.opposite();
+            let Some(px) = books
+                .get(&key)
+                .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
+            else {
+                all_ok = false;
+                break;
+            };
+            let leg_bps = match d.leg.side {
+                Side::Buy => ((px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
+                Side::Sell => ((d.fill_price_native - px) / d.fill_price_native) * BPS_SCALE,
+            };
+            let w = (d.fill_price_native * d.leg.quantity * d.quote_fx).max(Decimal::ONE);
+            weighted_bps += leg_bps * w;
+            total_notional += w;
+        }
+        if all_ok && total_notional > Decimal::ZERO {
+            let pair_bps = weighted_bps / total_notional;
+            if pair_bps >= tp_bps || pair_bps <= sl_bps {
+                return idx;
+            }
+        }
+    }
+    max_exit_idx
 }
 
 /// 严格按离散资金费结算时间戳核算实收/实付资金费：仅当持仓区间 `(entry_ts, exit_ts]` 真实跨越结算边界时才触发结算，彻底废除 15 秒连续按比例计息幻觉。
@@ -1770,7 +2214,9 @@ fn configure_replay_system_config(
         ex_cfg.enabled = true;
         ex_cfg.taker_fee_bps = per_leg;
         ex_cfg.perp_taker_fee_bps = per_leg;
-        ex_cfg.maker_fee_bps = (per_leg * dec!(0.4)).min(dec!(2.0));
+        let maker_bps = (per_leg * dec!(0.4)).min(dec!(2.0));
+        ex_cfg.maker_fee_bps = maker_bps;
+        ex_cfg.perp_maker_fee_bps = Some(maker_bps);
     }
 
     let mut unique_syms = Vec::new();
@@ -1931,8 +2377,8 @@ fn apply_historical_tick_to_store(store: &MarketStore, tick: &HistoricalMarketTi
         } else {
             (bid, ask)
         };
-        store.update_onchain_telemetry(OnchainPerpTelemetry {
-            exchange: hl_ex,
+        let telemetry = OnchainPerpTelemetry {
+            exchange: ExchangeId::Hyperliquid,
             symbol: tick.symbol.clone(),
             open_interest_base: oi_base,
             day_notional_volume_usd: dec!(50000000),
@@ -1941,10 +2387,16 @@ fn apply_historical_tick_to_store(store: &MarketStore, tick: &HistoricalMarketTi
             oracle_premium_bps: prem_bps,
             impact_bid_price: imp_bid,
             impact_ask_price: imp_ask,
-            hourly_funding_bps: tick.funding_rate_bps,
+            hourly_funding_bps: tick.hl_hourly_funding_bps.unwrap_or(tick.funding_rate_bps),
             funding_interval_hours: 1,
             timestamp_ms: tick.timestamp_ms,
-        });
+        };
+        store.update_onchain_telemetry(telemetry.clone());
+        if hl_ex != ExchangeId::Hyperliquid {
+            let mut venue_tel = telemetry;
+            venue_tel.exchange = hl_ex;
+            store.update_onchain_telemetry(venue_tel);
+        }
     }
 }
 
@@ -1971,16 +2423,40 @@ fn load_ticks_from_parquet_dir(
     });
 
     let oos_slice = slice_held_out_oos_rows(&all_rows);
-    let want_all_symbols = symbol.trim().is_empty() || algo == AlgorithmId::QuantXsMomentum;
+    let want_all_symbols = symbol.trim().is_empty() || algo.is_pair_stat_arb();
     let filtered: Vec<&LabeledFeatureRow> = oos_slice
         .iter()
-        .filter(|r| want_all_symbols || r.symbol.eq_ignore_ascii_case(symbol))
+        .filter(|r| {
+            want_all_symbols
+                || r.symbol.eq_ignore_ascii_case(symbol)
+                || r.symbol.eq_ignore_ascii_case("BTC/USDT")
+                || r.symbol.eq_ignore_ascii_case("BTC/USDC")
+        })
         .collect();
     let skip_n = filtered.len().saturating_sub(max_ticks);
+    let mut oi_state: HashMap<String, (i64, f64)> = HashMap::new();
     filtered
         .into_iter()
         .skip(skip_n)
-        .filter_map(|r| parquet_row_to_historical_tick(r, algo))
+        .filter_map(|r| {
+            let mut tick = parquet_row_to_historical_tick(r, algo)?;
+            let has_hl_onchain = r.hl_oi_change_1m_pct.abs() > 1e-6
+                || r.hl_oi_change_5m_pct.abs() > 1e-6
+                || r.hl_hourly_funding_bps.abs() > 1e-6
+                || r.hl_oracle_premium_bps.abs() > 1e-6;
+            if has_hl_onchain {
+                let entry = oi_state
+                    .entry(r.symbol.clone())
+                    .or_insert((r.timestamp_ms, 10_000.0));
+                let dt_ms = r.timestamp_ms.saturating_sub(entry.0).clamp(0, 60_000);
+                let step_factor = 1.0
+                    + ((r.hl_oi_change_1m_pct as f64) / 100.0) * ((dt_ms as f64) / 60_000.0);
+                entry.1 = (entry.1 * step_factor.clamp(0.85, 1.15)).clamp(100.0, 10_000_000.0);
+                entry.0 = r.timestamp_ms;
+                tick.open_interest_base = Decimal::from_f64(entry.1).map(|d| d.round_dp(4));
+            }
+            Some(tick)
+        })
         .collect()
 }
 
@@ -2053,10 +2529,18 @@ pub fn parquet_row_to_historical_tick(
     let follower_ask = follower_mid * (Decimal::ONE + half_spr);
 
     let obi = r.obi_top5.clamp(-0.90, 0.90);
-    let bid_qty =
-        Decimal::from_f32(500.0 * (1.0 + obi)).unwrap_or(DEFAULT_BOOK_LEVEL_QTY).round_dp(2);
-    let ask_qty =
-        Decimal::from_f32(500.0 * (1.0 - obi)).unwrap_or(DEFAULT_BOOK_LEVEL_QTY).round_dp(2);
+    let half_depth_base = if r.depth_top5_usd_log.is_finite() && r.depth_top5_usd_log > 1.0 {
+        let total_usd = (r.depth_top5_usd_log.exp() - 1.0).clamp(1_000.0, 5_000_000.0);
+        (0.5 * total_usd) / r.mid_price_usd.max(1e-8)
+    } else {
+        500.0
+    };
+    let bid_qty = Decimal::from_f32(half_depth_base * (1.0 + obi))
+        .unwrap_or(DEFAULT_BOOK_LEVEL_QTY)
+        .round_dp(4);
+    let ask_qty = Decimal::from_f32(half_depth_base * (1.0 - obi))
+        .unwrap_or(DEFAULT_BOOK_LEVEL_QTY)
+        .round_dp(4);
     let next_funding_time_ms = if r.minutes_to_next_funding.is_finite()
         && r.minutes_to_next_funding > 0.0
     {
@@ -2094,6 +2578,8 @@ pub fn parquet_row_to_historical_tick(
             open_interest_base: None,
             hl_oracle_premium_bps,
             hl_impact_spread_bps,
+            hl_hourly_funding_bps: Decimal::from_f32(r.hl_hourly_funding_bps)
+                .filter(|v| !v.is_zero()),
         });
     }
 
@@ -2129,6 +2615,8 @@ pub fn parquet_row_to_historical_tick(
         open_interest_base: None,
         hl_oracle_premium_bps,
         hl_impact_spread_bps,
+        hl_hourly_funding_bps: Decimal::from_f32(r.hl_hourly_funding_bps)
+            .filter(|v| !v.is_zero()),
     })
 }
 

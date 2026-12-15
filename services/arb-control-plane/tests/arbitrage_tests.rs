@@ -4986,7 +4986,7 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         }
 
         let stats = engine.algorithm_opportunity_stats();
-        assert_eq!(stats.len(), 17);
+        assert_eq!(stats.len(), 24);
         assert_eq!(stats[0].algorithm_key, "cross_funding");
         assert_eq!(stats[0].opportunities_count, 2);
         assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
@@ -5016,8 +5016,8 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
             .unwrap();
         assert_eq!(
             deployed_ids.len(),
-            17,
-            "All 17 non-VIP arbitrage, rule-quant & auto-GBDT algorithms must be deployed in ShadowPaper stage"
+            24,
+            "All 24 non-VIP arbitrage, ranging-MM, swing-signal, rule-quant & auto-GBDT algorithms must be deployed in ShadowPaper stage"
         );
     }
 
@@ -5027,7 +5027,7 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         let cfg_mgr2 = ConfigManager::new(cfg, Some(&tmp_dir));
         let engine2 = ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&tmp_dir)).unwrap();
         let snap2 = engine2.dashboard_snapshot();
-        assert_eq!(snap2.algorithm_stats.len(), 17);
+        assert_eq!(snap2.algorithm_stats.len(), 24);
         assert_eq!(snap2.algorithm_stats[0].algorithm_key, "cross_funding");
         assert_eq!(snap2.algorithm_stats[0].opportunities_count, 2);
         assert_eq!(snap2.stats.opportunities_detected, 5);

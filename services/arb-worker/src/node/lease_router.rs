@@ -121,22 +121,53 @@ impl WorkerExecutionNode {
             .cloned()
     }
 
-    /// 同步控制面下发的处于「暂停新单 · 仅维护存量」模式的策略实例集合（同时保留本地因崩溃恢复/紧急领口未成交触发的锁定暂停态）。
+    /// 同步控制面下发的「暂停新单 · 仅维护存量」策略集合，并与本地故障锁执行因果确认握手：
+    /// 仅在控制面尚未感知本地故障时维持本地锁；一旦控制面确认暂停且随后管理员显式恢复接单（不再包含该实例），立即解锁并清理陈旧门禁提示。
     pub fn sync_paused_new_order_instances(&self, mut paused_ids: HashSet<String>) {
-        for local_latched in self.locally_fault_paused_instances.read().iter() {
-            paused_ids.insert(local_latched.clone());
+        let mut unlatched_ids: Vec<String> = Vec::new();
+        {
+            let mut local_guard = self.locally_fault_paused_instances.write();
+            local_guard.retain(|inst_id, acked_by_control_plane| {
+                if paused_ids.contains(inst_id) {
+                    *acked_by_control_plane = true;
+                    true
+                } else if *acked_by_control_plane {
+                    unlatched_ids.push(inst_id.clone());
+                    false
+                } else {
+                    paused_ids.insert(inst_id.clone());
+                    true
+                }
+            });
+        }
+        if !unlatched_ids.is_empty() {
+            let mut notices = self.instance_gate_notices.write();
+            for inst_id in unlatched_ids {
+                notices.remove(&inst_id);
+            }
         }
         *self.paused_new_order_instances.write() = paused_ids;
     }
 
-    /// 本地风控/崩溃恢复/ADL 异常立即单向锁定暂停指定策略实例的新开仓。
+    /// 瞬态暂停指定策略实例的新开仓（仅写入当前运行期暂停集，不写入本地故障锁；用于管控面 `UnwindPositions` 等已由管控面持久化暂停的指令）。
+    pub fn pause_instance_new_orders_transient(&self, instance_id: &str) {
+        if instance_id.is_empty() || instance_id == "unleased" {
+            return;
+        }
+        self.paused_new_order_instances
+            .write()
+            .insert(instance_id.to_string());
+    }
+
+    /// 本地风控/崩溃恢复/ADL 异常立即锁定暂停指定策略实例的新开仓（待管控面确认暂停后再恢复接单，或策略停用/撤销时自动解锁）。
     pub fn pause_instance_new_orders(&self, instance_id: &str) {
         if instance_id.is_empty() || instance_id == "unleased" {
             return;
         }
         self.locally_fault_paused_instances
             .write()
-            .insert(instance_id.to_string());
+            .entry(instance_id.to_string())
+            .or_insert(false);
         self.paused_new_order_instances
             .write()
             .insert(instance_id.to_string());
@@ -390,12 +421,15 @@ impl WorkerExecutionNode {
         for prev_id in prev_ids {
             if !active_new_ids.contains(&prev_id) {
                 self.portfolio.release_perp_claims_for_instance(&prev_id);
+                self.locally_fault_paused_instances.write().remove(&prev_id);
+                self.instance_gate_notices.write().remove(&prev_id);
             }
         }
 
         if leases.is_empty() {
             self.verified_perps.write().clear();
             self.paused_new_order_instances.write().clear();
+            self.locally_fault_paused_instances.write().clear();
             self.lease_claimed_accounts.write().clear();
             self.lease_loss_budgets.write().clear();
             self.lease_capital_limits.write().clear();
@@ -415,6 +449,12 @@ impl WorkerExecutionNode {
                 } else {
                     self.portfolio
                         .release_perp_claims_for_instance(&lease.instance_id);
+                    self.locally_fault_paused_instances
+                        .write()
+                        .remove(&lease.instance_id);
+                    self.instance_gate_notices
+                        .write()
+                        .remove(&lease.instance_id);
                 }
             }
         }
@@ -476,6 +516,13 @@ impl WorkerExecutionNode {
                 | "quant_volatility_breakout"
                 | "quant_xs_momentum"
                 | "quant_ml_gbdt"
+                | "quant_adaptive_grid"
+                | "quant_pair_mean_reversion"
+                | "quant_bollinger_limit_fade"
+                | "quant_as_market_maker"
+                | "quant_mtf_trend_trailing"
+                | "quant_oi_funding_squeeze"
+                | "quant_cvd_absorption_divergence"
         )
     }
 

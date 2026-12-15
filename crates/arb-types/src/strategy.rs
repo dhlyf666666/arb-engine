@@ -34,7 +34,7 @@ impl fmt::Display for StrategyKind {
     }
 }
 
-/// 覆盖全系统 18 种套利、规则量化与机器学习子策略的强类型唯一标识，彻底替代魔数 `route_key` 字符串前缀匹配。
+/// 覆盖全系统 22 种套利、规则量化、被动做市与机器学习子策略的强类型唯一标识，彻底替代魔数 `route_key` 字符串前缀匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlgorithmId {
@@ -56,11 +56,18 @@ pub enum AlgorithmId {
     QuantHlCascade,
     QuantFundingSnapback,
     QuantOfiLeadLag,
+    QuantAdaptiveGrid,
+    QuantPairMeanReversion,
+    QuantBollingerLimitFade,
+    QuantAsMarketMaker,
+    QuantMtfTrendTrailing,
+    QuantOiFundingSqueeze,
+    QuantCvdAbsorptionDivergence,
 }
 
 impl AlgorithmId {
-    /// 全量 18 种标准算法枚举常量表。
-    pub const ALL: [AlgorithmId; 18] = [
+    /// 全量 25 种标准算法枚举常量表。
+    pub const ALL: [AlgorithmId; 25] = [
         AlgorithmId::SpatialTakerTaker,
         AlgorithmId::SpatialMakerTaker,
         AlgorithmId::PerpSpatialTaker,
@@ -79,6 +86,13 @@ impl AlgorithmId {
         AlgorithmId::QuantHlCascade,
         AlgorithmId::QuantFundingSnapback,
         AlgorithmId::QuantOfiLeadLag,
+        AlgorithmId::QuantAdaptiveGrid,
+        AlgorithmId::QuantPairMeanReversion,
+        AlgorithmId::QuantBollingerLimitFade,
+        AlgorithmId::QuantAsMarketMaker,
+        AlgorithmId::QuantMtfTrendTrailing,
+        AlgorithmId::QuantOiFundingSqueeze,
+        AlgorithmId::QuantCvdAbsorptionDivergence,
     ];
 
     /// 返回与策略实例 `archetype_key` 一一对应的标准键名。
@@ -102,10 +116,17 @@ impl AlgorithmId {
             AlgorithmId::QuantHlCascade => "quant_hl_cascade",
             AlgorithmId::QuantFundingSnapback => "quant_funding_snapback",
             AlgorithmId::QuantOfiLeadLag => "quant_ofi_lead_lag",
+            AlgorithmId::QuantAdaptiveGrid => "quant_adaptive_grid",
+            AlgorithmId::QuantPairMeanReversion => "quant_pair_mean_reversion",
+            AlgorithmId::QuantBollingerLimitFade => "quant_bollinger_limit_fade",
+            AlgorithmId::QuantAsMarketMaker => "quant_as_market_maker",
+            AlgorithmId::QuantMtfTrendTrailing => "quant_mtf_trend_trailing",
+            AlgorithmId::QuantOiFundingSqueeze => "quant_oi_funding_squeeze",
+            AlgorithmId::QuantCvdAbsorptionDivergence => "quant_cvd_absorption_divergence",
         }
     }
 
-    /// 返回前端 17 大算法排行榜聚合短键（`VipVolumeRebalanceAssist` 归入现货跨所搬砖维度）。
+    /// 返回前端 24 大算法排行榜聚合短键（`VipVolumeRebalanceAssist` 归入现货跨所搬砖维度）。
     pub fn leaderboard_key(&self) -> &'static str {
         match self {
             AlgorithmId::SpatialTakerTaker | AlgorithmId::VipVolumeRebalanceAssist => "spatial_spot",
@@ -125,6 +146,13 @@ impl AlgorithmId {
             AlgorithmId::QuantHlCascade => "quant_hl_cascade",
             AlgorithmId::QuantFundingSnapback => "quant_snapback",
             AlgorithmId::QuantOfiLeadLag => "quant_ofi",
+            AlgorithmId::QuantAdaptiveGrid => "quant_grid",
+            AlgorithmId::QuantPairMeanReversion => "quant_pair_mr",
+            AlgorithmId::QuantBollingerLimitFade => "quant_bb_fade",
+            AlgorithmId::QuantAsMarketMaker => "quant_as_mm",
+            AlgorithmId::QuantMtfTrendTrailing => "quant_mtf_cta",
+            AlgorithmId::QuantOiFundingSqueeze => "quant_oi_squeeze",
+            AlgorithmId::QuantCvdAbsorptionDivergence => "quant_cvd_div",
         }
     }
 
@@ -139,7 +167,10 @@ impl AlgorithmId {
             | AlgorithmId::VipVolumeRebalanceAssist
             | AlgorithmId::QuantXsMomentum
             | AlgorithmId::QuantMlGbdt
-            | AlgorithmId::QuantOfiLeadLag => StrategyKind::Spatial,
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantAsMarketMaker => StrategyKind::Spatial,
             AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
                 StrategyKind::FundingRate
             }
@@ -150,7 +181,11 @@ impl AlgorithmId {
             | AlgorithmId::QuantObiReversal
             | AlgorithmId::QuantVolBreakout
             | AlgorithmId::QuantHlCascade
-            | AlgorithmId::QuantFundingSnapback => StrategyKind::Dislocation,
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => StrategyKind::Dislocation,
         }
     }
 
@@ -162,7 +197,36 @@ impl AlgorithmId {
         )
     }
 
-    /// 判断该算法是否为建仓后持续持有吃息或待基差收敛平仓的生命周期头寸策略。
+    /// 判断该算法是否为单腿 Post-Only 被动挂单入场（盘口异动即时撤单、未成交零敞口不记连续拒单熔断）的震荡/吸收信号策略。
+    pub fn is_single_leg_passive_maker(&self) -> bool {
+        matches!(
+            self,
+            AlgorithmId::QuantAdaptiveGrid
+                | AlgorithmId::QuantBollingerLimitFade
+                | AlgorithmId::QuantAsMarketMaker
+                | AlgorithmId::QuantCvdAbsorptionDivergence
+        )
+    }
+
+    /// 判断该算法是否为中周期波段信号策略（采用 ATR 吊灯移动止盈 `TRAILING_STOP` 让单边波段利润奔跑）。
+    pub const fn is_swing_trailing_signal(self) -> bool {
+        matches!(
+            self,
+            AlgorithmId::QuantMtfTrendTrailing
+                | AlgorithmId::QuantOiFundingSqueeze
+                | AlgorithmId::QuantCvdAbsorptionDivergence
+        )
+    }
+
+    /// 判断该算法是否为双币对等市值多空统计配对策略（双腿共享配对组联合三屏障退出）。
+    pub fn is_pair_stat_arb(&self) -> bool {
+        matches!(
+            self,
+            AlgorithmId::QuantPairMeanReversion | AlgorithmId::QuantXsMomentum
+        )
+    }
+
+    /// 判断该算法是否为建仓后持续持有吃息或待基差收敛平仓的同标的生命周期头寸策略。
     pub fn is_lifecycle_position(&self) -> bool {
         matches!(
             self,
@@ -202,6 +266,13 @@ impl AlgorithmId {
             }
             "quant_funding_snapback" => Some(AlgorithmId::QuantFundingSnapback),
             "quant_ofi_lead_lag" => Some(AlgorithmId::QuantOfiLeadLag),
+            "quant_adaptive_grid" => Some(AlgorithmId::QuantAdaptiveGrid),
+            "quant_pair_mean_reversion" => Some(AlgorithmId::QuantPairMeanReversion),
+            "quant_bollinger_limit_fade" => Some(AlgorithmId::QuantBollingerLimitFade),
+            "quant_as_market_maker" => Some(AlgorithmId::QuantAsMarketMaker),
+            "quant_mtf_trend_trailing" => Some(AlgorithmId::QuantMtfTrendTrailing),
+            "quant_oi_funding_squeeze" => Some(AlgorithmId::QuantOiFundingSqueeze),
+            "quant_cvd_absorption_divergence" => Some(AlgorithmId::QuantCvdAbsorptionDivergence),
             _ => None,
         }
     }
@@ -223,6 +294,20 @@ impl AlgorithmId {
             AlgorithmId::QuantFundingSnapback
         } else if rk.starts_with("quant_ofi:") {
             AlgorithmId::QuantOfiLeadLag
+        } else if rk.starts_with("quant_grid:") {
+            AlgorithmId::QuantAdaptiveGrid
+        } else if rk.starts_with("quant_pair_mr:") {
+            AlgorithmId::QuantPairMeanReversion
+        } else if rk.starts_with("quant_bb_fade:") {
+            AlgorithmId::QuantBollingerLimitFade
+        } else if rk.starts_with("quant_as_mm:") {
+            AlgorithmId::QuantAsMarketMaker
+        } else if rk.starts_with("quant_mtf_cta:") {
+            AlgorithmId::QuantMtfTrendTrailing
+        } else if rk.starts_with("quant_oi_squeeze:") {
+            AlgorithmId::QuantOiFundingSqueeze
+        } else if rk.starts_with("quant_cvd_div:") {
+            AlgorithmId::QuantCvdAbsorptionDivergence
         } else if rk.starts_with("lead_basis_mr:") {
             AlgorithmId::LeadLagMakerBasisMr
         } else if rk.starts_with("maker_taker:") {

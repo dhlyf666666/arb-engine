@@ -107,6 +107,224 @@ impl ExecutionCoordinator {
         .await
     }
 
+    /// 执行单腿震荡/被动做市 `Post-Only` 挂单入场：写 WAL 后挂单驻留，监听私有流成交通知并在检测到毒流跳变或逆向跑单时毫秒级撤单；零成交撤单或 `GTX` 拒单属于正常做市行为，返回 `RejectedByRisk` 且绝不计入连续失败熔断。
+    pub(super) async fn execute_single_leg_passive_maker(
+        &self,
+        opp: &ArbitrageOpportunity,
+        instance_id: Option<&str>,
+    ) -> ExecutionReport {
+        let ctx = ExecCycleContext::new(opp, instance_id);
+        let maker_leg = &opp.legs[0];
+        let mut maker_req = Self::build_post_only_request(maker_leg);
+        if let Some(raw_px) = maker_req.limit_price {
+            let aligned = self.quantize_passive_maker_price(maker_leg, raw_px);
+            if aligned > Decimal::ZERO {
+                maker_req.limit_price = Some(aligned);
+            }
+        }
+        if let Err(err) = self.persist_wal_intent(&ctx, vec![maker_req.clone()]) {
+            return self.fail_closed_on_wal_error(&ctx, err);
+        }
+
+        let raw_res0 = self
+            .dispatch_tracked_order(ctx.instance_id, 0, maker_req.clone(), ctx.now_ms)
+            .await;
+        let init_res0 = self
+            .resolve_ambiguous_leg_outcome(&maker_req, raw_res0, ctx.now_ms)
+            .await;
+        self.observe_live_leg_latency(&init_res0);
+        if init_res0.is_ambiguous() {
+            self.risk.trip_circuit_breaker(
+                "Single-leg Post-Only maker order remained ambiguous after reconciliation",
+            );
+            return ctx.report(
+                ExecutionStatus::RollbackFailed,
+                opp.notional_usd,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                vec![init_res0],
+                Vec::new(),
+                "Ambiguous single-leg Post-Only maker order unconfirmed; circuit breaker engaged",
+            );
+        }
+        if !init_res0.success {
+            self.record_leg_outcome(&init_res0, Utc::now().timestamp_millis());
+            return ctx.report(
+                ExecutionStatus::RejectedByRisk,
+                opp.notional_usd,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                vec![init_res0],
+                Vec::new(),
+                "Single-leg Post-Only passive quote skipped/GTX-rejected before fill; zero delta",
+            );
+        }
+
+        let res0 = self
+            .await_or_cancel_single_passive_maker(&ctx, &maker_req, maker_leg, init_res0)
+            .await;
+        self.record_leg_outcome(&res0, Utc::now().timestamp_millis());
+        self.finalize_single_passive_maker_report(&ctx, maker_leg, res0)
+    }
+
+    async fn await_or_cancel_single_passive_maker(
+        &self,
+        ctx: &ExecCycleContext<'_>,
+        maker_req: &OrderRequest,
+        maker_leg: &PlannedLeg,
+        mut res0: LegExecutionResult,
+    ) -> LegExecutionResult {
+        if res0.filled_qty >= maker_req.quantity {
+            return res0;
+        }
+        let mut ord_id = res0.exchange_order_id.clone().unwrap_or_default();
+        let is_live = self.config_mgr.get_arc().execution_mode == ExecutionMode::Live;
+        let max_rest_ms = Self::resolve_maker_max_rest_ms(ctx.opp, is_live);
+        let fill_notifier = self.executor.fill_notifier();
+        let rest_start = Instant::now();
+        let mut last_rest_poll = Instant::now();
+
+        loop {
+            let rested_ms = rest_start.elapsed().as_millis() as u64;
+            if !self.is_single_passive_quote_viable(maker_leg, maker_req)
+                || rested_ms >= max_rest_ms
+            {
+                self.cancel_and_finalize_resting_maker(maker_req, &ord_id, &mut res0)
+                    .await;
+                break;
+            }
+            let woke_by_ws = match fill_notifier.as_ref() {
+                Some(notify) => {
+                    tokio::select! {
+                        biased;
+                        _ = notify.notified() => true,
+                        _ = tokio::time::sleep(Duration::from_millis(MAKER_GUARD_POLL_MS)) => false,
+                    }
+                }
+                None => {
+                    tokio::time::sleep(Duration::from_millis(MAKER_GUARD_POLL_MS)).await;
+                    false
+                }
+            };
+            let poll_due =
+                last_rest_poll.elapsed() >= Duration::from_millis(MIN_MAKER_REST_POLL_INTERVAL_MS);
+            if woke_by_ws || poll_due {
+                last_rest_poll = Instant::now();
+                if let Some(prog) = self.poll_tracked_maker_order(maker_req, &ord_id).await {
+                    if ord_id.is_empty() && !prog.exchange_order_id.is_empty() {
+                        ord_id = prog.exchange_order_id.clone();
+                        res0.exchange_order_id = Some(ord_id.clone());
+                    }
+                    self.apply_maker_progress_to_result(&mut res0, maker_req, &prog);
+                    if prog.is_terminal || res0.filled_qty >= maker_req.quantity {
+                        break;
+                    }
+                }
+            }
+        }
+        res0
+    }
+
+    fn is_single_passive_quote_viable(&self, leg: &PlannedLeg, req: &OrderRequest) -> bool {
+        const MAX_RUNAWAY_DRIFT_BPS: Decimal = dec!(12.0);
+        let now_ms = Utc::now().timestamp_millis();
+        if self
+            .store
+            .detect_adverse_toxic_jump(leg.exchange, &leg.symbol, leg.side.opposite(), now_ms)
+            .is_some()
+        {
+            return false;
+        }
+        let Some(limit_px) = req.limit_price.filter(|p| *p > Decimal::ZERO) else {
+            return false;
+        };
+        let Some(book) = self.store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
+            return false;
+        };
+        let runaway_bps = match leg.side {
+            Side::Buy => book
+                .best_bid()
+                .map(|b| ((b.price - limit_px) / limit_px) * dec!(10000)),
+            Side::Sell => book
+                .best_ask()
+                .map(|a| ((limit_px - a.price) / limit_px) * dec!(10000)),
+        };
+        runaway_bps.is_some_and(|d| d <= MAX_RUNAWAY_DRIFT_BPS)
+    }
+
+    fn quantize_passive_maker_price(&self, leg: &PlannedLeg, raw_px: Decimal) -> Decimal {
+        if let Some(ref cat) = *self.catalog.read() {
+            if let Some(spec) = cat.get(leg.exchange, &leg.symbol, leg.instrument) {
+                let tick = spec.price_tick;
+                if tick > Decimal::ZERO && raw_px > Decimal::ZERO {
+                    let steps = match leg.side {
+                        Side::Buy => (raw_px / tick).floor(),
+                        Side::Sell => (raw_px / tick).ceil(),
+                    };
+                    let aligned = (steps * tick).normalize();
+                    if aligned > Decimal::ZERO {
+                        return aligned;
+                    }
+                }
+            }
+        }
+        raw_px.normalize()
+    }
+
+    fn finalize_single_passive_maker_report(
+        &self,
+        ctx: &ExecCycleContext<'_>,
+        maker_leg: &PlannedLeg,
+        res0: LegExecutionResult,
+    ) -> ExecutionReport {
+        if res0.is_ambiguous() {
+            self.risk.trip_circuit_breaker(
+                "Single-leg Post-Only maker cancel and state query both failed",
+            );
+            return ctx.report(
+                ExecutionStatus::RollbackFailed,
+                ctx.opp.notional_usd,
+                -res0.fee_usd,
+                res0.fee_usd,
+                vec![res0],
+                Vec::new(),
+                "Ambiguous single-leg Post-Only cancel race; circuit breaker engaged",
+            );
+        }
+        if res0.filled_qty <= Decimal::ZERO {
+            return ctx.report(
+                ExecutionStatus::RejectedByRisk,
+                ctx.opp.notional_usd,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                vec![res0],
+                Vec::new(),
+                "Single-leg Post-Only passive quote canceled on drift/timeout before fill; zero fee",
+            );
+        }
+        self.risk.record_execution_success();
+        let now_ms = Utc::now().timestamp_millis();
+        let filled_notional_usd = self
+            .quote_notional_to_usd(
+                maker_leg.exchange,
+                &maker_leg.symbol,
+                res0.filled_qty * res0.avg_fill_price,
+                now_ms,
+            )
+            .unwrap_or(ctx.opp.notional_usd)
+            .round_dp(2);
+        let fees = res0.fee_usd.round_dp(4);
+        ctx.report(
+            ExecutionStatus::Filled,
+            filled_notional_usd,
+            -fees,
+            fees,
+            vec![res0],
+            Vec::new(),
+            "Single-leg Post-Only passive Maker Perp order filled",
+        )
+    }
+
     async fn await_or_cancel_resting_maker(
         &self,
         ctx: &ExecCycleContext<'_>,

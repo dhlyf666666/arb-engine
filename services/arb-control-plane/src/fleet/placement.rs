@@ -23,6 +23,13 @@ impl ClusterFleetCoordinator {
             | StrategyArchetype::QuantVolatilityBreakout
             | StrategyArchetype::QuantFundingSnapback
             | StrategyArchetype::QuantOfiLeadLag
+            | StrategyArchetype::QuantAdaptiveGrid
+            | StrategyArchetype::QuantPairMeanReversion
+            | StrategyArchetype::QuantBollingerLimitFade
+            | StrategyArchetype::QuantAsMarketMaker
+            | StrategyArchetype::QuantMtfTrendTrailing
+            | StrategyArchetype::QuantOiFundingSqueeze
+            | StrategyArchetype::QuantCvdAbsorptionDivergence
             | StrategyArchetype::QuantSelfEvolvingMl => ExchangeId::Binance,
             StrategyArchetype::QuantOnchainLiquidationCascade => ExchangeId::Hyperliquid,
         }
@@ -854,6 +861,13 @@ impl ClusterFleetCoordinator {
                         | StrategyArchetype::QuantVolatilityBreakout
                         | StrategyArchetype::QuantFundingSnapback
                         | StrategyArchetype::QuantOfiLeadLag
+                        | StrategyArchetype::QuantAdaptiveGrid
+                        | StrategyArchetype::QuantPairMeanReversion
+                        | StrategyArchetype::QuantBollingerLimitFade
+                        | StrategyArchetype::QuantAsMarketMaker
+                        | StrategyArchetype::QuantMtfTrendTrailing
+                        | StrategyArchetype::QuantOiFundingSqueeze
+                        | StrategyArchetype::QuantCvdAbsorptionDivergence
                         | StrategyArchetype::QuantSelfEvolvingMl
                 )
         });

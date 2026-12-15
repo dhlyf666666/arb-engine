@@ -593,7 +593,11 @@ impl ExecutionCoordinator {
     ) -> ExecutionReport {
         let inst_ref = instance_id.as_deref();
         let mut report = if opp.legs.len() == 1 {
-            self.execute_single_leg_directional(opp, inst_ref).await
+            if opp.resolved_algorithm().is_single_leg_passive_maker() {
+                self.execute_single_leg_passive_maker(opp, inst_ref).await
+            } else {
+                self.execute_single_leg_directional(opp, inst_ref).await
+            }
         } else if opp.resolved_algorithm().is_maker_first_hedge() && opp.legs.len() == 2 {
             self.execute_maker_first_hedge(opp, inst_ref).await
         } else {
