@@ -696,7 +696,8 @@ fn compute_penny_or_top_passive_price(
     let Some(sp) = spec.filter(|s| s.price_tick > Decimal::ZERO) else {
         return if side == Side::Buy { best_bid } else { best_ask };
     };
-    if best_ask - best_bid >= sp.price_tick * dec!(2) {
+    // 仅在买卖价差 >= 4 个最小价格跳动时才向盘口内侧挂进 1 档，避免窄盘口在网络传输抖动期间触发 Post-Only 立即撮合拒单。
+    if best_ask - best_bid >= sp.price_tick * dec!(4) {
         match side {
             Side::Buy => best_bid + sp.price_tick,
             Side::Sell => best_ask - sp.price_tick,

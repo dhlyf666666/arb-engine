@@ -354,9 +354,13 @@ pub async fn run_okx_feed_with_catalog(
         if *shutdown.borrow() {
             break;
         }
+        let session_started = std::time::Instant::now();
         match connect_okx_once(&spec, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
+                if session_started.elapsed() >= Duration::from_secs(10) {
+                    backoff_secs = OKX_INITIAL_BACKOFF_SECS;
+                }
                 let err_str = err.to_string();
                 store.record_feed_error(ExchangeId::Okx, format!("Public WS: {}", err_str));
                 warn!(

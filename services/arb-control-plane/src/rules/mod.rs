@@ -267,6 +267,27 @@ impl StrategyArchetype {
         )
     }
 
+    /// 判断该策略模型是否属于设计上允许持有同币对单腿/跨币种净永续敞口的方向性或做市量化策略（区别于要求同币对 1:1 对冲的套利模型）。
+    pub fn is_intentional_unhedged_perp_strategy(self) -> bool {
+        matches!(
+            self,
+            Self::QuantCrossSectionalMomentum
+                | Self::QuantMicroObiReversal
+                | Self::QuantVolatilityBreakout
+                | Self::QuantSelfEvolvingMl
+                | Self::QuantOnchainLiquidationCascade
+                | Self::QuantFundingSnapback
+                | Self::QuantOfiLeadLag
+                | Self::QuantAdaptiveGrid
+                | Self::QuantPairMeanReversion
+                | Self::QuantBollingerLimitFade
+                | Self::QuantAsMarketMaker
+                | Self::QuantMtfTrendTrailing
+                | Self::QuantOiFundingSqueeze
+                | Self::QuantCvdAbsorptionDivergence
+        )
+    }
+
     /// 返回该策略模型推荐的默认最优永续合约杠杆倍数（纯现货模型返回 `1x`）。
     pub fn default_optimal_leverage(self) -> Decimal {
         match self {

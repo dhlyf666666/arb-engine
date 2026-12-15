@@ -562,22 +562,14 @@ impl ArbitrageEngine {
     }
 
     /// 巡检实盘同步账本中的跨所净敞口单边偏离（`>= $10`）与长时间未成交滞留挂单（`> 60s`）。
+    /// 对明确归属已启用/近期活跃单腿方向性量化策略（`is_intentional_unhedged_perp_strategy`）且无回滚失败的正常持仓予以豁免。
     fn inspect_live_delta_and_orphan_orders(&self, issues: &mut Vec<DiagnosticIssue>) {
         if self.config_mgr.get().execution_mode != ExecutionMode::Live {
             return;
         }
         let snap = self.exchange_ledger.snapshot(50, 20);
         let now_ms = Utc::now().timestamp_millis();
-        let mut sym_net_usd: std::collections::BTreeMap<String, Decimal> =
-            std::collections::BTreeMap::new();
-        for pos in &snap.positions {
-            let sign = if pos.direction.eq_ignore_ascii_case("SHORT") {
-                dec!(-1)
-            } else {
-                Decimal::ONE
-            };
-            *sym_net_usd.entry(pos.symbol.clone()).or_default() += pos.notional_usd * sign;
-        }
+        let sym_net_usd = self.compute_unexempted_perp_net_delta_usd(&snap.positions);
         let unhedged: Vec<String> = sym_net_usd
             .into_iter()
             .filter(|(_, net_usd)| net_usd.abs() >= dec!(10))
@@ -621,6 +613,94 @@ impl ArbitrageEngine {
                     .to_string(),
             });
         }
+    }
+
+    /// 计算剔除合法单腿方向性量化仓位后的各币对永续净敞口（USD）。
+    fn compute_unexempted_perp_net_delta_usd(
+        &self,
+        positions: &[crate::types::ExchangeSyncedPosition],
+    ) -> std::collections::BTreeMap<String, Decimal> {
+        let mut rollback_failed_symbols: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut recent_exec_instances: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for rep in &self.telemetry.read().recent_executions {
+            if let Some(inst_id) = rep.execution_instance_id.as_deref() {
+                recent_exec_instances.insert(inst_id.to_string());
+            }
+            if rep.status == crate::types::ExecutionStatus::RollbackFailed {
+                for leg in rep.leg_results.iter().chain(rep.rollback_results.iter()) {
+                    rollback_failed_symbols.insert(leg.symbol.to_ascii_uppercase());
+                }
+            }
+        }
+        let open_hedged_symbols: std::collections::HashSet<String> = self
+            .position_mgr
+            .all_positions()
+            .into_iter()
+            .filter(|p| p.status.is_active_exposure())
+            .map(|p| p.symbol.to_ascii_uppercase())
+            .collect();
+        let directional_instances: Vec<crate::rules::StrategyInstance> = self
+            .rule_engine
+            .list_instances()
+            .into_iter()
+            .filter(|inst| {
+                inst.archetype.is_intentional_unhedged_perp_strategy()
+                    && (inst.enabled || recent_exec_instances.contains(&inst.instance_id))
+            })
+            .collect();
+
+        let mut sym_net_usd: std::collections::BTreeMap<String, Decimal> =
+            std::collections::BTreeMap::new();
+        for pos in positions {
+            let sym_up = pos.symbol.to_ascii_uppercase();
+            let covered_directional = !rollback_failed_symbols.contains(&sym_up)
+                && !open_hedged_symbols.contains(&sym_up)
+                && self.is_position_covered_by_directional_quant(pos, &directional_instances);
+            if covered_directional {
+                continue;
+            }
+            let sign = if pos.direction.eq_ignore_ascii_case("SHORT") {
+                dec!(-1)
+            } else {
+                Decimal::ONE
+            };
+            *sym_net_usd.entry(pos.symbol.clone()).or_default() += pos.notional_usd * sign;
+        }
+        sym_net_usd
+    }
+
+    fn is_position_covered_by_directional_quant(
+        &self,
+        pos: &crate::types::ExchangeSyncedPosition,
+        directional_instances: &[crate::rules::StrategyInstance],
+    ) -> bool {
+        let sym_up = pos.symbol.to_ascii_uppercase();
+        directional_instances.iter().any(|inst| {
+            let sym_ok = inst.symbols.is_empty()
+                || inst.symbols.iter().any(|s| s.eq_ignore_ascii_case(&sym_up));
+            if !sym_ok {
+                return false;
+            }
+            let budget = inst
+                .allocated_capital_usd
+                .max(inst.order_notional_usd * dec!(2));
+            if budget > Decimal::ZERO && pos.notional_usd > budget {
+                return false;
+            }
+            let has_explicit_acc =
+                !inst.account_ids.is_empty() || !inst.target_account_ids.is_empty();
+            if has_explicit_acc && !pos.account_id.is_empty() {
+                return inst.account_ids.iter().any(|a| a == &pos.account_id)
+                    || inst.target_account_ids.iter().any(|a| a == &pos.account_id);
+            }
+            inst.allowed_exchanges(Some(&self.account_registry))
+                .contains(&pos.exchange)
+                || inst
+                    .target_exchanges(Some(&self.account_registry))
+                    .contains(&pos.exchange)
+        })
     }
 
     /// 检查在线执行节点所支持的交易所集合是否落后于当前已启用策略所配置的交易所列表，防止版本不一致时被静默裁剪。
@@ -947,5 +1027,86 @@ impl ArbitrageEngine {
             self.publish_rcu_snapshot();
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{StrategyArchetype, StrategyInstance};
+    use crate::types::ExchangeSyncedPosition;
+    use arb_ledger::AccountLedgerPullResult;
+
+    #[test]
+    fn delta_patrol_exempts_directional_quant_positions_but_flags_unhedged_arb_legs() {
+        let mut cfg = crate::config::SystemConfig::default();
+        cfg.execution_mode = ExecutionMode::Live;
+        let engine = ArbitrageEngine::new(cfg);
+
+        let quant_inst = StrategyInstance {
+            instance_id: "inst-bb-fade".to_string(),
+            name: "实盘布林接针".to_string(),
+            archetype: StrategyArchetype::QuantBollingerLimitFade,
+            enabled: true,
+            symbols: vec!["ARB/USDT".to_string()],
+            account_ids: vec!["acc-bn".to_string()],
+            allocated_capital_usd: dec!(100),
+            order_notional_usd: dec!(25),
+            ..StrategyInstance::default()
+        };
+        engine.rule_engine.upsert_instance(quant_inst);
+
+        let arb_inst = StrategyInstance {
+            instance_id: "inst-perp-arb".to_string(),
+            name: "跨所永续对冲".to_string(),
+            archetype: StrategyArchetype::PerpSpatialTaker,
+            enabled: true,
+            symbols: vec!["BTC/USDT".to_string()],
+            account_ids: vec!["acc-bn".to_string()],
+            allocated_capital_usd: dec!(100),
+            order_notional_usd: dec!(25),
+            ..StrategyInstance::default()
+        };
+        engine.rule_engine.upsert_instance(arb_inst);
+
+        let mk_pos = |sym: &str, notional: Decimal| ExchangeSyncedPosition {
+            uid: format!("acc-bn:binance:{sym}:LONG"),
+            account_id: "acc-bn".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: sym.to_string(),
+            instrument: InstrumentType::Perp,
+            direction: "LONG".to_string(),
+            quantity: dec!(10),
+            notional_usd: notional,
+            entry_price: dec!(1),
+            mark_price: dec!(1),
+            liquidation_price: None,
+            unrealized_pnl_usd: Decimal::ZERO,
+            cumulative_funding_usd: Decimal::ZERO,
+            leverage: dec!(3),
+            margin_mode: "cross".to_string(),
+            margin_used_usd: dec!(8),
+            updated_at_ms: Utc::now().timestamp_millis(),
+        };
+
+        engine
+            .exchange_ledger
+            .ingest_account_pull(AccountLedgerPullResult {
+                account_id: "acc-bn".to_string(),
+                exchange: ExchangeId::Binance,
+                synced_at_ms: Utc::now().timestamp_millis(),
+                sync_ok: true,
+                error_message: None,
+                positions: vec![mk_pos("ARB/USDT", dec!(24.5)), mk_pos("BTC/USDT", dec!(25.0))],
+                orders: vec![],
+                trades: vec![],
+            });
+
+        let mut issues = Vec::new();
+        engine.inspect_live_delta_and_orphan_orders(&mut issues);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "execution_unhedged_perp_delta");
+        assert!(issues[0].summary.contains("BTC/USDT"));
+        assert!(!issues[0].summary.contains("ARB/USDT"));
     }
 }

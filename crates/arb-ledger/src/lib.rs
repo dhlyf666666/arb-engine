@@ -687,6 +687,9 @@ pub fn normalize_exchange_symbol(raw: &str, default_quote: &str) -> String {
             return format!("{}/{}", parts[0], parts[1]);
         }
     }
+    if up.len() > 4 && up.ends_with("PERP") {
+        return format!("{}/USDC", &up[..up.len() - 4]);
+    }
     for quote in ["FDUSD", "USDT", "USDC", "BUSD", "BTC", "ETH", "BNB"] {
         if up.len() > quote.len() && up.ends_with(quote) {
             return format!("{}/{}", &up[..up.len() - quote.len()], quote);

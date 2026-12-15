@@ -70,7 +70,14 @@ impl SymbolNormalizer {
             entries.insert(format!("{dashed_u}-SWAP").into(), Arc::clone(&unified));
             entries.insert(format!("{dashed_l}-swap").into(), Arc::clone(&unified));
             entries.insert(format!("{compact_u}_PERP").into(), Arc::clone(&unified));
-            entries.insert(format!("{compact_l}_perp").into(), unified);
+            entries.insert(format!("{compact_l}_perp").into(), Arc::clone(&unified));
+            if let Some(base_u) = upper.strip_suffix("/USDC") {
+                entries.insert(format!("{base_u}PERP").into(), Arc::clone(&unified));
+                entries.insert(
+                    format!("{}perp", base_u.to_ascii_lowercase()).into(),
+                    Arc::clone(&unified),
+                );
+            }
         }
         Self { entries }
     }
@@ -99,12 +106,24 @@ impl SymbolNormalizer {
             *dst = src.to_ascii_uppercase();
         }
         let upper_str = std::str::from_utf8(&buf[..stripped.len()]).ok()?;
-        self.entries.get(upper_str).map(AsRef::as_ref)
+        if let Some(hit) = self.entries.get(upper_str) {
+            return Some(hit.as_ref());
+        }
+        if let Some(base) = upper_str
+            .strip_suffix("PERP")
+            .filter(|b| !b.is_empty() && !b.ends_with('_'))
+        {
+            let usdc = format!("{base}/USDC");
+            return self.entries.get(usdc.as_str()).map(AsRef::as_ref);
+        }
+        None
     }
 }
 
 /// 单条 WebSocket 连接最大承载交易对数量上限，防止百级币对共用单条 TCP 流引发队头阻塞与帧限频。
 pub const MAX_SYMBOLS_PER_WS_SHARD: usize = 40;
+/// 币安永续单币对同时订阅 4 条高频流（bookTicker/depth5/aggTrade/markPrice），单分片限制在 12 币对（48 流）以防对端重置连接。
+const BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD: usize = 12;
 /// 触发核心主流币独立快车道连接分片的最小总币对阈值。
 const FAST_LANE_SPLIT_THRESHOLD: usize = 12;
 /// 优先隔离至独立低延迟 WebSocket 连接的核心高流动性币对集合。
@@ -452,7 +471,8 @@ fn spawn_sharded_binance_feeds(
             gen_shutdown.clone(),
         )));
     }
-    for shard in partition_ws_symbol_shards_with_cap(&perp_s, shard_cap) {
+    let perp_shard_cap = shard_cap.min(BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD);
+    for shard in partition_ws_symbol_shards_with_cap(&perp_s, perp_shard_cap) {
         handles.push(tokio::spawn(binance::run_binance_perp_feed(
             config.exchanges.binance.clone(),
             shard,

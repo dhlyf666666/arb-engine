@@ -74,6 +74,8 @@ const PREFLIGHT_SURVIVAL_RECHECK_MS: i64 = 25;
 const RESIDENT_EXEC_ACTORS: usize = 4;
 const RESIDENT_EXEC_QUEUE_CAP: usize = 64;
 const MAX_CACHED_COMMAND_ACKS: usize = 512;
+/// 单腿方向型量化仓位触发 `[STOP_LOSS]` 后的同币对再入场冷却窗口（5 分钟，覆盖 5m Z-Score 惯性期防连续接飞刀）。
+const DIRECTIONAL_STOP_LOSS_COOLDOWN_MS: i64 = 300_000;
 
 pub(super) type VerifiedPerps = HashMap<String, HashMap<ExchangeId, HashSet<String>>>;
 
@@ -129,6 +131,8 @@ pub struct WorkerExecutionNode {
     queue_shed_total: Arc<AtomicU64>,
     realized_pnl_usd: Arc<RwLock<Decimal>>,
     signal_dedup: Arc<DashMap<String, (i64, Decimal)>>,
+    /// 单腿方向型策略止损后同 `(instance_id, symbol)` 冷却截止时间戳（仅拦截新开仓，不影响逃生平仓）。
+    directional_stop_cooldowns: Arc<DashMap<(String, String), i64>>,
     processed_command_acks: Arc<RwLock<BTreeMap<Uuid, WorkerControlCommandAck>>>,
     pending_command_acks: Arc<Mutex<Vec<WorkerControlCommandAck>>>,
     exec_actor_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -297,6 +301,7 @@ impl WorkerExecutionNode {
             queue_shed_total: Arc::new(AtomicU64::new(0)),
             realized_pnl_usd: Arc::new(RwLock::new(Decimal::ZERO)),
             signal_dedup: Arc::new(DashMap::new()),
+            directional_stop_cooldowns: Arc::new(DashMap::new()),
             processed_command_acks: Arc::new(RwLock::new(BTreeMap::new())),
             pending_command_acks: Arc::new(Mutex::new(Vec::new())),
             exec_actor_handles: Arc::new(Mutex::new(Vec::new())),

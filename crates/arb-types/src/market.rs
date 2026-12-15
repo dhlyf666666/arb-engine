@@ -369,6 +369,9 @@ pub fn to_exchange_symbol(
         (ExchangeId::Binance, _) => format!("{}{}", base, quote),
         (ExchangeId::Okx, InstrumentType::Spot) => format!("{}-{}", base, quote),
         (ExchangeId::Okx, InstrumentType::Perp) => format!("{}-{}-SWAP", base, quote),
+        (ExchangeId::Bybit, InstrumentType::Perp) if quote.eq_ignore_ascii_case("USDC") => {
+            format!("{}PERP", base)
+        }
         (ExchangeId::Bybit, _) => format!("{}{}", base, quote),
         (ExchangeId::Astralx, InstrumentType::Spot) => format!("{}{}", base, quote),
         (ExchangeId::Astralx, InstrumentType::Perp) => format!("{}{}_PERP", base, quote),
@@ -385,6 +388,18 @@ pub fn to_exchange_symbol(
 /// Converts exchange-native symbol back to unified `"BASE/QUOTE"` when matching known symbols.
 pub fn normalize_exchange_symbol(raw: &str, known_symbols: &[String]) -> Option<String> {
     let cleaned = raw.trim().to_uppercase();
+    if let Some(base) = cleaned
+        .strip_suffix("PERP")
+        .filter(|b| !b.is_empty() && !b.ends_with('_'))
+    {
+        let usdc_unified = format!("{}/USDC", base);
+        if let Some(found) = known_symbols
+            .iter()
+            .find(|sym| sym.eq_ignore_ascii_case(&usdc_unified))
+        {
+            return Some(found.clone());
+        }
+    }
     let stripped = cleaned
         .strip_suffix("-SWAP")
         .or_else(|| cleaned.strip_suffix("_PERP"))
@@ -402,4 +417,34 @@ pub fn normalize_exchange_symbol(raw: &str, known_symbols: &[String]) -> Option<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bybit_usdc_perp_symbol_roundtrips_to_base_perp() {
+        assert_eq!(
+            to_exchange_symbol(ExchangeId::Bybit, "BTC/USDC", InstrumentType::Perp),
+            "BTCPERP"
+        );
+        assert_eq!(
+            to_exchange_symbol(ExchangeId::Bybit, "BTC/USDC", InstrumentType::Spot),
+            "BTCUSDC"
+        );
+        assert_eq!(
+            to_exchange_symbol(ExchangeId::Bybit, "BTC/USDT", InstrumentType::Perp),
+            "BTCUSDT"
+        );
+        let known = vec!["BTC/USDC".to_string(), "BTC/USDT".to_string()];
+        assert_eq!(
+            normalize_exchange_symbol("BTCPERP", &known).as_deref(),
+            Some("BTC/USDC")
+        );
+        assert_eq!(
+            normalize_exchange_symbol("BTCUSDT_PERP", &known).as_deref(),
+            Some("BTC/USDT")
+        );
+    }
 }

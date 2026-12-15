@@ -101,6 +101,9 @@ impl WorkerExecutionNode {
                 .as_ref()
                 .map(|m| m.instance_id.as_str())
                 .unwrap_or("unleased");
+            if self.is_in_directional_stop_loss_cooldown(live_tag, &opp, now_ms) {
+                continue;
+            }
             let is_lifecycle_pos = Self::is_lifecycle_opportunity(&opp);
             let Some((risk_guard, pf_guard)) = self.validate_and_reserve_fast_memory_gates(
                 &opp,
@@ -1037,6 +1040,19 @@ impl WorkerExecutionNode {
         *self.realized_pnl_usd.write() += report.realized_pnl_usd;
         if let Some(inst_id) = matched_id.as_deref() {
             self.record_lease_window_pnl(inst_id, report.realized_pnl_usd);
+            if report.summary.contains("[STOP_LOSS]") {
+                let until_ms = report.timestamp_ms.saturating_add(DIRECTIONAL_STOP_LOSS_COOLDOWN_MS);
+                if self.directional_stop_cooldowns.len() >= 256 {
+                    self.directional_stop_cooldowns
+                        .retain(|_, v| *v > report.timestamp_ms);
+                }
+                for leg in &report.leg_results {
+                    self.directional_stop_cooldowns.insert(
+                        (inst_id.to_string(), leg.symbol.to_ascii_uppercase()),
+                        until_ms,
+                    );
+                }
+            }
         }
         let outcome_rec = serde_json::json!({
             "kind": "hedged_position_close",
@@ -1065,6 +1081,19 @@ impl WorkerExecutionNode {
         *self.realized_pnl_usd.write() += report.realized_pnl_usd;
         if let Some(inst_id) = matched_id.as_deref() {
             self.record_lease_window_pnl(inst_id, report.realized_pnl_usd);
+            if report.summary.contains("[STOP_LOSS]") {
+                let until_ms = report.timestamp_ms.saturating_add(DIRECTIONAL_STOP_LOSS_COOLDOWN_MS);
+                if self.directional_stop_cooldowns.len() >= 256 {
+                    self.directional_stop_cooldowns
+                        .retain(|_, v| *v > report.timestamp_ms);
+                }
+                for leg in &report.leg_results {
+                    self.directional_stop_cooldowns.insert(
+                        (inst_id.to_string(), leg.symbol.to_ascii_uppercase()),
+                        until_ms,
+                    );
+                }
+            }
         }
         let outcome_rec = serde_json::json!({
             "kind": "directional_quant_close",
@@ -1081,6 +1110,24 @@ impl WorkerExecutionNode {
             .append_trade_outcome_record(&outcome_rec, report.timestamp_ms);
         self.oms.record_execution_attribution(&report);
         self.outbox.enqueue_execution(report, matched_id.as_deref());
+    }
+
+    /// 校验该策略实例的任一交易对是否仍处于 `[STOP_LOSS]` 止损后冷却期（仅作用于新开仓入口，不阻断逃生平仓）。
+    pub(super) fn is_in_directional_stop_loss_cooldown(
+        &self,
+        instance_id: &str,
+        opp: &ArbitrageOpportunity,
+        now_ms: i64,
+    ) -> bool {
+        if instance_id == "unleased" || self.directional_stop_cooldowns.is_empty() {
+            return false;
+        }
+        opp.legs.iter().any(|leg| {
+            let key = (instance_id.to_string(), leg.symbol.to_ascii_uppercase());
+            self.directional_stop_cooldowns
+                .get(&key)
+                .is_some_and(|until| *until.value() > now_ms)
+        })
     }
 
     /// 为重启后从交易所实仓恢复的对冲持仓匹配本节点承载的对应实盘策略实例 ID。
@@ -1136,5 +1183,107 @@ fn assign_deterministic_client_order_ids(opp: &mut ArbitrageOpportunity) {
         if leg.client_order_id.is_none() {
             leg.client_order_id = Some(format!("arb{}{}", idx % 10, short_id));
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_loss_cooldown_tests {
+    use super::*;
+    use crate::types::{
+        ExecutionReport, ExecutionStatus, InstrumentType, LegExecutionResult, PlannedLeg, Side,
+        StrategyKind,
+    };
+
+    #[test]
+    fn stop_loss_close_blocks_same_instance_symbol_reentry_for_300s_only() {
+        let node = WorkerExecutionNode::new(ConfigManager::new(
+            crate::config::SystemConfig::default(),
+            None,
+        ));
+        let close_ts = 1_760_000_000_000i64;
+        let stop_report = ExecutionReport {
+            execution_id: Uuid::new_v4(),
+            opportunity_id: Uuid::new_v4(),
+            strategy: StrategyKind::Dislocation,
+            status: ExecutionStatus::Filled,
+            summary: "ARB/USDT Directional Unwind [STOP_LOSS] Sell Binance".to_string(),
+            notional_usd: dec!(25),
+            expected_profit_usd: Decimal::ZERO,
+            realized_pnl_usd: dec!(-0.05),
+            total_fees_usd: dec!(0.01),
+            leg_results: vec![LegExecutionResult {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "ARB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                requested_qty: dec!(250),
+                filled_qty: dec!(250),
+                avg_fill_price: dec!(0.1),
+                fee_usd: dec!(0.01),
+                fee_in_base_qty: Decimal::ZERO,
+                success: true,
+                is_rollback: false,
+                certainty: crate::types::OrderDeliveryCertainty::Confirmed,
+                exchange_order_id: Some("ord-sl".to_string()),
+                error: None,
+                latency_us: 1000,
+            }],
+            rollback_results: vec![],
+            total_latency_us: 1000,
+            timestamp_ms: close_ts,
+            notes: String::new(),
+            execution_instance_id: Some("live-bb-fade".to_string()),
+        };
+        node.record_closed_directional_outcome(stop_report);
+
+        let mk_opp = |sym: &str| ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            detected_at_ms: close_ts + 30_000,
+            strategy: StrategyKind::Dislocation,
+            algorithm: Some(crate::types::AlgorithmId::QuantBollingerLimitFade),
+            route_key: format!("quant_bb_fade:{sym}:long:binance"),
+            summary: String::new(),
+            gross_edge_bps: dec!(12),
+            estimated_fees_bps: dec!(4),
+            net_edge_bps: dec!(8),
+            notional_usd: dec!(25),
+            expected_profit_usd: dec!(0.02),
+            annualized_yield_pct: None,
+            legs: vec![PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: sym.to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(0.1),
+                quantity: dec!(250),
+                client_order_id: None,
+                reduce_only: false,
+            }],
+        };
+
+        let arb_opp = mk_opp("ARB/USDT");
+        let sol_opp = mk_opp("SOL/USDT");
+        assert!(node.is_in_directional_stop_loss_cooldown(
+            "live-bb-fade",
+            &arb_opp,
+            close_ts + 30_000
+        ));
+        assert!(!node.is_in_directional_stop_loss_cooldown(
+            "live-bb-fade",
+            &sol_opp,
+            close_ts + 30_000
+        ));
+        assert!(!node.is_in_directional_stop_loss_cooldown(
+            "other-inst",
+            &arb_opp,
+            close_ts + 30_000
+        ));
+        assert!(!node.is_in_directional_stop_loss_cooldown(
+            "live-bb-fade",
+            &arb_opp,
+            close_ts + DIRECTIONAL_STOP_LOSS_COOLDOWN_MS + 1
+        ));
     }
 }

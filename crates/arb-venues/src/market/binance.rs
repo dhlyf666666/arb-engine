@@ -363,6 +363,7 @@ pub async fn run_binance_spot_feed(
         if *shutdown.borrow() {
             break;
         }
+        let session_started = std::time::Instant::now();
         match connect_binance_stream_once(
             &url,
             InstrumentType::Spot,
@@ -374,6 +375,9 @@ pub async fn run_binance_spot_feed(
         {
             Ok(()) => break,
             Err(err) => {
+                if session_started.elapsed() >= Duration::from_secs(10) {
+                    backoff_secs = SPOT_INITIAL_BACKOFF_SECS;
+                }
                 store.record_feed_error(ExchangeId::Binance, format!("Spot WS: {}", err));
                 debug!(
                     "Binance Spot WS disconnected ({}), retrying in {}s",
@@ -396,7 +400,7 @@ pub async fn run_binance_perp_feed(
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut streams = Vec::with_capacity(perp_symbols.len() * 4 + 1);
+    let mut streams = Vec::with_capacity(perp_symbols.len() * 4);
     for sym in &perp_symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Perp).to_ascii_lowercase();
@@ -405,7 +409,6 @@ pub async fn run_binance_perp_feed(
         streams.push(format!("{}@aggTrade", ex_sym));
         streams.push(format!("{}@markPrice@1s", ex_sym));
     }
-    streams.push("!markPrice@arr@1s".to_string());
     let url = build_combined_url(&cfg.perp_ws_url, &streams);
     let symbol_map = build_binance_symbol_lookup(&perp_symbols, InstrumentType::Perp);
 
@@ -428,6 +431,7 @@ pub async fn run_binance_perp_feed(
         if *shutdown.borrow() {
             break;
         }
+        let session_started = std::time::Instant::now();
         match connect_binance_stream_once(
             &url,
             InstrumentType::Perp,
@@ -439,6 +443,9 @@ pub async fn run_binance_perp_feed(
         {
             Ok(()) => break,
             Err(err) => {
+                if session_started.elapsed() >= Duration::from_secs(10) {
+                    backoff_secs = PERP_INITIAL_BACKOFF_SECS;
+                }
                 store.record_feed_error(ExchangeId::Binance, format!("Perp WS: {}", err));
                 warn!(
                     "Binance Perp WS unavailable ({}), retrying in {}s",

@@ -475,9 +475,13 @@ pub async fn run_bybit_feed(
         if *shutdown.borrow() {
             break;
         }
+        let session_started = std::time::Instant::now();
         match connect_bybit_once(&spec, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
+                if session_started.elapsed() >= Duration::from_secs(10) {
+                    backoff_secs = BYBIT_INITIAL_BACKOFF_SECS;
+                }
                 let err_str = err.to_string();
                 store.record_feed_error(
                     ExchangeId::Bybit,

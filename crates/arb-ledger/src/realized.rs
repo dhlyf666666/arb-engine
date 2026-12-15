@@ -7,6 +7,8 @@ use anyhow::{ensure, Context, Result};
 const DAY_MS: i64 = 86_400_000;
 const INITIAL_HISTORY_MS: i64 = 30 * DAY_MS;
 const BINANCE_MAX_GAP_MS: i64 = 89 * DAY_MS;
+/// 币安 USD-M `/fapi/v1/income` 同时传入 `startTime` 与 `endTime` 时单次最大跨度为 7 天。
+const BINANCE_INCOME_WINDOW_MS: i64 = 7 * DAY_MS;
 const BINANCE_PAGE: usize = 1000;
 const HL_PAGE: usize = 500;
 const HL_FILL_HISTORY: usize = 10_000;
@@ -166,13 +168,13 @@ impl ExchangeLedgerStore {
                     Some(value)
                 }
                 Err(error) => {
-                    // 网络错误可能带签名 URL，仅记录可安全输出的错误分类。
-                    let reason = if error.is::<reqwest::Error>() {
-                        "网络请求失败"
-                    } else {
-                        "结算流水不完整"
-                    };
-                    tracing::warn!(exchange = %query.wallet.exchange, reason, "暂停展示已实现净盈亏");
+                    let (reason, detail) = classify_redacted_settlement_error(&error);
+                    tracing::warn!(
+                        exchange = %query.wallet.exchange,
+                        reason,
+                        detail = %detail,
+                        "暂停展示已实现净盈亏"
+                    );
                     None
                 }
             }
@@ -202,12 +204,13 @@ impl ExchangeLedgerStore {
                     Some(value)
                 }
                 Err(error) => {
-                    let reason = if error.is::<reqwest::Error>() {
-                        "网络请求失败"
-                    } else {
-                        "结算流水不完整"
-                    };
-                    tracing::warn!(exchange = %query.wallet.exchange, reason, "暂停展示已实现净盈亏");
+                    let (reason, detail) = classify_redacted_settlement_error(&error);
+                    tracing::warn!(
+                        exchange = %query.wallet.exchange,
+                        reason,
+                        detail = %detail,
+                        "暂停展示已实现净盈亏"
+                    );
                     None
                 }
             }
@@ -257,7 +260,7 @@ impl Settlement {
                     "超出收入查询期限"
                 );
                 value
-                    .read_stream(client, query, Stream::Income, from)
+                    .read_binance_income_windowed(client, query, from)
                     .await?;
                 value.pull_binance_spot_fees(client, query, from).await?;
             }
@@ -319,24 +322,76 @@ impl Settlement {
             "https://api.binance.com"
         };
         let mut seen = HashSet::new();
+        let mut requests = 0usize;
         for (raw_sym, base_coin) in spot_pairs {
-            let mut win_start = from;
-            while win_start <= self.through_ms {
-                let win_end = (win_start + DAY_MS - 1).min(self.through_ms);
-                let qs = format!(
-                    "symbol={}&startTime={}&endTime={}&limit=1000",
-                    raw_sym, win_start, win_end
-                );
-                if let Ok(resp) =
-                    binance_get_json(client, spot_base, "/api/v3/myTrades", &qs, &query.wallet)
-                        .await
-                {
-                    if let Some(arr) = resp.as_array() {
-                        self.ingest_binance_spot_trade_fees(arr, &raw_sym, &base_coin, from, &mut seen)?;
-                    }
-                }
-                win_start = win_end + 1;
+            self.pull_binance_spot_symbol_fees(
+                client,
+                spot_base,
+                query,
+                (&raw_sym, &base_coin),
+                from,
+                (&mut seen, &mut requests),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// 按单币对优先一次拉取最新 1000 笔现货成交，仅在满页且尚未覆盖 `from` 时按 `fromId` 向前翻页，避免 30 天逐日轮询拖慢结算同步。
+    async fn pull_binance_spot_symbol_fees(
+        &mut self,
+        client: &Client,
+        spot_base: &str,
+        query: &ExchangeLedgerQuery<'_>,
+        (raw_sym, base_coin): (&str, &str),
+        from: i64,
+        (seen, requests): (&mut HashSet<String>, &mut usize),
+    ) -> Result<()> {
+        let mut next_from_id: Option<i64> = None;
+        loop {
+            if *requests >= MAX_REQUESTS_PER_STREAM {
+                break;
             }
+            *requests += 1;
+            let qs = match next_from_id {
+                Some(fid) => format!("symbol={}&fromId={}&limit={}", raw_sym, fid, BINANCE_PAGE),
+                None => format!("symbol={}&limit={}", raw_sym, BINANCE_PAGE),
+            };
+            let Ok(resp) =
+                binance_get_json(client, spot_base, "/api/v3/myTrades", &qs, &query.wallet).await
+            else {
+                break;
+            };
+            let Some(arr) = resp.as_array() else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            self.ingest_binance_spot_trade_fees(arr, raw_sym, base_coin, from, seen)?;
+            if arr.len() < BINANCE_PAGE {
+                break;
+            }
+            let min_time = arr
+                .iter()
+                .map(|r| parse_json_i64(r.get("time")))
+                .filter(|&t| t > 0)
+                .min()
+                .unwrap_or(0);
+            let min_id = arr
+                .iter()
+                .map(|r| parse_json_i64(r.get("id")))
+                .filter(|&id| id > 0)
+                .min()
+                .unwrap_or(0);
+            if min_time <= from || min_id <= 1 {
+                break;
+            }
+            let prev_id = (min_id - BINANCE_PAGE as i64).max(0);
+            if Some(prev_id) == next_from_id {
+                break;
+            }
+            next_from_id = Some(prev_id);
         }
         Ok(())
     }
@@ -823,6 +878,28 @@ impl Settlement {
         }
     }
 
+    /// 按币安 `/fapi/v1/income` 最大 7 天查询跨度分段拉取全量收入流水，全分段共享去重集与分页请求预算。
+    async fn read_binance_income_windowed(
+        &mut self,
+        client: &Client,
+        query: &ExchangeLedgerQuery<'_>,
+        from: i64,
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut requests = 0usize;
+        for (win_start, win_end) in binance_income_windows(from, self.through_ms) {
+            self.read_stream_window(
+                client,
+                query,
+                Stream::Income,
+                (win_start, win_end),
+                (&mut seen, &mut requests),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// 满页时对闭区间二分，防止同毫秒多笔成交跨页遗漏。无法证明完整时拒绝入账。
     async fn read_stream(
         &mut self,
@@ -831,13 +908,31 @@ impl Settlement {
         stream: Stream,
         from: i64,
     ) -> Result<()> {
-        let mut windows = vec![(from, self.through_ms)];
         let mut seen = HashSet::new();
-        let mut requests = 0;
-        let mut count = 0;
+        let mut requests = 0usize;
+        self.read_stream_window(
+            client,
+            query,
+            stream,
+            (from, self.through_ms),
+            (&mut seen, &mut requests),
+        )
+        .await
+    }
+
+    async fn read_stream_window(
+        &mut self,
+        client: &Client,
+        query: &ExchangeLedgerQuery<'_>,
+        stream: Stream,
+        initial: (i64, i64),
+        (seen, requests): (&mut HashSet<String>, &mut usize),
+    ) -> Result<()> {
+        let mut windows = vec![initial];
+        let mut count = 0usize;
         while let Some((start, end)) = windows.pop() {
-            requests += 1;
-            ensure!(requests <= MAX_REQUESTS_PER_STREAM, "超过分页预算");
+            *requests += 1;
+            ensure!(*requests <= MAX_REQUESTS_PER_STREAM, "超过分页预算");
             let response = stream.fetch(client, query, start, end).await?;
             let rows = response.as_array().context("流水格式错误")?;
             let limit = if stream == Stream::Income {
@@ -856,7 +951,7 @@ impl Settlement {
                 ensure!(count < HL_FILL_HISTORY, "成交历史可能已截断");
             }
             for row in rows {
-                self.include(stream, row, start..=end, &mut seen)?;
+                self.include(stream, row, start..=end, seen)?;
             }
         }
         Ok(())
@@ -884,6 +979,69 @@ impl Settlement {
         }
         Ok(())
     }
+}
+
+/// 将 `[from, through_ms]` 切分为不超过币安 7 天上限的闭区间分片。
+fn binance_income_windows(from: i64, through_ms: i64) -> Vec<(i64, i64)> {
+    if from > through_ms {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut win_start = from;
+    while win_start <= through_ms {
+        let win_end = win_start
+            .saturating_add(BINANCE_INCOME_WINDOW_MS - 1)
+            .min(through_ms);
+        out.push((win_start, win_end));
+        if win_end == through_ms {
+            break;
+        }
+        win_start = win_end.saturating_add(1);
+    }
+    out
+}
+
+/// 对结算拉取错误做 URL/签名脱敏并归类，确保日志既可定位具体原因又绝不泄露凭据或签名查询串。
+fn classify_redacted_settlement_error(error: &anyhow::Error) -> (&'static str, String) {
+    let raw = format!("{:#}", error);
+    let mut redacted = String::with_capacity(raw.len().min(180));
+    for token in raw.split_whitespace() {
+        if !redacted.is_empty() {
+            redacted.push(' ');
+        }
+        if token.contains("http://")
+            || token.contains("https://")
+            || token.contains("signature=")
+            || token.contains("apiKey=")
+        {
+            let prefix = token.split('?').next().unwrap_or("<redacted>");
+            redacted.push_str(prefix);
+            if token.contains('?') {
+                redacted.push_str("?<redacted>");
+            }
+        } else {
+            redacted.push_str(token);
+        }
+        if redacted.len() >= 180 {
+            redacted.truncate(180);
+            break;
+        }
+    }
+    let lower = redacted.to_ascii_lowercase();
+    let is_network = error.is::<reqwest::Error>()
+        || lower.contains("transport error")
+        || lower.contains("timed out")
+        || lower.contains("http 5")
+        || lower.contains("429")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504");
+    let reason = if is_network {
+        "网络请求失败"
+    } else {
+        "结算流水不完整"
+    };
+    (reason, redacted)
 }
 
 fn is_usd_pegged_asset(asset: &str) -> bool {
@@ -1340,5 +1498,28 @@ mod tests {
         let (_, amt) = Stream::Fills.parse(&spot_fill).unwrap().expect("spot fee");
         assert_eq!(amt.trading, Decimal::ZERO);
         assert_eq!(amt.fees, dec!(0.0875));
+    }
+
+    #[test]
+    fn binance_income_windows_enforce_7d_cap_and_redact_error_urls() {
+        let from = 1_000_000;
+        let through = from + 30 * DAY_MS;
+        let wins = binance_income_windows(from, through);
+        assert_eq!(wins.len(), 5);
+        assert_eq!(wins.first().unwrap().0, from);
+        assert_eq!(wins.last().unwrap().1, through);
+        for pair in wins.windows(2) {
+            assert_eq!(pair[0].1 + 1, pair[1].0);
+        }
+        for (s, e) in wins {
+            assert!(e - s < BINANCE_INCOME_WINDOW_MS);
+        }
+        let err = anyhow::anyhow!(
+            "GET https://fapi.binance.com/fapi/v1/income?startTime=1&signature=secret123 failed: HTTP 502"
+        );
+        let (reason, detail) = classify_redacted_settlement_error(&err);
+        assert_eq!(reason, "网络请求失败");
+        assert!(!detail.contains("secret123"));
+        assert!(detail.contains("?<redacted>"));
     }
 }
