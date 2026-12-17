@@ -85,6 +85,8 @@ impl Drop for PortfolioInflightReservationGuard {
 
 struct PortfolioInner {
     spot_balances: HashMap<(ExchangeId, String), Decimal>,
+    /// Paper 沙箱初始工作底仓基线（仅用于区分模拟预设底仓与真实成交敞口；实盘或已水合交易所恒为空）。
+    paper_baseline_spot: HashMap<(ExchangeId, String), Decimal>,
     perp_positions: HashMap<(ExchangeId, String), Decimal>,
 }
 
@@ -105,6 +107,7 @@ impl AccountPortfolio {
         let portfolio = Self {
             inner: Arc::new(RwLock::new(PortfolioInner {
                 spot_balances: HashMap::new(),
+                paper_baseline_spot: HashMap::new(),
                 perp_positions: HashMap::new(),
             })),
             subaccount_spot: Arc::new(DashMap::new()),
@@ -134,6 +137,7 @@ impl AccountPortfolio {
         let prev = self.live_mode_strict.swap(strict_live, Ordering::SeqCst);
         if strict_live && !prev {
             let mut guard = self.inner.write();
+            guard.paper_baseline_spot.clear();
             guard
                 .spot_balances
                 .retain(|(ex, _), _| self.hydrated_exchanges.contains_key(ex));
@@ -471,6 +475,7 @@ impl AccountPortfolio {
     pub fn reset_to_paper_config(&self, paper_cfg: &PaperConfig, exchanges: &[ExchangeId]) {
         let mut guard = self.inner.write();
         guard.spot_balances.clear();
+        guard.paper_baseline_spot.clear();
         guard.perp_positions.clear();
         let initial = paper_cfg.initial_balances();
         let targets = if exchanges.is_empty() {
@@ -482,6 +487,7 @@ impl AccountPortfolio {
             for (asset, qty) in &initial {
                 if *qty > Decimal::ZERO {
                     guard.spot_balances.insert((ex, asset.clone()), *qty);
+                    guard.paper_baseline_spot.insert((ex, asset.clone()), *qty);
                 }
             }
         }
@@ -496,6 +502,7 @@ impl AccountPortfolio {
         self.hydrated_exchanges.insert(exchange, true);
         let mut guard = self.inner.write();
         guard.spot_balances.retain(|(ex, _), _| *ex != exchange);
+        guard.paper_baseline_spot.retain(|(ex, _), _| *ex != exchange);
         for (asset, qty) in balances {
             if qty > Decimal::ZERO {
                 guard
@@ -537,10 +544,13 @@ impl AccountPortfolio {
     }
 
     pub fn set_spot_balance(&self, exchange: ExchangeId, asset: &str, amount: Decimal) {
-        self.inner
-            .write()
-            .spot_balances
-            .insert((exchange, asset.to_uppercase()), amount.max(Decimal::ZERO));
+        let clean_amt = amount.max(Decimal::ZERO);
+        let key = (exchange, asset.to_uppercase());
+        let mut guard = self.inner.write();
+        guard.spot_balances.insert(key.clone(), clean_amt);
+        if !self.is_live_mode_strict() && !self.hydrated_exchanges.contains_key(&exchange) {
+            guard.paper_baseline_spot.insert(key, clean_amt);
+        }
     }
 
     pub fn perp_position(&self, exchange: ExchangeId, symbol: &str) -> Decimal {
@@ -567,13 +577,14 @@ impl AccountPortfolio {
         }
     }
 
-    /// 计算指定策略租约绑定交易所与监控币对范围内的单边对冲已占用持仓名义金额（每币对取 `max(多头名义, 空头名义)`）。
-    pub fn single_side_perp_exposure_for_scope(
+    /// 严格故障闭合（Fail-Closed）计算指定策略租约绑定交易所与监控币对范围内的单边对冲已占用持仓名义金额：
+    /// 任一非零在仓永续合约缺失有效盘口/估值价格时直接返回 `Err`，绝不以 `0` 掩盖真实敞口。
+    pub fn try_single_side_perp_exposure_for_scope(
         &self,
         allowed_exchanges: &[ExchangeId],
         symbols: &[String],
         store: &MarketStore,
-    ) -> Decimal {
+    ) -> Result<Decimal, String> {
         let guard = self.inner.read();
         let mut per_sym: HashMap<&str, (Decimal, Decimal)> = HashMap::new();
         for ((ex, sym), &qty) in &guard.perp_positions {
@@ -586,11 +597,17 @@ impl AccountPortfolio {
             if !symbols.is_empty() && !symbols.contains(sym) {
                 continue;
             }
-            let px = store
+            let Some(px) = store
                 .get_book(*ex, sym, InstrumentType::Perp)
                 .and_then(|b| b.mid_price())
                 .or_else(|| split_symbol(sym).and_then(|(base, _)| store.estimate_usd_price(base)))
-                .unwrap_or(Decimal::ZERO);
+                .filter(|p| *p > Decimal::ZERO)
+            else {
+                return Err(format!(
+                    "Missing valid market price to value perp exposure {} {} (qty={})",
+                    ex, sym, qty
+                ));
+            };
             let leg_usd = qty.abs() * px;
             let entry = per_sym
                 .entry(sym.as_str())
@@ -601,10 +618,232 @@ impl AccountPortfolio {
                 entry.1 += leg_usd;
             }
         }
-        per_sym
+        Ok(per_sym
             .values()
             .map(|(long_usd, short_usd)| (*long_usd).max(*short_usd))
-            .sum()
+            .sum())
+    }
+
+    /// 兼容只读遥测展示的域内单边敞口汇总（风控与准入必须调用 `try_single_side_perp_exposure_for_scope`）。
+    pub fn single_side_perp_exposure_for_scope(
+        &self,
+        allowed_exchanges: &[ExchangeId],
+        symbols: &[String],
+        store: &MarketStore,
+    ) -> Decimal {
+        self.try_single_side_perp_exposure_for_scope(allowed_exchanges, symbols, store)
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    /// 汇总全交易所同一基础币种的永续合约跨所净方向头寸（正=净多，负=净空），供 A-S 库存偏斜与网格/CVD 库存饱和门统一读取。
+    pub fn net_symbol_delta_across_venues(&self, symbol: &str) -> Decimal {
+        let target_base = split_symbol(symbol)
+            .map(|(b, _)| b.to_ascii_uppercase())
+            .unwrap_or_else(|| symbol.trim().to_ascii_uppercase());
+        let guard = self.inner.read();
+        let mut net = Decimal::ZERO;
+        for ((_, sym), &qty) in &guard.perp_positions {
+            if qty.is_zero() {
+                continue;
+            }
+            let base = split_symbol(sym)
+                .map(|(b, _)| b.to_ascii_uppercase())
+                .unwrap_or_else(|| sym.trim().to_ascii_uppercase());
+            if base == target_base {
+                net += qty;
+            }
+        }
+        net.normalize()
+    }
+
+    /// 严格故障闭合（Fail-Closed）计算已确认非稳定币现货库存风险敞口（美元）：
+    /// - 实盘模式或已水合交易所：100% 核算全部非零非稳定币现货库存，任一缺失有效价格即 Fail-Closed 返回 `Err`；
+    /// - 未水合 Paper 沙箱模式：按各非稳定币相对初始预设工作底仓的跨所净成交增量核算敞口，既完整计入期现/单边现货成交风险（含 2x 期现毛敞口），又避免未触及的沙箱底仓阻塞单币种测试。
+    pub fn confirmed_non_stable_spot_exposure_usd(
+        &self,
+        store: &MarketStore,
+    ) -> Result<Decimal, String> {
+        let is_strict_live = self.is_live_mode_strict();
+        let guard = self.inner.read();
+        let mut total = Decimal::ZERO;
+        let mut paper_net_delta_by_asset: HashMap<String, (ExchangeId, Decimal)> = HashMap::new();
+
+        for ((ex, asset), &qty) in &guard.spot_balances {
+            let up = asset.trim().to_ascii_uppercase();
+            if is_stablecoin_asset(&up) {
+                continue;
+            }
+            if is_strict_live || self.hydrated_exchanges.contains_key(ex) {
+                if qty <= Decimal::ZERO {
+                    continue;
+                }
+                let price = resolve_spot_asset_usd_price(store, *ex, &up).ok_or_else(|| {
+                    format!(
+                        "Missing valid market price to value spot inventory {} {} (qty={}) — fail-closed",
+                        ex, up, qty
+                    )
+                })?;
+                total += qty * price;
+            } else {
+                let base_qty = guard
+                    .paper_baseline_spot
+                    .get(&(*ex, asset.clone()))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let delta = qty - base_qty;
+                let entry = paper_net_delta_by_asset
+                    .entry(up)
+                    .or_insert((*ex, Decimal::ZERO));
+                entry.1 += delta;
+            }
+        }
+
+        if !is_strict_live {
+            for ((ex, asset), &base_qty) in &guard.paper_baseline_spot {
+                if self.hydrated_exchanges.contains_key(ex)
+                    || guard.spot_balances.contains_key(&(*ex, asset.clone()))
+                {
+                    continue;
+                }
+                let up = asset.trim().to_ascii_uppercase();
+                if is_stablecoin_asset(&up) || base_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let entry = paper_net_delta_by_asset
+                    .entry(up)
+                    .or_insert((*ex, Decimal::ZERO));
+                entry.1 -= base_qty;
+            }
+            for (up, (sample_ex, net_delta)) in paper_net_delta_by_asset {
+                let abs_delta = net_delta.abs();
+                if abs_delta <= dec!(0.000001) {
+                    continue;
+                }
+                let price = resolve_spot_asset_usd_price(store, sample_ex, &up).ok_or_else(|| {
+                    format!(
+                        "Missing valid market price to value traded paper spot delta {} (qty={}) — fail-closed",
+                        up, abs_delta
+                    )
+                })?;
+                total += abs_delta * price;
+            }
+        }
+        Ok(total)
+    }
+
+    /// 汇总全账户已确认持仓（覆盖非稳定币现货与全部永续合约）的组合级集中度快照（单币毛敞口、单所毛敞口与净方向敞口），供风控事前硬门禁实时校验。
+    pub fn try_concentration_snapshot(
+        &self,
+        store: &MarketStore,
+    ) -> Result<PortfolioConcentrationSnapshot, String> {
+        let guard = self.inner.read();
+        let is_strict_live = !self.hydrated_exchanges.is_empty();
+        let mut by_symbol_gross: HashMap<String, Decimal> = HashMap::new();
+        let mut by_venue_gross: HashMap<ExchangeId, Decimal> = HashMap::new();
+        let mut net_directional_usd = Decimal::ZERO;
+
+        for ((ex, sym), &qty) in &guard.perp_positions {
+            if qty.is_zero() {
+                continue;
+            }
+            let Some(px) = store
+                .get_book(*ex, sym, InstrumentType::Perp)
+                .and_then(|b| b.mid_price())
+                .or_else(|| split_symbol(sym).and_then(|(base, _)| store.estimate_usd_price(base)))
+                .filter(|p| *p > Decimal::ZERO)
+            else {
+                return Err(format!(
+                    "Missing valid market price to value perp concentration {} {} (qty={})",
+                    ex, sym, qty
+                ));
+            };
+            let base = split_symbol(sym)
+                .map(|(b, _)| b.to_ascii_uppercase())
+                .unwrap_or_else(|| sym.to_ascii_uppercase());
+            let signed_usd = qty * px;
+            let gross_usd = signed_usd.abs();
+            *by_symbol_gross.entry(base).or_insert(Decimal::ZERO) += gross_usd;
+            *by_venue_gross.entry(*ex).or_insert(Decimal::ZERO) += gross_usd;
+            net_directional_usd += signed_usd;
+        }
+
+        if is_strict_live {
+            for ((ex, asset), &qty) in &guard.spot_balances {
+                let up = asset.trim().to_ascii_uppercase();
+                if is_stablecoin_asset(&up) || qty <= dec!(0.000001) {
+                    continue;
+                }
+                let price = resolve_spot_asset_usd_price(store, *ex, &up).ok_or_else(|| {
+                    format!(
+                        "Missing valid market price to value spot concentration {} {} (qty={})",
+                        ex, up, qty
+                    )
+                })?;
+                let usd = qty * price;
+                *by_symbol_gross.entry(up).or_insert(Decimal::ZERO) += usd;
+                *by_venue_gross.entry(*ex).or_insert(Decimal::ZERO) += usd;
+                net_directional_usd += usd;
+            }
+        }
+
+        Ok(PortfolioConcentrationSnapshot {
+            by_symbol_gross_usd: by_symbol_gross,
+            by_venue_gross_usd: by_venue_gross,
+            net_directional_usd: net_directional_usd.round_dp(2),
+        })
+    }
+}
+
+/// 组合级敞口集中度快照（单币毛敞口、单交易所毛敞口、全组合净多空方向敞口）。
+#[derive(Debug, Clone, Default)]
+pub struct PortfolioConcentrationSnapshot {
+    pub by_symbol_gross_usd: HashMap<String, Decimal>,
+    pub by_venue_gross_usd: HashMap<ExchangeId, Decimal>,
+    pub net_directional_usd: Decimal,
+}
+
+fn is_stablecoin_asset(asset_up: &str) -> bool {
+    matches!(
+        asset_up,
+        "USDT" | "USDC" | "FDUSD" | "USD" | "BUSD" | "DAI" | "TUSD"
+    )
+}
+
+fn resolve_spot_asset_usd_price(
+    store: &MarketStore,
+    ex: ExchangeId,
+    asset_up: &str,
+) -> Option<Decimal> {
+    let sym_usdt = format!("{}/USDT", asset_up);
+    let sym_usdc = format!("{}/USDC", asset_up);
+    store
+        .get_book(ex, &sym_usdt, InstrumentType::Spot)
+        .and_then(|b| b.mid_price())
+        .or_else(|| {
+            store
+                .get_book(ex, &sym_usdc, InstrumentType::Spot)
+                .and_then(|b| b.mid_price())
+        })
+        .or_else(|| store.estimate_usd_price(asset_up))
+        .filter(|px| *px > Decimal::ZERO)
+}
+
+impl AccountPortfolio {
+
+    /// 严格故障闭合计算已确认永续合约与非稳定币现货库存总毛敞口（美元），消除纯现货头寸游离于风险上限之外的漏洞。
+    pub fn confirmed_total_gross_exposure_usd(
+        &self,
+        store: &MarketStore,
+    ) -> Result<Decimal, String> {
+        let perp = self.confirmed_total_perp_exposure_usd(store)?;
+        let spot = self.confirmed_non_stable_spot_exposure_usd(store)?;
+        Ok(perp + spot)
+    }
+
+    /// 严格故障闭合计算全口径总毛敞口（`已确认永续 + 已确认非稳定币现货 + 未决在途预扣`）。
+    pub fn try_total_gross_exposure_usd(&self, store: &MarketStore) -> Result<Decimal, String> {
+        let confirmed = self.confirmed_total_gross_exposure_usd(store)?;
+        Ok(confirmed + self.inflight_total_gross_exposure_usd())
     }
 
     /// 严格故障闭合（Fail-Closed）计算已确认永续合约净头寸总名义敞口（不含在途预扣；任何非零持仓缺失有效行情价格时立即返回 `Err`，绝不当作 `$0`！）。

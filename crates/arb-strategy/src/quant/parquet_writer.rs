@@ -469,10 +469,15 @@ fn append_compact_samples_from_batch(
         if !nl.is_finite() || !ns.is_finite() {
             continue;
         }
-        let mut feats = [0.0f32; ML_FEATURE_COUNT];
+        let mut feats = [f32::NAN; ML_FEATURE_COUNT];
         for (f_i, arr) in feat_arrays.iter().enumerate() {
-            let v = if arr.is_null(row_i) { 0.0 } else { arr.value(row_i) };
-            feats[f_i] = if v.is_finite() { v } else { 0.0 };
+            // 保留缺失与非有限特征为 NaN，与在线推理及树节点 nan_goes_left 路由严格同源（根除 train-serve skew，P0 #6）。
+            let v = if arr.is_null(row_i) {
+                f32::NAN
+            } else {
+                arr.value(row_i)
+            };
+            feats[f_i] = if v.is_finite() { v } else { f32::NAN };
         }
         out.push(CompactTrainingSample {
             timestamp_ms: ts_arr.value(row_i),

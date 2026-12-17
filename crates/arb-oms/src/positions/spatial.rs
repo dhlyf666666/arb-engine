@@ -119,6 +119,8 @@ impl PositionManager {
             apr_pct: Decimal::ZERO,
             funding_interval_hours: default_funding_hours(),
             position_archetype: String::new(),
+            algorithm: None,
+            exit_plan: None,
             target_exit_basis_bps: None,
             target_leverage: long.leverage.max(short.leverage),
             scoped_accounts: std::collections::BTreeMap::new(),

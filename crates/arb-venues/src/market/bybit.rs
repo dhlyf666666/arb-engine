@@ -448,13 +448,27 @@ struct BybitSessionSpec<'a> {
     symbols: &'a [String],
     instrument: InstrumentType,
     symbol_map: &'a HashMap<String, String>,
+    include_l2_depth: bool,
 }
 
-/// 启动 Bybit V5 低延迟公开行情流：同时订阅免 VIP `10ms` `orderbook.1` 顶层快照与 `orderbook.50` 深度。
+/// 启动 Bybit V5 低延迟公开行情流（默认纯 BBO `orderbook.1` + 资金费 `tickers`，绝不隐式订阅 `orderbook.50`）。
 pub async fn run_bybit_feed(
     cfg: ExchangeEndpointConfig,
     symbols: Vec<String>,
     instrument: InstrumentType,
+    store: MarketStore,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_bybit_feed_with_depth(cfg, symbols, instrument, false, store, shutdown).await;
+}
+
+/// 按显式深度模式启动 Bybit V5 低延迟公开行情流：仅当 `include_l2_depth == true` 时附加 `orderbook.50` 深度。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bybit_feed_with_depth(
+    cfg: ExchangeEndpointConfig,
+    symbols: Vec<String>,
+    instrument: InstrumentType,
+    include_l2_depth: bool,
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -468,6 +482,7 @@ pub async fn run_bybit_feed(
         symbols: &symbols,
         instrument,
         symbol_map: &symbol_map,
+        include_l2_depth,
     };
 
     let mut backoff_secs = BYBIT_INITIAL_BACKOFF_SECS;
@@ -519,10 +534,10 @@ async fn connect_bybit_once(
     // 逐币对独立发送订阅帧，避免单个未上市交叉币对导致整批订阅失败
     for sym in spec.symbols {
         let ex_sym = to_exchange_symbol(ExchangeId::Bybit, sym, spec.instrument);
-        let mut sub_args = vec![
-            format!("orderbook.1.{}", ex_sym),
-            format!("orderbook.50.{}", ex_sym),
-        ];
+        let mut sub_args = vec![format!("orderbook.1.{}", ex_sym)];
+        if spec.include_l2_depth {
+            sub_args.push(format!("orderbook.50.{}", ex_sym));
+        }
         if spec.instrument == InstrumentType::Perp {
             sub_args.push(format!("tickers.{}", ex_sym));
         }
@@ -582,10 +597,10 @@ async fn connect_bybit_once(
                                 symbol = %ex_sym,
                                 "Bybit orderbook sequence gap or crossed book detected; invalidating book and resubscribing fresh snapshot"
                             );
-                            let topics = [
-                                format!("orderbook.1.{}", ex_sym),
-                                format!("orderbook.50.{}", ex_sym),
-                            ];
+                            let mut topics = vec![format!("orderbook.1.{}", ex_sym)];
+                            if spec.include_l2_depth {
+                                topics.push(format!("orderbook.50.{}", ex_sym));
+                            }
                             tokio::time::timeout(
                                 Duration::from_secs(BYBIT_SEND_TIMEOUT_SECS),
                                 ws.send(Message::Text(

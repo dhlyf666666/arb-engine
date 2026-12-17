@@ -24,9 +24,10 @@ spot_ws_url = "wss://data-stream.binance.vision/ws"
 perp_ws_url = "wss://fstream.binance.com/ws"
 spot_rest_url = "https://api.binance.com"
 perp_rest_url = "https://fapi.binance.com"
-maker_fee_bps = "7.5"
-taker_fee_bps = "7.5"
-perp_taker_fee_bps = "4.0"
+maker_fee_bps = "10.0"
+perp_maker_fee_bps = "2.0"
+taker_fee_bps = "10.0"
+perp_taker_fee_bps = "5.0"
 
 [exchanges.okx]
 enabled = true
@@ -35,6 +36,7 @@ perp_ws_url = "wss://ws.okx.com:8443/ws/v5/public"
 spot_rest_url = "https://www.okx.com"
 perp_rest_url = "https://www.okx.com"
 maker_fee_bps = "8.0"
+perp_maker_fee_bps = "2.0"
 taker_fee_bps = "10.0"
 perp_taker_fee_bps = "5.0"
 
@@ -45,6 +47,7 @@ perp_ws_url = "wss://stream.bybit.com/v5/public/linear"
 spot_rest_url = "https://api.bybit.com"
 perp_rest_url = "https://api.bybit.com"
 maker_fee_bps = "10.0"
+perp_maker_fee_bps = "2.0"
 taker_fee_bps = "10.0"
 perp_taker_fee_bps = "5.5"
 
@@ -54,7 +57,8 @@ spot_ws_url = "wss://ws.astralx.com/market/openapi/spot/websocket"
 perp_ws_url = "wss://ws.astralx.com/market/openapi/future/websocket"
 spot_rest_url = "https://www.astralx.com"
 perp_rest_url = "https://www.astralx.com"
-maker_fee_bps = "8.0"
+maker_fee_bps = "10.0"
+perp_maker_fee_bps = "2.0"
 taker_fee_bps = "10.0"
 perp_taker_fee_bps = "5.0"
 
@@ -65,6 +69,7 @@ perp_ws_url = "wss://wss-ct.hotcoin.fit"
 spot_rest_url = "https://api.hotcoinfin.com"
 perp_rest_url = "https://api-ct.hotcoin.fit"
 maker_fee_bps = "10.0"
+perp_maker_fee_bps = "2.0"
 taker_fee_bps = "20.0"
 perp_taker_fee_bps = "6.0"
 
@@ -74,31 +79,32 @@ spot_ws_url = "wss://api.hyperliquid.xyz/ws"
 perp_ws_url = "wss://api.hyperliquid.xyz/ws"
 spot_rest_url = "https://api.hyperliquid.xyz"
 perp_rest_url = "https://api.hyperliquid.xyz"
-maker_fee_bps = "1.5"
+maker_fee_bps = "4.0"
+perp_maker_fee_bps = "1.5"
 taker_fee_bps = "7.0"
 perp_taker_fee_bps = "4.5"
 
 [strategies.spatial]
-enabled = true
+enabled = false
 min_net_spread_bps = "4.5"
 target_notional_usd = "1500"
-slippage_buffer_bps = "1.0"
+slippage_buffer_bps = "1.5"
 min_depth_coverage_ratio = "1.5"
 inventory_skew_bias_bps = "1.8"
 symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 [strategies.funding]
 enabled = true
-min_funding_rate_bps = "2.5"
+min_funding_rate_bps = "3.0"
 min_annualized_yield_pct = "25.0"
 auto_exit_annualized_yield_pct = "5.0"
-max_adverse_basis_bps = "12.0"
+max_adverse_basis_bps = "15.0"
 target_notional_usd = "2000"
 max_open_positions = 6
 symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 [strategies.triangular]
-enabled = true
+enabled = false
 min_net_profit_bps = "3.5"
 target_notional_usd = "1200"
 
@@ -130,7 +136,7 @@ leg2_symbol = "SOL/ETH"
 leg3_symbol = "SOL/USDT"
 
 [strategies.dislocation]
-enabled = true
+enabled = false
 max_anchor_divergence_bps = "25.0"
 min_dislocation_bps = "160.0"
 max_dislocation_bps = "1200.0"

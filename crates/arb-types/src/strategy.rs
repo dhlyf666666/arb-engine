@@ -5,7 +5,10 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{ExchangeId, InstrumentType, Side};
+use crate::{
+    ExchangeId, ExitPlan, InstrumentType, OpportunityIntentKind, PositionLifecycle, RoundTripCost,
+    Side, StrategyFamily,
+};
 
 /// 四大基础套利大类枚举，用于顶层统计聚合与历史持久化归档分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -249,15 +252,152 @@ impl AlgorithmId {
         )
     }
 
-    /// 判断该算法是否为建仓后持续持有吃息或待基差收敛平仓的同标的生命周期头寸策略。
-    pub fn is_lifecycle_position(&self) -> bool {
+    /// 穷尽映射全系统 25 种算法的持仓生命周期归属（无通配符，编译期强约束）。
+    pub const fn position_lifecycle(self) -> PositionLifecycle {
+        match self {
+            AlgorithmId::DerivativesFundingLifecycle
+            | AlgorithmId::CrossPerpFundingArb
+            | AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::DislocationWickSniper => PositionLifecycle::Hedged,
+            AlgorithmId::QuantPairMeanReversion | AlgorithmId::QuantXsMomentum => {
+                PositionLifecycle::Pair
+            }
+            AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantVolBreakout
+            | AlgorithmId::QuantMlGbdt
+            | AlgorithmId::QuantHlCascade
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => PositionLifecycle::Directional,
+            AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::VipVolumeRebalanceAssist
+            | AlgorithmId::AutoGraphTriangular
+            | AlgorithmId::StablecoinBridgeFx => PositionLifecycle::None,
+        }
+    }
+
+    /// 返回对冲型算法在 `HedgedPosition.position_archetype` 中使用的标准持久化标识。
+    pub const fn hedged_archetype_tag(self) -> &'static str {
+        match self {
+            AlgorithmId::DerivativesFundingLifecycle => "spot_perp_funding",
+            AlgorithmId::CrossPerpFundingArb => "cross_perp_funding",
+            AlgorithmId::PerpBasisMeanReversion => "perp_basis_mr",
+            AlgorithmId::LeadLagMakerBasisMr => "lead_basis_mr",
+            AlgorithmId::PerpSpatialTaker => "perp_spatial_taker",
+            AlgorithmId::SpatialMakerTaker => "spatial_maker_taker",
+            AlgorithmId::DislocationWickSniper => "dislocation_hedged",
+            _ => "spatial",
+        }
+    }
+
+    /// 穷尽映射全系统 25 种算法所属的独立经济逻辑家族（供家族级 Walk-Forward 多重检验门禁使用）。
+    pub const fn family(self) -> StrategyFamily {
+        match self {
+            AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::DislocationWickSniper
+            | AlgorithmId::VipVolumeRebalanceAssist
+            | AlgorithmId::AutoGraphTriangular
+            | AlgorithmId::StablecoinBridgeFx => StrategyFamily::CrossVenueLevels,
+            AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantXsMomentum => StrategyFamily::BasisAndPairs,
+            AlgorithmId::DerivativesFundingLifecycle
+            | AlgorithmId::CrossPerpFundingArb
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantOiFundingSqueeze => StrategyFamily::FundingAndCarry,
+            AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantCvdAbsorptionDivergence => StrategyFamily::PassiveMaker,
+            AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantVolBreakout
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantHlCascade => StrategyFamily::DirectionalMomentumAndMicro,
+            AlgorithmId::QuantMlGbdt => StrategyFamily::MachineLearning,
+        }
+    }
+
+    /// 穷尽声明当前算法是否硬依赖真实多档 L2 订单簿深度（无 L2 仅 BBO 时，返回 `true` 的算法必须严格 Fail-Closed 阻断信号与执行）。
+    pub const fn requires_multi_level_l2(self) -> bool {
         matches!(
             self,
-            AlgorithmId::DerivativesFundingLifecycle
-                | AlgorithmId::CrossPerpFundingArb
+            AlgorithmId::SpatialTakerTaker
+                | AlgorithmId::VipVolumeRebalanceAssist
+                | AlgorithmId::PerpSpatialTaker
+                | AlgorithmId::SpatialMakerTaker
                 | AlgorithmId::PerpBasisMeanReversion
                 | AlgorithmId::LeadLagMakerBasisMr
+                | AlgorithmId::DislocationWickSniper
+                | AlgorithmId::QuantObiReversal
+                | AlgorithmId::QuantVolBreakout
+                | AlgorithmId::QuantOfiLeadLag
+                | AlgorithmId::QuantBollingerLimitFade
+                | AlgorithmId::QuantAdaptiveGrid
+                | AlgorithmId::QuantAsMarketMaker
+                | AlgorithmId::QuantMtfTrendTrailing
+                | AlgorithmId::QuantOiFundingSqueeze
+                | AlgorithmId::QuantCvdAbsorptionDivergence
+                | AlgorithmId::QuantHlCascade
+                | AlgorithmId::QuantFundingSnapback
+                | AlgorithmId::QuantMlGbdt
         )
+    }
+
+    /// 标记是否属于 VIP0 + 纯 BBO 条件下默认具备独立结构性收益的核心低换手 Alpha（仅资金费/基差 Carry 默认具备实盘资格；慢频日线级 Stat-Arb 须通过样本外 Walk-Forward 门禁后晋升）。
+    pub const fn default_live_eligible(self) -> bool {
+        matches!(
+            self,
+            AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb
+        )
+    }
+
+    /// 全局唯一信号去重窗口 `(window_ms, min_edge_jump_bps)` 事实源（消除策略层与工作节点多份副本）。
+    pub fn dedup_policy(self) -> (i64, Decimal) {
+        match self {
+            AlgorithmId::QuantXsMomentum | AlgorithmId::QuantPairMeanReversion => {
+                (25_000, dec!(3.5))
+            }
+            AlgorithmId::QuantVolBreakout | AlgorithmId::QuantMlGbdt => (20_000, dec!(3.5)),
+            AlgorithmId::QuantHlCascade
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantBollingerLimitFade => (15_000, dec!(3.0)),
+            AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid => (10_000, dec!(2.5)),
+            AlgorithmId::QuantAsMarketMaker => (6_000, dec!(2.0)),
+            AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence => (60_000, dec!(5.0)),
+            AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
+                (12_000, dec!(3.0))
+            }
+            AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr
+            | AlgorithmId::VipVolumeRebalanceAssist
+            | AlgorithmId::AutoGraphTriangular
+            | AlgorithmId::StablecoinBridgeFx
+            | AlgorithmId::DislocationWickSniper => (1_500, dec!(0.5)),
+        }
+    }
+
+    /// 判断该算法是否需要纳入 `PositionManager` 生命周期监控与自动退场闭环。
+    pub const fn is_lifecycle_position(&self) -> bool {
+        !matches!(self.position_lifecycle(), PositionLifecycle::None)
     }
 
     /// 从配置或租约中的 `archetype_key`（含历史兼容别名）解析强类型 `AlgorithmId`。
@@ -407,6 +547,15 @@ pub struct ArbitrageOpportunity {
     pub annualized_yield_pct: Option<Decimal>,
     pub legs: Vec<PlannedLeg>,
     pub detected_at_ms: i64,
+    /// 开仓 vs 只减仓退场意图分类（默认 `Entry`，负费率 flip exit 等退场意图显式设为 `ReduceOnlyExit`）。
+    #[serde(default)]
+    pub intent_kind: OpportunityIntentKind,
+    /// 扣费感知的统一退出计划（实盘 OMS、崩溃 WAL、Paper 与回测共享）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_plan: Option<ExitPlan>,
+    /// 全口径往返成本拆分明细（含入/出场 L2 冲击、双边费、点差、步长与资金占用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_breakdown: Option<RoundTripCost>,
 }
 
 impl ArbitrageOpportunity {
@@ -420,5 +569,28 @@ impl ArbitrageOpportunity {
     pub fn with_algorithm(mut self, algorithm: AlgorithmId) -> Self {
         self.algorithm = Some(algorithm);
         self
+    }
+
+    /// 判断该机会是否为只减仓平仓意图（绝不经过开仓防重复门禁与最低开仓净利门禁）。
+    pub fn is_reduce_only_exit(&self) -> bool {
+        self.intent_kind == OpportunityIntentKind::ReduceOnlyExit
+    }
+
+    /// 结合意图类型与实际腿结构解析该机会的有效持仓生命周期。
+    pub fn effective_position_lifecycle(&self) -> PositionLifecycle {
+        if self.is_reduce_only_exit() {
+            return PositionLifecycle::None;
+        }
+        let algo = self.resolved_algorithm();
+        if algo == AlgorithmId::DislocationWickSniper && self.legs.len() == 1 {
+            return PositionLifecycle::Directional;
+        }
+        if algo == AlgorithmId::SpatialMakerTaker
+            && !self.legs.is_empty()
+            && self.legs.iter().all(|l| l.instrument == InstrumentType::Spot)
+        {
+            return PositionLifecycle::None;
+        }
+        algo.position_lifecycle()
     }
 }

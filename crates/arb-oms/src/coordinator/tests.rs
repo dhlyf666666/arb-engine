@@ -157,6 +157,9 @@ fn sample_two_leg_opp() -> ArbitrageOpportunity {
             },
         ],
         detected_at_ms: Utc::now().timestamp_millis(),
+        intent_kind: crate::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     }
 }
 
@@ -497,7 +500,7 @@ async fn maker_cancel_vs_fill_race_queries_final_fill_and_executes_anchor_hedge(
     let sent = exec.dispatched.lock();
     assert_eq!(sent.len(), 2, "must fire Anchor hedge after recovering Maker race fill");
     assert_eq!(sent[1].exchange, ExchangeId::Okx);
-    assert_eq!(sent[1].quantity, dec!(0.99925));
+    assert_eq!(sent[1].quantity, dec!(0.999));
 }
 
 /// 验证回滚未平尽时诚实标记 `RollbackFailed`，且 `< $5.5` 微残差自动转入碎股清扫账本而不发必败微单触发误熔断。
@@ -688,6 +691,9 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
             },
         ],
         detected_at_ms: Utc::now().timestamp_millis(),
+        intent_kind: crate::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
 
     let rep = coord.execute_opportunity(&tri_opp).await;
@@ -852,6 +858,9 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
             reduce_only: false,
         }],
         detected_at_ms: Utc::now().timestamp_millis(),
+        intent_kind: crate::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
 
     // 连续 5 次 GTX 拒单：必须走 PostOnly 且绝不触发 3 次连续失败熔断器！

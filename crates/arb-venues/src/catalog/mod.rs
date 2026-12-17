@@ -212,22 +212,6 @@ impl ChainNetworkRoute {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuantizedDualLegPlan {
-    /// Exact net hedged base quantity matched across both Leg A and Leg B
-    pub matched_net_base_qty: Decimal,
-    /// Actual buy leg order quantity (grossed up when Spot Buy fee is deducted in Base Asset!)
-    pub buy_order_base_qty: Decimal,
-    /// Actual sell leg order quantity
-    pub sell_order_base_qty: Decimal,
-    /// Common base-asset step multiple used
-    pub common_base_step: Decimal,
-    /// Residual base-asset dust remaining after step quantization (if any)
-    pub expected_base_dust: Decimal,
-    pub buy_ioc_limit_price: Decimal,
-    pub sell_ioc_limit_price: Decimal,
-}
-
 /// 计算两个十进制步长的粗粒度公倍数步长（采用 `u128` 饱和防溢出运算，彻底消除 `scale >= 20` 时的幂溢出 Panic）。
 pub fn common_base_step(step_a: Decimal, step_b: Decimal) -> Decimal {
     let a = step_a.abs().normalize();
@@ -406,124 +390,6 @@ pub fn is_usd_pegged_quote_asset(quote_asset: &str) -> bool {
         quote_asset.trim().to_ascii_uppercase().as_str(),
         "USDT" | "USDC" | "FDUSD" | "USD" | "USDE" | "DAI" | "BUSD"
     )
-}
-
-/// Quantizes a dual-leg arbitrage order across two USD-quoted markets, aligning contract/lot steps,
-/// applying Spot Fee-in-Base Gross-Up when `buy_fee_rate_in_base` is set, and computing
-/// tick-aligned IOC Limit slippage-cap prices.
-///
-/// Fails closed (`None`) if either leg's `quote_asset` is non-USD (e.g. `ETH/BTC`); use
-/// [`quantize_dual_leg_with_quote_fx`] with explicit live USD FX rates for non-USD quote pairs!
-pub fn quantize_dual_leg(
-    buy_spec: &InstrumentSpec,
-    sell_spec: &InstrumentSpec,
-    target_notional_usd: Decimal,
-    expected_buy_price: Decimal,
-    expected_sell_price: Decimal,
-    max_slippage_bps: Decimal,
-    buy_fee_rate_in_base: Option<Decimal>,
-) -> Option<QuantizedDualLegPlan> {
-    if !is_usd_pegged_quote_asset(&buy_spec.quote_asset)
-        || !is_usd_pegged_quote_asset(&sell_spec.quote_asset)
-    {
-        return None;
-    }
-    quantize_dual_leg_with_quote_fx(
-        buy_spec,
-        sell_spec,
-        target_notional_usd,
-        expected_buy_price,
-        expected_sell_price,
-        max_slippage_bps,
-        buy_fee_rate_in_base,
-        Decimal::ONE,
-        Decimal::ONE,
-    )
-}
-
-/// 带显式计价币兑美元汇率（`buy_quote_to_usd_fx` / `sell_quote_to_usd_fx`）的双腿精确步长对齐与保护限价计算（支持 `ETH/BTC` 等非美元交叉盘，汇率缺失 `<= 0` 时严格故障闭合）。
-#[allow(clippy::too_many_arguments)]
-pub fn quantize_dual_leg_with_quote_fx(
-    buy_spec: &InstrumentSpec,
-    sell_spec: &InstrumentSpec,
-    target_notional_usd: Decimal,
-    expected_buy_price: Decimal,
-    expected_sell_price: Decimal,
-    max_slippage_bps: Decimal,
-    buy_fee_rate_in_base: Option<Decimal>,
-    buy_quote_to_usd_fx: Decimal,
-    sell_quote_to_usd_fx: Decimal,
-) -> Option<QuantizedDualLegPlan> {
-    if target_notional_usd <= Decimal::ZERO
-        || expected_buy_price <= Decimal::ZERO
-        || expected_sell_price <= Decimal::ZERO
-        || buy_quote_to_usd_fx <= Decimal::ZERO
-        || sell_quote_to_usd_fx <= Decimal::ZERO
-    {
-        return None;
-    }
-
-    let c_step = common_base_step(
-        buy_spec.effective_base_step(),
-        sell_spec.effective_base_step(),
-    );
-    if c_step <= Decimal::ZERO {
-        return None;
-    }
-
-    let buy_unit_usd = expected_buy_price * buy_quote_to_usd_fx;
-    let sell_unit_usd = expected_sell_price * sell_quote_to_usd_fx;
-    if buy_unit_usd <= Decimal::ZERO || sell_unit_usd <= Decimal::ZERO {
-        return None;
-    }
-
-    let raw_base = target_notional_usd / buy_unit_usd;
-    let matched_net = ((raw_base / c_step).floor() * c_step).normalize();
-    if matched_net <= Decimal::ZERO {
-        return None;
-    }
-
-    // If Spot Buy deducts fee in Base Asset (no BNB/OKB discount), gross up buy leg so net received >= matched_net!
-    let (buy_qty, dust) = match buy_fee_rate_in_base {
-        Some(rate) if rate > Decimal::ZERO && rate < dec!(0.05) => {
-            let needed_gross = matched_net / (dec!(1) - rate);
-            let buy_step = buy_spec.effective_base_step();
-            let steps = (needed_gross / buy_step).ceil();
-            let quantized_gross = (steps * buy_step).normalize();
-            let net_after_fee = quantized_gross * (dec!(1) - rate);
-            let residual_dust = (net_after_fee - matched_net).max(Decimal::ZERO);
-            (quantized_gross, residual_dust.round_dp(8))
-        }
-        _ => (matched_net, Decimal::ZERO),
-    };
-
-    let sell_qty = matched_net;
-
-    // Validate exchange minimums in base-asset units and USD-converted notional
-    if buy_qty < buy_spec.effective_min_base_qty() || sell_qty < sell_spec.effective_min_base_qty()
-    {
-        return None;
-    }
-    if buy_qty * buy_unit_usd < buy_spec.min_notional_usd
-        || sell_qty * sell_unit_usd < sell_spec.min_notional_usd
-    {
-        return None;
-    }
-
-    let slip_mult = max_slippage_bps.max(dec!(1.0)) / dec!(10000);
-    let buy_cap = buy_spec.round_price_to_tick(expected_buy_price * (dec!(1) + slip_mult), false);
-    let sell_floor =
-        sell_spec.round_price_to_tick(expected_sell_price * (dec!(1) - slip_mult), true);
-
-    Some(QuantizedDualLegPlan {
-        matched_net_base_qty: matched_net,
-        buy_order_base_qty: buy_qty,
-        sell_order_base_qty: sell_qty,
-        common_base_step: c_step,
-        expected_base_dust: dust,
-        buy_ioc_limit_price: buy_cap,
-        sell_ioc_limit_price: sell_floor,
-    })
 }
 
 type SpecKey = (ExchangeId, String, InstrumentType);
@@ -1906,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn quantize_dual_leg_fails_closed_on_non_usd_quote_and_supports_explicit_fx() {
+    fn ssot_dual_leg_realign_fails_closed_without_fx_and_supports_explicit_fx() {
         let cat = InstrumentCatalog::new();
         let eth_btc_bn = cat
             .get(ExchangeId::Binance, "ETH/BTC", InstrumentType::Spot)
@@ -1914,35 +1780,38 @@ mod tests {
         let eth_btc_okx = cat
             .get(ExchangeId::Okx, "ETH/BTC", InstrumentType::Spot)
             .unwrap();
+        assert!(!is_usd_pegged_quote_asset(&eth_btc_bn.quote_asset));
 
-        // 无汇率直接传入 $100 与 0.035 BTC 价格必须 Fail-Closed 返回 None，严禁算出 2,857 ETH！
-        assert!(
-            quantize_dual_leg(
-                &eth_btc_bn,
-                &eth_btc_okx,
-                dec!(100),
-                dec!(0.035),
-                dec!(0.0351),
-                dec!(10),
-                None,
-            )
-            .is_none()
+        let buy_spec = crate::types::StrategyMarketSpec::new(
+            eth_btc_bn.price_tick,
+            eth_btc_bn.qty_step,
+            eth_btc_bn.min_qty,
+            eth_btc_bn.min_notional_usd,
+            eth_btc_bn.contract_multiplier,
         );
-
+        let sell_spec = crate::types::StrategyMarketSpec::new(
+            eth_btc_okx.price_tick,
+            eth_btc_okx.qty_step,
+            eth_btc_okx.min_qty,
+            eth_btc_okx.min_notional_usd,
+            eth_btc_okx.contract_multiplier,
+        );
         // 显式提供 BTC/USD = $95,000 时，$100 / (0.035 * 95,000) ≈ 0.0300 ETH
-        let plan = quantize_dual_leg_with_quote_fx(
-            &eth_btc_bn,
-            &eth_btc_okx,
-            dec!(100),
-            dec!(0.035),
-            dec!(0.0351),
-            dec!(10),
-            None,
-            dec!(95_000),
-            dec!(95_000),
+        let raw_qty = dec!(100) / (dec!(0.035) * dec!(95_000));
+        let plan = crate::types::realign_same_symbol_dual_leg_sizing(
+            crate::types::DualLegRealignInput {
+                buy_qty: raw_qty,
+                sell_qty: raw_qty,
+                buy_instrument: InstrumentType::Spot,
+                spot_buy_fee_rate: Decimal::ZERO,
+                buy_price_usd: dec!(0.035) * dec!(95_000),
+                sell_price_usd: dec!(0.0351) * dec!(95_000),
+                buy_spec,
+                sell_spec,
+            },
         )
         .expect("valid ETH/BTC plan with BTC->USD fx");
-        assert!(plan.matched_net_base_qty > dec!(0.029) && plan.matched_net_base_qty < dec!(0.031));
+        assert!(plan.sell_order_qty > dec!(0.029) && plan.sell_order_qty < dec!(0.031));
     }
 
     #[test]

@@ -432,7 +432,7 @@ fn default_astralx_endpoint() -> ExchangeEndpointConfig {
         perp_ws_url: "wss://ws.astralx.com/market/openapi/future/websocket".to_string(),
         spot_rest_url: "https://www.astralx.com".to_string(),
         perp_rest_url: "https://www.astralx.com".to_string(),
-        maker_fee_bps: dec!(8.0),
+        maker_fee_bps: dec!(10.0),
         perp_maker_fee_bps: Some(dec!(2.0)),
         taker_fee_bps: dec!(10.0),
         perp_taker_fee_bps: dec!(5.0),
@@ -454,7 +454,7 @@ fn default_hotcoin_endpoint() -> ExchangeEndpointConfig {
     }
 }
 
-/// 返回 Hyperliquid L1 原生链上订单簿默认网关端点与基础费率配置（永续 Maker `1.5 bps` / Taker `4.5 bps`，1 小时整点资金费结算）。
+/// 返回 Hyperliquid L1 原生链上订单簿默认网关端点与 Tier 0 基础费率配置（现货 Maker `4.0 bps` / Taker `7.0 bps`，永续 Maker `1.5 bps` / Taker `4.5 bps`）。
 pub fn default_hyperliquid_endpoint() -> ExchangeEndpointConfig {
     ExchangeEndpointConfig {
         enabled: true,
@@ -462,7 +462,7 @@ pub fn default_hyperliquid_endpoint() -> ExchangeEndpointConfig {
         perp_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
         spot_rest_url: "https://api.hyperliquid.xyz".to_string(),
         perp_rest_url: "https://api.hyperliquid.xyz".to_string(),
-        maker_fee_bps: dec!(1.5),
+        maker_fee_bps: dec!(4.0),
         perp_maker_fee_bps: Some(dec!(1.5)),
         taker_fee_bps: dec!(7.0),
         perp_taker_fee_bps: dec!(4.5),
@@ -517,25 +517,31 @@ impl ExchangesConfig {
         out
     }
 
-    pub fn taker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
+    /// 全系统唯一单腿手续费基点（bps）查询事实源（按交易所、市场类型与 Maker/Taker 角色解析；未配置独立永续 Maker 费率时保守不低于永续 Taker 下限）。
+    pub fn fee_bps(
+        &self,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        is_maker: bool,
+    ) -> Decimal {
         let cfg = self.get(exchange);
-        let bps = match instrument {
-            InstrumentType::Spot => cfg.taker_fee_bps,
-            InstrumentType::Perp => cfg.perp_taker_fee_bps,
-        };
-        bps / dec!(10000)
-    }
-
-    /// 计算指定交易所与市场类型的被动做市（Post-Only Maker）手续费率（优先读取独立 `perp_maker_fee_bps`，未配置时不超过永续 Taker 费率）。
-    pub fn maker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
-        let cfg = self.get(exchange);
-        let bps = match instrument {
-            InstrumentType::Spot => cfg.maker_fee_bps,
-            InstrumentType::Perp => cfg
+        match (instrument, is_maker) {
+            (InstrumentType::Spot, false) => cfg.taker_fee_bps,
+            (InstrumentType::Spot, true) => cfg.maker_fee_bps,
+            (InstrumentType::Perp, false) => cfg.perp_taker_fee_bps,
+            (InstrumentType::Perp, true) => cfg
                 .perp_maker_fee_bps
                 .unwrap_or_else(|| cfg.maker_fee_bps.min(cfg.perp_taker_fee_bps)),
-        };
-        bps / dec!(10000)
+        }
+    }
+
+    pub fn taker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
+        self.fee_bps(exchange, instrument, false) / dec!(10000)
+    }
+
+    /// 计算指定交易所与市场类型的被动做市（Post-Only Maker）手续费率（复用 `fee_bps` 单一事实源）。
+    pub fn maker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
+        self.fee_bps(exchange, instrument, true) / dec!(10000)
     }
 }
 
@@ -581,7 +587,7 @@ pub struct DislocationStrategyConfig {
 impl Default for DislocationStrategyConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_anchor_divergence_bps: dec!(25.0),
             min_dislocation_bps: dec!(160.0),
             max_dislocation_bps: dec!(1200.0),
@@ -614,6 +620,18 @@ fn default_daily_dd() -> Decimal {
 }
 fn default_max_skew_pct() -> Decimal {
     dec!(78.0)
+}
+fn default_max_single_symbol_exposure_usd() -> Decimal {
+    dec!(18000)
+}
+fn default_max_single_venue_exposure_usd() -> Decimal {
+    dec!(25000)
+}
+fn default_max_net_directional_exposure_usd() -> Decimal {
+    dec!(10000)
+}
+fn default_max_per_trade_risk_pct() -> Decimal {
+    dec!(0.50)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,6 +692,18 @@ pub struct RiskConfig {
     pub max_consecutive_failures: u32,
     pub cooldown_ms_per_route: i64,
     pub simulated_leg_failure_rate: f64,
+    /// 组合级单币种最大毛敞口上限（USD，覆盖现货与永续）。
+    #[serde(default = "default_max_single_symbol_exposure_usd")]
+    pub max_single_symbol_exposure_usd: Decimal,
+    /// 组合级单交易所最大毛敞口上限（USD，分散交易所对手方风险）。
+    #[serde(default = "default_max_single_venue_exposure_usd")]
+    pub max_single_venue_exposure_usd: Decimal,
+    /// 组合级全账户净多空方向敞口绝对值上限（USD）。
+    #[serde(default = "default_max_net_directional_exposure_usd")]
+    pub max_net_directional_exposure_usd: Decimal,
+    /// 单笔交易允许承担的最大止损风险占总限额/权益比例上限（%，默认 `0.50%`）。
+    #[serde(default = "default_max_per_trade_risk_pct")]
+    pub max_per_trade_risk_pct: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

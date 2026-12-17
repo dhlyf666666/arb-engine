@@ -27,6 +27,13 @@ pub enum LossProtectionAction {
     StopOnly,
 }
 
+fn default_survival_max_losing_streak() -> u32 {
+    8
+}
+fn default_max_drawdown_demotion_pct() -> Decimal {
+    dec!(2.0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyInstance {
     pub instance_id: String,
@@ -87,6 +94,18 @@ pub struct StrategyInstance {
     /// 乐观锁（CAS）单调递增策略实例修订版本号（防止多操作员并发修改参数互相覆盖）。
     #[serde(default = "super::default_rule_entity_version")]
     pub version: u64,
+    /// 策略上线后连续净亏损成交笔数（盈利即清零，触达 `max_consecutive_losing_trades` 自动降级下架）。
+    #[serde(default)]
+    pub consecutive_losing_trades: u32,
+    /// 存活规则：允许的最大连续亏损笔数阈值（默认 `8` 笔）。
+    #[serde(default = "default_survival_max_losing_streak")]
+    pub max_consecutive_losing_trades: u32,
+    /// 策略生命周期内记录的最高累计已实现盈亏高水位（USD，用于回撤永久降级判定）。
+    #[serde(default)]
+    pub peak_realized_pnl_usd: Decimal,
+    /// 策略累计回撤占分配资金的永久降级红线（%，默认 `2.0%`）。
+    #[serde(default = "default_max_drawdown_demotion_pct")]
+    pub max_drawdown_demotion_pct: Decimal,
 }
 
 impl Default for StrategyInstance {
@@ -102,7 +121,7 @@ impl Default for StrategyInstance {
             account_ids: Vec::new(),
             primary_account_id: None,
             target_account_ids: Vec::new(),
-            depth_tier: DepthTier::L2Top5,
+            depth_tier: DepthTier::Bbo,
             min_net_spread_bps: dec!(4.0),
             order_notional_usd: dec!(1000),
             maker_timeout_ms: 0,
@@ -123,6 +142,10 @@ impl Default for StrategyInstance {
             pause_new_orders: false,
             activated_at_ms: 0,
             version: 1,
+            consecutive_losing_trades: 0,
+            max_consecutive_losing_trades: default_survival_max_losing_streak(),
+            peak_realized_pnl_usd: Decimal::ZERO,
+            max_drawdown_demotion_pct: default_max_drawdown_demotion_pct(),
         }
     }
 }
@@ -935,6 +958,43 @@ impl RuleAndInstanceEngine {
             } else {
                 inst.trades_count += 1;
                 inst.realized_pnl_usd = (inst.realized_pnl_usd + pnl_usd).round_dp(4);
+                if inst.realized_pnl_usd > inst.peak_realized_pnl_usd {
+                    inst.peak_realized_pnl_usd = inst.realized_pnl_usd;
+                }
+                if pnl_usd < Decimal::ZERO {
+                    inst.consecutive_losing_trades =
+                        inst.consecutive_losing_trades.saturating_add(1);
+                } else if pnl_usd > Decimal::ZERO {
+                    inst.consecutive_losing_trades = 0;
+                }
+                let is_live_stage = matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                );
+                let dd_usd = (inst.peak_realized_pnl_usd - inst.realized_pnl_usd).max(Decimal::ZERO);
+                let dd_limit_usd = if inst.allocated_capital_usd > Decimal::ZERO
+                    && inst.max_drawdown_demotion_pct > Decimal::ZERO
+                {
+                    inst.allocated_capital_usd * (inst.max_drawdown_demotion_pct / dec!(100))
+                } else {
+                    Decimal::ZERO
+                };
+                let streak_hit = inst.max_consecutive_losing_trades > 0
+                    && inst.consecutive_losing_trades >= inst.max_consecutive_losing_trades;
+                let dd_hit = dd_limit_usd > Decimal::ZERO && dd_usd >= dd_limit_usd;
+                if is_live_stage && (streak_hit || dd_hit) {
+                    inst.stage = InstanceLifecycleStage::ShadowPaper;
+                    inst.pause_new_orders = true;
+                    inst.loss_guard_tripped = true;
+                    inst.loss_guard_tripped_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                    inst.loss_guard_reason = Some(format!(
+                        "SURVIVAL_RULE_AUTO_DECOMMISSION: streak={}/{}, drawdown=${:.2}/${:.2}",
+                        inst.consecutive_losing_trades,
+                        inst.max_consecutive_losing_trades,
+                        dd_usd,
+                        dd_limit_usd
+                    ));
+                }
                 inst.version = inst.version.max(1).saturating_add(1);
                 Some(inst.clone())
             }

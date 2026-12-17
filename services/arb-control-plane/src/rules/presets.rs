@@ -175,7 +175,7 @@ impl RuleAndInstanceEngine {
                     "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top5),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: Some(dec!(4.2)),
                 max_order_usd_override: Some(dec!(4000)),
                 slippage_bps_override: Some(dec!(1.2)),
@@ -200,7 +200,7 @@ impl RuleAndInstanceEngine {
                     "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top5),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: Some(dec!(5.0)),
                 max_order_usd_override: Some(dec!(2500)),
                 slippage_bps_override: Some(dec!(1.5)),
@@ -223,7 +223,7 @@ impl RuleAndInstanceEngine {
                     "hotcoin-main".to_string(),
                 ],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top20),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: Some(dec!(7.5)),
                 max_order_usd_override: Some(dec!(1200)),
                 slippage_bps_override: Some(dec!(2.5)),
@@ -236,7 +236,7 @@ impl RuleAndInstanceEngine {
                 spot_account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
                 perp_account_ids: vec!["okx-uta-01".to_string()],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top20),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: Some(dec!(6.5)),
                 max_order_usd_override: Some(dec!(1500)),
                 slippage_bps_override: Some(dec!(2.0)),
@@ -249,7 +249,7 @@ impl RuleAndInstanceEngine {
                 spot_account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
                 perp_account_ids: vec!["bybit-uta-01".to_string()],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top20),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: Some(dec!(7.0)),
                 max_order_usd_override: Some(dec!(1000)),
                 slippage_bps_override: Some(dec!(2.0)),
@@ -262,7 +262,7 @@ impl RuleAndInstanceEngine {
                 spot_account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
                 perp_account_ids: vec![],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top5),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: None,
                 max_order_usd_override: Some(dec!(2000)),
                 slippage_bps_override: None,
@@ -275,7 +275,7 @@ impl RuleAndInstanceEngine {
                 spot_account_ids: vec!["bn-main".to_string()],
                 perp_account_ids: vec![],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top5),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: None,
                 max_order_usd_override: Some(dec!(1500)),
                 slippage_bps_override: None,
@@ -288,7 +288,7 @@ impl RuleAndInstanceEngine {
                 spot_account_ids: vec!["bn-main".to_string()],
                 perp_account_ids: vec![],
                 blocked_directions: vec![],
-                depth_tier_override: Some(DepthTier::L2Top5),
+                depth_tier_override: Some(DepthTier::Bbo),
                 min_net_spread_bps_override: None,
                 max_order_usd_override: Some(dec!(1500)),
                 slippage_bps_override: None,
@@ -361,7 +361,7 @@ impl RuleAndInstanceEngine {
                     "astralx-main".to_string(),
                     "hotcoin-main".to_string(),
                 ],
-                depth_tier: DepthTier::L2Top20,
+                depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: dec!(2.5),
                 order_notional_usd: dec!(800),
                 maker_timeout_ms: 2200,
@@ -390,7 +390,7 @@ impl RuleAndInstanceEngine {
                 ],
                 primary_account_id: None,
                 target_account_ids: Vec::new(),
-                depth_tier: DepthTier::L2Top5,
+                depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: dec!(2.5),
                 order_notional_usd: dec!(2000),
                 maker_timeout_ms: 0,
@@ -421,7 +421,7 @@ impl RuleAndInstanceEngine {
                 account_ids: vec!["bn-main".to_string()],
                 primary_account_id: None,
                 target_account_ids: Vec::new(),
-                depth_tier: DepthTier::L2Top5,
+                depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: dec!(3.5),
                 order_notional_usd: dec!(1200),
                 maker_timeout_ms: 0,
@@ -460,7 +460,7 @@ impl RuleAndInstanceEngine {
                     "astralx-main".to_string(),
                     "hotcoin-main".to_string(),
                 ],
-                depth_tier: DepthTier::L2Top20,
+                depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: dec!(160.0),
                 order_notional_usd: dec!(800),
                 maker_timeout_ms: 0,
@@ -476,7 +476,17 @@ impl RuleAndInstanceEngine {
         ];
 
         let mut i_guard = self.instances.write();
-        for inst in default_instances {
+        for mut inst in default_instances {
+            // 仅允许通过经济逻辑与低换手核验的核心 Alpha 默认进入 ProductionLive，其余一律默认 ShadowPaper（P1 #11）
+            let eligible_live = crate::types::AlgorithmId::from_archetype_key(
+                inst.archetype.as_key(),
+            )
+            .is_some_and(|algo| algo.default_live_eligible());
+            inst.stage = if eligible_live {
+                InstanceLifecycleStage::ProductionLive
+            } else {
+                InstanceLifecycleStage::ShadowPaper
+            };
             i_guard.insert(inst.instance_id.clone(), inst);
         }
     }
@@ -490,7 +500,7 @@ impl RuleAndInstanceEngine {
                 description_zh: "自动筛选回本周期 ≤ 2.5 天且年化 ≥ 25% 的合约，TWAP 分批建仓并开启强平距离自动减仓保护。".to_string(),
                 description_en: "Filters contracts with break-even <= 2.5 days & APR >= 25%, using TWAP entry slicing and liquidation auto-deleverage.".to_string(),
                 archetype: StrategyArchetype::DerivativesFundingLifecycle,
-                recommended_depth: DepthTier::L2Top5,
+                recommended_depth: DepthTier::Bbo,
                 min_net_spread_bps: dec!(2.5),
                 default_notional_usd: dec!(2000),
                 risk_profile: "LOW_RISK".to_string(),
@@ -566,7 +576,7 @@ impl RuleAndInstanceEngine {
                 description_zh: "在负费率/低费率交易所做多永续 + 在正费率/高费率交易所做空永续，多空双向吃息，双腿合约低手续费且无需现货底仓。".to_string(),
                 description_en: "Longs Perp on negative/low-funding venue and shorts Perp on positive/high-funding venue to capture funding spread on both legs.".to_string(),
                 archetype: StrategyArchetype::CrossPerpFundingArb,
-                recommended_depth: DepthTier::L2Top5,
+                recommended_depth: DepthTier::Bbo,
                 min_net_spread_bps: dec!(1.8),
                 default_notional_usd: dec!(1200),
                 risk_profile: "LOW_RISK".to_string(),
@@ -642,7 +652,7 @@ impl RuleAndInstanceEngine {
                 description_zh: "按风险调整动量 + 盘口支撑 - 资金费率拥挤度对全市场永续合约截面打分，等市值做多最强币 + 做空最弱币剥离大盘涨跌风险。".to_string(),
                 description_en: "Scores all Perp pairs by risk-adjusted momentum, L2 support, and funding crowding, pairing equal-notional Long Strongest + Short Weakest.".to_string(),
                 archetype: StrategyArchetype::QuantCrossSectionalMomentum,
-                recommended_depth: DepthTier::L2Top20,
+                recommended_depth: DepthTier::Bbo,
                 min_net_spread_bps: dec!(8.0),
                 default_notional_usd: dec!(1000),
                 risk_profile: "MARKET_NEUTRAL_QUANT".to_string(),
@@ -775,7 +785,7 @@ impl RuleAndInstanceEngine {
                 description_zh: "在同一交易所永续账户内对同板块高相关性双币对（如 OP/ARB、SOL/AVAX、ETH/BTC、UNI/AAVE）做 Beta 配平多空对冲，剥离大盘暴涨暴跌风险，专吃 40~120bps 相对强弱回归。".to_string(),
                 description_en: "Beta-adjusted same-venue Long/Short cointegrated sector pair statistical arbitrage immune to macro directional wicks.".to_string(),
                 archetype: StrategyArchetype::QuantPairMeanReversion,
-                recommended_depth: DepthTier::L2Top20,
+                recommended_depth: DepthTier::Bbo,
                 min_net_spread_bps: dec!(6.0),
                 default_notional_usd: dec!(800),
                 risk_profile: "MARKET_NEUTRAL_PAIR_MR".to_string(),
@@ -1004,7 +1014,7 @@ impl RuleAndInstanceEngine {
                     spot_account_ids: spot_ids,
                     perp_account_ids: perp_ids,
                     blocked_directions: Vec::new(),
-                    depth_tier_override: Some(DepthTier::L2Top5),
+                    depth_tier_override: Some(DepthTier::Bbo),
                     min_net_spread_bps_override: None,
                     max_order_usd_override: Some(if is_major { dec!(2500) } else { dec!(1000) }),
                     slippage_bps_override: None,
@@ -1057,7 +1067,7 @@ impl RuleAndInstanceEngine {
                     spot_account_ids: spot_ids,
                     perp_account_ids: Vec::new(),
                     blocked_directions: Vec::new(),
-                    depth_tier_override: Some(DepthTier::L2Top5),
+                    depth_tier_override: Some(DepthTier::Bbo),
                     min_net_spread_bps_override: None,
                     max_order_usd_override: Some(dec!(1500)),
                     slippage_bps_override: None,
@@ -1332,7 +1342,7 @@ impl RuleAndInstanceEngine {
                 } else {
                     Vec::new()
                 },
-                depth_tier: DepthTier::L2Top5,
+                depth_tier: DepthTier::Bbo,
                 min_net_spread_bps: sp.min_bps,
                 order_notional_usd: sp.notional_usd,
                 maker_timeout_ms: if sp.archetype == StrategyArchetype::SpatialMakerTaker {

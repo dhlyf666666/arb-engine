@@ -15,12 +15,14 @@ use crate::execution::live::CredentialVault;
 use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
+use crate::order_fsm::{OrderFsmRegistry, OrderFsmUpdateInput, OrderLifecycleState};
+use crate::risk::RiskEngine;
 use crate::types::{
     AlgorithmId, ArbitrageOpportunity, ExchangeId, ExchangeLedgerSnapshot, ExecutionReport,
-    ExecutionStatus, InstrumentType, LegExecutionResult, OrderDeliveryCertainty, OrderRequest,
-    OrderType, Side, StrategyKind,
+    ExecutionStatus, ExitPlan, InstrumentType, LegExecutionResult, OrderDeliveryCertainty,
+    OrderRequest, OrderType, PositionLifecycle, Side, StrategyKind,
 };
-use crate::wal::OrphanRecoveryReport;
+use crate::wal::{ExecutionCrashWal, InFlightDualLegWalRecord, OrphanRecoveryReport, WalIntentPhase};
 
 /// 对冲与单腿方向型持仓持久化钩子接口，将内存持仓生命周期引擎与具体存储驱动（PostgreSQL / `redb`）解耦。
 pub trait PositionPersistHook: Send + Sync {
@@ -90,6 +92,8 @@ pub(super) struct HedgedEntryParams<'a> {
     apr_pct: Decimal,
     funding_interval_hours: u32,
     position_archetype: String,
+    algorithm: Option<AlgorithmId>,
+    exit_plan: Option<ExitPlan>,
     target_exit_basis_bps: Option<Decimal>,
     target_leverage: Decimal,
     scoped_accounts: BTreeMap<ExchangeId, String>,
@@ -184,6 +188,9 @@ fn default_long_instrument() -> InstrumentType {
 fn default_position_archetype() -> String {
     "spot_perp_funding".to_string()
 }
+fn default_open_position_status() -> PositionStatus {
+    PositionStatus::Open
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HedgedPosition {
@@ -199,6 +206,10 @@ pub struct HedgedPosition {
     pub long_instrument: InstrumentType,
     #[serde(default = "default_position_archetype")]
     pub position_archetype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<AlgorithmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_plan: Option<ExitPlan>,
     #[serde(default)]
     pub target_exit_basis_bps: Option<Decimal>,
     pub symbol: String,
@@ -227,8 +238,22 @@ pub struct HedgedPosition {
     pub unrealized_basis_pnl_usd: Decimal,
     pub accrued_funding_usd: Decimal,
     pub funding_settlements_count: u32,
+    /// 各交易所最近一次已完成幂等结算的资金费离散结算边界时间戳（毫秒），杜绝 45s 定时器重复计息。
+    #[serde(default)]
+    pub last_settled_funding_ts_by_venue: BTreeMap<ExchangeId, i64>,
+    /// 实盘权威账本最近一次同步到的累计资金费（用于增量对账，防重复累加）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_authoritative_cum_funding_usd: Option<Decimal>,
+    /// 在途平仓委托列表（遭遇 `AmbiguousTimeout` 时持久化锁存，后续心跳只查单不重发）。
+    #[serde(default)]
+    pub pending_exit_legs: Vec<OrderRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_exit_sent_at_ms: Option<i64>,
     pub total_fees_usd: Decimal,
     pub net_pnl_usd: Decimal,
+    /// 复式记账拆分损益归因（价差、显式手续费、资金费、滑点冲击、汇兑、盯市独立记账并守恒）。
+    #[serde(default)]
+    pub pnl_attribution: arb_types::PnlAttributionBreakdown,
     pub opened_at_ms: i64,
     pub closed_at_ms: Option<i64>,
     pub close_reason: Option<String>,
@@ -250,11 +275,15 @@ impl HedgedPosition {
         self.short_exchange.unwrap_or(self.exchange)
     }
 
-    /// 判断当前对冲持仓是否属于跨所永续基差均值回归类（含主动双吃 `perp_basis_mr` 与被动挂单 `lead_basis_mr`）。
+    /// 判断当前对冲持仓是否属于跨所价差/基差收敛退出类（覆盖 `perp_basis_mr`、`lead_basis_mr`、`perp_spatial_taker`、`spatial_maker_taker`、`dislocation_hedged`）。
     pub fn is_basis_reversion(&self) -> bool {
         matches!(
             self.position_archetype.as_str(),
-            "perp_basis_mr" | "lead_basis_mr"
+            "perp_basis_mr"
+                | "lead_basis_mr"
+                | "perp_spatial_taker"
+                | "spatial_maker_taker"
+                | "dislocation_hedged"
         )
     }
 }
@@ -270,6 +299,10 @@ pub struct DirectionalLivePosition {
     #[serde(default)]
     pub scoped_accounts: BTreeMap<ExchangeId, String>,
     pub strategy: StrategyKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<AlgorithmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_plan: Option<ExitPlan>,
     pub route_key: String,
     pub exchange: ExchangeId,
     pub symbol: String,
@@ -287,13 +320,21 @@ pub struct DirectionalLivePosition {
     /// Chandelier 追踪止盈最小回撤距离（基点）；峰值继续扩大时动态放宽至 `max(retrace, peak * 0.36)`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_retrace_bps: Option<Decimal>,
-    /// 持仓存续期间曾达到的最高有利浮盈高水位（基点，单调递增并持久化至本地 `redb`）。
+    /// 持仓存续期间曾达到的最高有利净浮盈高水位（基点，单调递增并持久化至本地 `redb`）。
     #[serde(default)]
     pub peak_favorable_bps: Decimal,
     pub opened_at_ms: i64,
     /// 标识异步对账快照是否已至少观测到一次该实盘头寸在所内建仓成功（防止开仓后 `1~30s` 内陈旧对账快照提前误删活跃持仓）。
     #[serde(default)]
     pub exchange_sighted: bool,
+    /// 持久化退场状态机（`Open` / `Closing` / `ManualInterventionRequired` / `Closed`），杜绝未知态重复平仓翻仓。
+    #[serde(default = "default_open_position_status")]
+    pub status: PositionStatus,
+    /// 若已发出退场单且尚处于 `Closing` 未知对账态，持久化原委托请求供后续心跳仅凭原 `client_order_id` 反查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_exit_req: Option<OrderRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_exit_sent_at_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -305,6 +346,9 @@ pub struct PositionManager {
     exit_policy: PositionExitPolicy,
     portfolio: Arc<RwLock<Option<AccountPortfolio>>>,
     catalog: Arc<RwLock<Option<crate::catalog::InstrumentCatalog>>>,
+    crash_wal: Arc<RwLock<Option<ExecutionCrashWal>>>,
+    risk_engine: Arc<RwLock<Option<RiskEngine>>>,
+    order_fsm: Arc<RwLock<Option<OrderFsmRegistry>>>,
 }
 
 impl PositionManager {
@@ -317,6 +361,9 @@ impl PositionManager {
             exit_policy: PositionExitPolicy::LiveWorker,
             portfolio: Arc::new(RwLock::new(None)),
             catalog: Arc::new(RwLock::new(None)),
+            crash_wal: Arc::new(RwLock::new(None)),
+            risk_engine: Arc::new(RwLock::new(None)),
+            order_fsm: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -337,7 +384,25 @@ impl PositionManager {
             exit_policy: PositionExitPolicy::ControlPlane,
             portfolio: Arc::new(RwLock::new(None)),
             catalog: Arc::new(RwLock::new(None)),
+            crash_wal: Arc::new(RwLock::new(None)),
+            risk_engine: Arc::new(RwLock::new(None)),
+            order_fsm: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// 绑定本地 `ExecutionCrashWal`，使所有退场单在发包前强制持久化 `is_exit_intent` 预写日志。
+    pub fn attach_crash_wal(&self, wal: ExecutionCrashWal) {
+        *self.crash_wal.write() = Some(wal);
+    }
+
+    /// 绑定事前风控与逃生限频引擎，使所有退场委托严格经过独立逃生配额门禁。
+    pub fn attach_risk_engine(&self, risk: RiskEngine) {
+        *self.risk_engine.write() = Some(risk);
+    }
+
+    /// 绑定单调订单状态机注册表，统一追踪退场单从 `PendingNew` 到终态/未知态的全生命周期。
+    pub fn attach_order_fsm(&self, fsm: OrderFsmRegistry) {
+        *self.order_fsm.write() = Some(fsm);
     }
 
     /// 为工作节点动态挂载 `redb` 本地持仓持久化钩子，并立即装载重启前遗留的对冲与单腿方向型持仓。
@@ -514,7 +579,7 @@ impl PositionManager {
         );
     }
 
-    /// 按租约真实目标杠杆与子账户映射统一记录对冲持仓或单腿方向型量化持仓。
+    /// 按强类型 `PositionLifecycle` 穷尽路由登记对冲持仓、配对多空组或单腿方向型持仓（覆盖全部 25 算法，绝不遗漏 `PerpSpatialTaker` / `SpatialMakerTaker` / `DislocationWickSniper`！）。
     pub fn record_hedged_opportunity_entry_with_context(
         &self,
         opp: &ArbitrageOpportunity,
@@ -522,18 +587,22 @@ impl PositionManager {
         store: &MarketStore,
         ctx: PositionEntryContext,
     ) {
-        if opp.legs.len() == 1 && opp.route_key.starts_with("quant_") {
-            self.record_directional_quant_entry_with_accounts(opp, report, ctx.scoped_accounts);
-            return;
-        }
-        if opp.resolved_algorithm().is_pair_stat_arb() && opp.legs.len() == 2 {
-            self.record_paired_quant_entry_with_accounts(opp, report, store, ctx.scoped_accounts);
-            return;
-        }
-        let is_lead_basis_mr = opp.route_key.starts_with("lead_basis_mr:");
-        let is_basis_mr = opp.route_key.starts_with("basis_mr:") || is_lead_basis_mr;
-        if report.strategy != StrategyKind::FundingRate && !is_basis_mr {
-            return;
+        match opp.effective_position_lifecycle() {
+            PositionLifecycle::None => return,
+            PositionLifecycle::Directional => {
+                self.record_directional_quant_entry_with_accounts(opp, report, ctx.scoped_accounts);
+                return;
+            }
+            PositionLifecycle::Pair => {
+                self.record_paired_quant_entry_with_accounts(
+                    opp,
+                    report,
+                    store,
+                    ctx.scoped_accounts,
+                );
+                return;
+            }
+            PositionLifecycle::Hedged => {}
         }
         if report.leg_results.len() < 2 {
             return;
@@ -550,6 +619,7 @@ impl PositionManager {
         {
             return;
         }
+        let algo = opp.resolved_algorithm();
         let apr_pct = opp.annualized_yield_pct.unwrap_or(Decimal::ZERO);
         let long_hrs = store.funding_interval_hours(long_leg.exchange, &long_leg.symbol);
         let short_hrs = store.funding_interval_hours(short_leg.exchange, &short_leg.symbol);
@@ -560,30 +630,21 @@ impl PositionManager {
         };
         let long_fx = store.venue_quote_to_usdt_rate(long_leg.exchange, &long_leg.symbol);
         let short_fx = store.venue_quote_to_usdt_rate(short_leg.exchange, &short_leg.symbol);
-        let (archetype, target_basis) = if is_basis_mr {
-            let long_px_usdt = long_leg.avg_fill_price * long_fx;
-            let short_px_usdt = short_leg.avg_fill_price * short_fx;
-            let entry_basis = if long_px_usdt > Decimal::ZERO {
-                ((short_px_usdt - long_px_usdt) / long_px_usdt) * dec!(10000)
-            } else {
-                Decimal::ZERO
-            };
-            let (target, arch_name) = if is_lead_basis_mr {
-                ((entry_basis - opp.gross_edge_bps).round_dp(2), "lead_basis_mr")
-            } else {
-                (
-                    (entry_basis - opp.gross_edge_bps * dec!(0.75)).round_dp(2),
-                    "perp_basis_mr",
-                )
-            };
-            (arch_name.to_string(), Some(target))
-        } else if opp.route_key.starts_with("cross_funding:")
-            || long_leg.instrument == InstrumentType::Perp
-        {
-            ("cross_perp_funding".to_string(), None)
+        let long_px_usdt = long_leg.avg_fill_price * long_fx;
+        let short_px_usdt = short_leg.avg_fill_price * short_fx;
+        let entry_basis = if long_px_usdt > Decimal::ZERO {
+            ((short_px_usdt - long_px_usdt) / long_px_usdt) * dec!(10000)
         } else {
-            ("spot_perp_funding".to_string(), None)
+            Decimal::ZERO
         };
+        let fee_bps = opp
+            .cost_breakdown
+            .map(|c| c.explicit_fee_bps())
+            .unwrap_or(opp.estimated_fees_bps);
+        let exit_plan = opp.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, Some(entry_basis), fee_bps)
+        });
+        let target_basis = exit_plan.as_ref().and_then(|p| p.target_exit_basis_bps);
         self.upsert_hedged_entry(HedgedEntryParams {
             report,
             long_leg,
@@ -591,7 +652,9 @@ impl PositionManager {
             store: Some(store),
             apr_pct,
             funding_interval_hours: eff_interval,
-            position_archetype: archetype,
+            position_archetype: algo.hedged_archetype_tag().to_string(),
+            algorithm: Some(algo),
+            exit_plan,
             target_exit_basis_bps: target_basis,
             target_leverage: ctx.target_leverage,
             scoped_accounts: ctx.scoped_accounts,
@@ -635,7 +698,22 @@ impl PositionManager {
             store: None,
             apr_pct,
             funding_interval_hours,
-            position_archetype: archetype,
+            position_archetype: archetype.clone(),
+            algorithm: Some(if archetype == "cross_perp_funding" {
+                AlgorithmId::CrossPerpFundingArb
+            } else {
+                AlgorithmId::DerivativesFundingLifecycle
+            }),
+            exit_plan: ExitPlan::derive_for_opportunity(
+                if archetype == "cross_perp_funding" {
+                    AlgorithmId::CrossPerpFundingArb
+                } else {
+                    AlgorithmId::DerivativesFundingLifecycle
+                },
+                Decimal::ZERO,
+                None,
+                Decimal::ZERO,
+            ),
             target_exit_basis_bps: None,
             target_leverage: Decimal::ONE,
             scoped_accounts: BTreeMap::new(),
@@ -659,6 +737,8 @@ impl PositionManager {
             apr_pct,
             funding_interval_hours,
             position_archetype,
+            algorithm,
+            exit_plan,
             target_exit_basis_bps,
             target_leverage,
             scoped_accounts,
@@ -668,12 +748,18 @@ impl PositionManager {
             return None;
         }
         let eff_leverage = Self::normalize_position_leverage(target_leverage);
-        let long_fx = store
-            .and_then(|s| s.try_venue_quote_to_usdt_rate_at(long_leg.exchange, &long_leg.symbol, report.timestamp_ms))
-            .unwrap_or(Decimal::ONE);
-        let short_fx = store
-            .and_then(|s| s.try_venue_quote_to_usdt_rate_at(short_leg.exchange, &short_leg.symbol, report.timestamp_ms))
-            .unwrap_or(Decimal::ONE);
+        let long_fx = match store {
+            Some(s) => s
+                .try_venue_quote_to_usdt_rate_at(long_leg.exchange, &long_leg.symbol, report.timestamp_ms)
+                .filter(|r| *r > Decimal::ZERO)?,
+            None => Decimal::ONE,
+        };
+        let short_fx = match store {
+            Some(s) => s
+                .try_venue_quote_to_usdt_rate_at(short_leg.exchange, &short_leg.symbol, report.timestamp_ms)
+                .filter(|r| *r > Decimal::ZERO)?,
+            None => Decimal::ONE,
+        };
         let long_px_usdt = long_leg.avg_fill_price * long_fx;
         let short_px_usdt = short_leg.avg_fill_price * short_fx;
         let entry_basis_bps = if long_px_usdt > Decimal::ZERO {
@@ -708,6 +794,8 @@ impl PositionManager {
             short_exchange: short_ex_opt,
             long_instrument: long_leg.instrument,
             position_archetype,
+            algorithm,
+            exit_plan,
             target_exit_basis_bps,
             symbol: long_leg.symbol.clone(),
             status: PositionStatus::Open,
@@ -729,8 +817,16 @@ impl PositionManager {
             unrealized_basis_pnl_usd: Decimal::ZERO,
             accrued_funding_usd: Decimal::ZERO,
             funding_settlements_count: 0,
+            last_settled_funding_ts_by_venue: BTreeMap::new(),
+            last_authoritative_cum_funding_usd: None,
+            pending_exit_legs: Vec::new(),
+            pending_exit_sent_at_ms: None,
             total_fees_usd: fees.round_dp(4),
             net_pnl_usd: (-fees).round_dp(4),
+            pnl_attribution: arb_types::PnlAttributionBreakdown {
+                explicit_fees_usd: fees.round_dp(4),
+                ..Default::default()
+            },
             opened_at_ms: report.timestamp_ms,
             closed_at_ms: None,
             close_reason: None,
@@ -811,16 +907,31 @@ impl PositionManager {
         if !leg.success || leg.filled_qty <= Decimal::ZERO || leg.avg_fill_price <= Decimal::ZERO {
             return;
         }
-        let (max_hold_ms, tp_bps, sl_bps) =
-            Self::compute_directional_barriers(&opp.route_key, opp.gross_edge_bps);
-        let (trailing_activation_bps, trailing_retrace_bps) =
-            Self::compute_directional_trailing_spec(&opp.route_key);
+        let algo = opp.resolved_algorithm();
+        let fee_bps = opp
+            .cost_breakdown
+            .map(|c| c.explicit_fee_bps())
+            .unwrap_or(opp.estimated_fees_bps);
+        let Some(plan) = opp.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, None, fee_bps)
+        }) else {
+            return;
+        };
+        let (max_hold_ms, tp_bps, sl_bps, trailing_activation_bps, trailing_retrace_bps) = (
+            plan.max_hold_ms,
+            plan.net_take_profit_bps.unwrap_or(dec!(12.0)),
+            plan.net_stop_loss_bps.unwrap_or(-dec!(20.0)),
+            plan.trailing_activation_net_bps,
+            plan.trailing_retrace_bps,
+        );
         let pos = DirectionalLivePosition {
             id: report.execution_id,
             pair_group_id: None,
             opening_strategy_id: report.execution_instance_id.clone(),
             scoped_accounts,
             strategy: report.strategy,
+            algorithm: Some(algo),
+            exit_plan: Some(plan),
             route_key: opp.route_key.clone(),
             exchange: leg.exchange,
             symbol: leg.symbol.clone(),
@@ -837,6 +948,9 @@ impl PositionManager {
             peak_favorable_bps: Decimal::ZERO,
             opened_at_ms: report.timestamp_ms,
             exchange_sighted: false,
+            status: PositionStatus::Open,
+            pending_exit_req: None,
+            pending_exit_sent_at_ms: None,
         };
         let _ = self.persist_directional_position(&pos);
         let mut guard = self.directional_positions.write();
@@ -871,13 +985,29 @@ impl PositionManager {
         if valid_legs.len() != 2 {
             return;
         }
-        let (max_hold_ms, tp_bps, sl_bps) =
-            Self::compute_directional_barriers(&opp.route_key, opp.gross_edge_bps);
+        let algo = opp.resolved_algorithm();
+        let fee_bps = opp
+            .cost_breakdown
+            .map(|c| c.explicit_fee_bps())
+            .unwrap_or(opp.estimated_fees_bps);
+        let Some(plan) = opp.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, None, fee_bps)
+        }) else {
+            return;
+        };
+        let (max_hold_ms, tp_bps, sl_bps) = (
+            plan.max_hold_ms,
+            plan.net_take_profit_bps.unwrap_or(dec!(25.0)),
+            plan.net_stop_loss_bps.unwrap_or(-dec!(35.0)),
+        );
         let group_id = report.execution_id;
         for (idx, leg) in valid_legs.into_iter().enumerate() {
-            let fx = store
+            let Some(fx) = store
                 .try_venue_quote_to_usdt_rate_at(leg.exchange, &leg.symbol, report.timestamp_ms)
-                .unwrap_or(Decimal::ONE);
+                .filter(|r| *r > Decimal::ZERO)
+            else {
+                return;
+            };
             let leg_notional_usd = (leg.filled_qty * leg.avg_fill_price * fx).round_dp(2);
             let leg_id = if idx == 0 { group_id } else { Uuid::new_v4() };
             let pos = DirectionalLivePosition {
@@ -886,6 +1016,8 @@ impl PositionManager {
                 opening_strategy_id: report.execution_instance_id.clone(),
                 scoped_accounts: scoped_accounts.clone(),
                 strategy: report.strategy,
+                algorithm: Some(algo),
+                exit_plan: Some(plan.clone()),
                 route_key: opp.route_key.clone(),
                 exchange: leg.exchange,
                 symbol: leg.symbol.clone(),
@@ -902,6 +1034,9 @@ impl PositionManager {
                 peak_favorable_bps: Decimal::ZERO,
                 opened_at_ms: report.timestamp_ms,
                 exchange_sighted: false,
+                status: PositionStatus::Open,
+                pending_exit_req: None,
+                pending_exit_sent_at_ms: None,
             };
             let _ = self.persist_directional_position(&pos);
             let mut guard = self.directional_positions.write();
@@ -910,68 +1045,6 @@ impl PositionManager {
             } else {
                 guard.push(pos);
             }
-        }
-    }
-
-    fn compute_directional_barriers(route_key: &str, gross_edge_bps: Decimal) -> (i64, Decimal, Decimal) {
-        if route_key.starts_with("quant_as_mm:") {
-            let tp = (gross_edge_bps * dec!(0.78)).clamp(dec!(8.5), dec!(22.0));
-            return (360_000, tp, -dec!(22.0));
-        }
-        if route_key.starts_with("quant_grid:") {
-            let tp = (gross_edge_bps * dec!(0.78)).clamp(dec!(8.0), dec!(26.0));
-            let sl = -(gross_edge_bps * dec!(0.80)).clamp(dec!(12.0), dec!(32.0));
-            return (600_000, tp, sl);
-        }
-        if let Some((hold_ms, tp, sl, _, _)) =
-            Self::resolve_swing_algo_by_route_key(route_key)
-                .and_then(AlgorithmId::swing_trailing_barrier_spec)
-        {
-            return (hold_ms as i64, tp, sl);
-        }
-        if route_key.starts_with("quant_pair_mr:") {
-            let tp = (gross_edge_bps * dec!(0.68)).clamp(dec!(9.0), dec!(24.0));
-            let sl = -(gross_edge_bps * dec!(0.70)).clamp(dec!(12.0), dec!(30.0));
-            return (900_000, tp, sl);
-        }
-        let max_hold_ms = if route_key.starts_with("quant_obi:")
-            || route_key.starts_with("quant_snapback:")
-            || route_key.starts_with("quant_ofi:")
-        {
-            300_000
-        } else {
-            900_000
-        };
-        let eff_gross = gross_edge_bps.max(dec!(16.0));
-        let tp_bps = (eff_gross * dec!(0.85)).max(dec!(14.0));
-        let sl_bps = -(eff_gross * dec!(0.70)).clamp(dec!(12.0), dec!(35.0));
-        (max_hold_ms, tp_bps, sl_bps)
-    }
-
-    /// 按 `route_key` 前缀映射启用统一三屏障与追踪止盈的策略算法枚举，确保实盘与回测共享 `AlgorithmId::swing_trailing_barrier_spec` 单一事实源。
-    fn resolve_swing_algo_by_route_key(route_key: &str) -> Option<AlgorithmId> {
-        if route_key.starts_with("quant_mtf_cta:") {
-            Some(AlgorithmId::QuantMtfTrendTrailing)
-        } else if route_key.starts_with("quant_oi_squeeze:") {
-            Some(AlgorithmId::QuantOiFundingSqueeze)
-        } else if route_key.starts_with("quant_cvd_div:") {
-            Some(AlgorithmId::QuantCvdAbsorptionDivergence)
-        } else if route_key.starts_with("quant_bb_fade:") {
-            Some(AlgorithmId::QuantBollingerLimitFade)
-        } else if route_key.starts_with("quant_hl_cascade:") {
-            Some(AlgorithmId::QuantHlCascade)
-        } else {
-            None
-        }
-    }
-
-    /// 返回中周期波段策略的 Chandelier 追踪止盈参数 `(启动阈值 bps, 最小回撤距离 bps)`；非波段策略返回 `(None, None)`。
-    fn compute_directional_trailing_spec(route_key: &str) -> (Option<Decimal>, Option<Decimal>) {
-        match Self::resolve_swing_algo_by_route_key(route_key)
-            .and_then(AlgorithmId::swing_trailing_barrier_spec)
-        {
-            Some((_, _, _, act, retrace)) => (Some(act), Some(retrace)),
-            None => (None, None),
         }
     }
 
@@ -994,10 +1067,15 @@ impl PositionManager {
                 let Some(mark_px) = mark_opt.filter(|p| *p > Decimal::ZERO) else {
                     continue;
                 };
-                let cur_bps = match pos.side {
+                let cur_gross_bps = match pos.side {
                     Side::Buy => ((mark_px - pos.entry_price) / pos.entry_price) * dec!(10000),
                     Side::Sell => ((pos.entry_price - mark_px) / pos.entry_price) * dec!(10000),
                 };
+                let fee_bps = pos
+                    .exit_plan
+                    .as_ref()
+                    .map_or(Decimal::ZERO, |p| p.round_trip_fee_bps);
+                let cur_bps = cur_gross_bps - fee_bps;
                 if cur_bps > pos.peak_favorable_bps {
                     let prev = pos.peak_favorable_bps;
                     pos.peak_favorable_bps = cur_bps.round_dp(2);
@@ -1012,18 +1090,37 @@ impl PositionManager {
         }
     }
 
-    /// 将崩溃恢复（`ExecutionCrashWal`）对账确认已在交易所完整建仓但尚未登记的意图回灌重建至持仓监控与本地持久化表。
+    /// 将崩溃恢复（`ExecutionCrashWal`）对账确认已在交易所完整建仓但尚未登记的意图按 `PositionLifecycle` 原样重建（保留 WAL 中的 `ExitPlan` 与原始 `dispatched_at_ms` 建仓时间，严禁硬编码 18 bps 或重置计时器！）。
     pub fn rehydrate_recovered_wal_intent(
         &self,
         rep: &OrphanRecoveryReport,
         store: &MarketStore,
         target_leverage: Decimal,
     ) {
-        if rep.recovered_open_legs.is_empty() {
+        if rep.is_exit_intent || rep.recovered_open_legs.is_empty() {
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
-        if rep.expected_legs_count == 1 && rep.recovered_open_legs.len() == 1 {
+        let orig_opened_ms = if rep.dispatched_at_ms > 0 {
+            rep.dispatched_at_ms
+        } else {
+            now_ms
+        };
+        let algo = rep
+            .algorithm
+            .unwrap_or_else(|| AlgorithmId::infer_from_legacy_route(rep.strategy, &rep.route_key));
+        let lifecycle = if algo == AlgorithmId::DislocationWickSniper
+            && rep.expected_legs_count == 1
+        {
+            PositionLifecycle::Directional
+        } else {
+            algo.position_lifecycle()
+        };
+
+        if lifecycle == PositionLifecycle::Directional
+            && rep.expected_legs_count == 1
+            && rep.recovered_open_legs.len() == 1
+        {
             let leg = &rep.recovered_open_legs[0];
             if self
                 .directional_positions
@@ -1033,19 +1130,32 @@ impl PositionManager {
             {
                 return;
             }
-            let (max_hold_ms, tp_bps, sl_bps) =
-                Self::compute_directional_barriers(&rep.route_key, dec!(18.0));
-            let (trailing_activation_bps, trailing_retrace_bps) =
-                Self::compute_directional_trailing_spec(&rep.route_key);
-            let fx = store
+            let Some(plan) = rep.exit_plan.clone().or_else(|| {
+                ExitPlan::derive_for_opportunity(algo, dec!(10.0), None, dec!(10.0))
+            }) else {
+                return;
+            };
+            let (max_hold_ms, tp_bps, sl_bps, trailing_activation_bps, trailing_retrace_bps) = (
+                plan.max_hold_ms,
+                plan.net_take_profit_bps.unwrap_or(dec!(10.0)),
+                plan.net_stop_loss_bps.unwrap_or(-dec!(20.0)),
+                plan.trailing_activation_net_bps,
+                plan.trailing_retrace_bps,
+            );
+            let Some(fx) = store
                 .try_venue_quote_to_usdt_rate_at(leg.request.exchange, &leg.request.symbol, now_ms)
-                .unwrap_or(Decimal::ONE);
+                .filter(|r| *r > Decimal::ZERO)
+            else {
+                return;
+            };
             let pos = DirectionalLivePosition {
                 id: rep.intent_id,
                 pair_group_id: None,
                 opening_strategy_id: rep.instance_id.clone(),
                 scoped_accounts: rep.scoped_accounts.clone(),
                 strategy: rep.strategy,
+                algorithm: Some(algo),
+                exit_plan: Some(plan),
                 route_key: rep.route_key.clone(),
                 exchange: leg.request.exchange,
                 symbol: leg.request.symbol.clone(),
@@ -1060,31 +1170,105 @@ impl PositionManager {
                 trailing_activation_bps,
                 trailing_retrace_bps,
                 peak_favorable_bps: Decimal::ZERO,
-                opened_at_ms: now_ms,
+                opened_at_ms: orig_opened_ms,
                 exchange_sighted: true,
+                status: PositionStatus::Open,
+                pending_exit_req: None,
+                pending_exit_sent_at_ms: None,
             };
             let _ = self.persist_directional_position(&pos);
             self.directional_positions.write().push(pos);
             return;
         }
 
-        let is_lifecycle = rep.strategy == StrategyKind::FundingRate
-            || rep.route_key.starts_with("basis_mr:")
-            || rep.route_key.starts_with("lead_basis_mr:")
-            || rep.route_key.starts_with("funding:")
-            || rep.route_key.starts_with("cross_funding:");
-        if rep.expected_legs_count == 2 && rep.recovered_open_legs.len() == 2 && is_lifecycle {
-            self.rehydrate_recovered_hedged_legs(rep, store, target_leverage, now_ms);
+        if lifecycle == PositionLifecycle::Pair
+            && rep.expected_legs_count == 2
+            && rep.recovered_open_legs.len() == 2
+        {
+            if self
+                .directional_positions
+                .read()
+                .iter()
+                .any(|d| d.pair_group_id == Some(rep.intent_id))
+            {
+                return;
+            }
+            let Some(plan) = rep.exit_plan.clone().or_else(|| {
+                ExitPlan::derive_for_opportunity(algo, dec!(10.0), None, dec!(20.0))
+            }) else {
+                return;
+            };
+            let (max_hold_ms, tp_bps, sl_bps) = (
+                plan.max_hold_ms,
+                plan.net_take_profit_bps.unwrap_or(dec!(25.0)),
+                plan.net_stop_loss_bps.unwrap_or(-dec!(35.0)),
+            );
+            for (idx, leg) in rep.recovered_open_legs.iter().enumerate() {
+                let Some(fx) = store
+                    .try_venue_quote_to_usdt_rate_at(
+                        leg.request.exchange,
+                        &leg.request.symbol,
+                        now_ms,
+                    )
+                    .filter(|r| *r > Decimal::ZERO)
+                else {
+                    return;
+                };
+                let pos = DirectionalLivePosition {
+                    id: if idx == 0 {
+                        rep.intent_id
+                    } else {
+                        Uuid::new_v4()
+                    },
+                    pair_group_id: Some(rep.intent_id),
+                    opening_strategy_id: rep.instance_id.clone(),
+                    scoped_accounts: rep.scoped_accounts.clone(),
+                    strategy: rep.strategy,
+                    algorithm: Some(algo),
+                    exit_plan: Some(plan.clone()),
+                    route_key: rep.route_key.clone(),
+                    exchange: leg.request.exchange,
+                    symbol: leg.request.symbol.clone(),
+                    instrument: leg.request.instrument,
+                    side: leg.request.side,
+                    base_qty: leg.net_filled_qty.normalize(),
+                    entry_price: leg.avg_fill_price,
+                    notional_usd: (leg.net_filled_qty * leg.avg_fill_price * fx).round_dp(2),
+                    take_profit_bps: tp_bps,
+                    stop_loss_bps: sl_bps,
+                    max_hold_ms,
+                    trailing_activation_bps: None,
+                    trailing_retrace_bps: None,
+                    peak_favorable_bps: Decimal::ZERO,
+                    opened_at_ms: orig_opened_ms,
+                    exchange_sighted: true,
+                    status: PositionStatus::Open,
+                    pending_exit_req: None,
+                    pending_exit_sent_at_ms: None,
+                };
+                let _ = self.persist_directional_position(&pos);
+                self.directional_positions.write().push(pos);
+            }
+            return;
+        }
+
+        if lifecycle == PositionLifecycle::Hedged
+            && rep.expected_legs_count == 2
+            && rep.recovered_open_legs.len() == 2
+        {
+            self.rehydrate_recovered_hedged_legs(rep, algo, store, target_leverage, orig_opened_ms);
         }
     }
 
     fn rehydrate_recovered_hedged_legs(
         &self,
         rep: &OrphanRecoveryReport,
+        algo: AlgorithmId,
         store: &MarketStore,
         target_leverage: Decimal,
-        now_ms: i64,
+        opened_at_ms: i64,
     ) {
+        let now_ms = Utc::now().timestamp_millis();
         let (long_rec, short_rec) = if rep.recovered_open_legs[0].request.side == Side::Buy {
             (&rep.recovered_open_legs[0], &rep.recovered_open_legs[1])
         } else {
@@ -1106,22 +1290,38 @@ impl PositionManager {
         if already {
             return;
         }
-        let archetype = if rep.route_key.starts_with("lead_basis_mr:") {
-            "lead_basis_mr"
-        } else if rep.route_key.starts_with("basis_mr:") {
-            "perp_basis_mr"
-        } else if long_rec.request.instrument == InstrumentType::Perp {
-            "cross_perp_funding"
-        } else {
-            "spot_perp_funding"
-        };
-        let fx = store
+        let archetype = algo.hedged_archetype_tag();
+        let Some(long_fx) = store
             .try_venue_quote_to_usdt_rate_at(
                 long_rec.request.exchange,
                 &long_rec.request.symbol,
                 now_ms,
             )
-            .unwrap_or(Decimal::ONE);
+            .filter(|r| *r > Decimal::ZERO)
+        else {
+            return;
+        };
+        let Some(short_fx) = store
+            .try_venue_quote_to_usdt_rate_at(
+                short_rec.request.exchange,
+                &short_rec.request.symbol,
+                now_ms,
+            )
+            .filter(|r| *r > Decimal::ZERO)
+        else {
+            return;
+        };
+        let long_usdt = long_rec.avg_fill_price * long_fx;
+        let short_usdt = short_rec.avg_fill_price * short_fx;
+        let entry_basis = if long_usdt > Decimal::ZERO {
+            (((short_usdt - long_usdt) / long_usdt) * dec!(10000)).round_dp(2)
+        } else {
+            Decimal::ZERO
+        };
+        let exit_plan = rep.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(algo, Decimal::ZERO, Some(entry_basis), Decimal::ZERO)
+        });
+        let target_basis = exit_plan.as_ref().and_then(|p| p.target_exit_basis_bps);
         let mut pos = HedgedPosition {
             opening_strategy_ids: rep.instance_id.iter().cloned().collect(),
             scoped_accounts: rep.scoped_accounts.clone(),
@@ -1131,17 +1331,19 @@ impl PositionManager {
                 .then_some(short_rec.request.exchange),
             long_instrument: long_rec.request.instrument,
             position_archetype: archetype.to_string(),
-            target_exit_basis_bps: archetype.ends_with("basis_mr").then_some(Decimal::ZERO),
+            algorithm: Some(algo),
+            exit_plan,
+            target_exit_basis_bps: target_basis,
             symbol: long_rec.request.symbol.clone(),
             status: PositionStatus::Open,
             base_qty: qty,
-            notional_usd: (qty * long_rec.avg_fill_price * fx).round_dp(2),
+            notional_usd: (qty * long_rec.avg_fill_price * long_fx).round_dp(2),
             entry_spot_price: long_rec.avg_fill_price,
             entry_perp_price: short_rec.avg_fill_price,
-            entry_basis_bps: Decimal::ZERO,
+            entry_basis_bps: entry_basis,
             current_spot_price: long_rec.avg_fill_price,
             current_perp_price: short_rec.avg_fill_price,
-            current_basis_bps: Decimal::ZERO,
+            current_basis_bps: entry_basis,
             current_apr_pct: Decimal::ZERO,
             leverage: Self::normalize_position_leverage(target_leverage),
             margin_ratio_pct: dec!(18.5),
@@ -1152,9 +1354,14 @@ impl PositionManager {
             unrealized_basis_pnl_usd: Decimal::ZERO,
             accrued_funding_usd: Decimal::ZERO,
             funding_settlements_count: 0,
+            last_settled_funding_ts_by_venue: BTreeMap::new(),
+            last_authoritative_cum_funding_usd: None,
+            pending_exit_legs: Vec::new(),
+            pending_exit_sent_at_ms: None,
             total_fees_usd: Decimal::ZERO,
             net_pnl_usd: Decimal::ZERO,
-            opened_at_ms: now_ms,
+            pnl_attribution: arb_types::PnlAttributionBreakdown::default(),
+            opened_at_ms,
             closed_at_ms: None,
             close_reason: None,
         };
@@ -1173,7 +1380,8 @@ impl PositionManager {
             .await
     }
 
-    /// 在持仓绑定的子账户作用域（`with_scoped_accounts`）下以有界 `±150 bps` `IocLimit` 平掉到期单腿持仓；部分成交仅扣减剩余数量并落盘，绝不丢弃未平残仓！
+    /// 在持仓绑定的子账户作用域下通过统一 OMS 网关（逃生配额 + `Closing` 持久化锁 + WAL + `OrderFsm`）平掉到期单腿/配对持仓；
+    /// 对已处于 `Closing` 未知态的仓位仅凭原 `client_order_id` 反查收敛，绝不重发第二笔平仓单引发翻仓！
     pub async fn settle_due_directional_positions_with_vault(
         &self,
         store: &MarketStore,
@@ -1181,55 +1389,377 @@ impl PositionManager {
         vault: Option<&CredentialVault>,
     ) -> Vec<ExecutionReport> {
         let now_ms = Utc::now().timestamp_millis();
+        let mut reports = self
+            .reconcile_closing_directional_positions_with_vault(store, &executor, vault, now_ms)
+            .await;
         self.ratchet_trailing_watermarks(store);
         let due_list: Vec<(DirectionalLivePosition, Decimal, &'static str)> = {
             let guard = self.directional_positions.read();
             Self::collect_due_directional_and_paired_positions(&guard, store, now_ms)
         };
-        let mut reports = Vec::new();
         for (pos, ref_px, barrier_tag) in due_list {
-            let exit_side = pos.side.opposite();
-            let collar_px = self.compute_bounded_exit_limit_price(
-                pos.exchange,
-                &pos.symbol,
-                pos.instrument,
-                exit_side,
-                ref_px,
-            );
-            let close_req = OrderRequest {
-                client_order_id: crate::execution::next_neutral_client_order_id('q'),
-                exchange: pos.exchange,
-                symbol: pos.symbol.clone(),
-                instrument: pos.instrument,
-                side: exit_side,
-                order_type: OrderType::IocLimit,
-                quantity: pos.base_qty,
-                limit_price: Some(collar_px),
-                is_rollback: false,
-                reduce_only: pos.instrument == InstrumentType::Perp,
-            };
-            let exit_res = Self::execute_scoped_exit_leg(
-                &executor,
-                vault,
-                &pos.scoped_accounts,
-                0,
-                close_req,
-            )
-            .await;
-            if !exit_res.success || exit_res.is_ambiguous() || exit_res.filled_qty <= Decimal::ZERO {
+            let Some(rep) = self
+                .dispatch_tracked_directional_exit(
+                    &pos,
+                    ref_px,
+                    barrier_tag,
+                    store,
+                    &executor,
+                    vault,
+                    now_ms,
+                )
+                .await
+            else {
                 continue;
-            }
-            let filled = exit_res.filled_qty.min(pos.base_qty);
-            let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
-            let closed_slice = self.apply_directional_exit_fill(&pos, filled, remaining);
-            reports.push(Self::build_directional_close_report(
-                &closed_slice,
-                exit_res,
-                store,
-                barrier_tag,
-            ));
+            };
+            reports.push(rep);
         }
         reports
+    }
+
+    /// 优先反查处于 `Closing` 未知对账态的单腿/配对持仓（仅凭持久化原 `client_order_id` 查单，绝不重发新单）。
+    async fn reconcile_closing_directional_positions_with_vault(
+        &self,
+        store: &MarketStore,
+        executor: &Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        now_ms: i64,
+    ) -> Vec<ExecutionReport> {
+        const MAX_AMBIGUOUS_EXIT_WAIT_MS: i64 = 60_000;
+        let closing_list: Vec<DirectionalLivePosition> = self
+            .directional_positions
+            .read()
+            .iter()
+            .filter(|p| p.status == PositionStatus::Closing && p.pending_exit_req.is_some())
+            .cloned()
+            .collect();
+        let mut reports = Vec::new();
+        for pos in closing_list {
+            let Some(req) = pos.pending_exit_req.clone() else {
+                continue;
+            };
+            let sent_ms = pos.pending_exit_sent_at_ms.unwrap_or(now_ms);
+            let prog_opt = self
+                .reconcile_scoped_order_once(executor, vault, &pos.scoped_accounts, &req, sent_ms)
+                .await;
+            let Some(prog) = prog_opt else {
+                if now_ms.saturating_sub(sent_ms) >= MAX_AMBIGUOUS_EXIT_WAIT_MS {
+                    self.mark_directional_manual_intervention(pos.id);
+                }
+                continue;
+            };
+            if prog.filled_qty > Decimal::ZERO {
+                let px = if prog.avg_fill_price > Decimal::ZERO {
+                    prog.avg_fill_price
+                } else {
+                    req.limit_price.unwrap_or(pos.entry_price)
+                };
+                let filled = prog.filled_qty.min(pos.base_qty);
+                let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
+                let closed_slice = self.apply_directional_exit_fill(&pos, filled, remaining);
+                self.complete_exit_wal_clean(pos.id);
+                let res = LegExecutionResult {
+                    leg_index: 0,
+                    exchange: pos.exchange,
+                    symbol: pos.symbol.clone(),
+                    instrument: pos.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: filled,
+                    avg_fill_price: px,
+                    fee_usd: Decimal::ZERO,
+                    fee_in_base_qty: Decimal::ZERO,
+                    success: true,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some(prog.exchange_order_id),
+                    error: None,
+                    latency_us: 0,
+                };
+                reports.push(Self::build_directional_close_report(
+                    &closed_slice,
+                    res,
+                    store,
+                    "AMBIGUOUS_EXIT_RECONCILED",
+                ));
+            } else if prog.is_terminal {
+                self.unlock_directional_closing_to_open(pos.id);
+                self.complete_exit_wal_clean(pos.id);
+            } else if now_ms.saturating_sub(sent_ms) >= MAX_AMBIGUOUS_EXIT_WAIT_MS {
+                self.mark_directional_manual_intervention(pos.id);
+            }
+        }
+        reports
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tracked_directional_exit(
+        &self,
+        pos: &DirectionalLivePosition,
+        ref_px: Decimal,
+        barrier_tag: &'static str,
+        store: &MarketStore,
+        executor: &Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        now_ms: i64,
+    ) -> Option<ExecutionReport> {
+        let acc_scope = pos
+            .scoped_accounts
+            .get(&pos.exchange)
+            .map(String::as_str);
+        if let Some(ref risk) = *self.risk_engine.read() {
+            if risk
+                .check_and_consume_escape_quota(acc_scope, pos.exchange, &pos.symbol, now_ms)
+                .is_err()
+            {
+                return None;
+            }
+        }
+        let exit_side = pos.side.opposite();
+        let collar_bps = pos
+            .exit_plan
+            .as_ref()
+            .map(|p| p.normal_exit_collar_bps)
+            .unwrap_or(EXIT_COLLAR_BPS);
+        let collar_px = self.compute_bounded_exit_limit_price_with_bps(
+            pos.exchange,
+            &pos.symbol,
+            pos.instrument,
+            exit_side,
+            ref_px,
+            collar_bps,
+        );
+        let close_req = OrderRequest {
+            client_order_id: crate::execution::next_neutral_client_order_id('q'),
+            exchange: pos.exchange,
+            symbol: pos.symbol.clone(),
+            instrument: pos.instrument,
+            side: exit_side,
+            order_type: OrderType::IocLimit,
+            quantity: pos.base_qty,
+            limit_price: Some(collar_px),
+            is_rollback: false,
+            reduce_only: pos.instrument == InstrumentType::Perp,
+        };
+        if !self.lock_directional_for_exit(pos.id, &close_req, now_ms) {
+            return None;
+        }
+        if let Err(err) = self.persist_exit_wal_record(
+            pos.id,
+            pos.opening_strategy_id.clone(),
+            pos.strategy,
+            pos.algorithm,
+            &pos.route_key,
+            pos.scoped_accounts.clone(),
+            vec![close_req.clone()],
+            now_ms,
+        ) {
+            tracing::error!(position_id = %pos.id, error = %err, "退场 WAL 落盘失败，Fail-Closed 阻断平仓发单");
+            self.unlock_directional_closing_to_open(pos.id);
+            return None;
+        }
+        self.register_exit_in_fsm(
+            acc_scope.unwrap_or("venue-default"),
+            pos.opening_strategy_id.as_deref(),
+            &close_req,
+            now_ms,
+        );
+
+        let exit_res = Self::execute_scoped_exit_leg(
+            executor,
+            vault,
+            &pos.scoped_accounts,
+            0,
+            close_req.clone(),
+        )
+        .await;
+        self.update_exit_in_fsm(&close_req, &exit_res);
+
+        if exit_res.is_ambiguous() {
+            tracing::warn!(
+                position_id = %pos.id,
+                coid = %close_req.client_order_id,
+                "方向仓退场单仍处于 Ambiguous 状态，已锁定 Closing 禁止下一轮心跳重复发单"
+            );
+            return None;
+        }
+        if !exit_res.success || exit_res.filled_qty <= Decimal::ZERO {
+            self.unlock_directional_closing_to_open(pos.id);
+            self.complete_exit_wal_clean(pos.id);
+            return None;
+        }
+        let filled = exit_res.filled_qty.min(pos.base_qty);
+        let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
+        let closed_slice = self.apply_directional_exit_fill(pos, filled, remaining);
+        self.complete_exit_wal_clean(pos.id);
+        Some(Self::build_directional_close_report(
+            &closed_slice,
+            exit_res,
+            store,
+            barrier_tag,
+        ))
+    }
+
+    fn lock_directional_for_exit(
+        &self,
+        pos_id: Uuid,
+        req: &OrderRequest,
+        now_ms: i64,
+    ) -> bool {
+        let updated_opt = {
+            let mut guard = self.directional_positions.write();
+            let Some(slot) = guard.iter_mut().find(|d| d.id == pos_id) else {
+                return false;
+            };
+            if slot.status != PositionStatus::Open {
+                return false;
+            }
+            slot.status = PositionStatus::Closing;
+            slot.pending_exit_req = Some(req.clone());
+            slot.pending_exit_sent_at_ms = Some(now_ms);
+            Some(slot.clone())
+        };
+        if let Some(updated) = updated_opt {
+            let _ = self.persist_directional_position(&updated);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unlock_directional_closing_to_open(&self, pos_id: Uuid) {
+        let updated_opt = {
+            let mut guard = self.directional_positions.write();
+            let Some(slot) = guard.iter_mut().find(|d| d.id == pos_id) else {
+                return;
+            };
+            slot.status = PositionStatus::Open;
+            slot.pending_exit_req = None;
+            slot.pending_exit_sent_at_ms = None;
+            Some(slot.clone())
+        };
+        if let Some(updated) = updated_opt {
+            let _ = self.persist_directional_position(&updated);
+        }
+    }
+
+    fn mark_directional_manual_intervention(&self, pos_id: Uuid) {
+        let updated_opt = {
+            let mut guard = self.directional_positions.write();
+            let Some(slot) = guard.iter_mut().find(|d| d.id == pos_id) else {
+                return;
+            };
+            slot.status = PositionStatus::ManualInterventionRequired;
+            Some(slot.clone())
+        };
+        if let Some(updated) = updated_opt {
+            let _ = self.persist_directional_position(&updated);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn persist_exit_wal_record(
+        &self,
+        pos_id: Uuid,
+        instance_id: Option<String>,
+        strategy: StrategyKind,
+        algorithm: Option<AlgorithmId>,
+        route_key: &str,
+        scoped_accounts: BTreeMap<ExchangeId, String>,
+        legs: Vec<OrderRequest>,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        let Some(ref wal) = *self.crash_wal.read() else {
+            return Ok(());
+        };
+        let rec = InFlightDualLegWalRecord {
+            intent_id: pos_id,
+            instance_id,
+            strategy,
+            algorithm,
+            exit_plan: None,
+            is_exit_intent: true,
+            target_position_id: Some(pos_id),
+            route_key: format!("exit:{}", route_key),
+            expected_legs_count: legs.len(),
+            scoped_accounts,
+            legs,
+            rollback_legs: Vec::new(),
+            dispatched_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            phase: WalIntentPhase::DispatchedInFlight,
+            recovery_note: None,
+        };
+        wal.record_intent_before_dispatch(&rec)
+    }
+
+    pub(super) fn complete_exit_wal_clean(&self, pos_id: Uuid) {
+        if let Some(ref wal) = *self.crash_wal.read() {
+            let _ = wal.mark_intent_completed_clean(pos_id);
+        }
+    }
+
+    pub(super) fn register_exit_in_fsm(
+        &self,
+        acc_scope: &str,
+        instance_id: Option<&str>,
+        req: &OrderRequest,
+        now_ms: i64,
+    ) {
+        if let Some(ref fsm) = *self.order_fsm.read() {
+            fsm.register_pending_order_for_instance(acc_scope, instance_id, req, now_ms);
+        }
+    }
+
+    pub(super) fn update_exit_in_fsm(&self, req: &OrderRequest, res: &LegExecutionResult) {
+        let Some(ref fsm) = *self.order_fsm.read() else {
+            return;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        if res.is_ambiguous() {
+            let _ = fsm.mark_ambiguous(&req.client_order_id, now_ms);
+            return;
+        }
+        let next_state = if res.success && res.filled_qty >= req.quantity {
+            OrderLifecycleState::Filled
+        } else if res.success {
+            OrderLifecycleState::Canceled
+        } else {
+            OrderLifecycleState::Rejected
+        };
+        let _ = fsm.apply_update_input(
+            &req.client_order_id,
+            OrderFsmUpdateInput {
+                exchange_order_id: res.exchange_order_id.as_deref(),
+                next_state,
+                reported_cum_filled: res.filled_qty,
+                reported_avg_px: res.avg_fill_price,
+                reported_cum_fee_usd: res.fee_usd,
+                event_ts_ms: now_ms,
+            },
+        );
+    }
+
+    async fn reconcile_scoped_order_once(
+        &self,
+        executor: &Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        scoped_accounts: &BTreeMap<ExchangeId, String>,
+        req: &OrderRequest,
+        sent_ms: i64,
+    ) -> Option<crate::types::MakerOrderProgress> {
+        let exec = Arc::clone(executor);
+        let req_owned = req.clone();
+        let fut = async move { exec.reconcile_ambiguous_order(&req_owned, sent_ms).await };
+        if let Some(v) = vault.filter(|_| !scoped_accounts.is_empty()) {
+            let map: HashMap<ExchangeId, String> = scoped_accounts
+                .iter()
+                .map(|(&ex, acct)| (ex, acct.clone()))
+                .collect();
+            v.with_scoped_accounts(map, fut).await
+        } else {
+            fut.await
+        }
     }
 
     fn matches_directional_unwind_scope(
@@ -1398,6 +1928,9 @@ impl PositionManager {
                     let ratio = (remaining_qty / slot.base_qty).max(Decimal::ZERO);
                     slot.base_qty = remaining_qty;
                     slot.notional_usd = (slot.notional_usd * ratio).round_dp(2);
+                    slot.status = PositionStatus::Open;
+                    slot.pending_exit_req = None;
+                    slot.pending_exit_sent_at_ms = None;
                     updated_opt = Some(slot.clone());
                 }
             }
@@ -1470,7 +2003,7 @@ impl PositionManager {
         }
     }
 
-    /// 计算带 `±150 bps` 滑点保护领口并按交易所 `price_tick` 对齐的退场 `IocLimit` 限价。
+    /// 计算带默认紧急 `±150 bps` 滑点保护领口并按交易所 `price_tick` 对齐的退场 `IocLimit` 限价。
     pub(super) fn compute_bounded_exit_limit_price(
         &self,
         exchange: ExchangeId,
@@ -1479,10 +2012,31 @@ impl PositionManager {
         side: Side,
         ref_px: Decimal,
     ) -> Decimal {
+        self.compute_bounded_exit_limit_price_with_bps(
+            exchange,
+            symbol,
+            instrument,
+            side,
+            ref_px,
+            EXIT_COLLAR_BPS,
+        )
+    }
+
+    /// 按显式滑点领口（正常退场使用 `ExitPlan.normal_exit_collar_bps`，紧急强平护盾使用 `150 bps`）对齐退场 `IocLimit` 限价。
+    pub(super) fn compute_bounded_exit_limit_price_with_bps(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+        side: Side,
+        ref_px: Decimal,
+        collar_bps: Decimal,
+    ) -> Decimal {
         let base_px = ref_px.max(dec!(0.00000001));
+        let eff_collar = collar_bps.clamp(dec!(2.0), EXIT_COLLAR_BPS);
         let raw_px = match side {
-            Side::Buy => base_px * (Decimal::ONE + EXIT_COLLAR_BPS / dec!(10000)),
-            Side::Sell => base_px * (Decimal::ONE - EXIT_COLLAR_BPS / dec!(10000)),
+            Side::Buy => base_px * (Decimal::ONE + eff_collar / dec!(10000)),
+            Side::Sell => base_px * (Decimal::ONE - eff_collar / dec!(10000)),
         };
         if let Some(ref cat) = *self.catalog.read() {
             if let Some(spec) = cat.get(exchange, symbol, instrument) {
@@ -1511,6 +2065,9 @@ impl PositionManager {
         let mut due = Vec::new();
         let mut visited_groups: Vec<Uuid> = Vec::new();
         for pos in positions {
+            if pos.status != PositionStatus::Open {
+                continue;
+            }
             let Some(gid) = pos.pair_group_id else {
                 if let Some(hit) = Self::check_directional_barrier(pos, store, now_ms) {
                     due.push(hit);
@@ -1579,10 +2136,16 @@ impl PositionManager {
         }
 
         let tag_opt = if all_quoted && total_notional > Decimal::ZERO {
-            let pair_bps = weighted_bps / total_notional;
-            if pair_bps >= first.take_profit_bps {
+            let pair_gross_bps = weighted_bps / total_notional;
+            if let Some(ref plan) = first.exit_plan {
+                plan.evaluate_directional_net_barrier(
+                    pair_gross_bps,
+                    first.peak_favorable_bps,
+                    now_ms.saturating_sub(first.opened_at_ms),
+                )
+            } else if pair_gross_bps >= first.take_profit_bps {
                 Some("TAKE_PROFIT")
-            } else if pair_bps <= first.stop_loss_bps {
+            } else if pair_gross_bps <= first.stop_loss_bps {
                 Some("STOP_LOSS")
             } else if timed_out {
                 Some("TIME_HORIZON")
@@ -1618,10 +2181,21 @@ impl PositionManager {
             Side::Sell => b.best_ask().map(|l| l.price),
         });
         if let Some(mark_px) = mark_opt.filter(|p| *p > Decimal::ZERO) {
-            let cur_bps = match pos.side {
+            let cur_gross_bps = match pos.side {
                 Side::Buy => ((mark_px - pos.entry_price) / pos.entry_price) * dec!(10000),
                 Side::Sell => ((pos.entry_price - mark_px) / pos.entry_price) * dec!(10000),
             };
+            if let Some(ref plan) = pos.exit_plan {
+                if let Some(tag) = plan.evaluate_directional_net_barrier(
+                    cur_gross_bps,
+                    pos.peak_favorable_bps,
+                    now_ms.saturating_sub(pos.opened_at_ms),
+                ) {
+                    return Some((pos.clone(), mark_px, tag));
+                }
+                return None;
+            }
+            let cur_bps = cur_gross_bps;
             if cur_bps >= pos.take_profit_bps {
                 return Some((pos.clone(), mark_px, "TAKE_PROFIT"));
             }
@@ -1743,8 +2317,18 @@ mod tests {
         mgr.reconcile_from_live_perp_positions(&live_legs, &store, &pairs);
         assert_eq!(mgr.open_count(), 0);
 
-        // 2. 双腿盘口到达但资金费率尚未到达：正常重建持仓，且即使超过 10s 宽限期也不得误触发低年化平仓
+        // 2. 双腿盘口（及 Hyperliquid USDC 结算所需的实时 USDC/USDT 汇率盘口）到达但资金费率尚未到达：正常重建持仓
         let now_ms = Utc::now().timestamp_millis();
+        store.update_book(OrderBookSnapshot {
+            exchange: ExchangeId::Binance,
+            symbol: "USDC/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel::new(dec!(0.9999), dec!(100_000))],
+            asks: vec![PriceLevel::new(dec!(1.0001), dec!(100_000))],
+            timestamp_ms: now_ms,
+            sequence: 1,
+            source: FeedSource::LiveWs,
+        });
         store.update_book(sample_book(
             ExchangeId::Hyperliquid,
             "ATOM/USDT",
@@ -1983,6 +2567,9 @@ mod tests {
             annualized_yield_pct: None,
             legs: Vec::new(),
             detected_at_ms: rep.timestamp_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         mgr.record_hedged_opportunity_entry_with_leverage(&opp, &rep, &store, dec!(5.0));
         assert_eq!(mgr.open_count(), 1);
@@ -2103,6 +2690,9 @@ mod tests {
                     reduce_only: false,
                 }],
                 detected_at_ms: now_ms - 5_000,
+                intent_kind: crate::types::OpportunityIntentKind::Entry,
+                exit_plan: None,
+                cost_breakdown: None,
             };
             let rep = ExecutionReport {
                 execution_id: Uuid::new_v4(),
@@ -2400,6 +2990,9 @@ mod tests {
                 reduce_only: false,
             }],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         let rep = ExecutionReport {
             execution_id: Uuid::new_v4(),
@@ -2552,6 +3145,9 @@ mod tests {
                 },
             ],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         let exec_id = Uuid::new_v4();
         let rep = ExecutionReport {
@@ -2717,6 +3313,9 @@ mod tests {
             annualized_yield_pct: None,
             legs: vec![],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         let open_rep = ExecutionReport {
             execution_id: Uuid::new_v4(),
@@ -2776,7 +3375,7 @@ mod tests {
         assert!(reps_rally.is_empty());
         assert_eq!(
             mgr.all_directional_positions()[0].peak_favorable_bps,
-            dec!(80.00)
+            dec!(71.00)
         );
 
         // 2. 从高点回撤至 100.45 (+45 bps <= 80 - 28.8 = 51.2 bps) => 触发 TRAILING_STOP 锁定正向收益！
@@ -2842,6 +3441,8 @@ mod tests {
             opening_strategy_id: Some("live-tyo-hl-quant-bb-fade".to_string()),
             scoped_accounts: BTreeMap::new(),
             strategy: StrategyKind::Dislocation,
+            algorithm: Some(AlgorithmId::QuantBollingerLimitFade),
+            exit_plan: None,
             route_key: "quant_bb_fade:hyperliquid:LTC/USDT:LONG".to_string(),
             exchange: ExchangeId::Hyperliquid,
             symbol: "LTC/USDT".to_string(),
@@ -2858,6 +3459,9 @@ mod tests {
             peak_favorable_bps: Decimal::ZERO,
             opened_at_ms: now_ms,
             exchange_sighted: true,
+            status: PositionStatus::Open,
+            pending_exit_req: None,
+            pending_exit_sent_at_ms: None,
         };
         mgr.directional_positions.write().push(pos);
 
@@ -2893,24 +3497,324 @@ mod tests {
 
     #[test]
     fn bb_fade_and_hl_cascade_barriers_match_ssot_trailing_spec() {
-        let (bb_hold, bb_tp, bb_sl) =
-            PositionManager::compute_directional_barriers("quant_bb_fade:ETH/USDT:long:binance", dec!(20));
-        let (bb_act, bb_ret) =
-            PositionManager::compute_directional_trailing_spec("quant_bb_fade:ETH/USDT:long:binance");
-        assert_eq!(bb_hold, 1_800_000);
-        assert_eq!(bb_tp, dec!(36.0));
-        assert_eq!(bb_sl, -dec!(50.0));
-        assert_eq!(bb_act, Some(dec!(20.0)));
-        assert_eq!(bb_ret, Some(dec!(8.0)));
+        let bb_plan = ExitPlan::derive_for_opportunity(
+            AlgorithmId::QuantBollingerLimitFade,
+            dec!(20),
+            None,
+            dec!(10),
+        )
+        .expect("bb fade exit plan");
+        assert_eq!(bb_plan.max_hold_ms, 1_800_000);
+        assert_eq!(bb_plan.net_take_profit_bps, Some(dec!(36.0)));
+        assert_eq!(bb_plan.net_stop_loss_bps, Some(-dec!(50.0)));
+        assert_eq!(bb_plan.trailing_activation_net_bps, Some(dec!(20.0)));
+        assert_eq!(bb_plan.trailing_retrace_bps, Some(dec!(8.0)));
 
-        let (cas_hold, cas_tp, cas_sl) =
-            PositionManager::compute_directional_barriers("quant_hl_cascade:SOL/USDT:long:hyperliquid", dec!(25));
-        let (cas_act, cas_ret) =
-            PositionManager::compute_directional_trailing_spec("quant_hl_cascade:SOL/USDT:long:hyperliquid");
-        assert_eq!(cas_hold, 1_800_000);
-        assert_eq!(cas_tp, dec!(120.0));
-        assert_eq!(cas_sl, -dec!(45.0));
-        assert_eq!(cas_act, Some(dec!(28.0)));
-        assert_eq!(cas_ret, Some(dec!(11.0)));
+        let cas_plan = ExitPlan::derive_for_opportunity(
+            AlgorithmId::QuantHlCascade,
+            dec!(25),
+            None,
+            dec!(10),
+        )
+        .expect("hl cascade exit plan");
+        assert_eq!(cas_plan.max_hold_ms, 1_800_000);
+        assert_eq!(cas_plan.net_take_profit_bps, Some(dec!(120.0)));
+        assert_eq!(cas_plan.net_stop_loss_bps, Some(-dec!(45.0)));
+        assert_eq!(cas_plan.trailing_activation_net_bps, Some(dec!(28.0)));
+        assert_eq!(cas_plan.trailing_retrace_bps, Some(dec!(11.0)));
+    }
+
+    #[test]
+    fn p0_1_hedged_spatial_maker_and_dislocation_register_exit_and_recover_from_wal() {
+        let store = MarketStore::new();
+        let now_ms = Utc::now().timestamp_millis();
+        store.update_book(sample_book(
+            ExchangeId::Binance,
+            "ETH/USDT",
+            dec!(2000),
+            dec!(2000.2),
+            now_ms,
+        ));
+        store.update_book(sample_book(
+            ExchangeId::Okx,
+            "ETH/USDT",
+            dec!(2005),
+            dec!(2005.2),
+            now_ms,
+        ));
+
+        for (algo, rk, strat) in [
+            (
+                AlgorithmId::PerpSpatialTaker,
+                "perp_spatial:ETH/USDT:binance:okx",
+                StrategyKind::Spatial,
+            ),
+            (
+                AlgorithmId::SpatialMakerTaker,
+                "maker_taker:ETH/USDT:buy-binance:sell-okx",
+                StrategyKind::Spatial,
+            ),
+            (
+                AlgorithmId::DislocationWickSniper,
+                "dislocation:ETH/USDT:binance:okx",
+                StrategyKind::Dislocation,
+            ),
+        ] {
+            let mgr = PositionManager::new_in_memory();
+            let mut rep = seed_spot_perp_funding_report(dec!(1.0));
+            rep.strategy = strat;
+            rep.timestamp_ms = now_ms - 5_000;
+            rep.leg_results[0].instrument = InstrumentType::Perp;
+            rep.leg_results[0].avg_fill_price = dec!(2000);
+            rep.leg_results[1].avg_fill_price = dec!(2005);
+            let opp = ArbitrageOpportunity {
+                id: rep.opportunity_id,
+                strategy: strat,
+                algorithm: Some(algo),
+                route_key: rk.to_string(),
+                summary: format!("{algo:?}"),
+                gross_edge_bps: dec!(25),
+                estimated_fees_bps: dec!(8),
+                net_edge_bps: dec!(17),
+                notional_usd: dec!(2000),
+                expected_profit_usd: dec!(3.4),
+                annualized_yield_pct: None,
+                legs: vec![
+                    crate::types::PlannedLeg {
+                        leg_index: 0,
+                        exchange: ExchangeId::Binance,
+                        symbol: "ETH/USDT".into(),
+                        instrument: InstrumentType::Perp,
+                        side: Side::Buy,
+                        expected_price: dec!(2000),
+                        quantity: dec!(1.0),
+                        client_order_id: None,
+                        reduce_only: false,
+                    },
+                    crate::types::PlannedLeg {
+                        leg_index: 1,
+                        exchange: ExchangeId::Okx,
+                        symbol: "ETH/USDT".into(),
+                        instrument: InstrumentType::Perp,
+                        side: Side::Sell,
+                        expected_price: dec!(2005),
+                        quantity: dec!(1.0),
+                        client_order_id: None,
+                        reduce_only: false,
+                    },
+                ],
+                detected_at_ms: rep.timestamp_ms,
+                intent_kind: crate::types::OpportunityIntentKind::Entry,
+                exit_plan: ExitPlan::derive_for_opportunity(algo, dec!(17), Some(dec!(25)), dec!(8)),
+                cost_breakdown: None,
+            };
+            mgr.record_hedged_opportunity_entry(&opp, &rep, &store);
+            assert_eq!(mgr.open_count(), 1, "{algo:?} must register in PositionManager");
+            assert!(
+                mgr.has_open_opportunity_position(&opp),
+                "{algo:?} must block duplicate entry on same symbol"
+            );
+            // 价差收敛至 0 bps -> mark_to_market 必须自动触发平仓！
+            let mut conv_bn = sample_book(
+                ExchangeId::Binance,
+                "ETH/USDT",
+                dec!(2002),
+                dec!(2002.1),
+                now_ms + 100,
+            );
+            conv_bn.sequence = 10;
+            store.update_book(conv_bn);
+            let mut conv_okx = sample_book(
+                ExchangeId::Okx,
+                "ETH/USDT",
+                dec!(2001.9),
+                dec!(2002.0),
+                now_ms + 100,
+            );
+            conv_okx.sequence = 10;
+            store.update_book(conv_okx);
+            let due = mgr.mark_to_market(&store, dec!(5.0));
+            assert_eq!(due.len(), 1, "{algo:?} must auto-exit on convergence");
+        }
+    }
+
+    #[test]
+    fn p0_7_live_auto_exit_apr_respects_5pct_and_funding_settlement_is_idempotent() {
+        let store = MarketStore::new();
+        let pf = AccountPortfolio::new_live();
+        let mgr = PositionManager::new_in_memory();
+        let now_ms = Utc::now().timestamp_millis();
+        let opened_ms = now_ms - 5 * 3_600_000; // 持仓 5 小时 > 4h 锁仓门槛
+        let mut rep = seed_spot_perp_funding_report(dec!(1.0));
+        rep.timestamp_ms = opened_ms;
+        mgr.record_funding_entry(&rep, dec!(25.0));
+
+        // 1. 8h 结算边界在 opened_ms + 4h 处：连续调用 50 次 settle_funding_interval_at，必须严格只计息 1 次！
+        let boundary_ms = opened_ms + 4 * 3_600_000;
+        store.update_funding(FundingRateTick {
+            exchange: ExchangeId::Okx,
+            symbol: "ETH/USDT".into(),
+            funding_rate: dec!(0.0002), // 2 bps -> ~21.9% APR
+            mark_price: dec!(2000),
+            index_price: dec!(2000),
+            next_funding_time_ms: boundary_ms + 8 * 3_600_000,
+            timestamp_ms: now_ms,
+            source: FeedSource::Simulated,
+        });
+        let first = mgr.settle_funding_interval_at(&store, &pf, now_ms);
+        assert!(first > Decimal::ZERO);
+        for _ in 0..50 {
+            assert_eq!(mgr.settle_funding_interval_at(&store, &pf, now_ms), Decimal::ZERO);
+        }
+        assert_eq!(mgr.all_positions()[0].funding_settlements_count, 1);
+
+        // 2. 年化跌至 ~3.28% (<= 配置的 5.0% auto_exit_apr_pct，虽仍 > 0%)，LiveWorker 必须触发自动退出！
+        store.update_funding(FundingRateTick {
+            exchange: ExchangeId::Okx,
+            symbol: "ETH/USDT".into(),
+            funding_rate: dec!(0.00003), // 3.285% APR
+            mark_price: dec!(2000),
+            index_price: dec!(2000),
+            next_funding_time_ms: boundary_ms + 8 * 3_600_000,
+            timestamp_ms: now_ms + 1000,
+            source: FeedSource::Simulated,
+        });
+        let due = mgr.mark_to_market(&store, dec!(5.0));
+        assert_eq!(
+            due.len(),
+            1,
+            "LiveWorker must honor configured 5% auto_exit_apr_pct without .min(0) clamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_8_ambiguous_directional_exit_locks_closing_and_never_resends_duplicate_order() {
+        struct AlwaysAmbiguousExitExec {
+            execute_calls: parking_lot::Mutex<usize>,
+            reconcile_calls: parking_lot::Mutex<usize>,
+            resolve_as_filled: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeExecutor for AlwaysAmbiguousExitExec {
+            async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+                *self.execute_calls.lock() += 1;
+                LegExecutionResult {
+                    leg_index,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: Decimal::ZERO,
+                    fee_usd: Decimal::ZERO,
+                    fee_in_base_qty: Decimal::ZERO,
+                    success: false,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::AmbiguousTimeout,
+                    exchange_order_id: None,
+                    error: Some("504 timeout".into()),
+                    latency_us: 1000,
+                }
+            }
+
+            async fn reconcile_ambiguous_order(
+                &self,
+                req: &OrderRequest,
+                _sent_at_ms: i64,
+            ) -> Option<crate::types::MakerOrderProgress> {
+                *self.reconcile_calls.lock() += 1;
+                if self.resolve_as_filled.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(crate::types::MakerOrderProgress {
+                        exchange_order_id: "late-confirmed-1".into(),
+                        filled_qty: req.quantity,
+                        avg_fill_price: dec!(105.0),
+                        is_terminal: true,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+
+        let store = MarketStore::new();
+        let now_ms = Utc::now().timestamp_millis();
+        store.update_book(sample_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            dec!(105.0),
+            dec!(105.02),
+            now_ms,
+        ));
+        let mgr = PositionManager::new_in_memory();
+        let pos = DirectionalLivePosition {
+            id: Uuid::new_v4(),
+            pair_group_id: None,
+            opening_strategy_id: Some("inst-ambig".into()),
+            scoped_accounts: BTreeMap::new(),
+            strategy: StrategyKind::Dislocation,
+            algorithm: Some(AlgorithmId::QuantObiReversal),
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::QuantObiReversal,
+                dec!(10.0),
+                None,
+                dec!(8.0),
+            ),
+            route_key: "quant_obi:SOL/USDT:binance:long".into(),
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".into(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            base_qty: dec!(1.0),
+            entry_price: dec!(100.0),
+            notional_usd: dec!(100.0),
+            take_profit_bps: dec!(10.0),
+            stop_loss_bps: dec!(-15.0),
+            max_hold_ms: 300_000,
+            trailing_activation_bps: None,
+            trailing_retrace_bps: None,
+            peak_favorable_bps: Decimal::ZERO,
+            opened_at_ms: now_ms - 5_000,
+            exchange_sighted: true,
+            status: PositionStatus::Open,
+            pending_exit_req: None,
+            pending_exit_sent_at_ms: None,
+        };
+        mgr.directional_positions.write().push(pos);
+
+        let exec = Arc::new(AlwaysAmbiguousExitExec {
+            execute_calls: parking_lot::Mutex::new(0),
+            reconcile_calls: parking_lot::Mutex::new(0),
+            resolve_as_filled: std::sync::atomic::AtomicBool::new(false),
+        });
+        // 第 1 轮：发单超时未知 -> 锁定 Closing
+        let r1 = mgr
+            .settle_due_directional_positions(&store, exec.clone())
+            .await;
+        assert!(r1.is_empty());
+        assert_eq!(*exec.execute_calls.lock(), 1);
+        assert_eq!(mgr.all_directional_positions()[0].status, PositionStatus::Closing);
+
+        // 第 2 轮（模拟 2 秒后心跳）：绝不能发第 2 笔 execute_order，只允许查单 reconcile！
+        let r2 = mgr
+            .settle_due_directional_positions(&store, exec.clone())
+            .await;
+        assert!(r2.is_empty());
+        assert_eq!(
+            *exec.execute_calls.lock(),
+            1,
+            "Ambiguous Closing position must NEVER emit a duplicate exit order"
+        );
+
+        // 第 3 轮：交易所延迟确认原单已成交 -> 干净核销删仓，execute_calls 仍严格为 1！
+        exec.resolve_as_filled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r3 = mgr
+            .settle_due_directional_positions(&store, exec.clone())
+            .await;
+        assert_eq!(r3.len(), 1);
+        assert_eq!(*exec.execute_calls.lock(), 1);
+        assert!(mgr.all_directional_positions().is_empty());
     }
 }

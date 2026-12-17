@@ -13,6 +13,7 @@ use rust_decimal_macros::dec;
 use uuid::Uuid;
 
 use crate::config::ExchangesConfig;
+use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::plugin::{quantize_leg_price, quantize_leg_qty_floor, MarketSpecProvider};
 use crate::quant::feature_store::QuantFeatureCollector;
@@ -20,8 +21,8 @@ use crate::quant::ml_trainer::{
     extract_ml_features_from_snapshot, QuantAutoTrainer, QuantGbdtModel,
 };
 use crate::quant::ranging::{
-    evaluate_adaptive_atr_grid, evaluate_as_inventory_market_maker, evaluate_bollinger_limit_fade,
-    evaluate_cointegrated_pair_mr, RangingEvalContext,
+    evaluate_adaptive_atr_grid_ladder, evaluate_avellaneda_stoikov_quotes,
+    evaluate_bollinger_limit_fade, evaluate_cointegrated_pair_mr, RangingEvalContext,
 };
 use crate::quant::swing::{
     evaluate_cvd_absorption_divergence, evaluate_mtf_trend_trailing, evaluate_oi_funding_squeeze,
@@ -31,17 +32,23 @@ use crate::quant::{
     FEATURE_SAMPLE_INTERVAL_MS, LABEL_HORIZON_15M_MS, LABEL_HORIZON_5M_MS,
 };
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType, PlannedLeg, Side,
-    StrategyKind,
+    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, ExitPlan, InstrumentType,
+    OpportunityIntentKind, PlannedLeg, RoundTripCost, Side, StrategyKind,
 };
 
 const MIN_WARM_BARS_FOR_SIGNALS: usize = 4;
 pub(super) const DEFAULT_QUANT_NOTIONAL_USD: f64 = 1000.0;
+/// 单笔量化信号默认风险预算（美元），用于 `notional = risk_budget / (SL_bps / 10_000)` 动态仓位缩放（P1 #11）。
+const DEFAULT_QUANT_RISK_BUDGET_USD: f64 = 2.0;
+
+/// 基于止损幅度 `sl_bps` 计算风险预算名义本金（替代固定 `$1,000` 一刀切，钳位 `[100, 2500]` USD）。
+pub(super) fn compute_risk_budget_notional_usd(sl_bps: f64) -> f64 {
+    let sl_frac = (sl_bps.abs().max(10.0)) / BPS_SCALE_F64;
+    (DEFAULT_QUANT_RISK_BUDGET_USD / sl_frac).clamp(100.0, 2_500.0)
+}
 /// Hyperliquid 链上强平瀑布与拥挤反转策略在中市值合约前 5 档盘口下的严格 L2 VWAP 最低探测名义金额（美元，严禁回退 BBO；下游实盘租约缩放阶段会按策略真实 `order_notional_usd` 二次穿透复核）。
 const MIN_HL_CASCADE_L2_NOTIONAL_USD: f64 = 100.0;
 pub(super) const CROSS_STABLE_QUANT_FX_CUSHION_BPS: f32 = 0.5;
-const XS_MIN_SCORE_GAP: f32 = 2.1;
-const XS_MIN_NET_BPS: f32 = 6.0;
 const OBI_ZSCORE_THRESHOLD: f32 = 2.15;
 const OBI_MIN_1M_MOVE_BPS: f32 = 14.0;
 const OBI_BOOK_RATIO_THRESHOLD: f32 = 0.24;
@@ -83,8 +90,15 @@ struct PaperMarkoutTicket {
     route_key: String,
     due_at_ms: i64,
     notional_usd: f64,
+    /// 仅包含往返手续费 + FX + tick drag（不含已体现在入场/退场 VWAP 中的点差，避免重复扣费，P0 #6）。
     round_trip_fees_bps: f64,
     legs: Vec<PlannedLeg>,
+    /// 复用唯一 `ExitPlan` 决定 TP/SL/超时，彻底消除 Paper 与 OMS 四套周期分裂。
+    exit_plan: Option<ExitPlan>,
+    /// 被动 Maker 票据在未触发真实穿价成交前保持 `false`，到期未成交直接作废不计假收益。
+    is_passive_maker: bool,
+    passive_filled: bool,
+    passive_expire_at_ms: i64,
 }
 
 #[derive(Default)]
@@ -108,7 +122,7 @@ struct QuantEngineInner {
     outcome_collector: Option<QuantFeatureCollector>,
 }
 
-/// 经真实多档 L2 VWAP 穿透与交易规格步长校验后的量化执行报价。
+/// 经真实多档 L2 VWAP 穿透与交易规格步长校验后的量化执行报价（含开仓与平仓双侧 L2 深度冲击，P0 #4）。
 pub(super) struct QuantExecVenueQuote {
     pub(super) exchange: ExchangeId,
     pub(super) limit_px_dec: Decimal,
@@ -118,6 +132,29 @@ pub(super) struct QuantExecVenueQuote {
     pub(super) fee_bps: f32,
     pub(super) spread_bps: f32,
     pub(super) tick_drag_bps: f32,
+    /// 开仓穿透多档相对 BBO 的额外 L2 VWAP 滑点（bps）。
+    pub(super) entry_vwap_impact_bps: f32,
+    /// 反向平仓穿透多档相对 BBO 的额外 L2 VWAP 滑点（bps）。
+    pub(super) exit_vwap_impact_bps: f32,
+}
+
+/// 由 `QuantExecVenueQuote` 构造唯一 `RoundTripCost` 成本账单（含开平仓双边费、点差、双侧 L2 VWAP 冲击、资金费、FX 与 tick 损耗）。
+pub(super) fn build_taker_round_trip_cost(
+    quote: &QuantExecVenueQuote,
+    fx_bps: f32,
+    funding_drag_bps: f32,
+) -> RoundTripCost {
+    RoundTripCost {
+        entry_fee_bps: f64_to_dec(quote.fee_bps as f64, 2),
+        exit_fee_bps: f64_to_dec(quote.fee_bps as f64, 2),
+        entry_vwap_impact_bps: f64_to_dec(quote.entry_vwap_impact_bps.max(0.0) as f64, 2),
+        exit_vwap_impact_bps: f64_to_dec(quote.exit_vwap_impact_bps.max(0.0) as f64, 2),
+        spread_crossing_bps: f64_to_dec(quote.spread_bps.max(0.0) as f64, 2),
+        funding_or_carry_drag_bps: f64_to_dec(funding_drag_bps.max(0.0) as f64, 2),
+        fx_cushion_bps: f64_to_dec(fx_bps.max(0.0) as f64, 2),
+        tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps.max(0.0) as f64, 2),
+        adverse_selection_bps: Decimal::ZERO,
+    }
 }
 
 pub(super) fn venue_settles_in_usdc(ex: ExchangeId, symbol: &str) -> bool {
@@ -211,45 +248,60 @@ impl QuantAlphaEngine {
         self.inner.lock().ml_trainer = Some(trainer);
     }
 
-    /// 绑定特征与交易结果收集器句柄，并自动从本地最新 Parquet 特征分片回填近 4 小时 1 分钟波段 K 线以消除重启冷启动盲区。
+    /// 绑定特征与交易结果收集器句柄，并从本地 Parquet 特征分片倒序扫描至 `now_ms - 260m` 因果回填 1 分钟波段 K 线（强制 `<= now_ms` 上界，移除 48 文件硬截断，P1 #10）。
     pub fn bind_outcome_collector(&self, collector: QuantFeatureCollector) {
         let storage_dir = collector.storage_dir().to_path_buf();
         if storage_dir.exists() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let min_ts = now_ms.saturating_sub(260 * 60_000);
             let files = crate::quant::parquet_writer::list_chronological_parquet_files(&storage_dir);
-            let start_idx = files.len().saturating_sub(48);
             let mut rows = Vec::new();
-            for path in &files[start_idx..] {
-                if let Ok(part) = crate::quant::parquet_writer::read_parquet_historical_snapshots(path) {
-                    rows.extend(part);
+            for path in files.iter().rev() {
+                let Ok(part) = crate::quant::parquet_writer::read_parquet_historical_snapshots(path)
+                else {
+                    continue;
+                };
+                let part_max = part.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
+                let part_min = part.iter().map(|r| r.timestamp_ms).min().unwrap_or(i64::MAX);
+                if part_max < min_ts {
+                    break;
+                }
+                rows.extend(
+                    part.into_iter()
+                        .filter(|r| r.timestamp_ms >= min_ts && r.timestamp_ms <= now_ms),
+                );
+                if part_min <= min_ts {
+                    break;
                 }
             }
-            if let Some(latest_ts) = rows.iter().map(|r| r.timestamp_ms).max() {
+            if !rows.is_empty() {
                 rows.sort_by_key(|r| r.timestamp_ms);
-                let min_ts = latest_ts.saturating_sub(260 * 60_000);
                 let mut guard = self.inner.lock();
-                let _ = guard.tracker.hydrate_from_labeled_rows(&rows, min_ts);
+                let _ = guard.tracker.hydrate_from_labeled_rows(&rows, min_ts, now_ms);
             }
         }
         self.inner.lock().outcome_collector = Some(collector);
     }
 
-    /// 按 5 秒采样间隔推进全追踪币池滚动特征窗口、结算到期模拟盘仓位，并返回最新特征切片与量化信号。
+    /// 按 5 秒采样间隔推进全追踪币池滚动特征窗口、结算到期模拟盘仓位，并返回最新特征切片与量化信号（强制传入实时 `AccountPortfolio`，P0 #3）。
     pub fn poll_cycle(
         &self,
         symbols: &[String],
         store: &MarketStore,
         exchanges: &ExchangesConfig,
+        portfolio: &AccountPortfolio,
         now_ms: i64,
     ) -> Option<(Vec<SymbolFeatureSnapshot>, Vec<ArbitrageOpportunity>)> {
-        self.poll_cycle_with_specs(symbols, store, exchanges, None, now_ms)
+        self.poll_cycle_with_specs(symbols, store, exchanges, portfolio, None, now_ms)
     }
 
-    /// 支持注入 `MarketSpecProvider` 的 5 秒采样评估入口。
+    /// 支持注入 `MarketSpecProvider` 与强制实时 `AccountPortfolio` 的 5 秒采样评估入口（P0 #3）。
     pub fn poll_cycle_with_specs(
         &self,
         symbols: &[String],
         store: &MarketStore,
         exchanges: &ExchangesConfig,
+        portfolio: &AccountPortfolio,
         spec_provider: Option<&dyn MarketSpecProvider>,
         now_ms: i64,
     ) -> Option<(Vec<SymbolFeatureSnapshot>, Vec<ArbitrageOpportunity>)> {
@@ -262,7 +314,7 @@ impl QuantAlphaEngine {
         let ranging_ctx = RangingEvalContext {
             store,
             exchanges,
-            portfolio: None,
+            portfolio,
             spec_provider,
             now_ms,
         };
@@ -270,32 +322,43 @@ impl QuantAlphaEngine {
         Some((snapshots, signals))
     }
 
-    /// 供 `StrategyPluginRegistry` 按单个 `AlgorithmId` 无饥饿评估。
+    /// 供 `StrategyPluginRegistry` 按单个 `AlgorithmId` 无饥饿评估（强制传入 `AccountPortfolio`）。
     pub fn evaluate_for_algorithm(
         &self,
         algo: AlgorithmId,
         symbols: &[String],
         store: &MarketStore,
         exchanges: &ExchangesConfig,
+        portfolio: &AccountPortfolio,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
-        self.evaluate_for_algorithm_with_specs(algo, symbols, store, exchanges, None, now_ms)
+        self.evaluate_for_algorithm_with_specs(
+            algo,
+            symbols,
+            store,
+            exchanges,
+            portfolio,
+            None,
+            now_ms,
+        )
     }
 
-    /// 支持注入 `MarketSpecProvider` 的无饥饿单插件量化评估入口。
+    /// 支持注入 `MarketSpecProvider` 与实时 `AccountPortfolio` 的无饥饿单插件量化评估入口。
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_for_algorithm_with_specs(
         &self,
         algo: AlgorithmId,
         symbols: &[String],
         store: &MarketStore,
         exchanges: &ExchangesConfig,
+        portfolio: &AccountPortfolio,
         spec_provider: Option<&dyn MarketSpecProvider>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
         let ranging_ctx = RangingEvalContext {
             store,
             exchanges,
-            portfolio: None,
+            portfolio,
             spec_provider,
             now_ms,
         };
@@ -368,20 +431,22 @@ impl QuantAlphaEngine {
             if snap.bars_count < MIN_WARM_BARS_FOR_SIGNALS {
                 continue;
             }
-            if let Some(obi_opp) =
-                evaluate_micro_obi_reversal(snap, store, spec_provider, now_ms)
-            {
-                let first_side = obi_opp.legs.first().map_or(Side::Buy, |l| l.side);
-                let against_waterfall = store
-                    .detect_adverse_toxic_jump(
-                        snap.primary_exchange,
-                        &snap.symbol,
-                        first_side.opposite(),
-                        now_ms,
-                    )
-                    .is_some();
-                if !against_waterfall {
-                    signals.push(obi_opp);
+            if snap.has_l2_depth() {
+                if let Some(obi_opp) =
+                    evaluate_micro_obi_reversal(snap, store, spec_provider, now_ms)
+                {
+                    let first_side = obi_opp.legs.first().map_or(Side::Buy, |l| l.side);
+                    let against_waterfall = store
+                        .detect_adverse_toxic_jump(
+                            snap.primary_exchange,
+                            &snap.symbol,
+                            first_side.opposite(),
+                            now_ms,
+                        )
+                        .is_some();
+                    if !against_waterfall {
+                        signals.push(obi_opp);
+                    }
                 }
             }
             if let Some(brk_opp) =
@@ -389,24 +454,26 @@ impl QuantAlphaEngine {
             {
                 signals.push(brk_opp);
             }
-            if let Some(hl_opp) = evaluate_onchain_liquidation_cascade(
-                snap,
-                store,
-                exchanges,
-                spec_provider,
-                now_ms,
-            ) {
-                signals.push(hl_opp);
-            }
-            if let Some(snap_opp) =
-                evaluate_post_funding_snapback(snap, store, exchanges, spec_provider, now_ms)
-            {
-                signals.push(snap_opp);
-            }
-            if let Some(ofi_opp) =
-                evaluate_ofi_lead_lag_alpha(snap, store, exchanges, spec_provider, now_ms)
-            {
-                signals.push(ofi_opp);
+            if snap.has_l2_depth() {
+                if let Some(hl_opp) = evaluate_onchain_liquidation_cascade(
+                    snap,
+                    store,
+                    exchanges,
+                    spec_provider,
+                    now_ms,
+                ) {
+                    signals.push(hl_opp);
+                }
+                if let Some(snap_opp) =
+                    evaluate_post_funding_snapback(snap, store, exchanges, spec_provider, now_ms)
+                {
+                    signals.push(snap_opp);
+                }
+                if let Some(ofi_opp) =
+                    evaluate_ofi_lead_lag_alpha(snap, store, exchanges, spec_provider, now_ms)
+                {
+                    signals.push(ofi_opp);
+                }
             }
             if let Some(mtf_opp) = evaluate_mtf_trend_trailing(snap, &g.tracker, ctx) {
                 signals.push(mtf_opp);
@@ -414,28 +481,37 @@ impl QuantAlphaEngine {
             if let Some(oi_opp) = evaluate_oi_funding_squeeze(snap, &g.tracker, ctx) {
                 signals.push(oi_opp);
             }
-            for passive_opp in [
-                evaluate_adaptive_atr_grid(snap, ctx),
-                evaluate_bollinger_limit_fade(snap, Some(&g.tracker), ctx),
-                evaluate_as_inventory_market_maker(snap, ctx),
-                evaluate_cvd_absorption_divergence(snap, &g.tracker, ctx),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !is_passive_quote_vetoed_by_gbdt(snap, &passive_opp, active_ml.as_deref()) {
-                    signals.push(passive_opp);
+            if snap.has_l2_depth() {
+                let mut passive_candidates = evaluate_adaptive_atr_grid_ladder(snap, ctx);
+                if let Some(bb) = evaluate_bollinger_limit_fade(snap, Some(&g.tracker), ctx) {
+                    passive_candidates.push(bb);
+                }
+                passive_candidates.extend(evaluate_avellaneda_stoikov_quotes(snap, ctx));
+                if let Some(cvd) = evaluate_cvd_absorption_divergence(snap, &g.tracker, ctx) {
+                    passive_candidates.push(cvd);
+                }
+                for passive_opp in passive_candidates {
+                    if !is_passive_quote_vetoed_by_gbdt(snap, &passive_opp, active_ml.as_deref()) {
+                        signals.push(passive_opp);
+                    }
                 }
             }
         }
         if let Some(ref ml_model) = active_ml {
-            signals.extend(evaluate_gbdt_ml_signals(
-                &snapshots,
-                ml_model,
-                store,
-                spec_provider,
-                now_ms,
-            ));
+            let l2_snaps: Vec<SymbolFeatureSnapshot> = snapshots
+                .iter()
+                .filter(|s| s.has_l2_depth())
+                .cloned()
+                .collect();
+            if !l2_snaps.is_empty() {
+                signals.extend(evaluate_gbdt_ml_signals(
+                    &l2_snaps,
+                    ml_model,
+                    store,
+                    spec_provider,
+                    now_ms,
+                ));
+            }
         }
         g.last_cycle_signals = signals.clone();
         (snapshots, signals)
@@ -457,7 +533,7 @@ impl QuantAlphaEngine {
         let Some(snap) = g.latest_features.get(&first_leg.symbol) else {
             return false;
         };
-        if now_ms.saturating_sub(snap.timestamp_ms) > GBDT_SHIELD_MAX_FEATURE_AGE_MS
+        if now_ms.saturating_sub(snap.book_timestamp_ms) > GBDT_SHIELD_MAX_FEATURE_AGE_MS
             || snap.bars_count < MIN_WARM_BARS_FOR_SIGNALS
         {
             return false;
@@ -477,7 +553,55 @@ impl QuantAlphaEngine {
         }
     }
 
-    /// 为已通过租约过滤与去重的量化信号登记一笔待到期验真的实盘盘口模拟单。
+    /// 基于真实成交回执（`ExecutionReport`）登记 Paper 验真票据（使用真实成交均价与实付手续费，彻底消除未过风控假信号与点差重复扣费，P0 #6）。
+    pub fn record_filled_execution_for_paper(
+        &self,
+        opp: &ArbitrageOpportunity,
+        filled_legs: Vec<PlannedLeg>,
+        actual_round_trip_fees_bps: f64,
+        filled_at_ms: i64,
+    ) {
+        let Some(algo_key) = classify_quant_algo_key(&opp.route_key) else {
+            return;
+        };
+        if filled_legs.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        g.ledgers.entry(algo_key).or_default().signals_emitted += 1;
+        if g.open_tickets.iter().any(|t| t.route_key == opp.route_key) {
+            return;
+        }
+        if g.open_tickets.len() >= MAX_OPEN_PAPER_TICKETS {
+            g.open_tickets.pop_front();
+        }
+        let exit_plan = opp.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(
+                opp.resolved_algorithm(),
+                opp.net_edge_bps,
+                None,
+                f64_to_dec(actual_round_trip_fees_bps, 2),
+            )
+        });
+        let horizon_ms = exit_plan
+            .as_ref()
+            .map(|p| p.max_hold_ms)
+            .unwrap_or(self.horizon_trend_ms);
+        g.open_tickets.push_back(PaperMarkoutTicket {
+            algo_key,
+            route_key: opp.route_key.clone(),
+            due_at_ms: filled_at_ms + horizon_ms,
+            notional_usd: decimal_to_f64(opp.notional_usd).max(100.0),
+            round_trip_fees_bps: actual_round_trip_fees_bps.max(0.0),
+            legs: filled_legs,
+            exit_plan,
+            is_passive_maker: false,
+            passive_filled: true,
+            passive_expire_at_ms: filled_at_ms,
+        });
+    }
+
+    /// 为已通过风控与队列闸门准入的量化信号登记一笔待到期验真的盘口模拟单（统一复用 `ExitPlan` 周期与 TP/SL，被动单须真实穿价才激活，不重复扣点差，P0 #6）。
     pub fn record_accepted_quant_signal(&self, opp: &ArbitrageOpportunity) {
         let Some(algo_key) = classify_quant_algo_key(&opp.route_key) else {
             return;
@@ -490,27 +614,51 @@ impl QuantAlphaEngine {
         if g.open_tickets.len() >= MAX_OPEN_PAPER_TICKETS {
             g.open_tickets.pop_front();
         }
-        let horizon = if matches!(
-            algo_key,
-            "quant_obi"
-                | "quant_hl_cascade"
-                | "quant_snapback"
-                | "quant_ofi"
-                | "quant_grid"
-                | "quant_bb_fade"
-                | "quant_as_mm"
-        ) {
-            self.horizon_obi_ms
-        } else {
-            self.horizon_trend_ms
-        };
+        let fee_only_bps = opp
+            .cost_breakdown
+            .map(|c| {
+                decimal_to_f64(c.explicit_fee_bps() + c.fx_cushion_bps + c.tick_lot_drag_bps)
+            })
+            .unwrap_or_else(|| decimal_to_f64(opp.estimated_fees_bps));
+        let exit_plan = opp.exit_plan.clone().or_else(|| {
+            ExitPlan::derive_for_opportunity(
+                opp.resolved_algorithm(),
+                opp.net_edge_bps,
+                None,
+                f64_to_dec(fee_only_bps, 2),
+            )
+        });
+        let horizon = exit_plan
+            .as_ref()
+            .map(|p| p.max_hold_ms)
+            .unwrap_or_else(|| {
+                if matches!(
+                    algo_key,
+                    "quant_obi"
+                        | "quant_hl_cascade"
+                        | "quant_snapback"
+                        | "quant_ofi"
+                        | "quant_grid"
+                        | "quant_bb_fade"
+                        | "quant_as_mm"
+                ) {
+                    self.horizon_obi_ms
+                } else {
+                    self.horizon_trend_ms
+                }
+            });
+        let is_passive = opp.resolved_algorithm().is_single_leg_passive_maker();
         g.open_tickets.push_back(PaperMarkoutTicket {
             algo_key,
             route_key: opp.route_key.clone(),
             due_at_ms: opp.detected_at_ms + horizon,
             notional_usd: decimal_to_f64(opp.notional_usd).max(100.0),
-            round_trip_fees_bps: decimal_to_f64(opp.estimated_fees_bps),
+            round_trip_fees_bps: fee_only_bps.max(0.0),
             legs: opp.legs.clone(),
+            exit_plan,
+            is_passive_maker: is_passive,
+            passive_filled: !is_passive,
+            passive_expire_at_ms: opp.detected_at_ms + 30_000,
         });
     }
 
@@ -654,12 +802,38 @@ impl QuantAlphaEngine {
         now_ms: i64,
     ) {
         let mut remaining = VecDeque::with_capacity(g.open_tickets.len());
-        while let Some(ticket) = g.open_tickets.pop_front() {
-            if now_ms < ticket.due_at_ms {
+        while let Some(mut ticket) = g.open_tickets.pop_front() {
+            // 被动 Maker 票据须在挂单生存窗内真实穿价（strict trade-through）才视作建仓成交，未成交到期直接作废。
+            if ticket.is_passive_maker && !ticket.passive_filled {
+                if did_passive_ticket_trade_through(&ticket, store) {
+                    ticket.passive_filled = true;
+                } else if now_ms >= ticket.passive_expire_at_ms {
+                    continue;
+                } else {
+                    remaining.push_back(ticket);
+                    continue;
+                }
+            }
+
+            let gross_opt = compute_ticket_exit_gross_bps(&ticket, store);
+            let barrier_hit = match (gross_opt, ticket.exit_plan.as_ref()) {
+                (Some(gross_bps), Some(plan)) => {
+                    let gross_dec = f64_to_dec(gross_bps, 2);
+                    let net_dec = f64_to_dec(gross_bps - ticket.round_trip_fees_bps, 2);
+                    let held_ms = now_ms
+                        .saturating_sub(ticket.due_at_ms.saturating_sub(plan.max_hold_ms))
+                        .max(0);
+                    plan.evaluate_directional_net_barrier(gross_dec, net_dec, held_ms)
+                        .is_some()
+                }
+                _ => now_ms >= ticket.due_at_ms,
+            };
+
+            if !barrier_hit && now_ms < ticket.due_at_ms {
                 remaining.push_back(ticket);
                 continue;
             }
-            if let Some(gross_bps) = compute_ticket_exit_gross_bps(&ticket, store) {
+            if let Some(gross_bps) = gross_opt {
                 let net_bps = gross_bps - ticket.round_trip_fees_bps;
                 let net_usd = ticket.notional_usd * (net_bps / BPS_SCALE_F64);
                 let led = g.ledgers.entry(ticket.algo_key).or_default();
@@ -741,6 +915,23 @@ fn is_passive_quote_vetoed_by_gbdt(
     }
 }
 
+fn did_passive_ticket_trade_through(ticket: &PaperMarkoutTicket, store: &MarketStore) -> bool {
+    let Some(leg) = ticket.legs.first() else {
+        return false;
+    };
+    let Some(book) = store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
+        return false;
+    };
+    match leg.side {
+        Side::Buy => book
+            .best_ask()
+            .is_some_and(|a| a.price < leg.expected_price),
+        Side::Sell => book
+            .best_bid()
+            .is_some_and(|b| b.price > leg.expected_price),
+    }
+}
+
 fn compute_ticket_exit_gross_bps(ticket: &PaperMarkoutTicket, store: &MarketStore) -> Option<f64> {
     if ticket.legs.is_empty() {
         return None;
@@ -787,32 +978,52 @@ pub(super) fn quote_venue_perp_leg_strict(
         .filter(|v| *v > Decimal::ZERO)?;
     let notional_dec = Decimal::from_f64(notional_usd).filter(|v| *v > Decimal::ZERO)?;
     let native_notional = notional_dec / fx_dec;
-    let spec = spec_provider.and_then(|p| p.market_spec(exchange, symbol, InstrumentType::Perp));
+    let spec = match spec_provider {
+        Some(p) => Some(p.market_spec(exchange, symbol, InstrumentType::Perp)?),
+        None => None,
+    };
 
-    let (qty, fill) = match side {
+    let best_bid = book.best_bid()?.price;
+    let best_ask = book.best_ask()?.price;
+    if best_bid <= Decimal::ZERO || best_ask <= Decimal::ZERO || best_ask < best_bid {
+        return None;
+    }
+    let (qty, fill, entry_impact_dec) = match side {
         Side::Buy => {
             let probe = book.vwap_buy_by_quote(native_notional)?;
             let q = quantize_leg_qty_floor(probe.base_qty, spec);
             if q <= Decimal::ZERO {
                 return None;
             }
-            let exact = book.vwap_buy_base(q)?;
-            (q, exact)
+            let (exact, impact_bps) = book.quote_executable_base(
+                Side::Buy,
+                q,
+                crate::types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+            )?;
+            (q, exact, impact_bps)
         }
         Side::Sell => {
-            let best_bid = book.best_bid()?.price;
-            if best_bid <= Decimal::ZERO {
-                return None;
-            }
             let est_raw_qty = native_notional / best_bid;
             let q = quantize_leg_qty_floor(est_raw_qty, spec);
             if q <= Decimal::ZERO {
                 return None;
             }
-            let exact = book.vwap_sell_base(q)?;
-            (q, exact)
+            let (exact, impact_bps) = book.quote_executable_base(
+                Side::Sell,
+                q,
+                crate::types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+            )?;
+            (q, exact, impact_bps)
         }
     };
+    // 反向平仓深度穿透与纯 BBO 未观测冲击核算（Fail-Closed：若对侧盘口不足或超过 50% BBO 安全占比直接拒单）。
+    let (_, exit_impact_dec) = book.quote_executable_base(
+        side.opposite(),
+        qty,
+        crate::types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+    )?;
+    let entry_vwap_impact_bps = entry_impact_dec.to_f32()?;
+    let exit_vwap_impact_bps = exit_impact_dec.to_f32()?;
 
     let (q_limit_px, tick_drag_px) =
         quantize_leg_price(fill.worst_price, side, false, spec)?;
@@ -842,6 +1053,8 @@ pub(super) fn quote_venue_perp_leg_strict(
         fee_bps,
         spread_bps,
         tick_drag_bps,
+        entry_vwap_impact_bps,
+        exit_vwap_impact_bps,
     })
 }
 
@@ -871,7 +1084,7 @@ fn quote_primary_perp_leg(
     Some((quote, fx_cushion))
 }
 
-/// 规则量化策略 1 (`quant_xs:`): 多空截面强弱双腿市场中性对冲（强制校验双腿均已完成完整 15m 预热，无 `14 bps` 虚假保底）。
+/// 慢频日线级横截面统计套利 (`quant_xs:`): 基于 BTC Beta 中性化多日特质残差 Z-Score 与 OU 半衰期（纯 BBO 兼容，零 L2 依赖，严守 `净边际 > 2× 保守成本`）。
 fn evaluate_cross_sectional_momentum(
     snapshots: &[SymbolFeatureSnapshot],
     tracker: &RollingFeatureTracker,
@@ -879,67 +1092,127 @@ fn evaluate_cross_sectional_momentum(
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
-    let eligible: Vec<(&SymbolFeatureSnapshot, f32)> = snapshots
+    let btc_snap = snapshots
         .iter()
-        .filter(|s| {
-            s.bars_count >= MIN_WARM_BARS_FOR_SIGNALS
-                && s.best_ask > 0.0
-                && tracker.is_symbol_15m_warmed(&s.symbol, now_ms)
-        })
-        .map(|s| {
-            let mom = (s.ret_15m_bps / s.realized_vol_5m_bps.max(4.0)).clamp(-6.0, 6.0);
-            let obi_term = s.obi_top10 * 3.0;
-            let fund_penalty = s.funding_rate_bps.clamp(-8.0, 8.0);
-            let score = 0.55 * mom + 0.25 * obi_term - 0.20 * fund_penalty;
-            (s, score)
-        })
-        .collect();
-    if eligible.len() < 4 {
-        return None;
-    }
-    let (long_s, long_score) = eligible
-        .iter()
-        .copied()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
-    let (short_s, short_score) = eligible
-        .iter()
-        .copied()
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
-    if long_s.symbol == short_s.symbol {
-        return None;
-    }
-    let score_gap = long_score - short_score;
-    if score_gap < XS_MIN_SCORE_GAP || long_score < 0.9 || short_score > -0.9 {
+        .find(|s| s.symbol == "BTC/USDT")
+        .or_else(|| snapshots.iter().find(|s| s.symbol == "BTC/USDC"))?;
+    let btc_mid_usd = 0.5 * (btc_snap.best_bid + btc_snap.best_ask) * btc_snap.quote_to_usdt_fx;
+    if btc_mid_usd <= 1e-12 {
         return None;
     }
 
-    let leg_notional = DEFAULT_QUANT_NOTIONAL_USD * 0.5;
+    let eligible: Vec<(&SymbolFeatureSnapshot, crate::quant::SlowBtcNeutralResidualStats)> =
+        snapshots
+            .iter()
+            .filter_map(|s| {
+                if s.best_ask <= 0.0 || s.best_bid <= 0.0 {
+                    return None;
+                }
+                let mid_usd = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
+                let res = tracker.compute_btc_neutral_residual_stats(
+                    &s.symbol,
+                    mid_usd,
+                    btc_mid_usd,
+                    now_ms,
+                )?;
+                Some((s, res))
+            })
+            .collect();
+    if eligible.len() < 2 {
+        return None;
+    }
+
+    let (long_s, long_res) = eligible
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            a.1.residual_zscore
+                .partial_cmp(&b.1.residual_zscore)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    let (short_s, short_res) = eligible
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.1.residual_zscore
+                .partial_cmp(&b.1.residual_zscore)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    if long_s.symbol == short_s.symbol
+        || long_res.residual_zscore > -2.0
+        || short_res.residual_zscore < 2.0
+    {
+        return None;
+    }
+
+    let avg_half_life_hrs = 0.5 * (long_res.ou_half_life_hours + short_res.ou_half_life_hours);
+    let hold_hrs = (avg_half_life_hrs * 2.0).clamp(4.0, 120.0);
+    let avg_vol_bps = 0.5 * (long_res.residual_vol_bps + short_res.residual_vol_bps);
+    let stop_bps_dec = f64_to_dec((avg_vol_bps as f64 * 2.0).clamp(40.0, 220.0), 2);
+    let budgeted_total_usd = crate::types::compute_risk_budget_notional(
+        crate::types::RiskBudgetSizingInput {
+            equity_usd: dec!(20000),
+            risk_fraction: crate::types::DEFAULT_PER_TRADE_RISK_FRACTION,
+            stop_distance_bps: stop_bps_dec,
+            realized_vol_bps: Some(f64_to_dec(avg_vol_bps as f64, 2)),
+            max_notional_usd: dec!(1600),
+        },
+    )?;
+    let leg_notional = (budgeted_total_usd.to_f64()? * 0.5).max(100.0);
     let (long_q, long_fx_bps) =
         quote_primary_perp_leg(long_s, Side::Buy, leg_notional, store, spec_provider, now_ms)?;
     let (short_q, short_fx_bps) =
         quote_primary_perp_leg(short_s, Side::Sell, leg_notional, store, spec_provider, now_ms)?;
 
-    let round_trip_fees_bps = long_q.fee_bps
-        + short_q.fee_bps
-        + 0.5
-            * (long_q.spread_bps
-                + short_q.spread_bps
-                + long_fx_bps
-                + short_fx_bps
-                + long_q.tick_drag_bps
-                + short_q.tick_drag_bps);
-    let avg_vol_bps = 0.5 * (long_s.realized_vol_5m_bps + short_s.realized_vol_5m_bps).max(8.0);
-    let empirical_spread_move = 0.22 * (long_s.ret_15m_bps - short_s.ret_15m_bps).max(0.0);
-    let gross_bps = (avg_vol_bps * score_gap * 0.45 + empirical_spread_move).clamp(0.0, 75.0);
-    let net_bps = gross_bps - round_trip_fees_bps;
-    if net_bps < XS_MIN_NET_BPS {
+    let long_fund_8h = if long_s.funding_rate_bps.is_finite() {
+        long_s.funding_rate_bps as f64
+    } else {
+        0.0
+    };
+    let short_fund_8h = if short_s.funding_rate_bps.is_finite() {
+        short_s.funding_rate_bps as f64
+    } else {
+        0.0
+    };
+    let funding_drag_bps = ((long_fund_8h - short_fund_8h) * (hold_hrs / 8.0)).max(0.0);
+    let capital_drag_bps = (800.0 * hold_hrs) / 8760.0;
+
+    let cost = RoundTripCost {
+        entry_fee_bps: f64_to_dec((long_q.fee_bps + short_q.fee_bps) as f64, 2),
+        exit_fee_bps: f64_to_dec((long_q.fee_bps + short_q.fee_bps) as f64, 2),
+        entry_vwap_impact_bps: f64_to_dec(
+            (long_q.entry_vwap_impact_bps + short_q.entry_vwap_impact_bps) as f64,
+            2,
+        ),
+        exit_vwap_impact_bps: f64_to_dec(
+            (long_q.exit_vwap_impact_bps + short_q.exit_vwap_impact_bps) as f64,
+            2,
+        ),
+        spread_crossing_bps: f64_to_dec((long_q.spread_bps + short_q.spread_bps) as f64, 2),
+        funding_or_carry_drag_bps: f64_to_dec(funding_drag_bps + capital_drag_bps, 2),
+        fx_cushion_bps: f64_to_dec((long_fx_bps + short_fx_bps) as f64, 2),
+        tick_lot_drag_bps: f64_to_dec((long_q.tick_drag_bps + short_q.tick_drag_bps) as f64, 2),
+        adverse_selection_bps: Decimal::ZERO,
+    };
+    let raw_reversion_bps =
+        0.60 * ((-long_res.residual_dev_bps).max(0.0) + short_res.residual_dev_bps.max(0.0));
+    let gross_dec = f64_to_dec((raw_reversion_bps as f64).clamp(0.0, 400.0), 2);
+    let net_dec = (gross_dec - cost.total_bps()).round_dp(2);
+    if !cost.passes_conservative_net_edge_gate(net_dec) {
         return None;
     }
 
     let total_notional = ((long_q.qty_dec * long_q.avg_px_dec * long_q.quote_fx_dec)
         + (short_q.qty_dec * short_q.avg_px_dec * short_q.quote_fx_dec))
         .round_dp(2);
-    let profit_usd = (total_notional * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let net_bps = net_dec.to_f32()?;
+    let profit_usd = (total_notional * (net_dec / dec!(10000))).round_dp(4);
+    let ou_hl_ms = Some((avg_half_life_hrs * 3_600_000.0) as i64);
+    let exit_plan = Some(ExitPlan::derive_slow_pair_with_half_life(
+        net_dec,
+        cost.explicit_fee_bps(),
+        ou_hl_ms,
+    ));
 
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
@@ -952,18 +1225,17 @@ fn evaluate_cross_sectional_momentum(
             long_s.primary_exchange.as_str()
         ),
         summary: format!(
-            "截面强弱对冲: 做多 {} ({}, 得分{:+.2}) + 做空 {} ({}, 得分{:+.2}) => 预期 +{:.2} bps",
+            "[慢频BTC中性截面套利] Long {} (Z={:+.2}) / Short {} (Z={:+.2}, HL={:.1}h, net={:.1}bps)",
             long_s.symbol,
-            long_s.primary_exchange,
-            long_score,
+            long_res.residual_zscore,
             short_s.symbol,
-            short_s.primary_exchange,
-            short_score,
+            short_res.residual_zscore,
+            avg_half_life_hrs,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(round_trip_fees_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd: total_notional,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -986,6 +1258,9 @@ fn evaluate_cross_sectional_momentum(
             ),
         ],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -996,6 +1271,9 @@ fn evaluate_micro_obi_reversal(
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
+    if !s.has_full_5m_bars() {
+        return None;
+    }
     let is_long_rev = s.zscore_5m <= -OBI_ZSCORE_THRESHOLD
         && s.ret_1m_bps <= -OBI_MIN_1M_MOVE_BPS
         && s.obi_top10 >= OBI_BOOK_RATIO_THRESHOLD
@@ -1013,17 +1291,19 @@ fn evaluate_micro_obi_reversal(
     } else {
         (Side::Sell, "short", "超买卖墙压制做空")
     };
+    let notional_target = compute_risk_budget_notional_usd(28.0);
     let (quote, fx_bps) = quote_primary_perp_leg(
         s,
         side,
-        DEFAULT_QUANT_NOTIONAL_USD,
+        notional_target,
         store,
         spec_provider,
         now_ms,
     )?;
     let raw_overshoot_bps = (s.zscore_5m.abs() * s.realized_vol_5m_bps).max(s.ret_1m_bps.abs());
     let gross_bps = (raw_overshoot_bps * 0.48).clamp(0.0, 80.0);
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_bps + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = gross_bps - cost_bps;
     if net_bps < OBI_MIN_NET_BPS {
         return None;
@@ -1031,6 +1311,14 @@ fn evaluate_micro_obi_reversal(
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantObiReversal,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
@@ -1051,9 +1339,9 @@ fn evaluate_micro_obi_reversal(
             s.obi_top10,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1066,6 +1354,9 @@ fn evaluate_micro_obi_reversal(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1076,6 +1367,9 @@ fn evaluate_volatility_breakout(
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
+    if !s.has_full_5m_bars() {
+        return None;
+    }
     let cur_mid = s.mid_price_usd as f64;
     let req_move = (s.realized_vol_5m_bps * BREAKOUT_VOL_MULT).max(BREAKOUT_MIN_5M_MOVE_BPS);
     let is_up_break = cur_mid > s.prev_high_15m
@@ -1095,16 +1389,18 @@ fn evaluate_volatility_breakout(
     } else {
         (Side::Sell, "short", "向下跌破通道做空")
     };
+    let notional_target = compute_risk_budget_notional_usd(32.0);
     let (quote, fx_bps) = quote_primary_perp_leg(
         s,
         side,
-        DEFAULT_QUANT_NOTIONAL_USD,
+        notional_target,
         store,
         spec_provider,
         now_ms,
     )?;
     let gross_bps = (s.ret_5m_bps.abs() * 0.55).clamp(0.0, 95.0);
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_bps + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = gross_bps - cost_bps;
     if net_bps < BREAKOUT_MIN_NET_BPS {
         return None;
@@ -1112,6 +1408,14 @@ fn evaluate_volatility_breakout(
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantVolBreakout,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
@@ -1132,9 +1436,9 @@ fn evaluate_volatility_breakout(
             s.consensus_venues.max(1),
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1147,6 +1451,9 @@ fn evaluate_volatility_breakout(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1158,6 +1465,9 @@ pub fn evaluate_onchain_liquidation_cascade(
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
+    if !s.has_hl_onchain() {
+        return None;
+    }
     let long_flush_rebound = s.ret_1m_bps <= -CASCADE_FLUSH_MIN_1M_MOVE_BPS
         && s.hl_oi_change_1m_pct <= -CASCADE_FLUSH_MIN_OI_DROP_PCT
         && s.obi_top10 >= CASCADE_FLUSH_OBI_ABSORB;
@@ -1195,7 +1505,8 @@ pub fn evaluate_onchain_liquidation_cascade(
     } else {
         0.0
     };
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_cushion + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = raw_gross_bps - cost_bps;
     if net_bps < CASCADE_MIN_NET_BPS {
         return None;
@@ -1203,6 +1514,14 @@ pub fn evaluate_onchain_liquidation_cascade(
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantHlCascade,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
@@ -1224,9 +1543,9 @@ pub fn evaluate_onchain_liquidation_cascade(
             s.hl_oracle_premium_bps,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(raw_gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1239,6 +1558,9 @@ pub fn evaluate_onchain_liquidation_cascade(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1418,7 +1740,8 @@ pub fn evaluate_post_funding_snapback(
     } else {
         0.0
     };
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_cushion + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = raw_gross_bps - cost_bps;
     if net_bps < SNAPBACK_MIN_NET_BPS {
         return None;
@@ -1426,6 +1749,14 @@ pub fn evaluate_post_funding_snapback(
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantFundingSnapback,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
@@ -1447,9 +1778,9 @@ pub fn evaluate_post_funding_snapback(
             s.ofi_top5_norm,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(raw_gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1462,6 +1793,9 @@ pub fn evaluate_post_funding_snapback(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1473,7 +1807,7 @@ pub fn evaluate_ofi_lead_lag_alpha(
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
-    if s.zscore_5m.abs() > 2.4 {
+    if !s.has_full_5m_bars() || !s.has_btc_lead_1m() || s.zscore_5m.abs() > 2.4 {
         return None;
     }
     let composite_ofi = 0.45 * s.ofi_top1_norm + 0.55 * s.ofi_top5_norm;
@@ -1531,7 +1865,8 @@ pub fn evaluate_ofi_lead_lag_alpha(
     } else {
         0.0
     };
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_cushion + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = raw_gross_bps - cost_bps;
     if net_bps < OFI_LEAD_LAG_MIN_NET_BPS {
         return None;
@@ -1539,6 +1874,14 @@ pub fn evaluate_ofi_lead_lag_alpha(
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantOfiLeadLag,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
@@ -1560,9 +1903,9 @@ pub fn evaluate_ofi_lead_lag_alpha(
             s.hl_vs_binance_basis_bps,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(raw_gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1575,6 +1918,9 @@ pub fn evaluate_ofi_lead_lag_alpha(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1633,16 +1979,29 @@ fn build_ml_opportunity(
         spec_provider,
         now_ms,
     )?;
-    let raw_net_bps = pred_net_bps - fx_bps - quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
+    let raw_net_bps = pred_net_bps
+        - fx_bps
+        - quote.tick_drag_bps
+        - quote.entry_vwap_impact_bps
+        - quote.exit_vwap_impact_bps;
     let min_thr = model.entry_threshold_bps.max(ML_MIN_NET_FLOOR_BPS);
     if raw_net_bps < min_thr {
         return None;
     }
     let net_bps = raw_net_bps.min(160.0);
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_bps + quote.tick_drag_bps;
     let gross_bps = net_bps + cost_bps;
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        AlgorithmId::QuantMlGbdt,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     Some(ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
@@ -1663,9 +2022,9 @@ fn build_ml_opportunity(
             model.oos_win_rate_pct,
             net_bps
         ),
-        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -1678,6 +2037,9 @@ fn build_ml_opportunity(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     })
 }
 
@@ -1812,6 +2174,11 @@ mod tests {
             prev_low_15m: 4.98,
             consensus_venues: 3,
             bars_count: 8,
+            book_timestamp_ms: now_ms,
+            availability_mask: crate::quant::FEAT_HAS_HL_ONCHAIN
+                | crate::quant::FEAT_HAS_BTC_LEAD_1M
+                | crate::quant::FEAT_HAS_FULL_1M_BARS
+                | crate::quant::FEAT_HAS_FULL_5M_BARS,
         };
 
         let exchanges = crate::config::SystemConfig::default().exchanges;
@@ -1854,8 +2221,8 @@ mod tests {
         store.update_book(make_perp_book(
             ExchangeId::Hyperliquid,
             "AVAX/USDT",
-            dec!(5.678),
-            dec!(5.679),
+            dec!(5.685),
+            dec!(5.686),
             dec!(55),
             now_ms,
         ));
@@ -1897,7 +2264,7 @@ mod tests {
             book_slope_asymmetry: 0.0,
             depth_top10_usd_log: 5.8,
             quote_intensity_log: 2.0,
-            hl_vs_binance_basis_bps: 10.6,
+            hl_vs_binance_basis_bps: 22.0,
             hl_vs_binance_zscore: 1.9,
             btc_lead_ret_1m_bps: -2.0,
             minutes_to_next_funding: 30.0,
@@ -1906,6 +2273,12 @@ mod tests {
             prev_low_15m: 5.66,
             consensus_venues: 2,
             bars_count: 10,
+            book_timestamp_ms: now_ms,
+            availability_mask: crate::quant::FEAT_HAS_BTC_LEAD_1M
+                | crate::quant::FEAT_HAS_FULL_1M_BARS
+                | crate::quant::FEAT_HAS_FULL_5M_BARS
+                | crate::quant::FEAT_HAS_L2_DEPTH
+                | crate::quant::FEAT_HAS_HL_BN_BASIS,
         };
 
         let exchanges = crate::config::SystemConfig::default().exchanges;

@@ -544,6 +544,8 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
             short_exchange: Some(ExchangeId::Okx),
             long_instrument: InstrumentType::Spot,
             position_archetype: "spot_perp_funding".into(),
+            algorithm: Some(arb_control_plane::types::AlgorithmId::DerivativesFundingLifecycle),
+            exit_plan: None,
             target_exit_basis_bps: None,
             symbol: "ETH/USDT".into(),
             status: PositionStatus::Open,
@@ -565,8 +567,13 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
             unrealized_basis_pnl_usd: Decimal::ZERO,
             accrued_funding_usd: Decimal::ZERO,
             funding_settlements_count: 0,
+            last_settled_funding_ts_by_venue: Default::default(),
+            last_authoritative_cum_funding_usd: None,
+            pending_exit_legs: Vec::new(),
+            pending_exit_sent_at_ms: None,
             total_fees_usd: Decimal::ZERO,
             net_pnl_usd: Decimal::ZERO,
+            pnl_attribution: Default::default(),
             opened_at_ms: now - 60_000,
             closed_at_ms: None,
             close_reason: None,
@@ -1505,4 +1512,90 @@ async fn test_track4_fail_closed_sealing_presets_ws_views_cookie_auth_and_strict
         .await
         .unwrap();
     assert_eq!(qo_drill.status(), StatusCode::FORBIDDEN);
+}
+
+/// 真实环境约束回归 6：VIP0 默认费率无任何隐藏折扣或负 maker 返佣，且全局默认深度层级严格为 `DepthTier::Bbo`、HFT 默认关闭。
+#[test]
+fn vip0_defaults_have_zero_hidden_discounts_or_l2_assumptions() {
+    use arb_control_plane::rules::RuleAndInstanceEngine;
+    use arb_state::subscription::{DepthTier, SubscriptionGovernorConfig};
+    use arb_types::InstrumentType;
+
+    let cfg = SystemConfig::default();
+    assert!(!cfg.strategies.spatial.enabled, "spatial must be disabled by default under VIP0+BBO");
+    assert!(
+        !cfg.strategies.triangular.enabled,
+        "triangular must be disabled by default under VIP0+BBO"
+    );
+    assert!(
+        !cfg.strategies.dislocation.enabled,
+        "dislocation must be disabled by default under VIP0+BBO"
+    );
+    assert!(cfg.strategies.funding.enabled, "funding carry should be enabled as starter direction");
+
+    // 校验 6 所真实 VIP0 费率：零负费率/零隐含 VIP 折扣
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps(ExchangeId::Binance, InstrumentType::Spot, false),
+        dec!(10.0)
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps(ExchangeId::Binance, InstrumentType::Perp, false),
+        dec!(5.0)
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps(ExchangeId::Hyperliquid, InstrumentType::Perp, false),
+        dec!(4.5)
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps(ExchangeId::Hyperliquid, InstrumentType::Perp, true),
+        dec!(1.5)
+    );
+    for ex in ExchangeId::ALL {
+        for inst in [InstrumentType::Spot, InstrumentType::Perp] {
+            assert!(
+                cfg.exchanges.fee_bps(ex, inst, true) > Decimal::ZERO,
+                "{ex:?} {inst:?} VIP0 maker fee must be strictly positive (no hidden rebate)"
+            );
+            assert!(
+                cfg.exchanges.fee_bps(ex, inst, false) > Decimal::ZERO,
+                "{ex:?} {inst:?} VIP0 taker fee must be strictly positive"
+            );
+        }
+    }
+
+    assert_eq!(
+        SubscriptionGovernorConfig::default().default_depth_tier,
+        DepthTier::Bbo,
+        "SubscriptionGovernor default_depth_tier must be Bbo"
+    );
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    for acc in engine.account_registry.list() {
+        assert!(
+            acc.vip_tier.starts_with("VIP0") || acc.vip_tier.starts_with("Base Tier"),
+            "account {} must default to VIP0/Base Tier, got {}",
+            acc.account_id,
+            acc.vip_tier
+        );
+        assert!(
+            !acc.platform_token_fee_discount,
+            "account {} must NOT enable hidden platform_token_fee_discount",
+            acc.account_id
+        );
+        assert!(
+            acc.spot_maker_bps > Decimal::ZERO && acc.perp_maker_bps > Decimal::ZERO,
+            "account {} must NOT assume zero/negative maker rebates",
+            acc.account_id
+        );
+    }
+
+    let carry_tpl = RuleAndInstanceEngine::preset_templates()
+        .into_iter()
+        .find(|p| p.archetype == StrategyArchetype::DerivativesFundingLifecycle)
+        .expect("funding carry template");
+    assert_eq!(carry_tpl.recommended_depth, DepthTier::Bbo);
 }

@@ -42,19 +42,27 @@ const QUANTILE_BINS: usize = 16;
 const GRADIENT_CLIP_BPS: f32 = 80.0;
 const MIN_SPLIT_GAIN: f64 = 1e-3;
 
-/// 三段式时间序列切分比例：`Train 60% | Val 20% | OOS Test 20%`。
-pub const TRAIN_SPLIT_PCT: usize = 60;
-pub const VAL_END_SPLIT_PCT: usize = 80;
+/// 四段式时间序列切分比例：`Train 55% | Val 15% | OOS 15% | Final Holdout 15%`（P0 #6）。
+pub const TRAIN_SPLIT_PCT: usize = 55;
+pub const VAL_END_SPLIT_PCT: usize = 70;
+pub const OOS_END_SPLIT_PCT: usize = 85;
+/// 标签对齐最大采样抖动缓冲（`feature_store` 允许 `15m + 30s = 930s`，隔离带必须覆盖此上界防止尾部泄漏）。
+const MAX_LABEL_JITTER_MS: i64 = 30_000;
 const MIN_TRAIN_PARTITION_ROWS: usize = 60;
 const MIN_VAL_PARTITION_ROWS: usize = 8;
-const MIN_OOS_ROWS: usize = 40;
+const MIN_OOS_ROWS: usize = 20;
+const MIN_HOLDOUT_ROWS: usize = 20;
 const MIN_VAL_CALIBRATION_SIGNALS: usize = 3;
 
 /// 样本外去簇独立信号数门槛（按单币种 `>= 15m` 非重叠远期窗口去重）。
 pub const MIN_OOS_SIGNALS: usize = 6;
+/// 样本外 15m 时间桶独立聚类数门槛（防止同刻多币共振虚增样本量与 `t-stat`）。
+pub const MIN_OOS_CLUSTERS: usize = 6;
+/// 最终盲测分区（Final Holdout）最少独立 15m 聚类数门槛。
+pub const MIN_HOLDOUT_CLUSTERS: usize = 4;
 /// 样本外扣除双边全摩擦后的最低笔均净收益门槛（bps）。
 pub const MIN_OOS_AVG_NET_BPS: f32 = 1.00;
-/// 样本外扣费净收益单侧统计显著性 `t-statistic` 硬门槛（对应 `~95%` 置信水平）。
+/// 样本外扣费净收益单侧统计显著性 `t-statistic` 基础门槛（多次试验时自动叠加多重检验惩罚）。
 pub const MIN_OOS_T_STAT: f32 = 1.65;
 /// 样本外扣费胜率硬门槛（%）。
 pub const MIN_OOS_WIN_RATE_PCT: f32 = 51.0;
@@ -62,8 +70,6 @@ pub const MIN_OOS_WIN_RATE_PCT: f32 = 51.0;
 pub const MIN_OOS_IC: f32 = 0.02;
 const MIN_ALLOWED_ENTRY_THRESHOLD_BPS: f32 = 1.0;
 const MAX_ALLOWED_ENTRY_THRESHOLD_BPS: f32 = 500.0;
-/// 计算样本外 `t-statistic` 时的标准差保守下限（bps），防止合成零方差数据除零。
-const MIN_OOS_STD_FLOOR_BPS: f64 = 1.0;
 const INCUMBENT_REPLACE_TOLERANCE_BPS: f32 = 0.50;
 const CANDIDATE_THRESHOLDS_BPS: [f32; 5] = [4.0, 6.0, 8.0, 10.0, 12.0];
 
@@ -130,6 +136,12 @@ pub struct MlAutoTrainStatusSnapshot {
     pub last_oos_ic: f32,
     #[serde(default)]
     pub last_oos_t_stat: f32,
+    /// 累计候选模型评估试验次数（用于多重检验 `t-stat` 惩罚校准，P0 #6）。
+    #[serde(default)]
+    pub total_trials: u64,
+    /// 独立最终盲测分区（Final Holdout）15m 时间桶聚类稳健 `t-stat`。
+    #[serde(default)]
+    pub last_holdout_t_stat: f32,
     pub gate_passed: bool,
     pub gate_summary: String,
     pub top_features: Vec<MlFeatureImportance>,
@@ -154,6 +166,8 @@ impl Default for MlAutoTrainStatusSnapshot {
             last_oos_avg_net_bps: 0.0,
             last_oos_ic: 0.0,
             last_oos_t_stat: 0.0,
+            total_trials: 0,
+            last_holdout_t_stat: 0.0,
             gate_passed: false,
             gate_summary: "等待列式样本积累达标后自动启动首轮训练".to_string(),
             top_features: Vec::new(),
@@ -161,7 +175,7 @@ impl Default for MlAutoTrainStatusSnapshot {
     }
 }
 
-/// 扁平化 GBDT 二叉回归树节点（`feature_idx < 0` 表示叶节点）。
+/// 扁平化 GBDT 二叉回归树节点（`feature_idx < 0` 表示叶节点，显式记录 `nan_goes_left` 保证训练与推理 NaN 路由一致）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GbdtNode {
     pub feature_idx: i16,
@@ -169,6 +183,8 @@ pub struct GbdtNode {
     pub left_child: u16,
     pub right_child: u16,
     pub leaf_value: f32,
+    #[serde(default)]
+    pub nan_goes_left: bool,
 }
 
 /// 单棵定深直方图回归树（强制有向无环拓扑序与有界步数遍历）。
@@ -243,7 +259,13 @@ impl FlatGbdtTree {
             let Some(&f_val) = features.get(node.feature_idx as usize) else {
                 return 0.0;
             };
-            let next_idx = if f_val <= node.threshold {
+            let next_idx = if f_val.is_nan() {
+                if node.nan_goes_left {
+                    node.left_child as usize
+                } else {
+                    node.right_child as usize
+                }
+            } else if f_val <= node.threshold {
                 node.left_child as usize
             } else {
                 node.right_child as usize
@@ -397,16 +419,18 @@ impl QuantGbdtModel {
 struct OosEvalMetrics {
     oos_rows: usize,
     signals: usize,
+    clusters: usize,
     win_rate_pct: f32,
     avg_net_bps: f32,
     t_stat: f32,
     ic: f32,
 }
 
-struct ThreeWayPurgedSlices<'a> {
+struct FourWayPurgedSlices<'a> {
     train: &'a [CompactTrainingSample],
     val: &'a [CompactTrainingSample],
     oos: &'a [CompactTrainingSample],
+    holdout: &'a [CompactTrainingSample],
 }
 
 /// 从实时币种特征快照按列式存储一致顺序抽取 33 维无量纲输入向量（完整覆盖第 `38..=41` 列 Hyperliquid 链上特征）。
@@ -529,41 +553,53 @@ impl QuantAutoTrainer {
     }
 
     /// 严格校验并热加载外部离线训练导出的 GBDT JSON 模型：
-    /// 1. 强制校验无环 DAG 拓扑、特征维度索引及 OOS 统计显著性元数据（`oos_signals`、`oos_avg_net_bps`、`oos_t_stat`、`oos_win_rate_pct`、`oos_ic`）；
-    /// 2. 若本地特征湖已具备达标样本，同时在本地 Purged OOS 盲测分区上执行真实验证，不达标立即拒绝激活！
+    /// 1. 强制校验无环 DAG 拓扑、特征维度索引及 OOS 统计显著性元数据；
+    /// 2. 必须在本机 Parquet 特征湖的四段式 Purged OOS 与 Final Holdout 分区上独立复核通过（缺失本地特征湖直接拒单，严禁信任外部自报指标，P0 #6）。
     pub fn import_external_gbdt_json(&self, json_payload: &str) -> Result<u64> {
         let mut model = QuantGbdtModel::from_json_str(json_payload)?;
         model.validate_for_activation()?;
 
-        if self.storage_dir.is_dir() {
-            if let Ok(samples) = load_sliding_window_samples(&self.storage_dir) {
-                if samples.len() >= self.min_train_rows {
-                    let splits = split_purged_three_way(&samples, self.embargo_horizon_ms)?;
-                    let decluster_ms = derive_decluster_gap_ms(self.embargo_horizon_ms);
-                    let live_oos = evaluate_model_on_oos(&model, splits.oos, decluster_ms);
-                    let incumbent = self.active_model.read().clone();
-                    let (passed, reason) = check_oos_promotion_gate(
-                        &live_oos,
-                        incumbent.as_deref(),
-                        splits.oos,
-                        decluster_ms,
-                    );
-                    if !passed {
-                        bail!("外部导入 GBDT 模型未通过本地样本外盲测门禁: {}", reason);
-                    }
-                    model.oos_signals = live_oos.signals;
-                    model.oos_win_rate_pct = live_oos.win_rate_pct;
-                    model.oos_avg_net_bps = live_oos.avg_net_bps;
-                    model.oos_ic = live_oos.ic;
-                    model.oos_t_stat = live_oos.t_stat;
-                }
-            }
+        if !self.storage_dir.is_dir() {
+            bail!("外部导入 GBDT 模型必须通过本地 Parquet 特征库 OOS 与 Holdout 盲测复核（特征目录不存在）");
         }
+        let samples = load_sliding_window_samples(&self.storage_dir)
+            .context("读取本地 Parquet 特征库失败，拒绝盲信外部模型")?;
+        if samples.len() < self.min_train_rows {
+            bail!(
+                "外部导入 GBDT 模型必须通过本地 Parquet 特征库 OOS 与 Holdout 盲测复核（当前样本 {} < {}）",
+                samples.len(),
+                self.min_train_rows
+            );
+        }
+        let splits = split_purged_four_way(&samples, self.embargo_horizon_ms)?;
+        let decluster_ms = derive_decluster_gap_ms(self.embargo_horizon_ms);
+        let live_oos = evaluate_model_on_oos(&model, splits.oos, decluster_ms);
+        let live_holdout = evaluate_model_on_oos(&model, splits.holdout, decluster_ms);
+        let incumbent = self.active_model.read().clone();
+        let next_trials = self.status.read().total_trials.saturating_add(1);
+        let (passed, reason) = check_oos_promotion_gate(
+            &live_oos,
+            &live_holdout,
+            incumbent.as_deref(),
+            splits.oos,
+            decluster_ms,
+            next_trials,
+        );
+        if !passed {
+            self.status.write().total_trials = next_trials;
+            bail!("外部导入 GBDT 模型未通过本地样本外与终审盲测门禁: {}", reason);
+        }
+        model.oos_signals = live_oos.signals;
+        model.oos_win_rate_pct = live_oos.win_rate_pct;
+        model.oos_avg_net_bps = live_oos.avg_net_bps;
+        model.oos_ic = live_oos.ic;
+        model.oos_t_stat = live_oos.t_stat;
 
         let next_gen = self.status.read().active_generation.max(model.generation) + 1;
         model.generation = next_gen;
         persist_json_atomic(&self.storage_dir.join(ACTIVE_MODEL_FILENAME), &model)?;
         let mut st = self.status.write();
+        st.total_trials = next_trials;
         st.stage = "active".to_string();
         st.active_generation = next_gen;
         st.active_entry_threshold_bps = model.entry_threshold_bps;
@@ -572,13 +608,29 @@ impl QuantAutoTrainer {
         st.last_oos_avg_net_bps = model.oos_avg_net_bps;
         st.last_oos_ic = model.oos_ic;
         st.last_oos_t_stat = model.oos_t_stat;
+        st.last_holdout_t_stat = live_holdout.t_stat;
         st.gate_passed = true;
         st.gate_summary = format!(
-            "已通过 DAG 拓扑与样本外显著性门禁（t={:.2}, 均利+{:.2}bps）热加载模型 v{}",
-            model.oos_t_stat, model.oos_avg_net_bps, next_gen
+            "已通过本地 Purged OOS (t={:.2}) 与 Holdout (t={:.2}) 双门禁热加载模型 v{}",
+            model.oos_t_stat, live_holdout.t_stat, next_gen
         );
         st.top_features = model.top_features.clone();
         let _ = persist_json_atomic(&self.storage_dir.join(STATUS_STATE_FILENAME), &*st);
+        *self.active_model.write() = Some(Arc::new(model));
+        Ok(next_gen)
+    }
+
+    /// 仅供单元测试在无本地 Parquet 特征湖时直接绑定已校验 DAG 结构的合成模型。
+    #[doc(hidden)]
+    pub fn bind_synthetic_model_for_test(&self, mut model: QuantGbdtModel) -> Result<u64> {
+        model.validate_for_activation()?;
+        let next_gen = self.status.read().active_generation.max(model.generation) + 1;
+        model.generation = next_gen;
+        let mut st = self.status.write();
+        st.stage = "active".to_string();
+        st.active_generation = next_gen;
+        st.active_entry_threshold_bps = model.entry_threshold_bps;
+        st.gate_passed = true;
         *self.active_model.write() = Some(Arc::new(model));
         Ok(next_gen)
     }
@@ -641,6 +693,12 @@ impl QuantAutoTrainer {
 
     fn execute_training_locked(&self, now_ms: i64) -> Result<MlAutoTrainStatusSnapshot> {
         let started = Instant::now();
+        // 无论后续切分或样本检查是否提前失败，均立即写入本次尝试时间戳以遵守冷却周期，防止每批刷盘无限触发重训（P0 #6）。
+        {
+            let mut st = self.status.write();
+            st.last_train_at_ms = Some(now_ms);
+            let _ = persist_json_atomic(&self.storage_dir.join(STATUS_STATE_FILENAME), &*st);
+        }
         let samples = load_sliding_window_samples(&self.storage_dir)?;
         if samples.len() < self.min_train_rows {
             let mut st = self.status.write();
@@ -656,21 +714,35 @@ impl QuantAutoTrainer {
             return Ok(st.clone());
         }
 
-        let splits = split_purged_three_way(&samples, self.embargo_horizon_ms)?;
+        let splits = match split_purged_four_way(&samples, self.embargo_horizon_ms) {
+            Ok(s) => s,
+            Err(err) => {
+                let mut st = self.status.write();
+                st.last_train_at_ms = Some(now_ms);
+                st.gate_passed = false;
+                st.gate_summary = format!("四段式 Purged-Embargo 切分未就绪: {}", err);
+                let _ = persist_json_atomic(&self.storage_dir.join(STATUS_STATE_FILENAME), &*st);
+                return Err(err);
+            }
+        };
         let decluster_ms = derive_decluster_gap_ms(self.embargo_horizon_ms);
         let next_gen = self.status.read().active_generation + 1;
+        let next_trials = self.status.read().total_trials.saturating_add(1);
         let candidate =
             fit_dual_gbdt_model(splits.train, splits.val, next_gen, now_ms, decluster_ms);
         candidate.validate()?;
         let oos_metrics = evaluate_model_on_oos(&candidate, splits.oos, decluster_ms);
+        let holdout_metrics = evaluate_model_on_oos(&candidate, splits.holdout, decluster_ms);
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let incumbent = self.active_model.read().clone();
         let (passed, reason) = check_oos_promotion_gate(
             &oos_metrics,
+            &holdout_metrics,
             incumbent.as_deref(),
             splits.oos,
             decluster_ms,
+            next_trials,
         );
 
         let mut st = self.status.write();
@@ -683,6 +755,8 @@ impl QuantAutoTrainer {
         st.last_oos_avg_net_bps = oos_metrics.avg_net_bps;
         st.last_oos_ic = oos_metrics.ic;
         st.last_oos_t_stat = oos_metrics.t_stat;
+        st.last_holdout_t_stat = holdout_metrics.t_stat;
+        st.total_trials = next_trials;
         st.gate_passed = passed;
         st.gate_summary = reason;
 
@@ -745,20 +819,28 @@ fn load_sliding_window_samples(base_dir: &Path) -> Result<Vec<CompactTrainingSam
     Ok(collected)
 }
 
-/// 严格三段式时间因果切分（`Train 60% | Val 20% | OOS Test 20%`），在 `Train->Val` 与 `Val->OOS` 两道边界均强制剥离 `embargo_ms` 远期标签重叠区。
-fn split_purged_three_way(
+/// 严格四段式时间因果切分（`Train 55% | Val 15% | OOS 15% | Final Holdout 15%`），
+/// 在三道边界均强制剥离 `effective_purge_ms = embargo_ms + MAX_LABEL_JITTER_MS (930s)`，彻底消除 30s 尾部标签泄漏（P0 #6）。
+fn split_purged_four_way(
     samples: &[CompactTrainingSample],
     embargo_ms: i64,
-) -> Result<ThreeWayPurgedSlices<'_>> {
+) -> Result<FourWayPurgedSlices<'_>> {
     let n = samples.len();
     let val_start_idx = (n * TRAIN_SPLIT_PCT) / 100;
     let oos_start_idx = (n * VAL_END_SPLIT_PCT) / 100;
-    if val_start_idx < MIN_TRAIN_PARTITION_ROWS || n.saturating_sub(oos_start_idx) < MIN_OOS_ROWS {
-        bail!("样本切分后训练集或样本外盲测集数量不足");
+    let holdout_start_idx = (n * OOS_END_SPLIT_PCT) / 100;
+    if val_start_idx < MIN_TRAIN_PARTITION_ROWS
+        || oos_start_idx.saturating_sub(val_start_idx) < MIN_VAL_PARTITION_ROWS
+        || holdout_start_idx.saturating_sub(oos_start_idx) < MIN_OOS_ROWS
+        || n.saturating_sub(holdout_start_idx) < MIN_HOLDOUT_ROWS
+    {
+        bail!("四段式切分后 Train/Val/OOS/Holdout 样本数量不足");
     }
 
+    let effective_purge_ms = embargo_ms.max(0).saturating_add(MAX_LABEL_JITTER_MS);
+
     let val_start_ts = samples[val_start_idx].timestamp_ms;
-    let train_cutoff_ts = val_start_ts.saturating_sub(embargo_ms);
+    let train_cutoff_ts = val_start_ts.saturating_sub(effective_purge_ms);
     let mut train_end = val_start_idx;
     while train_end > 0 && samples[train_end - 1].timestamp_ms > train_cutoff_ts {
         train_end -= 1;
@@ -766,30 +848,45 @@ fn split_purged_three_way(
     if train_end < MIN_TRAIN_PARTITION_ROWS / 2 {
         bail!(
             "Purged-Embargo 拦截：扣除 {}ms Train->Val 隔离带后有效训练样本仅剩 {} 条",
-            embargo_ms,
+            effective_purge_ms,
             train_end
         );
     }
 
     let oos_start_ts = samples[oos_start_idx].timestamp_ms;
-    let val_cutoff_ts = oos_start_ts.saturating_sub(embargo_ms);
+    let val_cutoff_ts = oos_start_ts.saturating_sub(effective_purge_ms);
     let mut val_end = oos_start_idx;
     while val_end > val_start_idx && samples[val_end - 1].timestamp_ms > val_cutoff_ts {
         val_end -= 1;
     }
     if val_end.saturating_sub(val_start_idx) < MIN_VAL_PARTITION_ROWS {
         bail!(
-            "Purged-Embargo 拦截：扣除 {}ms Val->OOS 隔离带后有效独立验证集仅剩 {} 条 (< {} 条)",
-            embargo_ms,
+            "Purged-Embargo 拦截：扣除 {}ms Val->OOS 隔离带后有效验证集仅剩 {} 条 (< {})",
+            effective_purge_ms,
             val_end.saturating_sub(val_start_idx),
             MIN_VAL_PARTITION_ROWS
         );
     }
 
-    Ok(ThreeWayPurgedSlices {
+    let holdout_start_ts = samples[holdout_start_idx].timestamp_ms;
+    let oos_cutoff_ts = holdout_start_ts.saturating_sub(effective_purge_ms);
+    let mut oos_end = holdout_start_idx;
+    while oos_end > oos_start_idx && samples[oos_end - 1].timestamp_ms > oos_cutoff_ts {
+        oos_end -= 1;
+    }
+    if oos_end.saturating_sub(oos_start_idx) < MIN_OOS_ROWS / 2 {
+        bail!(
+            "Purged-Embargo 拦截：扣除 {}ms OOS->Holdout 隔离带后有效 OOS 样本仅剩 {} 条",
+            effective_purge_ms,
+            oos_end.saturating_sub(oos_start_idx)
+        );
+    }
+
+    Ok(FourWayPurgedSlices {
         train: &samples[..train_end],
         val: &samples[val_start_idx..val_end],
-        oos: &samples[oos_start_idx..],
+        oos: &samples[oos_start_idx..oos_end],
+        holdout: &samples[holdout_start_idx..],
     })
 }
 
@@ -830,16 +927,37 @@ fn fit_dual_gbdt_model(
     model
 }
 
+/// 按 `symbol_hash` 分层均匀抽样计算特征分位阈值，消除 `step_by` 与 `(timestamp, symbol)` 排序共振导致的币种采样偏斜，并跳过 `NaN`（P0 #6）。
 fn compute_feature_quantile_thresholds(
     train: &[CompactTrainingSample],
 ) -> [[f32; QUANTILE_BINS]; ML_FEATURE_COUNT] {
     let mut grid = [[0.0f32; QUANTILE_BINS]; ML_FEATURE_COUNT];
-    let step = (train.len() / 2_048).max(1);
+    if train.is_empty() {
+        return grid;
+    }
+    let mut by_sym: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, row) in train.iter().enumerate() {
+        by_sym.entry(row.symbol_hash).or_default().push(idx);
+    }
+    let sym_cnt = by_sym.len().max(1);
+    let per_sym_budget = (2_048 / sym_cnt).clamp(8, 256);
+    let mut sampled_indices: Vec<usize> = Vec::with_capacity(2_048);
+    let mut sym_keys: Vec<u64> = by_sym.keys().copied().collect();
+    sym_keys.sort_unstable();
+    for sym_h in sym_keys {
+        if let Some(idxs) = by_sym.get(&sym_h) {
+            let stride = (idxs.len() / per_sym_budget).max(1);
+            for &i in idxs.iter().step_by(stride) {
+                sampled_indices.push(i);
+            }
+        }
+    }
+
     for (f_idx, bins) in grid.iter_mut().enumerate() {
-        let mut vals: Vec<f32> = train
+        let mut vals: Vec<f32> = sampled_indices
             .iter()
-            .step_by(step)
-            .map(|r| r.features[f_idx])
+            .map(|&i| train[i].features[f_idx])
+            .filter(|v| v.is_finite())
             .collect();
         vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         if vals.is_empty() {
@@ -908,6 +1026,7 @@ fn build_tree_recursive(
         left_child: 0,
         right_child: 0,
         leaf_value: leaf_val,
+        nan_goes_left: false,
     });
 
     if depth >= TREE_MAX_DEPTH
@@ -916,16 +1035,20 @@ fn build_tree_recursive(
     {
         return cur_idx;
     }
-    let Some((best_feat, best_thr, best_gain)) =
+    let Some((best_feat, best_thr, best_gain, nan_goes_left)) =
         find_best_histogram_split(train, residuals, indices, thresholds, sum_g)
     else {
         return cur_idx;
     };
 
-    let (left_idx, right_idx): (Vec<usize>, Vec<usize>) = indices
-        .iter()
-        .copied()
-        .partition(|&i| train[i].features[best_feat] <= best_thr);
+    let (left_idx, right_idx): (Vec<usize>, Vec<usize>) = indices.iter().copied().partition(|&i| {
+        let x = train[i].features[best_feat];
+        if x.is_nan() {
+            nan_goes_left
+        } else {
+            x <= best_thr
+        }
+    });
     if left_idx.len() < MIN_CHILD_SAMPLES || right_idx.len() < MIN_CHILD_SAMPLES {
         return cur_idx;
     }
@@ -955,6 +1078,7 @@ fn build_tree_recursive(
         left_child,
         right_child,
         leaf_value: leaf_val,
+        nan_goes_left,
     };
     cur_idx
 }
@@ -965,16 +1089,23 @@ fn find_best_histogram_split(
     indices: &[usize],
     thresholds: &[[f32; QUANTILE_BINS]; ML_FEATURE_COUNT],
     parent_sum_g: f64,
-) -> Option<(usize, f32, f64)> {
+) -> Option<(usize, f32, f64, bool)> {
     let n_total = indices.len();
     let parent_score = (parent_sum_g * parent_sum_g) / ((n_total as f64) + L2_REG_LAMBDA);
-    let mut best: Option<(usize, f32, f64)> = None;
+    let mut best: Option<(usize, f32, f64, bool)> = None;
 
     for (f_idx, bins) in thresholds.iter().enumerate() {
         let mut bucket_g = [0.0f64; QUANTILE_BINS + 1];
         let mut bucket_n = [0usize; QUANTILE_BINS + 1];
+        let mut nan_g = 0.0f64;
+        let mut nan_n = 0usize;
         for &row_i in indices {
             let x = train[row_i].features[f_idx];
+            if x.is_nan() {
+                nan_g += residuals[row_i] as f64;
+                nan_n += 1;
+                continue;
+            }
             let mut b = QUANTILE_BINS;
             for (k, &thr) in bins.iter().enumerate() {
                 if x <= thr {
@@ -986,21 +1117,29 @@ fn find_best_histogram_split(
             bucket_n[b] += 1;
         }
 
-        let mut left_g = 0.0f64;
-        let mut left_n = 0usize;
+        let mut fin_left_g = 0.0f64;
+        let mut fin_left_n = 0usize;
         for k in 0..QUANTILE_BINS {
-            left_g += bucket_g[k];
-            left_n += bucket_n[k];
-            let right_n = n_total.saturating_sub(left_n);
-            if left_n < MIN_CHILD_SAMPLES || right_n < MIN_CHILD_SAMPLES {
-                continue;
-            }
-            let right_g = parent_sum_g - left_g;
-            let gain = (left_g * left_g) / ((left_n as f64) + L2_REG_LAMBDA)
-                + (right_g * right_g) / ((right_n as f64) + L2_REG_LAMBDA)
-                - parent_score;
-            if gain > MIN_SPLIT_GAIN && best.is_none_or(|(_, _, bg)| gain > bg) {
-                best = Some((f_idx, bins[k], gain));
+            fin_left_g += bucket_g[k];
+            fin_left_n += bucket_n[k];
+            for nan_left in [false, true] {
+                let (left_g, left_n) = if nan_left {
+                    (fin_left_g + nan_g, fin_left_n + nan_n)
+                } else {
+                    (fin_left_g, fin_left_n)
+                };
+                let right_n = n_total.saturating_sub(left_n);
+                if left_n < MIN_CHILD_SAMPLES || right_n < MIN_CHILD_SAMPLES {
+                    continue;
+                }
+                let right_g = parent_sum_g - left_g;
+                let gain = (left_g * left_g) / ((left_n as f64) + L2_REG_LAMBDA)
+                    + (right_g * right_g) / ((right_n as f64) + L2_REG_LAMBDA)
+                    - parent_score;
+                if gain > MIN_SPLIT_GAIN && best.is_none_or(|(_, _, bg, _)| gain > bg) {
+                    let default_nan_left = if nan_n == 0 { left_n >= right_n } else { nan_left };
+                    best = Some((f_idx, bins[k], gain, default_nan_left));
+                }
             }
         }
     }
@@ -1056,15 +1195,19 @@ fn calibrate_entry_threshold_on_val(
     best_thr
 }
 
-/// 在纯粹未见过的 `OOS Test` 集上按 `(symbol_hash, direction)` 独立执行 `>= 15m` 非重叠事件去簇与 `t-statistic` 显著性核算。
+/// 在未见过的样本外分区上执行单币 `>= 15m` 去簇，并按 15m 时间桶做聚类稳健（Cluster-Robust）`t-statistic` 核算，
+/// 彻底杜绝同一时间戳 8 个币种共振被当作 8 个独立样本把 `t` 虚增 `sqrt(8)` 倍（P0 #6）。
 fn evaluate_model_on_oos(
     model: &QuantGbdtModel,
     oos: &[CompactTrainingSample],
     decluster_ms: i64,
 ) -> OosEvalMetrics {
     let thr = model.entry_threshold_bps;
+    let bucket_width_ms = decluster_ms.max(LABEL_HORIZON_15M_MS);
     let mut wins = 0usize;
-    let mut signal_returns: Vec<f64> = Vec::new();
+    let mut signals = 0usize;
+    let mut sum_signal_bps = 0.0f64;
+    let mut bucket_sums: HashMap<i64, (f64, usize)> = HashMap::new();
     let mut pred_dir = Vec::with_capacity(oos.len());
     let mut real_dir = Vec::with_capacity(oos.len());
     let mut last_long_by_sym: HashMap<u64, i64> = HashMap::new();
@@ -1103,24 +1246,40 @@ fn evaluate_model_on_oos(
         };
 
         if let Some(net_bps) = realized {
+            signals += 1;
+            sum_signal_bps += net_bps as f64;
             if net_bps > 0.0 {
                 wins += 1;
             }
-            signal_returns.push(net_bps as f64);
+            let bucket_id = r.timestamp_ms.div_euclid(bucket_width_ms);
+            let entry = bucket_sums.entry(bucket_id).or_insert((0.0, 0));
+            entry.0 += net_bps as f64;
+            entry.1 += 1;
         }
     }
 
-    let signals = signal_returns.len();
+    let cluster_returns: Vec<f64> = bucket_sums
+        .values()
+        .filter(|(_, c)| *c > 0)
+        .map(|(s, c)| *s / (*c as f64))
+        .collect();
+    let clusters = cluster_returns.len();
     let win_rate_pct = if signals > 0 {
         ((wins as f32) / (signals as f32)) * 100.0
     } else {
         0.0
     };
-    let (avg_net_bps, t_stat) = compute_mean_and_t_stat(&signal_returns);
+    let (_, t_stat) = compute_mean_and_t_stat(&cluster_returns);
+    let avg_net_bps = if signals > 0 {
+        (sum_signal_bps / (signals as f64)) as f32
+    } else {
+        0.0
+    };
 
     OosEvalMetrics {
         oos_rows: oos.len(),
         signals,
+        clusters,
         win_rate_pct,
         avg_net_bps,
         t_stat,
@@ -1128,6 +1287,7 @@ fn evaluate_model_on_oos(
     }
 }
 
+/// 严格无伪方差下限的样本均值与 `t-statistic`：移除 `std.max(1.0)`，零方差或样本 `< 2` 时严格 Fail-Closed 返回 `t = 0.0`（P0 #6）。
 fn compute_mean_and_t_stat(returns_bps: &[f64]) -> (f32, f32) {
     let n = returns_bps.len();
     if n == 0 {
@@ -1146,24 +1306,34 @@ fn compute_mean_and_t_stat(returns_bps: &[f64]) -> (f32, f32) {
         })
         .sum::<f64>()
         / (nf - 1.0);
-    let std_eff = var.sqrt().max(MIN_OOS_STD_FLOOR_BPS);
-    let std_err = std_eff / nf.sqrt();
+    if !var.is_finite() || var <= 1e-12 {
+        return (mean as f32, 0.0);
+    }
+    let std_err = var.sqrt() / nf.sqrt();
     let t_stat = (mean / std_err).clamp(-50.0, 50.0);
     (mean as f32, t_stat as f32)
 }
 
+/// 根据历史累计试验次数计算多重检验惩罚后的有效 `t-statistic` 晋升门槛。
+fn effective_min_t_stat(total_trials: u64) -> f32 {
+    let trials = total_trials.max(1) as f64;
+    MIN_OOS_T_STAT + (0.35 * trials.ln()).min(1.35) as f32
+}
+
 fn check_oos_promotion_gate(
     m: &OosEvalMetrics,
+    holdout: &OosEvalMetrics,
     incumbent: Option<&QuantGbdtModel>,
     oos: &[CompactTrainingSample],
     decluster_ms: i64,
+    total_trials: u64,
 ) -> (bool, String) {
-    if m.signals < MIN_OOS_SIGNALS {
+    if m.signals < MIN_OOS_SIGNALS || m.clusters < MIN_OOS_CLUSTERS {
         return (
             false,
             format!(
-                "按币种 15m 非重叠去簇后样本外独立信号仅 {} 笔 (< {} 笔门槛)，暂不上线",
-                m.signals, MIN_OOS_SIGNALS
+                "样本外独立信号 {} 笔 / 15m 时间桶聚类 {} 个 (< {} 门槛)，暂不上线",
+                m.signals, m.clusters, MIN_OOS_CLUSTERS
             ),
         );
     }
@@ -1176,12 +1346,13 @@ fn check_oos_promotion_gate(
             ),
         );
     }
-    if m.t_stat < MIN_OOS_T_STAT {
+    let req_t = effective_min_t_stat(total_trials);
+    if m.t_stat < req_t {
         return (
             false,
             format!(
-                "样本外扣费收益统计显著性 t-stat {:.2} (< {:.2} 显著性门禁)，已自动拦截防噪音过拟合",
-                m.t_stat, MIN_OOS_T_STAT
+                "样本外聚类稳健 t-stat {:.2} (< {:.2}，已计入 {} 次试验多重检验惩罚)，已自动拦截",
+                m.t_stat, req_t, total_trials
             ),
         );
     }
@@ -1191,6 +1362,18 @@ fn check_oos_promotion_gate(
             format!(
                 "样本外胜率 {:.1}% 或 IC {:.3} 未达标，已自动拦截",
                 m.win_rate_pct, m.ic
+            ),
+        );
+    }
+    if holdout.clusters < MIN_HOLDOUT_CLUSTERS
+        || holdout.avg_net_bps < MIN_OOS_AVG_NET_BPS
+        || holdout.t_stat < MIN_OOS_T_STAT
+    {
+        return (
+            false,
+            format!(
+                "未触碰 Final Holdout 终审盲测未达标（clusters={}, avg={:+.2}bps, t={:.2}），已自动拦截",
+                holdout.clusters, holdout.avg_net_bps, holdout.t_stat
             ),
         );
     }
@@ -1294,24 +1477,27 @@ mod tests {
     use crate::quant::parquet_writer::fnv1a_symbol_hash;
 
     #[test]
-    fn purged_three_way_split_strictly_strips_both_15m_boundaries_and_rejects_leaked_windows() {
-        let mut samples = Vec::with_capacity(400);
-        for i in 0..400i64 {
+    fn purged_four_way_split_strips_930s_boundaries_and_rejects_leaked_windows() {
+        let mut samples = Vec::with_capacity(600);
+        for i in 0..600i64 {
             samples.push(CompactTrainingSample {
-                timestamp_ms: 1_780_000_000_000 + i * 20_000,
+                timestamp_ms: 1_780_000_000_000 + i * 30_000,
                 symbol_hash: fnv1a_symbol_hash("BTC/USDT"),
                 features: [0.1; ML_FEATURE_COUNT],
                 net_long_15m_bps: 8.0,
                 net_short_15m_bps: -12.0,
             });
         }
-        let splits = split_purged_three_way(&samples, 900_000).unwrap();
+        let splits = split_purged_four_way(&samples, 900_000).unwrap();
         let last_train_ts = splits.train.last().unwrap().timestamp_ms;
         let first_val_ts = splits.val.first().unwrap().timestamp_ms;
         let last_val_ts = splits.val.last().unwrap().timestamp_ms;
         let first_oos_ts = splits.oos.first().unwrap().timestamp_ms;
-        assert!(first_val_ts - last_train_ts >= 900_000);
-        assert!(first_oos_ts - last_val_ts >= 900_000);
+        let last_oos_ts = splits.oos.last().unwrap().timestamp_ms;
+        let first_holdout_ts = splits.holdout.first().unwrap().timestamp_ms;
+        assert!(first_val_ts - last_train_ts >= 930_000);
+        assert!(first_oos_ts - last_val_ts >= 930_000);
+        assert!(first_holdout_ts - last_oos_ts >= 930_000);
 
         let mut compressed = Vec::with_capacity(300);
         for i in 0..300i64 {
@@ -1323,7 +1509,7 @@ mod tests {
                 net_short_15m_bps: -12.0,
             });
         }
-        assert!(split_purged_three_way(&compressed, 900_000).is_err());
+        assert!(split_purged_four_way(&compressed, 900_000).is_err());
     }
 
     #[test]
@@ -1336,6 +1522,7 @@ mod tests {
                     left_child: 1,
                     right_child: 0,
                     leaf_value: 0.0,
+                    nan_goes_left: false,
                 },
                 GbdtNode {
                     feature_idx: 1,
@@ -1343,6 +1530,7 @@ mod tests {
                     left_child: 0,
                     right_child: 1,
                     leaf_value: 10.0,
+                    nan_goes_left: false,
                 },
             ],
         };
@@ -1352,7 +1540,6 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("gbdt_ext_{}", uuid::Uuid::new_v4()));
         let trainer = QuantAutoTrainer::new_with_options(tmp.clone(), true, 120, 5_000, 900_000);
 
-        // Unverified JSON model with failing OOS t-stat / 0 OOS signals MUST be rejected on import!
         let unverified = QuantGbdtModel {
             generation: 1,
             trained_at_ms: 1_780_000_000_000,
@@ -1367,6 +1554,7 @@ mod tests {
                     left_child: 0,
                     right_child: 0,
                     leaf_value: 45.0,
+                    nan_goes_left: false,
                 }],
             }],
             short_trees: Vec::new(),
@@ -1382,7 +1570,7 @@ mod tests {
             .is_err());
         assert!(trainer.active_model().is_none());
 
-        // Statistically verified OOS model passes activation gate
+        // 即使自报 OOS 达标，若本地缺失 Parquet 特征库也必须拒绝盲信导入（P0 #6）
         let verified = QuantGbdtModel {
             oos_win_rate_pct: 64.0,
             oos_avg_net_bps: 6.2,
@@ -1391,9 +1579,12 @@ mod tests {
             oos_t_stat: 2.85,
             ..unverified
         };
-        let new_gen = trainer
+        assert!(trainer
             .import_external_gbdt_json(&verified.to_json_string().unwrap())
-            .unwrap();
+            .is_err());
+
+        // 单元测试可通过 bind_synthetic_model_for_test 绑定已校验 DAG 的合成模型
+        let new_gen = trainer.bind_synthetic_model_for_test(verified).unwrap();
         assert_eq!(new_gen, 2);
         let active = trainer.active_model().unwrap();
         assert!((active.predict_long_bps(&[0.0; ML_FEATURE_COUNT]) - 6.5).abs() < 1e-4);
@@ -1401,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_symbol_same_timestamp_oos_does_not_overwrite_while_single_symbol_declusters_15m() {
+    fn multi_symbol_same_timestamp_collapses_into_single_time_cluster_and_constant_returns_give_zero_t() {
         let leaf_model = QuantGbdtModel {
             generation: 1,
             trained_at_ms: 1_780_000_000_000,
@@ -1416,6 +1607,7 @@ mod tests {
                     left_child: 0,
                     right_child: 0,
                     leaf_value: 2.0,
+                    nan_goes_left: false,
                 }],
             }],
             short_trees: Vec::new(),
@@ -1427,7 +1619,7 @@ mod tests {
             top_features: Vec::new(),
         };
         let t0 = 1_780_000_000_000i64;
-        // 8 distinct symbols at the EXACT SAME timestamp t0 + 4 overlapping repeats of BTC/USDT at +2.5m..+10m (< 15m)
+        // 8 个币种在同一时间戳 t0 同时触发 -> 必须坍缩为 1 个 15m 时间聚类，t_stat 严格为 0.0（绝不可放大 sqrt(8) 倍！）
         let mut oos = Vec::new();
         for idx in 0..8 {
             oos.push(CompactTrainingSample {
@@ -1440,7 +1632,7 @@ mod tests {
         }
         for k in 1..=4 {
             oos.push(CompactTrainingSample {
-                timestamp_ms: t0 + k * 150_000, // +2.5m, +5m, +7.5m, +10m (< 15m = 900_000ms)
+                timestamp_ms: t0 + k * 150_000,
                 symbol_hash: fnv1a_symbol_hash("SYM0/USDT"),
                 features: [0.0; ML_FEATURE_COUNT],
                 net_long_15m_bps: 9.0,
@@ -1448,9 +1640,16 @@ mod tests {
             });
         }
         let metrics = evaluate_model_on_oos(&leaf_model, &oos, 900_000);
+        assert_eq!(metrics.signals, 8);
         assert_eq!(
-            metrics.signals, 8,
-            "All 8 distinct symbols at t0 must be retained while the 4 overlapping <15m repeats on SYM0 collapse"
+            metrics.clusters, 1,
+            "8 simultaneous symbols at t0 must collapse into 1 time-bucket cluster"
         );
+        assert_eq!(metrics.t_stat, 0.0);
+
+        // 常数收益 [1.0; 6] 零方差必须返回 t_stat = 0.0（移除 std.max(1.0) 后不可伪造 t=2.45）
+        let (mean, t) = compute_mean_and_t_stat(&[1.0; 6]);
+        assert!((mean - 1.0).abs() < 1e-6);
+        assert_eq!(t, 0.0);
     }
 }

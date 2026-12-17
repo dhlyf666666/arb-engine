@@ -64,7 +64,7 @@ pub struct SubscriptionGovernorConfig {
 impl Default for SubscriptionGovernorConfig {
     fn default() -> Self {
         Self {
-            default_depth_tier: DepthTier::L2Top5,
+            default_depth_tier: DepthTier::Bbo,
             default_push_speed: PushSpeed::Ms100,
             max_streams_per_ws_shard: 30,
             subscribe_batch_size: 10,
@@ -282,6 +282,25 @@ impl SubscriptionGovernor {
             }
         }
         syms.into_iter().collect()
+    }
+
+    /// 判断指定交易所、市场类型与币对分片是否显式要求多档 L2 深度（默认 `DepthTier::Bbo` 返回 `false`，绝不隐式订阅多档 L2）。
+    pub fn shard_requires_l2_depth(
+        &self,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        symbols: &[String],
+    ) -> bool {
+        let guard = self.active_topics.read();
+        if guard.is_empty() {
+            return self.config.read().default_depth_tier > DepthTier::Bbo;
+        }
+        guard.iter().any(|t| {
+            t.exchange == exchange
+                && t.instrument == instrument
+                && t.depth_tier > DepthTier::Bbo
+                && symbols.iter().any(|s| s.eq_ignore_ascii_case(&t.symbol))
+        })
     }
 
     pub fn snapshot(&self) -> SubscriptionPlanSnapshot {

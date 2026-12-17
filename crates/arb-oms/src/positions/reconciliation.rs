@@ -467,7 +467,7 @@ impl PositionManager {
         vault: Option<&CredentialVault>,
     ) -> ExecutionReport {
         let now_ms = Utc::now().timestamp_millis();
-        let ref_px = store
+        let ref_px_opt = store
             .get_book(
                 alert.surviving_exchange,
                 &alert.symbol,
@@ -478,14 +478,39 @@ impl PositionManager {
                 Side::Sell => b.best_bid().map(|l| l.price),
             })
             .filter(|p| *p > Decimal::ZERO)
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 self.positions
                     .read()
                     .iter()
                     .find(|p| p.id == alert.position_id)
                     .map(|p| p.current_perp_price.max(p.entry_perp_price))
-                    .unwrap_or(Decimal::ONE)
+                    .filter(|p| *p > Decimal::ZERO)
             });
+        let Some(ref_px) = ref_px_opt else {
+            return ExecutionReport {
+                execution_id: Uuid::new_v4(),
+                execution_instance_id: alert.opening_strategy_ids.first().cloned(),
+                opportunity_id: alert.position_id,
+                strategy: StrategyKind::FundingRate,
+                summary: format!(
+                    "{} Asymmetric ADL Unwind Aborted (missing valid market/entry price on {})",
+                    alert.symbol, alert.surviving_exchange
+                ),
+                status: ExecutionStatus::RollbackFailed,
+                notional_usd: Decimal::ZERO,
+                expected_profit_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                total_fees_usd: Decimal::ZERO,
+                leg_results: Vec::new(),
+                rollback_results: Vec::new(),
+                total_latency_us: 0,
+                timestamp_ms: now_ms,
+                notes: format!(
+                    "[PAUSE_STRATEGY_ALERT][ASYMMETRIC_ADL_NO_PRICE:{}] missing={} surviving={}",
+                    alert.position_id, alert.missing_exchange, alert.surviving_exchange
+                ),
+            };
+        };
         let target_qty = if let Some(ref cat) = *self.catalog.read() {
             cat.get(
                 alert.surviving_exchange,
@@ -552,8 +577,10 @@ impl PositionManager {
         }
         let fx = store
             .try_venue_quote_to_usdt_rate_at(alert.surviving_exchange, &alert.symbol, now_ms)
-            .unwrap_or(Decimal::ONE);
-        let notional = (res.filled_qty.max(target_qty) * ref_px * fx).round_dp(2);
+            .filter(|r| *r > Decimal::ZERO);
+        let notional = fx
+            .map(|rate| (res.filled_qty.max(target_qty) * ref_px * rate).round_dp(2))
+            .unwrap_or(Decimal::ZERO);
         ExecutionReport {
             execution_id: Uuid::new_v4(),
             execution_instance_id: alert.opening_strategy_ids.first().cloned(),
@@ -623,10 +650,10 @@ impl PositionManager {
         };
         let long_fx = store
             .try_venue_quote_to_usdt_rate_at(long_ex, sym, now_ms)
-            .unwrap_or(Decimal::ONE);
+            .filter(|r| *r > Decimal::ZERO)?;
         let short_fx = store
             .try_venue_quote_to_usdt_rate_at(short_ex, sym, now_ms)
-            .unwrap_or(Decimal::ONE);
+            .filter(|r| *r > Decimal::ZERO)?;
         let long_px_usdt = long_px * long_fx;
         let short_px_usdt = short_px * short_fx;
         let init_basis_bps = if long_px_usdt > Decimal::ZERO {
@@ -642,6 +669,8 @@ impl PositionManager {
             short_exchange: Some(short_ex),
             long_instrument: InstrumentType::Perp,
             position_archetype: "cross_perp_funding".to_string(),
+            algorithm: Some(AlgorithmId::CrossPerpFundingArb),
+            exit_plan: None,
             target_exit_basis_bps: None,
             symbol: sym.to_string(),
             status: PositionStatus::Open,
@@ -663,8 +692,13 @@ impl PositionManager {
             unrealized_basis_pnl_usd: Decimal::ZERO,
             accrued_funding_usd: Decimal::ZERO,
             funding_settlements_count: 0,
+            last_settled_funding_ts_by_venue: BTreeMap::new(),
+            last_authoritative_cum_funding_usd: None,
+            pending_exit_legs: Vec::new(),
+            pending_exit_sent_at_ms: None,
             total_fees_usd: Decimal::ZERO,
             net_pnl_usd: Decimal::ZERO,
+            pnl_attribution: arb_types::PnlAttributionBreakdown::default(),
             opened_at_ms: now_ms,
             closed_at_ms: None,
             close_reason: None,

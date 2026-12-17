@@ -499,18 +499,24 @@ fn spawn_sharded_binance_feeds(
         InstrumentType::Perp,
     );
     for shard in partition_ws_symbol_shards_with_cap(&spot_s, shard_cap) {
-        handles.push(tokio::spawn(binance::run_binance_spot_feed(
+        let need_l2 = governor
+            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Binance, InstrumentType::Spot, &shard));
+        handles.push(tokio::spawn(binance::run_binance_spot_feed_with_depth(
             config.exchanges.binance.clone(),
             shard,
+            need_l2,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
     }
     let perp_shard_cap = shard_cap.min(BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD);
     for shard in partition_binance_perp_ws_shards(&perp_s, perp_shard_cap) {
-        handles.push(tokio::spawn(binance::run_binance_perp_feed(
+        let need_l2 = governor
+            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Binance, InstrumentType::Perp, &shard));
+        handles.push(tokio::spawn(binance::run_binance_perp_feed_with_depth(
             config.exchanges.binance.clone(),
             shard,
+            need_l2,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
@@ -552,12 +558,17 @@ fn spawn_sharded_okx_feeds(
         let s_slice = spot_shards.get(idx).cloned().unwrap_or_default();
         let p_slice = perp_shards.get(idx).cloned().unwrap_or_default();
         if !s_slice.is_empty() || !p_slice.is_empty() {
-            handles.push(tokio::spawn(okx::run_okx_feed_with_catalog(
+            let need_l2 = governor.is_some_and(|g| {
+                g.shard_requires_l2_depth(ExchangeId::Okx, InstrumentType::Spot, &s_slice)
+                    || g.shard_requires_l2_depth(ExchangeId::Okx, InstrumentType::Perp, &p_slice)
+            });
+            handles.push(tokio::spawn(okx::run_okx_feed_with_options(
                 config.exchanges.okx.clone(),
                 s_slice,
                 p_slice,
                 ctx.store.clone(),
                 ctx.catalog.clone(),
+                need_l2,
                 gen_shutdown.clone(),
             )));
         }
@@ -593,19 +604,25 @@ fn spawn_sharded_bybit_feeds(
         InstrumentType::Perp,
     );
     for shard in partition_ws_symbol_shards_with_cap(&spot_s, shard_cap) {
-        handles.push(tokio::spawn(bybit::run_bybit_feed(
+        let need_l2 = governor
+            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Bybit, InstrumentType::Spot, &shard));
+        handles.push(tokio::spawn(bybit::run_bybit_feed_with_depth(
             config.exchanges.bybit.clone(),
             shard,
             InstrumentType::Spot,
+            need_l2,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
     }
     for shard in partition_ws_symbol_shards_with_cap(&perp_s, shard_cap) {
-        handles.push(tokio::spawn(bybit::run_bybit_feed(
+        let need_l2 = governor
+            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Bybit, InstrumentType::Perp, &shard));
+        handles.push(tokio::spawn(bybit::run_bybit_feed_with_depth(
             config.exchanges.bybit.clone(),
             shard,
             InstrumentType::Perp,
+            need_l2,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));

@@ -21,8 +21,8 @@ use crate::plugin::{
 use crate::positions::InventoryRebalancer;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType, OrderBookSnapshot,
-    PlannedLeg, Side, StrategyKind,
+    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, ExitPlan, InstrumentType,
+    OpportunityIntentKind, OrderBookSnapshot, PlannedLeg, Side, StrategyKind,
 };
 
 /// 衍生品与被动做市类策略的最大合理毛价差上限（bps）。
@@ -33,8 +33,6 @@ const MAX_SPOT_FEED_SANITY_SPREAD_BPS: Decimal = dec!(1000.0);
 const MAX_MAKER_BOOK_SPREAD_BPS: Decimal = dec!(22.0);
 /// 主从被动做市挂单逆向选择安全缓冲（bps）。
 const MAKER_ADVERSE_SELECTION_BPS: Decimal = dec!(1.8);
-/// 永续合约被动挂单默认费率上限（bps）。
-const PERP_MAKER_FEE_CAP_BPS: Decimal = dec!(2.0);
 /// 跨所永续基差均值回归环形采样窗口容量。
 const SPREAD_RING_CAPACITY: usize = 48;
 /// 跨所永续基差两次有效采样的最小时间间隔（毫秒）。
@@ -227,14 +225,18 @@ impl<'a> SpatialScanContext<'a> {
             .filter(|fx| *fx > Decimal::ZERO)
     }
 
+    /// 当注入了 `MarketSpecProvider` 时严格 Fail-Closed：缺失交易对规格直接返回 `None` 阻断发单，
+    /// 避免实盘回落 8 位小数与跳过 `min_notional`。未注入提供器时返回 `Some(None)`（仅限无规格单测）。
     fn spec(
         &self,
         ex: ExchangeId,
         symbol: &str,
         instrument: InstrumentType,
-    ) -> Option<StrategyMarketSpec> {
-        self.spec_provider
-            .and_then(|p| p.market_spec(ex, symbol, instrument))
+    ) -> Option<Option<StrategyMarketSpec>> {
+        match self.spec_provider {
+            Some(p) => p.market_spec(ex, symbol, instrument).map(Some),
+            None => Some(None),
+        }
     }
 
     fn verify_min_notional(
@@ -468,18 +470,35 @@ impl SpatialArbitrageStrategy {
         out: &mut Vec<ArbitrageOpportunity>,
     ) {
         let want = |target: AlgorithmId| filter.is_none_or(|f| f == target);
-        if want(AlgorithmId::SpatialTakerTaker) {
+        let has_spot_l2 = ctx
+            .store
+            .get_book(buy_ex, symbol, InstrumentType::Spot)
+            .is_some_and(|b| b.has_multi_level_l2())
+            && ctx
+                .store
+                .get_book(sell_ex, symbol, InstrumentType::Spot)
+                .is_some_and(|b| b.has_multi_level_l2());
+        let has_perp_l2 = ctx
+            .store
+            .get_book(buy_ex, symbol, InstrumentType::Perp)
+            .is_some_and(|b| b.has_multi_level_l2())
+            && ctx
+                .store
+                .get_book(sell_ex, symbol, InstrumentType::Perp)
+                .is_some_and(|b| b.has_multi_level_l2());
+
+        if has_spot_l2 && want(AlgorithmId::SpatialTakerTaker) {
             if let Some(opp) = Self::evaluate_spot_taker_pair(ctx, symbol, buy_ex, sell_ex) {
                 out.push(opp);
             }
         }
-        if want(AlgorithmId::VipVolumeRebalanceAssist) {
+        if has_spot_l2 && want(AlgorithmId::VipVolumeRebalanceAssist) {
             if let Some(opp) = Self::evaluate_vip_volume_rebalance_pair(ctx, symbol, buy_ex, sell_ex)
             {
                 out.push(opp);
             }
         }
-        if want(AlgorithmId::PerpSpatialTaker) {
+        if has_perp_l2 && want(AlgorithmId::PerpSpatialTaker) {
             if let Some(opp) = Self::evaluate_perp_taker_pair(ctx, symbol, buy_ex, sell_ex) {
                 out.push(opp);
             }
@@ -494,12 +513,12 @@ impl SpatialArbitrageStrategy {
                 out.push(opp);
             }
         }
-        if want(AlgorithmId::PerpBasisMeanReversion) {
+        if has_perp_l2 && want(AlgorithmId::PerpBasisMeanReversion) {
             if let Some(opp) = Self::evaluate_perp_basis_zscore_pair(ctx, symbol, buy_ex, sell_ex) {
                 out.push(opp);
             }
         }
-        if want(AlgorithmId::LeadLagMakerBasisMr) {
+        if has_perp_l2 && want(AlgorithmId::LeadLagMakerBasisMr) {
             if let Some(opp) =
                 Self::evaluate_lead_lag_maker_basis_reversion(ctx, symbol, buy_ex, sell_ex)
             {
@@ -538,8 +557,8 @@ impl SpatialArbitrageStrategy {
         let probe_buy = buy_book.vwap_buy_by_quote(target_buy_native)?;
         let buy_fee_rate = ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
         let sell_fee_rate = ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
-        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot);
-        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot);
+        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot)?;
+        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot)?;
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
             InstrumentType::Spot,
@@ -650,6 +669,9 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         })
     }
 
@@ -681,8 +703,8 @@ impl SpatialArbitrageStrategy {
         let probe_buy = buy_book.vwap_buy_by_quote(target_buy_native)?;
         let buy_fee_rate = ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
         let sell_fee_rate = ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
-        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot);
-        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot);
+        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot)?;
+        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot)?;
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
             InstrumentType::Spot,
@@ -774,6 +796,9 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         })
     }
 
@@ -803,8 +828,8 @@ impl SpatialArbitrageStrategy {
         }
 
         let probe_buy = buy_book.vwap_buy_by_quote(target_buy_native)?;
-        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Perp);
-        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Perp);
+        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Perp)?;
+        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Perp)?;
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
             InstrumentType::Perp,
@@ -908,6 +933,14 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::PerpSpatialTaker,
+                net_bps,
+                Some(gross_bps),
+                open_and_close_fees_bps,
+            ),
+            cost_breakdown: None,
         })
     }
 
@@ -925,6 +958,9 @@ impl SpatialArbitrageStrategy {
             return None;
         }
         let anchor_perp = ctx.fresh_book(anchor_ex, symbol, InstrumentType::Perp)?;
+        if !anchor_perp.has_multi_level_l2() {
+            return None;
+        }
         let (maker_inst, maker_book, maker_fee_bps) =
             Self::select_tight_maker_book(ctx, maker_ex, symbol)?;
         let maker_bid = maker_book.best_bid()?.price;
@@ -934,8 +970,8 @@ impl SpatialArbitrageStrategy {
         }
         let maker_fx = ctx.quote_fx(maker_ex, symbol)?;
         let anchor_fx = ctx.quote_fx(anchor_ex, symbol)?;
-        let maker_spec = ctx.spec(maker_ex, symbol, maker_inst);
-        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp);
+        let maker_spec = ctx.spec(maker_ex, symbol, maker_inst)?;
+        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp)?;
         let (q_maker_bid, _) = quantize_leg_price(maker_bid, Side::Buy, true, maker_spec)?;
         let maker_bid_usdt = q_maker_bid * maker_fx;
         let maker_ask_usdt = maker_ask * maker_fx;
@@ -1036,6 +1072,14 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::SpatialMakerTaker,
+                net_bps,
+                Some(gross_bps),
+                total_cost_bps,
+            ),
+            cost_breakdown: None,
         })
     }
 
@@ -1053,6 +1097,9 @@ impl SpatialArbitrageStrategy {
             return None;
         }
         let anchor_perp = ctx.fresh_book(anchor_ex, symbol, InstrumentType::Perp)?;
+        if !anchor_perp.has_multi_level_l2() {
+            return None;
+        }
         let (maker_inst, maker_book, maker_fee_bps) =
             Self::select_tight_maker_book(ctx, maker_ex, symbol)?;
         let maker_bid = maker_book.best_bid()?.price;
@@ -1062,8 +1109,8 @@ impl SpatialArbitrageStrategy {
         }
         let maker_fx = ctx.quote_fx(maker_ex, symbol)?;
         let anchor_fx = ctx.quote_fx(anchor_ex, symbol)?;
-        let maker_spec = ctx.spec(maker_ex, symbol, maker_inst);
-        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp);
+        let maker_spec = ctx.spec(maker_ex, symbol, maker_inst)?;
+        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp)?;
         let (q_maker_ask, _) = quantize_leg_price(maker_ask, Side::Sell, true, maker_spec)?;
         let maker_bid_usdt = maker_bid * maker_fx;
         let maker_ask_usdt = q_maker_ask * maker_fx;
@@ -1171,6 +1218,14 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::SpatialMakerTaker,
+                net_bps,
+                Some(gross_bps),
+                total_cost_bps,
+            ),
+            cost_breakdown: None,
         })
     }
 
@@ -1204,19 +1259,23 @@ impl SpatialArbitrageStrategy {
         symbol: &str,
     ) -> Option<(InstrumentType, Arc<OrderBookSnapshot>, Decimal)> {
         let ex_cfg = ctx.exchanges.get(maker_ex);
-        if let Some(perp_book) = ctx.fresh_book(maker_ex, symbol, InstrumentType::Perp) {
+        if let Some(perp_book) = ctx
+            .fresh_book(maker_ex, symbol, InstrumentType::Perp)
+            .filter(|b| b.has_multi_level_l2())
+        {
             if perp_book
                 .spread_bps()
                 .is_some_and(|sp| sp >= Decimal::ZERO && sp <= MAX_MAKER_BOOK_SPREAD_BPS)
             {
-                let perp_maker_bps = ex_cfg
-                    .perp_maker_fee_bps
-                    .unwrap_or(ex_cfg.maker_fee_bps)
-                    .min(PERP_MAKER_FEE_CAP_BPS);
+                // 使用交易所配置真实永续 Maker 费率（严禁硬压到 2 bps 导致策略与 OMS 费率失真，P0 #4）。
+                let perp_maker_bps =
+                    ctx.exchanges.maker_fee_rate(maker_ex, InstrumentType::Perp) * BPS_SCALE;
                 return Some((InstrumentType::Perp, perp_book, perp_maker_bps));
             }
         }
-        let spot_book = ctx.fresh_book(maker_ex, symbol, InstrumentType::Spot)?;
+        let spot_book = ctx
+            .fresh_book(maker_ex, symbol, InstrumentType::Spot)
+            .filter(|b| b.has_multi_level_l2())?;
         let sp = spot_book.spread_bps()?;
         if sp < Decimal::ZERO || sp > MAX_MAKER_BOOK_SPREAD_BPS {
             return None;
@@ -1260,8 +1319,8 @@ impl SpatialArbitrageStrategy {
         }
 
         let probe_buy = buy_book.vwap_buy_by_quote(ctx.cfg.target_notional_usd / buy_fx)?;
-        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Perp);
-        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Perp);
+        let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Perp)?;
+        let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Perp)?;
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
             InstrumentType::Perp,
@@ -1362,6 +1421,14 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::PerpBasisMeanReversion,
+                net_reversion_bps,
+                Some(exec_spread_bps),
+                open_close_fees_bps,
+            ),
+            cost_breakdown: None,
         })
     }
 
@@ -1442,8 +1509,8 @@ impl SpatialArbitrageStrategy {
         let (maker_book, anchor_book) = books;
         let maker_fx = ctx.quote_fx(maker_ex, symbol)?;
         let anchor_fx = ctx.quote_fx(anchor_ex, symbol)?;
-        let maker_spec = ctx.spec(maker_ex, symbol, InstrumentType::Perp);
-        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp);
+        let maker_spec = ctx.spec(maker_ex, symbol, InstrumentType::Perp)?;
+        let anchor_spec = ctx.spec(anchor_ex, symbol, InstrumentType::Perp)?;
         match maker_side {
             Side::Buy => {
                 let raw_bid = maker_book.best_bid()?.price;
@@ -1551,10 +1618,8 @@ impl SpatialArbitrageStrategy {
         }
 
         let maker_cfg = ctx.exchanges.get(maker_ex);
-        let maker_entry_bps = maker_cfg
-            .perp_maker_fee_bps
-            .unwrap_or(maker_cfg.maker_fee_bps)
-            .min(PERP_MAKER_FEE_CAP_BPS);
+        let maker_entry_bps =
+            ctx.exchanges.maker_fee_rate(maker_ex, InstrumentType::Perp) * BPS_SCALE;
         let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
         let fx_bps = SpatialScanContext::cross_stable_fx_cushion_bps(maker_ex, anchor_ex, symbol);
         let exit_spread_drag_bps = estimate_exit_half_spread_drag_bps(books.0, books.1);
@@ -1628,6 +1693,14 @@ impl SpatialArbitrageStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::LeadLagMakerBasisMr,
+                net_bps,
+                Some(quote.exec_spread_bps),
+                lifecycle_fees_bps,
+            ),
+            cost_breakdown: None,
         })
     }
 

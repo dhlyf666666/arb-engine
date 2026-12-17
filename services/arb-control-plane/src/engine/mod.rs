@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::accounts::{AccountRegistry, ExchangeAccount};
 use crate::alerts::{AlertManager, AlertSeverity, SystemAlert};
 use crate::backtest::{AlphaDecaySummary, BacktestAndDecayLab};
-use crate::catalog::{quantize_dual_leg, InstrumentCatalog};
+use crate::catalog::InstrumentCatalog;
 use crate::config::{ExecutionMode, FeedMode, SystemConfig, TriangularCycleConfig};
 use crate::execution::coordinator::ExecutionCoordinator;
 use crate::execution::live::{CredentialVault, LiveRestExecutor};
@@ -1390,10 +1390,13 @@ impl ArbitrageEngine {
                     quant_syms.push(r.symbol);
                 }
             }
-            if let Some((feature_snaps, quant_signals)) =
-                self.quant_engine
-                    .poll_cycle(&quant_syms, &self.store, &sys_cfg.exchanges, now_ms)
-            {
+            if let Some((feature_snaps, quant_signals)) = self.quant_engine.poll_cycle(
+                &quant_syms,
+                &self.store,
+                &sys_cfg.exchanges,
+                &self.portfolio,
+                now_ms,
+            ) {
                 self.feature_collector
                     .ingest_snapshots(&feature_snaps, now_ms);
                 opportunities.extend(quant_signals);
@@ -1437,7 +1440,15 @@ impl ArbitrageEngine {
             let mut guard = self.telemetry.write();
             for opp in opportunities.iter().take(3) {
                 let recently_logged = guard.recent_opportunities.iter().take(6).any(|prev| {
-                    prev.route_key == opp.route_key && (now_ms - prev.detected_at_ms) < 800
+                    prev.route_key == opp.route_key
+                        && crate::types::is_signal_suppressed_by_dedup(
+                            opp.resolved_algorithm(),
+                            opp.is_reduce_only_exit(),
+                            prev.detected_at_ms,
+                            prev.net_edge_bps,
+                            now_ms,
+                            opp.net_edge_bps,
+                        )
                 });
                 if !recently_logged {
                     guard.opportunities_detected += 1;
@@ -1456,7 +1467,6 @@ impl ArbitrageEngine {
             }
         }
         for opp in &newly_logged {
-            self.quant_engine.record_accepted_quant_signal(opp);
             self.audit_store.persist_opportunity(opp);
             self.rule_engine.observe_opportunity_for_instances(
                 opp,
@@ -1548,51 +1558,86 @@ impl ArbitrageEngine {
                 }
             }
 
-            // Apply Cross-Venue LCM Lot Quantizer & Spot Fee-in-Base Gross-Up for same-symbol 2-leg routes
+            // Apply SSOT Dual-Leg Step & Spot Fee-in-Base Gross-Up Realignment for same-symbol 2-leg routes
             let mut pending_dust: Option<(ExchangeId, String, Decimal)> = None;
-            if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
-                let leg0 = opp.legs[0].clone();
-                let leg1 = opp.legs[1].clone();
-                if let (Some(spec0), Some(spec1)) = (
+            if !opp.is_reduce_only_exit()
+                && opp.legs.len() == 2
+                && opp.legs[0].symbol.eq_ignore_ascii_case(&opp.legs[1].symbol)
+                && opp.legs[0].side != opp.legs[1].side
+            {
+                let buy_idx = if opp.legs[0].side == crate::types::Side::Buy {
+                    0
+                } else {
+                    1
+                };
+                let sell_idx = 1 - buy_idx;
+                let buy_leg = opp.legs[buy_idx].clone();
+                let sell_leg = opp.legs[sell_idx].clone();
+                if let (Some(b_cat), Some(s_cat)) = (
                     self.catalog
-                        .get(leg0.exchange, &leg0.symbol, leg0.instrument),
+                        .get(buy_leg.exchange, &buy_leg.symbol, buy_leg.instrument),
                     self.catalog
-                        .get(leg1.exchange, &leg1.symbol, leg1.instrument),
+                        .get(sell_leg.exchange, &sell_leg.symbol, sell_leg.instrument),
                 ) {
-                    let buy_fee_in_base = if leg0.instrument == InstrumentType::Spot {
-                        self.account_registry
-                            .primary_for_exchange(leg0.exchange)
-                            .and_then(|acc| {
-                                if acc.platform_token_fee_discount {
-                                    None
-                                } else {
-                                    Some((acc.spot_taker_bps / dec!(10000)).max(Decimal::ZERO))
-                                }
-                            })
-                    } else {
-                        None
+                    let (Some(b_fx), Some(s_fx)) = (
+                        self.store
+                            .try_venue_quote_to_usdt_rate_at(buy_leg.exchange, &buy_leg.symbol, now_ms)
+                            .filter(|r| *r > Decimal::ZERO),
+                        self.store
+                            .try_venue_quote_to_usdt_rate_at(sell_leg.exchange, &sell_leg.symbol, now_ms)
+                            .filter(|r| *r > Decimal::ZERO),
+                    ) else {
+                        continue;
                     };
-
-                    if let Some(plan) = quantize_dual_leg(
-                        &spec0,
-                        &spec1,
-                        opp.notional_usd,
-                        leg0.expected_price,
-                        leg1.expected_price,
-                        sys_cfg.strategies.spatial.slippage_buffer_bps,
-                        buy_fee_in_base,
-                    ) {
-                        opp.legs[0].quantity = plan.buy_order_base_qty;
-                        opp.legs[1].quantity = plan.sell_order_base_qty;
-                        opp.notional_usd =
-                            (plan.matched_net_base_qty * leg0.expected_price).round_dp(2);
-                        if plan.expected_base_dust > Decimal::ZERO {
-                            pending_dust = Some((
-                                leg0.exchange,
-                                spec0.base_asset.clone(),
-                                plan.expected_base_dust,
-                            ));
-                        }
+                    let spot_buy_fee_rate = if buy_leg.instrument == InstrumentType::Spot {
+                        sys_cfg
+                            .exchanges
+                            .taker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let buy_spec = crate::types::StrategyMarketSpec::new(
+                        b_cat.price_tick,
+                        b_cat.qty_step,
+                        b_cat.min_qty,
+                        b_cat.min_notional_usd,
+                        b_cat.contract_multiplier,
+                    );
+                    let sell_spec = crate::types::StrategyMarketSpec::new(
+                        s_cat.price_tick,
+                        s_cat.qty_step,
+                        s_cat.min_qty,
+                        s_cat.min_notional_usd,
+                        s_cat.contract_multiplier,
+                    );
+                    let Some(aligned) = crate::types::realign_same_symbol_dual_leg_sizing(
+                        crate::types::DualLegRealignInput {
+                            buy_qty: buy_leg.quantity,
+                            sell_qty: sell_leg.quantity,
+                            buy_instrument: buy_leg.instrument,
+                            spot_buy_fee_rate,
+                            buy_price_usd: buy_leg.expected_price * b_fx,
+                            sell_price_usd: sell_leg.expected_price * s_fx,
+                            buy_spec,
+                            sell_spec,
+                        },
+                    ) else {
+                        continue;
+                    };
+                    opp.legs[buy_idx].quantity = aligned.buy_order_qty;
+                    opp.legs[sell_idx].quantity = aligned.sell_order_qty;
+                    opp.notional_usd =
+                        (aligned.sell_order_qty * buy_leg.expected_price * b_fx).round_dp(2);
+                    let fee_keep = if buy_leg.instrument == InstrumentType::Spot {
+                        Decimal::ONE - spot_buy_fee_rate
+                    } else {
+                        Decimal::ONE
+                    };
+                    let dust =
+                        ((aligned.buy_order_qty * fee_keep) - aligned.sell_order_qty).max(Decimal::ZERO);
+                    if dust > Decimal::ZERO {
+                        pending_dust =
+                            Some((buy_leg.exchange, b_cat.base_asset.clone(), dust.round_dp(8)));
                     }
                 }
             }
@@ -1635,9 +1680,48 @@ impl ArbitrageEngine {
                     if let Some((d_ex, d_asset, d_qty)) = pending_dust {
                         self.oms.record_dust(d_ex, &d_asset, d_qty);
                     }
-                    if report.strategy == StrategyKind::FundingRate {
+                    if opp.is_reduce_only_exit() {
                         self.position_mgr
-                            .record_funding_entry_with_interval(&report, apr_opt, f_hours);
+                            .apply_worker_funding_close(&report, &self.store);
+                    } else {
+                        let filled_legs: Vec<crate::types::PlannedLeg> = report
+                            .leg_results
+                            .iter()
+                            .filter(|l| l.success && !l.is_rollback && l.filled_qty > Decimal::ZERO)
+                            .map(|l| crate::types::PlannedLeg {
+                                leg_index: l.leg_index,
+                                exchange: l.exchange,
+                                symbol: l.symbol.clone(),
+                                instrument: l.instrument,
+                                side: l.side,
+                                expected_price: l.avg_fill_price,
+                                quantity: l.filled_qty,
+                                client_order_id: None,
+                                reduce_only: false,
+                            })
+                            .collect();
+                        let rt_fees_bps = opp
+                            .cost_breakdown
+                            .map(|c| c.explicit_fee_bps())
+                            .unwrap_or(opp.estimated_fees_bps);
+                        self.quant_engine.record_filled_execution_for_paper(
+                            &opp,
+                            filled_legs,
+                            rust_decimal::prelude::ToPrimitive::to_f64(&rt_fees_bps).unwrap_or(8.0),
+                            report.timestamp_ms,
+                        );
+                        if report.strategy == StrategyKind::FundingRate {
+                            self.position_mgr
+                                .record_funding_entry_with_interval(&report, apr_opt, f_hours);
+                        } else if opp.effective_position_lifecycle()
+                            != crate::types::PositionLifecycle::None
+                        {
+                            self.position_mgr.record_hedged_opportunity_entry(
+                                &opp,
+                                &report,
+                                &self.store,
+                            );
+                        }
                     }
                 }
                 if let Some(inst_id) = matched_live_instance_id {

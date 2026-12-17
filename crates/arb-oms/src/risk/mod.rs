@@ -494,6 +494,26 @@ impl RiskEngine {
         }
     }
 
+    /// 计算单笔机会全部新开仓腿（含现货与永续，不含 `reduce_only` 平仓腿）的总毛敞口（美元）：
+    /// 期现双腿套利与双永续跨所套利均按 `2x notional_usd` 核算毛资金/毛敞口占用，单腿或瞬时现货搬砖按 `1x` 核算。
+    pub fn compute_opportunity_total_gross_notional(opp: &ArbitrageOpportunity) -> Decimal {
+        if opp.is_reduce_only_exit() {
+            return Decimal::ZERO;
+        }
+        let open_legs = opp.legs.iter().filter(|l| !l.reduce_only).count();
+        if open_legs == 0 {
+            return Decimal::ZERO;
+        }
+        let mult = match opp.effective_position_lifecycle() {
+            crate::types::PositionLifecycle::Hedged | crate::types::PositionLifecycle::Pair => {
+                Decimal::from(open_legs.min(2) as u64)
+            }
+            crate::types::PositionLifecycle::Directional
+            | crate::types::PositionLifecycle::None => Decimal::ONE,
+        };
+        opp.notional_usd.max(Decimal::ZERO) * mult
+    }
+
     pub fn validate_opportunity(
         &self,
         opp: &ArbitrageOpportunity,
@@ -535,23 +555,63 @@ impl RiskEngine {
         now_ms: i64,
     ) -> Result<(), RiskRejectionReason> {
         let sys_cfg = self.config_mgr.get_arc();
-        let res = self.validate_inner(&sys_cfg, opp, (store, portfolio, ctx), now_ms);
+        let res = if opp.is_reduce_only_exit() {
+            self.validate_reduce_only_exit_escape(&sys_cfg, opp, ctx.scoped_accounts, now_ms)
+        } else {
+            self.validate_readonly_gates(&sys_cfg, opp, (store, portfolio, ctx), now_ms)
+                .and_then(|_| {
+                    self.commit_entry_pacing_and_route_cooldown(
+                        &sys_cfg,
+                        opp,
+                        ctx.scoped_accounts,
+                        now_ms,
+                    )
+                })
+        };
         if let Err(ref reason) = res {
-            if !matches!(reason, RiskRejectionReason::RouteInCooldown(_)) {
-                let mut guard = self.state.lock();
-                guard.total_rejected_count += 1;
-                if guard.recent_rejections.len() >= 50 {
-                    guard.recent_rejections.pop_back();
-                }
-                guard.recent_rejections.push_front(RiskEventLog {
-                    timestamp_ms: now_ms,
-                    route_key: opp.route_key.clone(),
-                    strategy: opp.strategy,
-                    reason: reason.to_string(),
-                });
-            }
+            self.record_rejection_event(opp, reason, now_ms);
         }
         res
+    }
+
+    fn record_rejection_event(
+        &self,
+        opp: &ArbitrageOpportunity,
+        reason: &RiskRejectionReason,
+        now_ms: i64,
+    ) {
+        if matches!(reason, RiskRejectionReason::RouteInCooldown(_)) {
+            return;
+        }
+        let mut guard = self.state.lock();
+        guard.total_rejected_count += 1;
+        if guard.recent_rejections.len() >= 50 {
+            guard.recent_rejections.pop_back();
+        }
+        guard.recent_rejections.push_front(RiskEventLog {
+            timestamp_ms: now_ms,
+            route_key: opp.route_key.clone(),
+            strategy: opp.strategy,
+            reason: reason.to_string(),
+        });
+    }
+
+    /// 只减仓退场意图直通独立逃生配额门禁，绝不受新开仓熔断、防重复开仓或最低净利门禁阻拦。
+    fn validate_reduce_only_exit_escape(
+        &self,
+        sys_cfg: &SystemConfig,
+        opp: &ArbitrageOpportunity,
+        scoped_accounts: Option<&HashMap<ExchangeId, String>>,
+        now_ms: i64,
+    ) -> Result<(), RiskRejectionReason> {
+        if sys_cfg.execution_mode != ExecutionMode::Live {
+            return Ok(());
+        }
+        for leg in &opp.legs {
+            let scope = resolve_leg_account_scope(scoped_accounts, leg.exchange);
+            self.check_and_consume_escape_quota(Some(&scope), leg.exchange, &leg.symbol, now_ms)?;
+        }
+        Ok(())
     }
 
     /// 原子完成事前硬风控校验并按最坏在途敞口（无策略实例上下文）同步预扣在途额度。
@@ -576,7 +636,8 @@ impl RiskEngine {
         )
     }
 
-    /// 原子完成全部 18 套策略的事前硬风控校验、单策略 `allocated_capital_usd` 配额切片预扣、双永续 `2x` 毛敞口预扣与同币对 RAII 在途互斥加锁。
+    /// 原子完成全部 25 套策略的事前硬风控校验、单策略配额预扣、全口径毛敞口预扣（含现货+永续双腿 `2x`）与事务型限频提交：
+    /// 任何敞口预扣失败均在限频与冷却提交之前返回，绝不泄漏限频配额或污染路由冷却！
     pub fn validate_and_reserve_opportunity_with_context(
         &self,
         opp: &ArbitrageOpportunity,
@@ -586,7 +647,36 @@ impl RiskEngine {
         now_ms: i64,
     ) -> Result<(Option<InflightLegsGuard>, PortfolioInflightReservationGuard), RiskRejectionReason>
     {
-        // 先校验单策略资金配额（若绑定策略租约），防止配额已满却消耗 `5/s` 限频额度或路由冷却！
+        let sys_cfg = self.config_mgr.get_arc();
+        if opp.is_reduce_only_exit() {
+            if let Err(reason) =
+                self.validate_reduce_only_exit_escape(&sys_cfg, opp, ctx.scoped_accounts, now_ms)
+            {
+                self.record_rejection_event(opp, &reason, now_ms);
+                return Err(reason);
+            }
+            let pf_guard = portfolio
+                .try_reserve_inflight_exposure(
+                    arb_state::portfolio::InflightExposureReservationSpec {
+                        instance_id: None,
+                        allocated_capital_usd: Decimal::ZERO,
+                        current_instance_exposure_usd: Decimal::ZERO,
+                        order_notional_usd: Decimal::ZERO,
+                        perp_notional_usd: Decimal::ZERO,
+                        max_total_perp_exposure_usd: None,
+                        current_total_perp_exposure_usd: Decimal::ZERO,
+                    },
+                )
+                .map_err(|detail| RiskRejectionReason::InsufficientBalance {
+                    exchange: "portfolio".to_string(),
+                    asset: detail,
+                    required: Decimal::ZERO,
+                    available: Decimal::ZERO,
+                })?;
+            return Ok((None, pf_guard));
+        }
+
+        // 1. 纯只读单策略资金配额校验
         if let Some(inst_id) = ctx
             .instance_id
             .filter(|s| !s.is_empty() && *s != "unleased")
@@ -614,23 +704,28 @@ impl RiskEngine {
             }
         }
 
-        self.validate_opportunity_with_context(opp, store, portfolio, &ctx, now_ms)?;
+        // 2. 纯只读风控门禁校验（绝不提前消耗 anti-ban 限频令牌或写入 route_cooldowns！）
+        if let Err(reason) =
+            self.validate_readonly_gates(&sys_cfg, opp, (store, portfolio, &ctx), now_ms)
+        {
+            self.record_rejection_event(opp, &reason, now_ms);
+            return Err(reason);
+        }
 
-        let sys_cfg = self.config_mgr.get_arc();
+        // 3. 原子预扣在途毛敞口（覆盖已确认永续 + 非稳定币现货 + 本笔全部开仓腿毛敞口）
         let ceiling = self.master_ceiling.load();
         let max_exp = sys_cfg
             .risk
             .max_total_exposure_usd
             .min(ceiling.ceiling_max_exposure_usd);
-        let perp_notional = Self::compute_opportunity_perp_gross_notional(opp);
-        let cur_total_perp_with_once_inflight =
-            portfolio.try_total_perp_exposure_usd(store).map_err(|msg| {
-                RiskRejectionReason::StaleMarketData {
-                    exchange: "portfolio".to_string(),
-                    symbol: msg,
-                    age_ms: i64::MAX,
-                    max_ms: sys_cfg.risk.max_book_staleness_ms,
-                }
+        let gross_added = Self::compute_opportunity_total_gross_notional(opp);
+        let cur_total_gross = portfolio
+            .try_total_gross_exposure_usd(store)
+            .map_err(|msg| RiskRejectionReason::StaleMarketData {
+                exchange: "portfolio".to_string(),
+                symbol: msg,
+                age_ms: i64::MAX,
+                max_ms: sys_cfg.risk.max_book_staleness_ms,
             })?;
 
         let pf_guard = portfolio
@@ -640,9 +735,9 @@ impl RiskEngine {
                     allocated_capital_usd: ctx.allocated_capital_usd,
                     current_instance_exposure_usd: ctx.current_instance_exposure_usd,
                     order_notional_usd: opp.notional_usd,
-                    perp_notional_usd: perp_notional,
+                    perp_notional_usd: gross_added,
                     max_total_perp_exposure_usd: (max_exp > Decimal::ZERO).then_some(max_exp),
-                    current_total_perp_exposure_usd: cur_total_perp_with_once_inflight,
+                    current_total_perp_exposure_usd: cur_total_gross,
                 },
             )
             .map_err(|detail| {
@@ -651,15 +746,15 @@ impl RiskEngine {
                     .first()
                     .map(|l| l.exchange.to_string())
                     .unwrap_or_else(|| "portfolio".to_string());
-                if detail.contains("Worst-case in-flight total exposure exceeded") {
+                let reason = if detail.contains("Worst-case in-flight total exposure exceeded") {
                     let confirmed = portfolio
-                        .confirmed_total_perp_exposure_usd(store)
+                        .confirmed_total_gross_exposure_usd(store)
                         .unwrap_or(Decimal::ZERO);
                     RiskRejectionReason::MaxExposureExceeded {
                         projected: (confirmed
                             + portfolio.inflight_total_gross_exposure_usd()
-                            + perp_notional.max(opp.notional_usd))
-                        .round_dp(2),
+                            + gross_added)
+                            .round_dp(2),
                         limit: max_exp,
                     }
                 } else {
@@ -669,13 +764,23 @@ impl RiskEngine {
                         required: opp.notional_usd,
                         available: Decimal::ZERO,
                     }
-                }
+                };
+                self.record_rejection_event(opp, &reason, now_ms);
+                reason
             })?;
+
+        // 4. 敞口预扣成功后才提交防封号限频与路由冷却（若此处失败，pf_guard 析构自动回滚预扣敞口！）
+        if let Err(reason) =
+            self.commit_entry_pacing_and_route_cooldown(&sys_cfg, opp, ctx.scoped_accounts, now_ms)
+        {
+            self.record_rejection_event(opp, &reason, now_ms);
+            return Err(reason);
+        }
 
         let risk_guard = self.acquire_live_inflight_guard_for_accounts(
             &opp.legs,
             ctx.scoped_accounts,
-            perp_notional,
+            gross_added,
         );
         Ok((risk_guard, pf_guard))
     }
@@ -956,7 +1061,8 @@ impl RiskEngine {
         Ok(())
     }
 
-    fn validate_inner(
+    /// 纯只读事前风控门禁（零限频消耗、零冷却写入），保证敞口预扣失败时不污染任何状态。
+    fn validate_readonly_gates(
         &self,
         sys_cfg: &SystemConfig,
         opp: &ArbitrageOpportunity,
@@ -1040,6 +1146,25 @@ impl RiskEngine {
             ));
         }
 
+        // 对核心 Carry 与慢频统计套利强制执行 `净边际 > 2× 保守往返成本` 风控边界门禁
+        let algo = opp.resolved_algorithm();
+        let enforces_two_x_gate = matches!(
+            algo,
+            AlgorithmId::DerivativesFundingLifecycle
+                | AlgorithmId::CrossPerpFundingArb
+                | AlgorithmId::QuantPairMeanReversion
+                | AlgorithmId::QuantXsMomentum
+        );
+        if enforces_two_x_gate {
+            if let Some(ref cost) = opp.cost_breakdown {
+                if !cost.passes_conservative_net_edge_gate(opp.net_edge_bps) {
+                    return Err(RiskRejectionReason::NonPositiveProfit(
+                        opp.expected_profit_usd,
+                    ));
+                }
+            }
+        }
+
         let effective_max_order = risk_cfg
             .max_order_notional_usd
             .min(ceiling.ceiling_max_order_usd);
@@ -1050,13 +1175,41 @@ impl RiskEngine {
             });
         }
 
-        // 严格采用 `confirmed_total_perp_exposure_usd`（盘口缺失时 Fail-Closed 拒单，且彻底消除 2 倍重复加总在途敞口！）
+        // 单笔止损风险预算硬上限校验（默认 `<= 0.50%` 权益/配额）
+        if risk_cfg.max_per_trade_risk_pct > Decimal::ZERO {
+            let stop_bps_opt = opp.exit_plan.as_ref().and_then(|p| {
+                p.net_stop_loss_bps
+                    .map(|v| v.abs())
+                    .or(p.max_adverse_basis_widening_bps)
+            });
+            if let Some(stop_bps) = stop_bps_opt.filter(|v| *v > Decimal::ZERO) {
+                let ref_equity = if ctx.allocated_capital_usd > Decimal::ZERO {
+                    ctx.allocated_capital_usd
+                } else {
+                    risk_cfg
+                        .max_total_exposure_usd
+                        .min(ceiling.ceiling_max_exposure_usd)
+                };
+                if ref_equity > Decimal::ZERO {
+                    let max_risk_usd = ref_equity * (risk_cfg.max_per_trade_risk_pct / dec!(100));
+                    let trade_risk_usd = opp.notional_usd * (stop_bps / dec!(10000));
+                    if trade_risk_usd > max_risk_usd * dec!(1.05) {
+                        return Err(RiskRejectionReason::MaxNotionalExceeded {
+                            actual: opp.notional_usd,
+                            limit: (max_risk_usd / (stop_bps / dec!(10000))).round_dp(2),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 严格采用全口径 `confirmed_total_gross_exposure_usd`（覆盖永续 + 非稳定币现货）与全开仓腿毛敞口
         let effective_max_exp = risk_cfg
             .max_total_exposure_usd
             .min(ceiling.ceiling_max_exposure_usd);
-        let confirmed_perp =
+        let confirmed_gross =
             portfolio
-                .confirmed_total_perp_exposure_usd(store)
+                .confirmed_total_gross_exposure_usd(store)
                 .map_err(|detail| RiskRejectionReason::StaleMarketData {
                     exchange: "portfolio".to_string(),
                     symbol: detail,
@@ -1066,14 +1219,15 @@ impl RiskEngine {
         let active_inflight = portfolio
             .inflight_total_gross_exposure_usd()
             .max(local_inflight_perp);
-        let perp_added = Self::compute_opportunity_perp_gross_notional(opp);
-        let effective_added = perp_added.max(opp.notional_usd.max(Decimal::ZERO));
-        if confirmed_perp + active_inflight + effective_added > effective_max_exp {
+        let effective_added = Self::compute_opportunity_total_gross_notional(opp);
+        if confirmed_gross + active_inflight + effective_added > effective_max_exp {
             return Err(RiskRejectionReason::MaxExposureExceeded {
-                projected: (confirmed_perp + active_inflight + effective_added).round_dp(2),
+                projected: (confirmed_gross + active_inflight + effective_added).round_dp(2),
                 limit: effective_max_exp,
             });
         }
+
+        Self::validate_portfolio_concentration_limits(risk_cfg, opp, portfolio, store)?;
 
         let is_funding = opp.strategy == StrategyKind::FundingRate;
         for leg in &opp.legs {
@@ -1095,7 +1249,99 @@ impl RiskEngine {
         }
 
         Self::validate_balances_and_margin(opp, portfolio, scoped_accounts, ctx.target_leverage)?;
+        Ok(())
+    }
 
+    /// 校验组合级单币毛敞口、单交易所毛敞口与全组合净方向敞口硬上限（覆盖现货与永续）。
+    fn validate_portfolio_concentration_limits(
+        risk_cfg: &RiskConfig,
+        opp: &ArbitrageOpportunity,
+        portfolio: &AccountPortfolio,
+        store: &MarketStore,
+    ) -> Result<(), RiskRejectionReason> {
+        let conc = portfolio
+            .try_concentration_snapshot(store)
+            .map_err(|detail| RiskRejectionReason::StaleMarketData {
+                exchange: "portfolio".to_string(),
+                symbol: detail,
+                age_ms: i64::MAX,
+                max_ms: risk_cfg.max_book_staleness_ms,
+            })?;
+        let mut add_by_sym: HashMap<String, Decimal> = HashMap::new();
+        let mut add_by_venue: HashMap<ExchangeId, Decimal> = HashMap::new();
+        let mut add_net_dir = Decimal::ZERO;
+        let open_legs_cnt = opp.legs.iter().filter(|l| !l.reduce_only).count().max(1);
+        let per_leg_usd = if opp.legs.len() == 2 && opp.effective_position_lifecycle() == crate::types::PositionLifecycle::Pair {
+            opp.notional_usd / dec!(2)
+        } else if opp.legs.len() == 2 && opp.effective_position_lifecycle() == crate::types::PositionLifecycle::Hedged {
+            opp.notional_usd
+        } else {
+            opp.notional_usd / Decimal::from(open_legs_cnt as u64)
+        };
+
+        for leg in opp.legs.iter().filter(|l| !l.reduce_only) {
+            let base = split_symbol(&leg.symbol)
+                .map(|(b, _)| b.to_ascii_uppercase())
+                .unwrap_or_else(|| leg.symbol.to_ascii_uppercase());
+            *add_by_sym.entry(base).or_insert(Decimal::ZERO) += per_leg_usd;
+            *add_by_venue.entry(leg.exchange).or_insert(Decimal::ZERO) += per_leg_usd;
+            match leg.side {
+                Side::Buy => add_net_dir += per_leg_usd,
+                Side::Sell => add_net_dir -= per_leg_usd,
+            }
+        }
+
+        if risk_cfg.max_single_symbol_exposure_usd > Decimal::ZERO {
+            for (sym, add_usd) in add_by_sym {
+                let cur = conc
+                    .by_symbol_gross_usd
+                    .get(&sym)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if cur + add_usd > risk_cfg.max_single_symbol_exposure_usd {
+                    return Err(RiskRejectionReason::MaxExposureExceeded {
+                        projected: (cur + add_usd).round_dp(2),
+                        limit: risk_cfg.max_single_symbol_exposure_usd,
+                    });
+                }
+            }
+        }
+        if risk_cfg.max_single_venue_exposure_usd > Decimal::ZERO {
+            for (venue, add_usd) in add_by_venue {
+                let cur = conc
+                    .by_venue_gross_usd
+                    .get(&venue)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if cur + add_usd > risk_cfg.max_single_venue_exposure_usd {
+                    return Err(RiskRejectionReason::MaxExposureExceeded {
+                        projected: (cur + add_usd).round_dp(2),
+                        limit: risk_cfg.max_single_venue_exposure_usd,
+                    });
+                }
+            }
+        }
+        if risk_cfg.max_net_directional_exposure_usd > Decimal::ZERO {
+            let projected_net = (conc.net_directional_usd + add_net_dir).abs();
+            if projected_net > risk_cfg.max_net_directional_exposure_usd {
+                return Err(RiskRejectionReason::MaxExposureExceeded {
+                    projected: projected_net.round_dp(2),
+                    limit: risk_cfg.max_net_directional_exposure_usd,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 仅在只读风控与在途敞口预扣均成功后才提交防封号限频令牌与路由冷却。
+    fn commit_entry_pacing_and_route_cooldown(
+        &self,
+        sys_cfg: &SystemConfig,
+        opp: &ArbitrageOpportunity,
+        scoped_accounts: Option<&HashMap<ExchangeId, String>>,
+        now_ms: i64,
+    ) -> Result<(), RiskRejectionReason> {
+        let risk_cfg = &sys_cfg.risk;
         let is_live = sys_cfg.execution_mode == ExecutionMode::Live;
         let jitter_ms = {
             let mut guard = self.state.lock();
@@ -1119,7 +1365,6 @@ impl RiskEngine {
         }
         self.route_cooldowns
             .insert(opp.route_key.clone(), now_ms + jitter_ms);
-
         Ok(())
     }
 
@@ -1625,6 +1870,9 @@ mod tests {
                 },
             ],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         }
     }
 
@@ -1799,6 +2047,9 @@ mod tests {
                 },
             ],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         let scoped1 = HashMap::from([
             (ExchangeId::Binance, "bn-sub-1".to_string()),
@@ -1958,6 +2209,9 @@ mod tests {
                 },
             ],
             detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         assert!(
             risk.validate_opportunity(&non_fdusd_opp, &store, &pf, now_ms)

@@ -105,7 +105,8 @@ impl WorkerExecutionNode {
         }
 
         self.enqueue_detected_opportunities(&opps, active_leases_arc.as_deref(), now_ms);
-        if self.is_new_entries_paused() {
+        let entries_paused = self.is_new_entries_paused();
+        if entries_paused && !self.are_escape_exits_allowed() {
             return Vec::new();
         }
 
@@ -118,6 +119,9 @@ impl WorkerExecutionNode {
             if dispatched >= MAX_LIVE_EXECUTIONS_PER_BATCH {
                 break;
             }
+            if entries_paused && !opp.is_reduce_only_exit() {
+                continue;
+            }
             let Ok(matched_lease) =
                 self.resolve_live_lease_and_scale(&mut opp, active_leases_arc.as_deref())
             else {
@@ -128,7 +132,9 @@ impl WorkerExecutionNode {
                 .as_ref()
                 .map(|m| m.instance_id.as_str())
                 .unwrap_or("unleased");
-            if self.is_in_directional_stop_loss_cooldown(live_tag, &opp, now_ms) {
+            if !opp.is_reduce_only_exit()
+                && self.is_in_directional_stop_loss_cooldown(live_tag, &opp, now_ms)
+            {
                 continue;
             }
             let is_lifecycle_pos = Self::is_lifecycle_opportunity(&opp);
@@ -157,6 +163,9 @@ impl WorkerExecutionNode {
             } else {
                 (None, None)
             };
+            let dedup_route_key = opp.route_key.clone();
+            let dedup_net_bps = opp.net_edge_bps;
+            let dedup_is_exit = opp.is_reduce_only_exit();
             let plan = PreparedExecutionPlan {
                 opp,
                 matched_lease,
@@ -168,6 +177,10 @@ impl WorkerExecutionNode {
             };
             match resident_tx.try_send(plan) {
                 Ok(()) => {
+                    // 仅在原子事前风控预扣、互斥锁与 64 槽队列全部接纳后提交去重表，防止风控拒单反向污染去重窗口（P0 #9）
+                    if !dedup_is_exit {
+                        self.commit_signal_dedup_key(&dedup_route_key, dedup_net_bps, now_ms);
+                    }
                     dispatched += 1;
                     if let Some(rx) = done_rx {
                         completion_waiters.push(rx);
@@ -231,10 +244,10 @@ impl WorkerExecutionNode {
         }
 
         let dispatch_ms = Utc::now().timestamp_millis();
-        if self.is_new_entries_paused() {
+        if self.is_new_entries_paused() && (!opp.is_reduce_only_exit() || !self.are_escape_exits_allowed()) {
             return;
         }
-        if is_live && !self.permits_order_entry(live_tag, &opp, dispatch_ms) {
+        if is_live && !opp.is_reduce_only_exit() && !self.permits_order_entry(live_tag, &opp, dispatch_ms) {
             self.record_instance_gate_notice(
                 live_tag,
                 "lease_or_leverage_unverified",
@@ -376,13 +389,18 @@ impl WorkerExecutionNode {
             }
             _ => true,
         };
+        let spec_adapter = CatalogMarketSpecAdapter(&self.catalog);
+        let core_spec_provider: Option<&dyn MarketSpecProvider> =
+            is_live_mode.then_some(&spec_adapter as &dyn MarketSpecProvider);
         let mut opps = if run_core_scan {
-            let (core_opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+            let (core_opps, _panics) = self.strategy_engine.scan_dirty_batch_with_specs_sandboxed(
                 dirty_symbols,
                 &self.cluster,
                 &cfg.strategies.triangular.cycles,
                 &self.store,
                 Some(&self.portfolio),
+                None,
+                core_spec_provider,
                 now_ms,
             );
             core_opps
@@ -390,11 +408,11 @@ impl WorkerExecutionNode {
             Vec::new()
         };
         let quant_universe = self.build_quant_universe(active_leases_opt, &cfg.symbols);
-        let spec_adapter = CatalogMarketSpecAdapter(&self.catalog);
         if let Some((feature_snaps, quant_signals)) = self.quant_engine.poll_cycle_with_specs(
             &quant_universe,
             &self.store,
             &cfg.exchanges,
+            &self.portfolio,
             Some(&spec_adapter),
             now_ms,
         ) {
@@ -404,7 +422,7 @@ impl WorkerExecutionNode {
         }
         if let Some(leases) = active_leases_opt {
             opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
-            self.retain_deduplicated_lease_signals(&mut opps, now_ms);
+            opps.retain(|o| !self.is_suppressed_by_signal_dedup(o, now_ms));
         }
         opps
     }
@@ -430,73 +448,45 @@ impl WorkerExecutionNode {
         syms
     }
 
-    /// 按策略时间尺度与净边际跳升幅度在无锁分片 `DashMap` 上做滑窗去重。
-    pub(super) fn retain_deduplicated_lease_signals(
+    /// 只读判定候选机会是否处于去重抑制窗口内（复用 `AlgorithmId::dedup_policy()` 唯一事实源，移除 `max(60s)` 扭曲，且绝不在风控前写入去重表；`ReduceOnlyExit` 永不被抑制，P0 #9）。
+    pub(super) fn is_suppressed_by_signal_dedup(
         &self,
-        opps: &mut Vec<ArbitrageOpportunity>,
+        opp: &ArbitrageOpportunity,
+        now_ms: i64,
+    ) -> bool {
+        if opp.is_reduce_only_exit() {
+            return false;
+        }
+        let Some(prev_ref) = self.signal_dedup.get(&opp.route_key) else {
+            return false;
+        };
+        let (prev_ms, prev_bps) = *prev_ref.value();
+        crate::types::is_signal_suppressed_by_dedup(
+            opp.resolved_algorithm(),
+            opp.is_reduce_only_exit(),
+            prev_ms,
+            prev_bps,
+            now_ms,
+            opp.net_edge_bps,
+        )
+    }
+
+    /// 仅在风控与执行队列接纳（或纯影子观测入队）后提交去重记录，避免被风控拒绝的信号污染去重表（P0 #9）。
+    pub(super) fn commit_signal_dedup_key(
+        &self,
+        route_key: &str,
+        net_edge_bps: Decimal,
         now_ms: i64,
     ) {
         if self.signal_dedup.len() >= SIGNAL_DEDUP_PRUNE_WATERMARK {
             self.signal_dedup
                 .retain(|_, (ts, _)| now_ms.saturating_sub(*ts) <= SIGNAL_DEDUP_RETENTION_MS);
         }
-        opps.retain(|opp| {
-            let (win_ms, jump_bps) = Self::dedup_window_for_opportunity(opp);
-            if let Some(prev_ref) = self.signal_dedup.get(&opp.route_key) {
-                let (prev_ms, prev_bps) = *prev_ref.value();
-                let elapsed = now_ms.saturating_sub(prev_ms);
-                let delta = opp.net_edge_bps - prev_bps;
-                if elapsed < win_ms && delta < jump_bps {
-                    return false;
-                }
-                let static_win = win_ms.max(DEDUP_STATIC_SPREAD_SUPPRESS_MS);
-                if elapsed < static_win && delta.abs() < jump_bps {
-                    return false;
-                }
-            }
-            self.signal_dedup
-                .insert(opp.route_key.clone(), (now_ms, opp.net_edge_bps));
-            true
-        });
+        self.signal_dedup
+            .insert(route_key.to_string(), (now_ms, net_edge_bps));
     }
 
-    /// 根据机会强类型 `AlgorithmId` 枚举返回去重滑窗毫秒数与最小边际跳变阈值（bps）。
-    pub(super) fn dedup_window_for_opportunity(opp: &ArbitrageOpportunity) -> (i64, Decimal) {
-        match opp.resolved_algorithm() {
-            AlgorithmId::QuantXsMomentum | AlgorithmId::QuantPairMeanReversion => {
-                (DEDUP_WINDOW_QUANT_XS_MS, dec!(3.5))
-            }
-            AlgorithmId::QuantVolBreakout | AlgorithmId::QuantMlGbdt => {
-                (DEDUP_WINDOW_QUANT_BREAKOUT_MS, dec!(3.5))
-            }
-            AlgorithmId::QuantHlCascade
-            | AlgorithmId::QuantFundingSnapback
-            | AlgorithmId::QuantBollingerLimitFade => {
-                (DEDUP_WINDOW_QUANT_HL_CASCADE_MS, dec!(3.0))
-            }
-            AlgorithmId::QuantObiReversal
-            | AlgorithmId::QuantOfiLeadLag
-            | AlgorithmId::QuantAdaptiveGrid => (DEDUP_WINDOW_QUANT_OBI_MS, dec!(2.5)),
-            AlgorithmId::QuantAsMarketMaker => (6_000, dec!(2.0)),
-            AlgorithmId::QuantMtfTrendTrailing
-            | AlgorithmId::QuantOiFundingSqueeze
-            | AlgorithmId::QuantCvdAbsorptionDivergence => (60_000, dec!(5.0)),
-            AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
-                (DEDUP_WINDOW_FUNDING_MS, dec!(3.0))
-            }
-            AlgorithmId::SpatialTakerTaker
-            | AlgorithmId::SpatialMakerTaker
-            | AlgorithmId::PerpSpatialTaker
-            | AlgorithmId::PerpBasisMeanReversion
-            | AlgorithmId::LeadLagMakerBasisMr
-            | AlgorithmId::VipVolumeRebalanceAssist
-            | AlgorithmId::AutoGraphTriangular
-            | AlgorithmId::StablecoinBridgeFx
-            | AlgorithmId::DislocationWickSniper => (DEDUP_WINDOW_SPATIAL_MS, dec!(0.5)),
-        }
-    }
-
-    /// 记录捕获到的候选机会计数并非阻塞移交遥测发件箱；实盘模式下对纯观测（`shadow_paper`）机会做 2s 节流以防拥堵跨洋 Snappy 流。
+    /// 记录捕获到的候选机会计数并非阻塞移交遥测发件箱；实盘模式下对纯观测（`shadow_paper`）机会做 2s 节流以防拥堵跨洋 Snappy 流（严禁在风控/暂停前预记 Paper 信号，P0 #6）。
     pub(super) fn enqueue_detected_opportunities(
         &self,
         opps: &[ArbitrageOpportunity],
@@ -508,7 +498,6 @@ impl WorkerExecutionNode {
         let is_live_mode = self.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live;
         let mut logged_shadow_this_batch = false;
         for opp in opps.iter().take(MAX_OUTBOX_LOGGED_OPPS_PER_BATCH) {
-            self.quant_engine.record_accepted_quant_signal(opp);
             let is_live_opp = match active_leases_opt {
                 Some(leases) if is_live_mode => leases.iter().any(|l| {
                     l.enabled
@@ -527,6 +516,9 @@ impl WorkerExecutionNode {
                 }
                 self.last_shadow_outbox_ms.store(now_ms, Ordering::Relaxed);
                 logged_shadow_this_batch = true;
+                if !opp.is_reduce_only_exit() {
+                    self.commit_signal_dedup_key(&opp.route_key, opp.net_edge_bps, now_ms);
+                }
             }
             let _ = self
                 .outbox
@@ -543,6 +535,21 @@ impl WorkerExecutionNode {
         let Some(leases) = active_leases_opt else {
             return Ok(None);
         };
+        // 只减仓退场意图（如负费率 flip_exit）绕过暂停新单、亏损预算、资金配额与最低开仓净边际门禁（P0 #7）
+        if opp.is_reduce_only_exit() {
+            let Some(lease) = leases.iter().find(|l| {
+                lease_matches_opportunity(l, opp)
+                    && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+            }) else {
+                return Err(());
+            };
+            return Ok(Some(MatchedLeaseExecContext {
+                instance_id: lease.instance_id.clone(),
+                allocated_capital_usd: self.resolved_lease_allocated_capital(lease),
+                confirmed_instance_exposure_usd: self.confirmed_instance_exposure_usd(lease),
+                target_leverage: lease.target_leverage,
+            }));
+        }
         let Some(lease) = leases.iter().find(|l| {
             !self.is_lease_new_orders_paused(&l.instance_id)
                 && lease_matches_opportunity(l, opp)
@@ -686,6 +693,94 @@ impl WorkerExecutionNode {
         let algo = opp.resolved_algorithm();
         let is_maker_first_algo = algo.is_maker_first_hedge();
         let is_single_passive_maker = algo.is_single_leg_passive_maker();
+        // 同币对双腿缩放后统一经由 `realign_same_symbol_dual_leg_sizing` 重算步长与现货买腿本币手续费毛量（SSOT，P0 #2）
+        if !opp.is_reduce_only_exit()
+            && opp.legs.len() == 2
+            && opp.legs[0].symbol.eq_ignore_ascii_case(&opp.legs[1].symbol)
+            && opp.legs[0].side != opp.legs[1].side
+        {
+            let buy_idx = if opp.legs[0].side == crate::types::Side::Buy {
+                0
+            } else {
+                1
+            };
+            let sell_idx = 1 - buy_idx;
+            if let (Some(b_cat), Some(s_cat)) = (
+                self.catalog.get(
+                    opp.legs[buy_idx].exchange,
+                    &opp.legs[buy_idx].symbol,
+                    opp.legs[buy_idx].instrument,
+                ),
+                self.catalog.get(
+                    opp.legs[sell_idx].exchange,
+                    &opp.legs[sell_idx].symbol,
+                    opp.legs[sell_idx].instrument,
+                ),
+            ) {
+                let (Some(b_fx), Some(s_fx)) = (
+                    self.store
+                        .try_venue_quote_to_usdt_rate_at(
+                            opp.legs[buy_idx].exchange,
+                            &opp.legs[buy_idx].symbol,
+                            now_ms,
+                        )
+                        .filter(|r| *r > Decimal::ZERO),
+                    self.store
+                        .try_venue_quote_to_usdt_rate_at(
+                            opp.legs[sell_idx].exchange,
+                            &opp.legs[sell_idx].symbol,
+                            now_ms,
+                        )
+                        .filter(|r| *r > Decimal::ZERO),
+                ) else {
+                    return false;
+                };
+                let cfg = self.config_mgr.get_arc();
+                let spot_buy_fee_rate = if opp.legs[buy_idx].instrument == InstrumentType::Spot {
+                    cfg.exchanges
+                        .taker_fee_rate(opp.legs[buy_idx].exchange, InstrumentType::Spot)
+                } else {
+                    Decimal::ZERO
+                };
+                let buy_spec = StrategyMarketSpec::new(
+                    b_cat.price_tick,
+                    b_cat.qty_step,
+                    b_cat.min_qty,
+                    b_cat.min_notional_usd,
+                    b_cat.contract_multiplier,
+                );
+                let sell_spec = StrategyMarketSpec::new(
+                    s_cat.price_tick,
+                    s_cat.qty_step,
+                    s_cat.min_qty,
+                    s_cat.min_notional_usd,
+                    s_cat.contract_multiplier,
+                );
+                let Some(aligned) = arb_types::realign_same_symbol_dual_leg_sizing(
+                    arb_types::DualLegRealignInput {
+                        buy_qty: opp.legs[buy_idx].quantity,
+                        sell_qty: opp.legs[sell_idx].quantity,
+                        buy_instrument: opp.legs[buy_idx].instrument,
+                        spot_buy_fee_rate,
+                        buy_price_usd: opp.legs[buy_idx].expected_price * b_fx,
+                        sell_price_usd: opp.legs[sell_idx].expected_price * s_fx,
+                        buy_spec,
+                        sell_spec,
+                    },
+                ) else {
+                    return false;
+                };
+                opp.legs[buy_idx].quantity = aligned.buy_order_qty;
+                opp.legs[sell_idx].quantity = aligned.sell_order_qty;
+            }
+        }
+        let sys_cfg = self.config_mgr.get_arc();
+        let mut fresh_entry_fee_bps = Decimal::ZERO;
+        let mut fresh_exit_fee_bps = Decimal::ZERO;
+        let mut fresh_entry_impact_bps = Decimal::ZERO;
+        let mut fresh_exit_impact_bps = Decimal::ZERO;
+        let mut fresh_spread_bps = Decimal::ZERO;
+
         for (idx, leg) in opp.legs.iter_mut().enumerate() {
             if leg.quantity <= Decimal::ZERO {
                 return false;
@@ -693,6 +788,9 @@ impl WorkerExecutionNode {
             let Some(book) = self.store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
                 return false;
             };
+            if algo.requires_multi_level_l2() && book.is_bbo_only() {
+                return false;
+            }
             let Some(fx) = self
                 .store
                 .try_venue_quote_to_usdt_rate_at(leg.exchange, &leg.symbol, now_ms)
@@ -701,6 +799,18 @@ impl WorkerExecutionNode {
                 return false;
             };
             let is_passive_maker = idx == 0 && (is_maker_first_algo || is_single_passive_maker);
+            let leg_entry_fee = sys_cfg
+                .exchanges
+                .fee_bps(leg.exchange, leg.instrument, is_passive_maker);
+            let leg_exit_fee = sys_cfg
+                .exchanges
+                .fee_bps(leg.exchange, leg.instrument, false);
+            fresh_entry_fee_bps += leg_entry_fee;
+            fresh_exit_fee_bps += leg_exit_fee;
+            if let Some(sp) = book.spread_bps().filter(|v| *v > Decimal::ZERO) {
+                fresh_spread_bps += sp * dec!(0.5);
+            }
+
             if is_passive_maker {
                 if leg.expected_price <= Decimal::ZERO {
                     return false;
@@ -743,12 +853,23 @@ impl WorkerExecutionNode {
                 }
                 leg.quantity = q_floor;
             }
-            let Some(vwap) = (match leg.side {
-                crate::types::Side::Buy => book.vwap_buy_base(leg.quantity),
-                crate::types::Side::Sell => book.vwap_sell_base(leg.quantity),
-            }) else {
+            let Some((vwap, entry_impact_bps)) = book.quote_executable_base(
+                leg.side,
+                leg.quantity,
+                arb_types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+            ) else {
                 return false;
             };
+            let exit_impact_bps = book
+                .quote_executable_base(
+                    leg.side.opposite(),
+                    leg.quantity,
+                    arb_types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+                )
+                .map(|(_, imp)| imp)
+                .unwrap_or(entry_impact_bps);
+            fresh_entry_impact_bps += entry_impact_bps;
+            fresh_exit_impact_bps += exit_impact_bps;
             if let Some(cat_sp) = self.catalog.get(leg.exchange, &leg.symbol, leg.instrument) {
                 if cat_sp.min_notional_usd > Decimal::ZERO
                     && (leg.quantity * vwap.avg_price * fx) < cat_sp.min_notional_usd
@@ -791,12 +912,31 @@ impl WorkerExecutionNode {
             }
         }
 
+        let prev_cost = opp.cost_breakdown.unwrap_or_default();
+        let fresh_cost = arb_types::RoundTripCost {
+            entry_vwap_impact_bps: fresh_entry_impact_bps.round_dp(4),
+            exit_vwap_impact_bps: fresh_exit_impact_bps.round_dp(4),
+            entry_fee_bps: fresh_entry_fee_bps.round_dp(4),
+            exit_fee_bps: if opp.effective_position_lifecycle() == arb_types::PositionLifecycle::None
+            {
+                Decimal::ZERO
+            } else {
+                fresh_exit_fee_bps.round_dp(4)
+            },
+            spread_crossing_bps: fresh_spread_bps.round_dp(4),
+            tick_lot_drag_bps: prev_cost.tick_lot_drag_bps,
+            fx_cushion_bps: prev_cost.fx_cushion_bps,
+            funding_or_carry_drag_bps: prev_cost.funding_or_carry_drag_bps,
+            adverse_selection_bps: prev_cost.adverse_selection_bps,
+        };
+
         Self::evaluate_post_scale_net_edge(
             opp,
             lease,
             &leg_avg_prices,
             (buy_avg_usd_opt, sell_avg_usd_opt),
             total_incremental_drag_bps,
+            fresh_cost,
         )
     }
 
@@ -806,11 +946,14 @@ impl WorkerExecutionNode {
         leg_avg_prices: &[Decimal],
         (buy_avg_usd_opt, sell_avg_usd_opt): (Option<Decimal>, Option<Decimal>),
         total_incremental_drag_bps: Decimal,
+        fresh_cost: arb_types::RoundTripCost,
     ) -> bool {
         let min_req = lease.min_net_spread_bps.max(Decimal::ZERO);
+        let algo = opp.resolved_algorithm();
         let is_basis_or_pair = opp.route_key.starts_with("basis_mr:")
             || opp.route_key.starts_with("lead_basis_mr:")
-            || opp.resolved_algorithm().is_pair_stat_arb();
+            || algo.is_pair_stat_arb();
+        let fresh_total_cost = fresh_cost.total_bps();
 
         let (scaled_gross_bps, scaled_net_bps) = match opp.strategy {
             StrategyKind::Spatial | StrategyKind::Dislocation
@@ -823,7 +966,7 @@ impl WorkerExecutionNode {
                     return false;
                 }
                 let gross = ((s_avg - b_avg) / b_avg) * dec!(10000);
-                (gross, gross - opp.estimated_fees_bps)
+                (gross, gross - fresh_total_cost)
             }
             StrategyKind::Triangular if opp.legs.len() == 3 && leg_avg_prices.len() == 3 => {
                 let mut cycle_ratio = Decimal::ONE;
@@ -837,11 +980,11 @@ impl WorkerExecutionNode {
                     }
                 }
                 let gross = (cycle_ratio - Decimal::ONE) * dec!(10000);
-                (gross, gross - opp.estimated_fees_bps)
+                (gross, gross - fresh_total_cost)
             }
             StrategyKind::FundingRate => {
-                let net = opp.net_edge_bps - total_incremental_drag_bps;
                 let gross = opp.gross_edge_bps - total_incremental_drag_bps;
+                let net = gross - fresh_total_cost;
                 if let Some(prev_apr) = opp.annualized_yield_pct {
                     if opp.net_edge_bps > Decimal::ZERO {
                         opp.annualized_yield_pct =
@@ -851,18 +994,30 @@ impl WorkerExecutionNode {
                 (gross, net)
             }
             _ => {
-                // 涵盖 basis_mr / lead_basis_mr 统计基差均值回归及单腿 Quant 策略：严格扣减放大仓位后的全部新增 L2 穿透滑点损耗！
                 let gross = opp.gross_edge_bps - total_incremental_drag_bps;
-                let net = opp.net_edge_bps - total_incremental_drag_bps;
+                let net = gross - fresh_total_cost;
                 (gross, net)
             }
         };
 
+        let enforce_two_x = matches!(
+            algo,
+            arb_types::AlgorithmId::DerivativesFundingLifecycle
+                | arb_types::AlgorithmId::CrossPerpFundingArb
+                | arb_types::AlgorithmId::QuantPairMeanReversion
+                | arb_types::AlgorithmId::QuantXsMomentum
+        );
+        if enforce_two_x && !fresh_cost.passes_conservative_net_edge_gate(scaled_net_bps) {
+            return false;
+        }
         if scaled_net_bps <= Decimal::ZERO || scaled_net_bps < min_req {
             return false;
         }
+        opp.cost_breakdown = Some(fresh_cost);
+        opp.estimated_fees_bps = fresh_total_cost.round_dp(2);
         opp.gross_edge_bps = scaled_gross_bps.round_dp(2);
         opp.net_edge_bps = scaled_net_bps.round_dp(2);
+        opp.expected_profit_usd = (opp.notional_usd * (scaled_net_bps / dec!(10000))).round_dp(4);
         true
     }
 
@@ -940,8 +1095,10 @@ impl WorkerExecutionNode {
         now_ms: i64,
     ) -> Option<(Option<InflightLegsGuard>, PortfolioInflightReservationGuard)> {
         let exec_mode = self.config_mgr.get_arc().execution_mode;
+        let algo = opp.resolved_algorithm();
         let is_hl_maker = exec_mode == ExecutionMode::Live
-            && opp.route_key.starts_with("maker_taker:")
+            && !opp.is_reduce_only_exit()
+            && (algo.is_maker_first_hedge() || algo.is_single_leg_passive_maker())
             && opp
                 .legs
                 .first()
@@ -954,36 +1111,56 @@ impl WorkerExecutionNode {
             );
             return None;
         }
-        if exec_mode == ExecutionMode::Live && !self.permits_order_entry(live_tag, opp, now_ms) {
-            self.record_instance_gate_notice(
-                live_tag,
-                "lease_or_leverage_unverified",
-                format!(
-                    "{} 租约围栏未激活、永续合约未授权或独占校验未通过",
-                    opp.route_key
-                ),
-                now_ms,
-            );
-            return None;
-        }
-        let has_live_exchange_pos = exec_mode == ExecutionMode::Live
-            && opp.legs.iter().any(|l| {
-                l.instrument == InstrumentType::Perp
-                    && !self.portfolio.perp_position(l.exchange, &l.symbol).is_zero()
-            });
-        if is_lifecycle_pos
-            && (self.position_mgr.has_open_opportunity_position(opp) || has_live_exchange_pos)
-        {
-            return None;
-        }
-        if self.quant_engine.is_adverse_for_arbitrage(opp, now_ms) {
-            self.record_instance_gate_notice(
-                live_tag,
-                "toxic_flow_guarded",
-                "GBDT 毒流保护判定当前盘口处于逆向急变行情，暂缓吃单",
-                now_ms,
-            );
-            return None;
+        if !opp.is_reduce_only_exit() {
+            if exec_mode == ExecutionMode::Live && !self.permits_order_entry(live_tag, opp, now_ms)
+            {
+                self.record_instance_gate_notice(
+                    live_tag,
+                    "lease_or_leverage_unverified",
+                    format!(
+                        "{} 租约围栏未激活、永续合约未授权或独占校验未通过",
+                        opp.route_key
+                    ),
+                    now_ms,
+                );
+                return None;
+            }
+            if opp.strategy == StrategyKind::FundingRate {
+                let max_open = self
+                    .config_mgr
+                    .get_arc()
+                    .strategies
+                    .funding
+                    .max_open_positions;
+                if self.position_mgr.funding_open_count() >= max_open {
+                    self.record_instance_gate_notice(
+                        live_tag,
+                        "funding_max_open_positions",
+                        format!("资金费率同时持仓数已达上限 {}", max_open),
+                        now_ms,
+                    );
+                    return None;
+                }
+            }
+            let has_live_exchange_pos = exec_mode == ExecutionMode::Live
+                && opp.legs.iter().any(|l| {
+                    l.instrument == InstrumentType::Perp
+                        && !self.portfolio.perp_position(l.exchange, &l.symbol).is_zero()
+                });
+            if is_lifecycle_pos
+                && (self.position_mgr.has_open_opportunity_position(opp) || has_live_exchange_pos)
+            {
+                return None;
+            }
+            if self.quant_engine.is_adverse_for_arbitrage(opp, now_ms) {
+                self.record_instance_gate_notice(
+                    live_tag,
+                    "toxic_flow_guarded",
+                    "GBDT 毒流保护判定当前盘口处于逆向急变行情，暂缓吃单",
+                    now_ms,
+                );
+                return None;
+            }
         }
 
         let scoped_accounts = self.resolve_scoped_accounts_for_opp(live_tag, opp);
@@ -1102,13 +1279,49 @@ impl WorkerExecutionNode {
                         self.instance_gate_notices.write().remove(inst_id);
                     }
                 }
-                if is_lifecycle_pos {
-                    self.position_mgr.record_hedged_opportunity_entry_with_context(
+                if opp.is_reduce_only_exit() {
+                    self.position_mgr
+                        .apply_worker_funding_close(&report, &self.store);
+                } else {
+                    let filled_legs: Vec<crate::types::PlannedLeg> = report
+                        .leg_results
+                        .iter()
+                        .filter(|l| l.success && !l.is_rollback && l.filled_qty > Decimal::ZERO)
+                        .map(|l| crate::types::PlannedLeg {
+                            leg_index: l.leg_index,
+                            exchange: l.exchange,
+                            symbol: l.symbol.clone(),
+                            instrument: l.instrument,
+                            side: l.side,
+                            expected_price: l.avg_fill_price,
+                            quantity: l.filled_qty,
+                            client_order_id: None,
+                            reduce_only: false,
+                        })
+                        .collect();
+                    let rt_fees_bps = opp
+                        .cost_breakdown
+                        .map(|c| c.explicit_fee_bps())
+                        .or_else(|| {
+                            (report.notional_usd > Decimal::ZERO).then(|| {
+                                (report.total_fees_usd / report.notional_usd) * dec!(20000)
+                            })
+                        })
+                        .unwrap_or(opp.estimated_fees_bps);
+                    self.quant_engine.record_filled_execution_for_paper(
                         opp,
-                        &report,
-                        &self.store,
-                        entry_ctx,
+                        filled_legs,
+                        rust_decimal::prelude::ToPrimitive::to_f64(&rt_fees_bps).unwrap_or(8.0),
+                        report.timestamp_ms,
                     );
+                    if is_lifecycle_pos {
+                        self.position_mgr.record_hedged_opportunity_entry_with_context(
+                            opp,
+                            &report,
+                            &self.store,
+                            entry_ctx,
+                        );
+                    }
                 }
             }
             ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed => {
@@ -1142,13 +1355,10 @@ impl WorkerExecutionNode {
         }
     }
 
-    /// 判断候选机会是否属于需要纳入持仓生命周期自动平仓管理的头寸型策略。
+    /// 基于 `AlgorithmId` 穷尽生命周期映射判断候选机会是否属于需要纳入 `PositionManager` 自动退出的头寸型策略（P0 #1）。
     pub(super) fn is_lifecycle_opportunity(opp: &ArbitrageOpportunity) -> bool {
-        opp.strategy == StrategyKind::FundingRate
-            || opp.route_key.starts_with("basis_mr:")
-            || opp.route_key.starts_with("lead_basis_mr:")
-            || opp.resolved_algorithm().is_pair_stat_arb()
-            || (opp.legs.len() == 1 && opp.route_key.starts_with("quant_"))
+        !opp.is_reduce_only_exit()
+            && opp.effective_position_lifecycle() != crate::types::PositionLifecycle::None
     }
 
     /// 汇总对冲持仓自动平仓回报。
@@ -1266,6 +1476,9 @@ impl WorkerExecutionNode {
             "spot_perp_funding" => "spot_perp_funding",
             "perp_basis_mr" => "perp_basis_mean_reversion",
             "lead_basis_mr" => "lead_lag_maker_basis_mr",
+            "perp_spatial_taker" => "perp_spatial_taker",
+            "spatial_maker_taker" => "spatial_maker_taker",
+            "dislocation_hedged" => "dislocation_wick_sniper",
             _ => return None,
         };
         let short_ex = closed.short_venue();
@@ -1387,6 +1600,9 @@ mod stop_loss_cooldown_tests {
                 client_order_id: None,
                 reduce_only: false,
             }],
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
 
         let arb_opp = mk_opp("ARB/USDT");

@@ -584,13 +584,16 @@ impl WorkerExecutionNode {
             .unwrap_or(Decimal::ZERO)
     }
 
-    /// 计算指定策略租约当前已确认占用敞口（永续单边实仓 + 本策略单腿方向型持仓），供事前原子配额切片统一核算！
-    pub fn confirmed_instance_exposure_usd(&self, lease: &StrategyAssignmentLease) -> Decimal {
-        let perp_used = self.portfolio.single_side_perp_exposure_for_scope(
+    /// 严格故障闭合计算指定策略租约当前已确认占用敞口（任一活跃永续仓位缺失有效盘口价格时返回 `Err`）。
+    pub fn try_confirmed_instance_exposure_usd(
+        &self,
+        lease: &StrategyAssignmentLease,
+    ) -> Result<Decimal, String> {
+        let perp_used = self.portfolio.try_single_side_perp_exposure_for_scope(
             &lease.allowed_exchanges,
             &lease.symbols,
             &self.store,
-        );
+        )?;
         let dir_used: Decimal = self
             .position_mgr
             .all_directional_positions()
@@ -601,10 +604,16 @@ impl WorkerExecutionNode {
             })
             .map(|d| d.notional_usd)
             .sum();
-        (perp_used + dir_used).round_dp(2)
+        Ok((perp_used + dir_used).round_dp(2))
     }
 
-    /// 校验全量 18 策略任一租约当前已确认敞口 + 未决在途敞口叠加本笔是否超出 `allocated_capital_usd`（若 `allocated_capital_usd <= 0` 直接 Fail-Closed 视为溢出！）。
+    /// 计算指定策略租约当前已确认占用敞口（永续单边实仓 + 本策略单腿方向型持仓），供事前原子配额切片统一核算！
+    pub fn confirmed_instance_exposure_usd(&self, lease: &StrategyAssignmentLease) -> Decimal {
+        self.try_confirmed_instance_exposure_usd(lease)
+            .unwrap_or(Decimal::MAX)
+    }
+
+    /// 校验全量 18 策略任一租约当前已确认敞口 + 未决在途敞口叠加本笔是否超出 `allocated_capital_usd`（若 `allocated_capital_usd <= 0` 或存在无法估值的在仓头寸，直接 Fail-Closed 视为溢出！）。
     pub fn check_lease_capital_overflow(
         &self,
         lease: &StrategyAssignmentLease,
@@ -614,7 +623,9 @@ impl WorkerExecutionNode {
         if cap <= Decimal::ZERO {
             return Some((Decimal::ZERO, Decimal::ZERO));
         }
-        let confirmed_used = self.confirmed_instance_exposure_usd(lease);
+        let Ok(confirmed_used) = self.try_confirmed_instance_exposure_usd(lease) else {
+            return Some((cap, cap));
+        };
         let inflight_used = self
             .portfolio
             .inflight_notional_for_instance(&lease.instance_id);

@@ -308,9 +308,7 @@ pub fn try_normalize_commission_to_usd(
                 return Some((clean_fee * fill_price).normalize());
             }
             if quote_up == "USDC" {
-                let rate = store
-                    .and_then(|s| s.try_usdc_to_usdt_rate_at(now_ms))
-                    .unwrap_or(Decimal::ONE);
+                let rate = store.and_then(|s| s.try_usdc_to_usdt_rate_at(now_ms))?;
                 return Some((clean_fee * fill_price * rate).normalize());
             }
             if let Some(q_usd) = store.and_then(|s| s.estimate_usd_price_at(&quote_up, now_ms)) {
@@ -1839,6 +1837,16 @@ mod tests {
             instrument: InstrumentType::Spot,
             bids: vec![PriceLevel::new(dec!(640), dec!(10))],
             asks: vec![PriceLevel::new(dec!(642), dec!(10))],
+            timestamp_ms: now_ms,
+            sequence: 1,
+            source: FeedSource::Simulated,
+        });
+        store.update_book(OrderBookSnapshot {
+            exchange: ExchangeId::Binance,
+            symbol: "USDC/USDT".into(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel::new(dec!(0.9999), dec!(100_000))],
+            asks: vec![PriceLevel::new(dec!(1.0001), dec!(100_000))],
             timestamp_ms: now_ms,
             sequence: 1,
             source: FeedSource::Simulated,

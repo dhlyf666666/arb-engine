@@ -319,9 +319,10 @@ struct OkxSessionSpec<'a> {
     spot_symbols: &'a [String],
     perp_symbols: &'a [String],
     inst_map: &'a HashMap<String, OkxInstrumentMeta>,
+    include_l2_depth: bool,
 }
 
-/// 启动 OKX V5 公开低延迟行情流：同时订阅免 VIP 的 `10ms` `bbo-tbt` 逐笔顶层盘口与 `books5` 深度。
+/// 启动 OKX V5 公开低延迟行情流（默认纯 BBO `bbo-tbt` + 资金费率，绝不隐式订阅 `books5`）。
 pub async fn run_okx_feed(
     cfg: ExchangeEndpointConfig,
     spot_symbols: Vec<String>,
@@ -329,16 +330,31 @@ pub async fn run_okx_feed(
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
-    run_okx_feed_with_catalog(cfg, spot_symbols, perp_symbols, store, None, shutdown).await;
+    run_okx_feed_with_options(cfg, spot_symbols, perp_symbols, store, None, false, shutdown).await;
 }
 
-/// 启动带实时 `InstrumentCatalog` 合约乘数感知的 OKX V5 低延迟行情流。
+/// 启动带实时 `InstrumentCatalog` 合约乘数感知的 OKX V5 低延迟行情流（默认纯 BBO）。
 pub async fn run_okx_feed_with_catalog(
     cfg: ExchangeEndpointConfig,
     spot_symbols: Vec<String>,
     perp_symbols: Vec<String>,
     store: MarketStore,
     catalog: Option<InstrumentCatalog>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_okx_feed_with_options(cfg, spot_symbols, perp_symbols, store, catalog, false, shutdown)
+        .await;
+}
+
+/// 按显式深度模式启动 OKX V5 低延迟行情流：仅当 `include_l2_depth == true` 时附加 `books5`。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_okx_feed_with_options(
+    cfg: ExchangeEndpointConfig,
+    spot_symbols: Vec<String>,
+    perp_symbols: Vec<String>,
+    store: MarketStore,
+    catalog: Option<InstrumentCatalog>,
+    include_l2_depth: bool,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let inst_map =
@@ -348,6 +364,7 @@ pub async fn run_okx_feed_with_catalog(
         spot_symbols: &spot_symbols,
         perp_symbols: &perp_symbols,
         inst_map: &inst_map,
+        include_l2_depth,
     };
     let mut backoff_secs = OKX_INITIAL_BACKOFF_SECS;
     loop {
@@ -391,7 +408,11 @@ async fn connect_okx_once(
         "Connected to OKX V5 low-latency WebSocket (TCP_NODELAY + 10ms bbo-tbt + books5)"
     );
 
-    let sub_args = build_okx_subscription_args(spec.spot_symbols, spec.perp_symbols);
+    let sub_args = build_okx_subscription_args(
+        spec.spot_symbols,
+        spec.perp_symbols,
+        spec.include_l2_depth,
+    );
     ws.send(Message::Text(
         json!({ "op": "subscribe", "args": sub_args }).to_string(),
     ))
@@ -444,17 +465,22 @@ async fn connect_okx_once(
 fn build_okx_subscription_args(
     spot_symbols: &[String],
     perp_symbols: &[String],
+    include_l2_depth: bool,
 ) -> Vec<serde_json::Value> {
     let mut args = Vec::with_capacity(spot_symbols.len() * 2 + perp_symbols.len() * 3);
     for sym in spot_symbols {
         let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Spot);
         args.push(json!({ "channel": "bbo-tbt", "instId": inst_id }));
-        args.push(json!({ "channel": "books5", "instId": inst_id }));
+        if include_l2_depth {
+            args.push(json!({ "channel": "books5", "instId": inst_id }));
+        }
     }
     for sym in perp_symbols {
         let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Perp);
         args.push(json!({ "channel": "bbo-tbt", "instId": inst_id }));
-        args.push(json!({ "channel": "books5", "instId": inst_id }));
+        if include_l2_depth {
+            args.push(json!({ "channel": "books5", "instId": inst_id }));
+        }
         args.push(json!({ "channel": "funding-rate", "instId": inst_id }));
     }
     args

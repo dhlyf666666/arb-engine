@@ -22,7 +22,7 @@ use crate::market::store::MarketStore;
 use crate::plugin::is_usd_stable_symbol;
 use crate::quant::ml_trainer::MlAutoTrainStatusSnapshot;
 use crate::quant::parquet_writer::ParquetFileEntry;
-use crate::types::{ExchangeId, InstrumentType, OrderBookSnapshot};
+use crate::types::{ExchangeId, FeedSource, InstrumentType, OrderBookSnapshot};
 
 pub const FEATURE_SAMPLE_INTERVAL_MS: i64 = 5_000;
 pub const LABEL_HORIZON_30S_MS: i64 = 30_000;
@@ -53,8 +53,57 @@ const MIN_SWING_WARM_MINUTES: usize = 12;
 /// 中周期波段信号最小预热真实时间跨度（11 分钟 = `660_000ms`）。
 const MIN_SWING_WARM_SPAN_MS: i64 = 660_000;
 const MINUTE_BUCKET_MS: i64 = 60_000;
-const MAX_BOOK_STALENESS_MS: i64 = 25_000;
+/// 慢频日线级统计套利小时聚合桶间隔（1 小时 = `3_600_000ms`）。
+const HOUR_BUCKET_MS: i64 = 3_600_000;
+/// 慢频日线级统计套利小时 K 线环形窗口上限（1,080 小时 = 45 天，支持 30+ 天滚动协整与 Beta 估计）。
+const MAX_HOURLY_STAT_BARS: usize = 1_080;
+/// 慢频协整与截面统计套利所需的最小严格因果小时样本数（72 小时 = 3 天，彻底淘汰 10 点/35 秒玩具窗口）。
+pub const MIN_SLOW_STAT_ARB_HOURLY_BARS: usize = 72;
+/// 合法 OU 均值回归半衰期下限（小时）。
+const MIN_OU_HALF_LIFE_HOURS: f64 = 2.0;
+/// 合法 OU 均值回归半衰期上限（小时 = 5 天）。
+const MAX_OU_HALF_LIFE_HOURS: f64 = 120.0;
+/// 实盘非一级主所盘口特征最大陈旧毫秒数（与执行侧 4.5s 口径对齐，杜绝 25s 僵尸盘口）。
+const MAX_LIVE_BOOK_STALENESS_MS: i64 = 4_500;
+/// 实盘一级流动主所（Binance / OKX / Bybit）盘口特征最大陈旧毫秒数。
+const MAX_TIER1_LIVE_BOOK_STALENESS_MS: i64 = 1_500;
+/// 离线历史回放与仿真数据源允许的最大盘口陈旧毫秒数（匹配 60s/5s 历史采样帧）。
+const MAX_SIM_BOOK_STALENESS_MS: i64 = 65_000;
 const MAX_ONCHAIN_TELEMETRY_STALENESS_MS: i64 = 90_000;
+
+/// 特征可用性位掩码：`BTC` 1 分钟领航收益率已完成预热且可用。
+pub const FEAT_HAS_BTC_LEAD_1M: u16 = 1 << 0;
+/// 特征可用性位掩码：主所资金费率快照可用。
+pub const FEAT_HAS_FUNDING: u16 = 1 << 1;
+/// 特征可用性位掩码：同所期现基差可用。
+pub const FEAT_HAS_SPOT_PERP_BASIS: u16 = 1 << 2;
+/// 特征可用性位掩码：Hyperliquid 链上 OI/溢价遥测可用。
+pub const FEAT_HAS_HL_ONCHAIN: u16 = 1 << 3;
+/// 特征可用性位掩码：主所存在真实主动成交流（`@aggTrade`/`trades`）而非 OFI 代理。
+pub const FEAT_HAS_TRUE_TAKER_CVD: u16 = 1 << 4;
+/// 特征可用性位掩码：已完成完整 1 分钟价格序列预热（`>= 12` 根 5s 切片或跨度 `>= 55s`）。
+pub const FEAT_HAS_FULL_1M_BARS: u16 = 1 << 5;
+/// 特征可用性位掩码：已完成完整 5 分钟价格序列预热（`>= 60` 根 5s 切片或跨度 `>= 285s`）。
+pub const FEAT_HAS_FULL_5M_BARS: u16 = 1 << 6;
+/// 特征可用性位掩码：主参考永续盘口具备真实多档 L2 深度（`bids >= 5 && asks >= 5`，纯 BBO 时置 0 且多档特征置 `NaN`）。
+pub const FEAT_HAS_L2_DEPTH: u16 = 1 << 7;
+/// 特征可用性位掩码：至少 2 家交易所有效资金费率可用，跨所资金费率差特征有效。
+pub const FEAT_HAS_CROSS_FUNDING: u16 = 1 << 8;
+/// 特征可用性位掩码：Hyperliquid 与 Binance 永续双边基差及 Z-Score 已预热且有效。
+pub const FEAT_HAS_HL_BN_BASIS: u16 = 1 << 9;
+
+/// 判断盘口快照在特征提取层是否满足新鲜度硬门禁（实盘一级所 `1.5s`、非一级所 `4.5s`，仿真回放 `65s`）。
+fn is_book_fresh_for_features(book: &OrderBookSnapshot, ex: ExchangeId, now_ms: i64) -> bool {
+    let age_ms = now_ms.saturating_sub(book.timestamp_ms);
+    let max_ms = if book.source == FeedSource::Simulated {
+        MAX_SIM_BOOK_STALENESS_MS
+    } else if matches!(ex, ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit) {
+        MAX_TIER1_LIVE_BOOK_STALENESS_MS
+    } else {
+        MAX_LIVE_BOOK_STALENESS_MS
+    };
+    age_ms <= max_ms
+}
 /// 区分逐笔高频事件 OFI 与多秒聚合截面 OFI 的采样时间阈值（毫秒）。
 const TICK_EVENT_OFI_MAX_GAP_MS: i64 = 1_000;
 const LIQUID_VENUE_PRIORITY: [ExchangeId; 6] = [
@@ -152,6 +201,72 @@ pub struct SymbolFeatureSnapshot {
     pub prev_low_15m: f64,
     pub consensus_venues: usize,
     pub bars_count: usize,
+    /// 主参考盘口真实行情时间戳（毫秒），避免被 `timestamp_ms = now_ms` 掩盖陈旧度。
+    pub book_timestamp_ms: i64,
+    /// 特征可用性位掩码（`FEAT_HAS_*`），显式区分“真实 0 值”与“缺失不可用”，禁止缺失值静默放行门禁。
+    pub availability_mask: u16,
+}
+
+impl SymbolFeatureSnapshot {
+    /// 判断 `BTC` 1 分钟领航收益特征是否真实可用。
+    #[inline]
+    pub fn has_btc_lead_1m(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_BTC_LEAD_1M) != 0 && self.btc_lead_ret_1m_bps.is_finite()
+    }
+
+    /// 判断主所资金费率特征是否真实可用。
+    #[inline]
+    pub fn has_funding(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_FUNDING) != 0
+    }
+
+    /// 判断同所期现基差特征是否真实可用。
+    #[inline]
+    pub fn has_spot_perp_basis(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_SPOT_PERP_BASIS) != 0
+    }
+
+    /// 判断 Hyperliquid 链上遥测特征是否真实可用。
+    #[inline]
+    pub fn has_hl_onchain(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_HL_ONCHAIN) != 0
+    }
+
+    /// 判断当前主所是否具备真实主动成交流（`@aggTrade` / `trades`）而非 OFI 代理。
+    #[inline]
+    pub fn has_true_taker_cvd(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_TRUE_TAKER_CVD) != 0
+    }
+
+    /// 判断是否已完成完整 1m 价格序列预热。
+    #[inline]
+    pub fn has_full_1m_bars(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_FULL_1M_BARS) != 0
+    }
+
+    /// 判断是否已完成完整 5m 价格序列预热。
+    #[inline]
+    pub fn has_full_5m_bars(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_FULL_5M_BARS) != 0
+    }
+
+    /// 判断主参考永续盘口是否具备真实多档 L2 深度（纯 BBO 模式下严格返回 `false`）。
+    #[inline]
+    pub fn has_l2_depth(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_L2_DEPTH) != 0
+    }
+
+    /// 判断跨所资金费率差特征是否真实可用。
+    #[inline]
+    pub fn has_cross_funding(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_CROSS_FUNDING) != 0
+    }
+
+    /// 判断 Hyperliquid 对 Binance 基差与 Z-Score 特征是否真实可用。
+    #[inline]
+    pub fn has_hl_bn_basis(&self) -> bool {
+        (self.availability_mask & FEAT_HAS_HL_BN_BASIS) != 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +305,7 @@ struct OrderbookMicroFeatures {
 /// 时间对齐双币对滚动对数价差与协整回归统计快照。
 #[derive(Debug, Clone, Copy)]
 pub struct PairCointegrationStats {
-    /// 基于历史增量对数收益率估计并有界钳位的对冲弹性系数 `beta`。
+    /// 基于历史增量对数收益率纯 OLS 估计并有界钳位的对冲弹性系数 `beta`。
     pub beta: f64,
     /// 双币对滚动增量对数收益率皮尔逊相关系数 `[-1, 1]`。
     pub return_corr: f64,
@@ -200,8 +315,30 @@ pub struct PairCointegrationStats {
     pub spread_dev_bps: f32,
     /// 当前残差的无前视标准化 `Z-Score`。
     pub zscore: f32,
-    /// 时间对齐成功的历史先验样本点数。
+    /// Ornstein-Uhlenbeck (OU) 均值回归半衰期（小时，严格位于 `[2.0, 120.0]`）。
+    pub ou_half_life_hours: f64,
+    /// 时间对齐成功的历史先验小时样本点数（严格 `>= 72` 小时）。
     pub aligned_bars: usize,
+}
+
+/// 单币对相对 BTC 基准剥离 Beta 后的慢频多日特质残差统计快照（零 L2 依赖，适用于纯 BBO 日线级横截面统计套利）。
+#[derive(Debug, Clone, Copy)]
+pub struct SlowBtcNeutralResidualStats {
+    pub beta_btc: f64,
+    pub residual_zscore: f32,
+    pub residual_dev_bps: f32,
+    pub residual_vol_bps: f32,
+    pub ou_half_life_hours: f64,
+    pub aligned_hours: usize,
+}
+
+/// 单币对 1 小时聚合因果统计桶（用于 3~45 天慢频协整、OU 半衰期与 BTC Beta 中性化横截面统计套利）。
+#[derive(Debug, Clone, Copy)]
+struct HourlyStatBar {
+    bucket_ms: i64,
+    close_usd: f64,
+    log_price: f64,
+    funding_bps: f32,
 }
 
 /// 单币对 1 分钟聚合 K 线与主动成交流/持仓量因果桶（用于 15m/1h/4h 波段共振与 CVD 背离核算）。
@@ -250,7 +387,10 @@ pub struct RollingFeatureTracker {
     basis_series: HashMap<String, VecDeque<TimedBarPoint>>,
     prev_lob: HashMap<String, PrevLobMicroState>,
     minute_bars: HashMap<String, VecDeque<MinuteSwingBar>>,
+    hourly_bars: HashMap<String, VecDeque<HourlyStatBar>>,
     prev_taker_flow: HashMap<(ExchangeId, String), (f64, f64)>,
+    /// 上一观测点 `(ts_ms, leader_mid_usd, follower_avg_mid_usd)`，用于计算真正因果滞后收益率创新 `lead_lag_div_bps`。
+    prev_peer_mids: HashMap<String, (i64, f64, f64)>,
 }
 
 impl RollingFeatureTracker {
@@ -314,7 +454,44 @@ impl RollingFeatureTracker {
             .is_some_and(|ring| is_ring_15m_warmed(ring, now_ms))
     }
 
-    /// 计算双币对严格无前视（仅使用 `< now_ms` 先验对齐切片）协整残差均值、标准差、相关系数与当前 `Z-Score`；样本不足或退化零方差时严格 Fail-Closed 返回 `None`。
+    /// 因果追加或更新单币对 1 小时聚合统计桶（`ts_ms` 单调不减，供实时采样、Parquet 回填与小时级回放共享）。
+    pub fn record_hourly_bar_point(
+        &mut self,
+        symbol: &str,
+        mid_usd: f64,
+        funding_bps: f32,
+        ts_ms: i64,
+    ) {
+        if !mid_usd.is_finite() || mid_usd <= 1e-12 {
+            return;
+        }
+        let bucket_ms = ts_ms - ts_ms.rem_euclid(HOUR_BUCKET_MS);
+        let ring = self.hourly_bars.entry(symbol.to_string()).or_default();
+        if let Some(last) = ring.back_mut() {
+            if bucket_ms < last.bucket_ms {
+                return;
+            }
+            if bucket_ms == last.bucket_ms {
+                last.close_usd = mid_usd;
+                last.log_price = mid_usd.ln();
+                if funding_bps.is_finite() {
+                    last.funding_bps = funding_bps;
+                }
+                return;
+            }
+        }
+        if ring.len() >= MAX_HOURLY_STAT_BARS {
+            ring.pop_front();
+        }
+        ring.push_back(HourlyStatBar {
+            bucket_ms,
+            close_usd: mid_usd,
+            log_price: mid_usd.ln(),
+            funding_bps,
+        });
+    }
+
+    /// 计算双币对严格无前视慢频小时级协整残差统计（`>= 72` 小时样本、纯 OLS `beta` 与 OU 均值回归半衰期 `[2h, 120h]`；样本不足或非平稳随机游走严格 Fail-Closed 返回 `None`）。
     pub fn compute_pair_cointegration_stats(
         &self,
         sym_a: &str,
@@ -326,31 +503,82 @@ impl RollingFeatureTracker {
         if sym_a == sym_b || cur_mid_a_usd <= 1e-12 || cur_mid_b_usd <= 1e-12 {
             return None;
         }
-        let ring_a = self.series.get(sym_a)?;
-        let ring_b = self.series.get(sym_b)?;
-        let aligned = align_prior_log_price_series(ring_a, ring_b, now_ms);
-        let first_ts = aligned.first()?.0;
-        let last_ts = aligned.last()?.0;
-        if aligned.len() < 10 || (last_ts - first_ts) < 35_000 {
+        let ring_a = self.hourly_bars.get(sym_a)?;
+        let ring_b = self.hourly_bars.get(sym_b)?;
+        let cur_bucket = now_ms - now_ms.rem_euclid(HOUR_BUCKET_MS);
+        let aligned = align_prior_hourly_log_series(ring_a, ring_b, cur_bucket);
+        if aligned.len() < MIN_SLOW_STAT_ARB_HOURLY_BARS {
             return None;
         }
-        let (raw_beta, return_corr) = estimate_log_return_beta_and_corr(&aligned)?;
-        let beta = (0.55 * raw_beta + 0.45).clamp(0.45, 2.25);
+        let (beta, return_corr) = estimate_log_return_beta_and_corr(&aligned)?;
         compute_residual_zscore_stats(&aligned, beta, return_corr, cur_mid_a_usd, cur_mid_b_usd)
     }
 
-    /// 启动时从本地 Parquet 特征库因果回填近 4 小时 1 分钟波段 K 线与 5 秒序列，消除进程重启后的 1h/4h 均线冷启动盲区。
+    /// 计算标的相对 `BTC/USDT`（或 `BTC/USDC`）剥离大盘 Beta 后的慢频多日特质残差 Z-Score 与 OU 半衰期（纯 BBO 兼容，零 L2 依赖）。
+    pub fn compute_btc_neutral_residual_stats(
+        &self,
+        symbol: &str,
+        cur_mid_usd: f64,
+        cur_btc_mid_usd: f64,
+        now_ms: i64,
+    ) -> Option<SlowBtcNeutralResidualStats> {
+        if symbol.starts_with("BTC/") || cur_mid_usd <= 1e-12 || cur_btc_mid_usd <= 1e-12 {
+            return None;
+        }
+        let btc_sym = if self.hourly_bars.contains_key("BTC/USDT") {
+            "BTC/USDT"
+        } else if self.hourly_bars.contains_key("BTC/USDC") {
+            "BTC/USDC"
+        } else {
+            return None;
+        };
+        let stats = self.compute_pair_cointegration_stats(
+            symbol,
+            btc_sym,
+            cur_mid_usd,
+            cur_btc_mid_usd,
+            now_ms,
+        )?;
+        Some(SlowBtcNeutralResidualStats {
+            beta_btc: stats.beta,
+            residual_zscore: stats.zscore,
+            residual_dev_bps: stats.spread_dev_bps,
+            residual_vol_bps: stats.spread_std_bps,
+            ou_half_life_hours: stats.ou_half_life_hours,
+            aligned_hours: stats.aligned_bars,
+        })
+    }
+
+    /// 启动时从本地 Parquet 特征库因果回填 `[min_ts_ms, max_ts_ms]` 区间内的 1 分钟波段 K 线与 5 秒序列；
+    /// 强制执行 `<= max_ts_ms` 因果上界、主所切换重置（防跨所价差污染 EMA）与 `oi_base` 连续性递推。
     pub fn hydrate_from_labeled_rows(
         &mut self,
         rows: &[crate::quant::parquet_writer::LabeledFeatureRow],
         min_ts_ms: i64,
+        max_ts_ms: i64,
     ) -> usize {
         let mut hydrated = 0usize;
+        let mut last_primary_by_sym: HashMap<String, String> = HashMap::new();
         for s in rows {
             let mid_usd = s.mid_price_usd as f64;
-            if s.timestamp_ms < min_ts_ms || mid_usd <= 1e-12 {
+            if s.timestamp_ms < min_ts_ms
+                || s.timestamp_ms > max_ts_ms
+                || !mid_usd.is_finite()
+                || mid_usd <= 1e-12
+            {
                 continue;
             }
+            let switched_venue = last_primary_by_sym
+                .get(&s.symbol)
+                .is_some_and(|prev| prev != &s.primary_exchange);
+            if switched_venue {
+                self.series.remove(&s.symbol);
+                self.minute_bars.remove(&s.symbol);
+                self.hourly_bars.remove(&s.symbol);
+            }
+            last_primary_by_sym.insert(s.symbol.clone(), s.primary_exchange.clone());
+            self.record_hourly_bar_point(&s.symbol, mid_usd, s.funding_rate_bps, s.timestamp_ms);
+
             let s_ring = self.series.entry(s.symbol.clone()).or_default();
             if s_ring.back().is_none_or(|last| s.timestamp_ms > last.ts_ms) {
                 if s_ring.len() >= MAX_SERIES_BARS {
@@ -367,8 +595,13 @@ impl RollingFeatureTracker {
                 + 0.35_f64 * (s.ofi_top1_norm as f64))
                 .clamp(-1.0_f64, 1.0_f64);
             let d_signed = comp_ofi * depth_proxy * 0.08;
-            let d_abs = comp_ofi.abs().max(0.05) * depth_proxy * 0.08;
+            let d_abs = depth_proxy * 0.08;
             let m_ring = self.minute_bars.entry(s.symbol.clone()).or_default();
+            let oi_delta_factor = if s.hl_oi_change_1m_pct.is_finite() {
+                (1.0 + (s.hl_oi_change_1m_pct as f64) / 100.0).clamp(0.5, 1.5)
+            } else {
+                1.0
+            };
             if let Some(last) = m_ring.back_mut() {
                 if bucket_ms < last.bucket_ms {
                     continue;
@@ -384,6 +617,16 @@ impl RollingFeatureTracker {
                     continue;
                 }
             }
+            let next_oi = m_ring
+                .back()
+                .map(|prev| {
+                    if prev.oi_base > 0.0 {
+                        prev.oi_base * oi_delta_factor
+                    } else {
+                        1.0 * oi_delta_factor
+                    }
+                })
+                .unwrap_or(1.0);
             if m_ring.len() >= MAX_MINUTE_SWING_BARS {
                 m_ring.pop_front();
             }
@@ -394,7 +637,7 @@ impl RollingFeatureTracker {
                 close: mid_usd,
                 signed_flow_usd: d_signed,
                 abs_flow_usd: d_abs,
-                oi_base: 0.0,
+                oi_base: next_oi,
                 funding_bps: s.funding_rate_bps,
             });
             hydrated += 1;
@@ -421,6 +664,7 @@ impl RollingFeatureTracker {
         Some(build_swing_horizon_snapshot(ring, cur_mid_usd))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_minute_swing_bar(
         &mut self,
         primary_ex: ExchangeId,
@@ -431,8 +675,8 @@ impl RollingFeatureTracker {
         funding_bps: f32,
         store: &MarketStore,
         now_ms: i64,
-    ) {
-        let (delta_signed_usd, delta_abs_usd) =
+    ) -> bool {
+        let (delta_signed_usd, delta_abs_usd, has_true_taker) =
             self.compute_causal_cvd_delta(primary_ex, symbol, micro, store);
         let bucket_ms = now_ms - now_ms.rem_euclid(MINUTE_BUCKET_MS);
         let ring = self.minute_bars.entry(symbol.to_string()).or_default();
@@ -446,7 +690,7 @@ impl RollingFeatureTracker {
                 last.oi_base = cur_oi;
             }
             last.funding_bps = funding_bps;
-            return;
+            return has_true_taker;
         }
         if ring.len() >= MAX_MINUTE_SWING_BARS {
             ring.pop_front();
@@ -466,32 +710,80 @@ impl RollingFeatureTracker {
             oi_base: fallback_oi,
             funding_bps,
         });
+        has_true_taker
     }
 
-    /// 计算因果主动成交量差（CVD）：实盘存在 `@aggTrade`/`trades` 增量时直接采用真实主买/主卖成交额，Parquet 历史回测或无逐笔流时无缝回退至 L2 多档 OFI × 盘口周转估计（Sim-Live 同源）。
+    /// 计算因果主动成交量差（CVD），返回 `(signed_flow_usd, abs_flow_usd, is_true_taker_flow)`：
+    /// 仅当主所存在真实 `@aggTrade`/`trades` 增量时置位 `is_true_taker_flow = true`；
+    /// 代理模式移除 `max(0.05)` 分母饱和扭曲，保证小 OFI 线性反映真实强度。
     fn compute_causal_cvd_delta(
         &mut self,
         primary_ex: ExchangeId,
         symbol: &str,
         micro: OrderbookMicroFeatures,
         store: &MarketStore,
-    ) -> (f64, f64) {
+    ) -> (f64, f64, bool) {
         let key = (primary_ex, symbol.to_string());
         if let Some((buy_tot, sell_tot, _cnt, _ts)) = store.taker_flow_totals(primary_ex, symbol) {
-            let (prev_b, prev_s) = self.prev_taker_flow.get(&key).copied().unwrap_or((buy_tot, sell_tot));
+            let (prev_b, prev_s) = self
+                .prev_taker_flow
+                .get(&key)
+                .copied()
+                .unwrap_or((buy_tot, sell_tot));
             self.prev_taker_flow.insert(key, (buy_tot, sell_tot));
             let db = (buy_tot - prev_b).max(0.0);
             let ds = (sell_tot - prev_s).max(0.0);
             if db + ds > 1e-6 {
-                return (db - ds, db + ds);
+                return (db - ds, db + ds, true);
+            }
+            if buy_tot + sell_tot > 1e-6 {
+                return (0.0, 0.0, true);
             }
         }
         let depth_proxy_usd = ((micro.depth5_log as f64).exp() - 1.0).clamp(500.0, 2_000_000.0);
         let composite_ofi = (0.65 * (micro.ofi5_norm as f64) + 0.35 * (micro.ofi1_norm as f64))
             .clamp(-1.0, 1.0);
         let signed = composite_ofi * depth_proxy_usd * 0.08;
-        let abs_v = (composite_ofi.abs().max(0.05)) * depth_proxy_usd * 0.08;
-        (signed, abs_v)
+        let abs_v = depth_proxy_usd * 0.08;
+        (signed, abs_v, false)
+    }
+
+    /// 计算严格因果滞后收益创新 `lead_lag_div_bps`（主所近期收益率减去从所均价收益率），避免退化为同刻静态价差。
+    fn compute_causal_lead_lag_innovation(
+        &mut self,
+        symbol: &str,
+        peers: &[(ExchangeId, f64)],
+        leader_mid: f64,
+        now_ms: i64,
+    ) -> f32 {
+        if peers.len() < 2 || leader_mid <= 0.0 {
+            return 0.0;
+        }
+        let follower_sum: f64 = peers.iter().skip(1).map(|(_, m)| *m).sum();
+        let follower_avg = follower_sum / ((peers.len() - 1) as f64);
+        if follower_avg <= 0.0 {
+            return 0.0;
+        }
+        let prev = self.prev_peer_mids.get(symbol).copied();
+        let innovation_bps = match prev {
+            Some((prev_ts, prev_leader, prev_follower))
+                if now_ms.saturating_sub(prev_ts) >= 500
+                    && now_ms.saturating_sub(prev_ts) <= 60_000
+                    && prev_leader > 0.0
+                    && prev_follower > 0.0 =>
+            {
+                let leader_ret = ((leader_mid - prev_leader) / prev_leader) * 10_000.0;
+                let follower_ret = ((follower_avg - prev_follower) / prev_follower) * 10_000.0;
+                (leader_ret - follower_ret).clamp(-300.0, 300.0) as f32
+            }
+            _ => 0.0,
+        };
+        if prev.is_none_or(|(ts, _, _)| now_ms.saturating_sub(ts) >= FEATURE_SAMPLE_INTERVAL_MS - 500)
+        {
+            self.prev_peer_mids
+                .insert(symbol.to_string(), (now_ms, leader_mid, follower_avg));
+        }
+        innovation_bps
     }
 
     fn sample_single_symbol(
@@ -523,12 +815,15 @@ impl RollingFeatureTracker {
         );
         self.prev_lob.insert(symbol.to_string(), next_lob_state);
 
-        let lead_lag_div_bps = compute_lead_lag_divergence_bps(&venue_mids_usd, mid_usd);
-        let spot_perp_basis_bps =
+        let lead_lag_div_bps =
+            self.compute_causal_lead_lag_innovation(symbol, &venue_mids_usd, mid_usd, now_ms);
+        let spot_perp_basis_opt =
             compute_spot_perp_basis_bps(primary_ex, symbol, mid_usd, store, now_ms);
-        let (funding_bps, cross_funding_spread_bps, min_to_fund, min_since_fund) =
+        let spot_perp_basis_bps = spot_perp_basis_opt.unwrap_or(f32::NAN);
+        let has_funding = store.get_funding(primary_ex, symbol).is_some();
+        let (funding_bps, cross_funding_spread_bps, min_to_fund, min_since_fund, has_cross_funding) =
             compute_funding_features(primary_ex, symbol, store, exchanges, now_ms);
-        let (hl_bn_basis_bps, hl_bn_zscore) =
+        let (hl_bn_basis_bps, hl_bn_zscore, has_hl_bn_basis) =
             self.sample_hl_vs_binance_basis(symbol, store, exchanges, now_ms);
 
         let ring = self.series.entry(symbol.to_string()).or_default();
@@ -548,14 +843,19 @@ impl RollingFeatureTracker {
         let (ret_15s, ret_1m, ret_5m, ret_15m, vol_5m, z_5m) =
             compute_rolling_return_stats(ring, mid_usd, now_ms);
         let bars_count = ring.len();
-        let (hl_oi_1m, hl_oi_5m, hl_prem_bps, hl_hourly_bps, hl_impact_bps) =
+        let ring_span_ms = ring
+            .front()
+            .map_or(0, |first| now_ms.saturating_sub(first.ts_ms));
+        let has_full_1m = bars_count >= MIN_FULL_1M_BARS || ring_span_ms >= MIN_FULL_1M_SPAN_MS;
+        let has_full_5m = bars_count >= MIN_FULL_5M_BARS || ring_span_ms >= MIN_FULL_5M_SPAN_MS;
+        let (hl_oi_1m, hl_oi_5m, hl_prem_bps, hl_hourly_bps, hl_impact_bps, has_hl_onchain) =
             self.sample_hyperliquid_onchain_features(symbol, store, now_ms);
         let cur_oi_base = store
             .get_onchain_telemetry(ExchangeId::Hyperliquid, symbol)
             .filter(|t| now_ms.saturating_sub(t.timestamp_ms) <= MAX_ONCHAIN_TELEMETRY_STALENESS_MS)
             .and_then(|t| t.open_interest_base.to_f64())
             .unwrap_or(0.0);
-        self.update_minute_swing_bar(
+        let has_true_taker = self.update_minute_swing_bar(
             primary_ex,
             symbol,
             mid_usd,
@@ -565,11 +865,38 @@ impl RollingFeatureTracker {
             store,
             now_ms,
         );
+        self.record_hourly_bar_point(symbol, mid_usd, funding_bps, now_ms);
+        let mut availability_mask: u16 = 0;
+        if has_funding {
+            availability_mask |= FEAT_HAS_FUNDING;
+        }
+        if spot_perp_basis_opt.is_some() {
+            availability_mask |= FEAT_HAS_SPOT_PERP_BASIS;
+        }
+        if has_hl_onchain {
+            availability_mask |= FEAT_HAS_HL_ONCHAIN;
+        }
+        if has_true_taker {
+            availability_mask |= FEAT_HAS_TRUE_TAKER_CVD;
+        }
+        if has_full_1m {
+            availability_mask |= FEAT_HAS_FULL_1M_BARS;
+        }
+        if has_full_5m {
+            availability_mask |= FEAT_HAS_FULL_5M_BARS;
+        }
+        if primary_book.has_multi_level_l2() {
+            availability_mask |= FEAT_HAS_L2_DEPTH;
+        }
+        if has_cross_funding {
+            availability_mask |= FEAT_HAS_CROSS_FUNDING;
+        }
+        if has_hl_bn_basis {
+            availability_mask |= FEAT_HAS_HL_BN_BASIS;
+        }
         let perp_fee_bps = exchanges
-            .get(primary_ex)
-            .perp_taker_fee_bps
-            .to_f32()
-            .unwrap_or(5.0);
+            .fee_bps(primary_ex, InstrumentType::Perp, false)
+            .to_f32()?;
 
         Some(SymbolFeatureSnapshot {
             timestamp_ms: now_ms,
@@ -610,13 +937,15 @@ impl RollingFeatureTracker {
             quote_intensity_log: micro.quote_intensity_log,
             hl_vs_binance_basis_bps: hl_bn_basis_bps,
             hl_vs_binance_zscore: hl_bn_zscore,
-            btc_lead_ret_1m_bps: 0.0,
+            btc_lead_ret_1m_bps: f32::NAN,
             minutes_to_next_funding: min_to_fund,
             minutes_since_last_funding: min_since_fund,
             prev_high_15m,
             prev_low_15m,
             consensus_venues: venue_mids_usd.len(),
             bars_count,
+            book_timestamp_ms: primary_book.timestamp_ms,
+            availability_mask,
         })
     }
 
@@ -626,22 +955,22 @@ impl RollingFeatureTracker {
         store: &MarketStore,
         exchanges: &ExchangesConfig,
         now_ms: i64,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, bool) {
         if !exchanges.get(ExchangeId::Binance).enabled
             || !exchanges.get(ExchangeId::Hyperliquid).enabled
         {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN, false);
         }
         let (Some(bn_book), Some(hl_book)) = (
             store.get_book(ExchangeId::Binance, symbol, InstrumentType::Perp),
             store.get_book(ExchangeId::Hyperliquid, symbol, InstrumentType::Perp),
         ) else {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN, false);
         };
-        if now_ms.saturating_sub(bn_book.timestamp_ms) > MAX_BOOK_STALENESS_MS
-            || now_ms.saturating_sub(hl_book.timestamp_ms) > MAX_BOOK_STALENESS_MS
+        if !is_book_fresh_for_features(&bn_book, ExchangeId::Binance, now_ms)
+            || !is_book_fresh_for_features(&hl_book, ExchangeId::Hyperliquid, now_ms)
         {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN, false);
         }
         let (Some(bn_fx), Some(hl_fx)) = (
             store
@@ -653,12 +982,18 @@ impl RollingFeatureTracker {
                 .and_then(|d| d.to_f64())
                 .filter(|v| v.is_finite() && *v > 0.0),
         ) else {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN, false);
         };
-        let bn_mid = bn_book.mid_price().and_then(|d| d.to_f64()).unwrap_or(0.0) * bn_fx;
-        let hl_mid = hl_book.mid_price().and_then(|d| d.to_f64()).unwrap_or(0.0) * hl_fx;
+        let (Some(bn_mid_raw), Some(hl_mid_raw)) = (
+            bn_book.mid_price().and_then(|d| d.to_f64()),
+            hl_book.mid_price().and_then(|d| d.to_f64()),
+        ) else {
+            return (f32::NAN, f32::NAN, false);
+        };
+        let bn_mid = bn_mid_raw * bn_fx;
+        let hl_mid = hl_mid_raw * hl_fx;
         if bn_mid <= 0.0 || hl_mid <= 0.0 {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN, false);
         }
         let basis_bps = (((hl_mid - bn_mid) / bn_mid) * 10_000.0).clamp(-300.0, 300.0);
         let ring = self.basis_series.entry(symbol.to_string()).or_default();
@@ -675,7 +1010,7 @@ impl RollingFeatureTracker {
             });
         }
         if ring.len() < 8 {
-            return (basis_bps as f32, 0.0);
+            return (basis_bps as f32, f32::NAN, false);
         }
         let n = ring.len() as f64;
         let mean: f64 = ring.iter().map(|p| p.mid).sum::<f64>() / n;
@@ -686,7 +1021,7 @@ impl RollingFeatureTracker {
             / ((n - 1.0).max(1.0));
         let std = var.sqrt().max(1.5);
         let z = ((basis_bps - mean) / std).clamp(-8.0, 8.0);
-        (basis_bps as f32, z as f32)
+        (basis_bps as f32, z as f32, true)
     }
 
     fn sample_hyperliquid_onchain_features(
@@ -694,26 +1029,32 @@ impl RollingFeatureTracker {
         symbol: &str,
         store: &MarketStore,
         now_ms: i64,
-    ) -> (f32, f32, f32, f32, f32) {
+    ) -> (f32, f32, f32, f32, f32, bool) {
         let Some(tel) = store.get_onchain_telemetry(ExchangeId::Hyperliquid, symbol) else {
-            return (0.0, 0.0, 0.0, 0.0, 0.0);
+            return (f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, false);
         };
         if now_ms.saturating_sub(tel.timestamp_ms) > MAX_ONCHAIN_TELEMETRY_STALENESS_MS {
-            return (0.0, 0.0, 0.0, 0.0, 0.0);
+            return (f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, false);
         }
-        let cur_oi = tel.open_interest_base.to_f64().unwrap_or(0.0);
-        let prem_bps = tel.oracle_premium_bps.to_f32().unwrap_or(0.0);
-        let hourly_bps = tel.hourly_funding_bps.to_f32().unwrap_or(0.0);
-        let mark_px = tel.mark_price.to_f64().unwrap_or(0.0);
-        let imp_bid = tel.impact_bid_price.to_f64().unwrap_or(0.0);
-        let imp_ask = tel.impact_ask_price.to_f64().unwrap_or(0.0);
-        let impact_bps = if mark_px > 0.0 && imp_ask >= imp_bid && imp_bid > 0.0 {
+        let cur_oi = tel.open_interest_base.to_f64().unwrap_or(f64::NAN);
+        let prem_bps = tel.oracle_premium_bps.to_f32().unwrap_or(f32::NAN);
+        let hourly_bps = tel.hourly_funding_bps.to_f32().unwrap_or(f32::NAN);
+        let mark_px = tel.mark_price.to_f64().unwrap_or(f64::NAN);
+        let imp_bid = tel.impact_bid_price.to_f64().unwrap_or(f64::NAN);
+        let imp_ask = tel.impact_ask_price.to_f64().unwrap_or(f64::NAN);
+        let impact_bps = if mark_px.is_finite()
+            && mark_px > 0.0
+            && imp_bid.is_finite()
+            && imp_ask.is_finite()
+            && imp_ask >= imp_bid
+            && imp_bid > 0.0
+        {
             (((imp_ask - imp_bid) / mark_px) * 10_000.0).clamp(0.0, 300.0) as f32
         } else {
-            0.0
+            f32::NAN
         };
-        if cur_oi <= 0.0 {
-            return (0.0, 0.0, prem_bps, hourly_bps, impact_bps);
+        if !cur_oi.is_finite() || cur_oi <= 0.0 {
+            return (f32::NAN, f32::NAN, prem_bps, hourly_bps, impact_bps, true);
         }
         let oi_ring = self.oi_series.entry(symbol.to_string()).or_default();
         let should_append = oi_ring.back().is_none_or(|last| {
@@ -744,7 +1085,7 @@ impl RollingFeatureTracker {
             MIN_FULL_5M_BARS,
             MIN_FULL_5M_SPAN_MS,
         );
-        (oi_1m, oi_5m, prem_bps, hourly_bps, impact_bps)
+        (oi_1m, oi_5m, prem_bps, hourly_bps, impact_bps, true)
     }
 }
 
@@ -804,7 +1145,7 @@ fn select_primary_perp_and_peers(
         let Some(book) = store.get_book(ex, symbol, InstrumentType::Perp) else {
             continue;
         };
-        if now_ms.saturating_sub(book.timestamp_ms) > MAX_BOOK_STALENESS_MS {
+        if !is_book_fresh_for_features(&book, ex, now_ms) {
             continue;
         }
         let Some(fx) = store
@@ -893,17 +1234,26 @@ fn compute_orderbook_micro_features(
         bid5_qty: b5,
         ask5_qty: a5,
     };
+    let has_l2 = book.has_multi_level_l2();
     let out = OrderbookMicroFeatures {
         obi1: ratio(b1, a1),
-        obi5: ratio(b5, a5),
-        obi10: ratio(b10, a10),
+        obi5: if has_l2 { ratio(b5, a5) } else { f32::NAN },
+        obi10: if has_l2 { ratio(b10, a10) } else { f32::NAN },
         pressure_bps,
-        vamp_pressure_bps,
-        slope_asymmetry,
-        depth5_log: (1.0 + ((b5 + a5) * mid_usd).max(0.0)).ln() as f32,
-        depth10_log: (1.0 + ((b10 + a10) * mid_usd).max(0.0)).ln() as f32,
+        vamp_pressure_bps: if has_l2 { vamp_pressure_bps } else { f32::NAN },
+        slope_asymmetry: if has_l2 { slope_asymmetry } else { f32::NAN },
+        depth5_log: if has_l2 {
+            (1.0 + ((b5 + a5) * mid_usd).max(0.0)).ln() as f32
+        } else {
+            f32::NAN
+        },
+        depth10_log: if has_l2 {
+            (1.0 + ((b10 + a10) * mid_usd).max(0.0)).ln() as f32
+        } else {
+            f32::NAN
+        },
         ofi1_norm,
-        ofi5_norm,
+        ofi5_norm: if has_l2 { ofi5_norm } else { f32::NAN },
         quote_intensity_log,
     };
     (out, next_state)
@@ -981,46 +1331,27 @@ fn compute_adaptive_ofi_and_intensity(
     (ofi1, ofi5, intensity)
 }
 
-fn compute_lead_lag_divergence_bps(peers: &[(ExchangeId, f64)], leader_mid: f64) -> f32 {
-    if peers.len() < 2 || leader_mid <= 0.0 {
-        return 0.0;
-    }
-    let follower_sum: f64 = peers.iter().skip(1).map(|(_, m)| *m).sum();
-    let follower_avg = follower_sum / ((peers.len() - 1) as f64);
-    if follower_avg <= 0.0 {
-        return 0.0;
-    }
-    (((leader_mid - follower_avg) / follower_avg) * 10_000.0).clamp(-300.0, 300.0) as f32
-}
-
 fn compute_spot_perp_basis_bps(
     ex: ExchangeId,
     symbol: &str,
     perp_mid_usd: f64,
     store: &MarketStore,
     now_ms: i64,
-) -> f32 {
-    let Some(spot_book) = store.get_book(ex, symbol, InstrumentType::Spot) else {
-        return 0.0;
-    };
-    if now_ms.saturating_sub(spot_book.timestamp_ms) > MAX_BOOK_STALENESS_MS {
-        return 0.0;
+) -> Option<f32> {
+    let spot_book = store.get_book(ex, symbol, InstrumentType::Spot)?;
+    if !is_book_fresh_for_features(&spot_book, ex, now_ms) {
+        return None;
     }
-    let Some(spot_mid_native) = spot_book.mid_price().and_then(|d| d.to_f64()) else {
-        return 0.0;
-    };
-    let Some(fx) = store
+    let spot_mid_native = spot_book.mid_price().and_then(|d| d.to_f64())?;
+    let fx = store
         .try_venue_quote_to_usdt_rate_at(ex, symbol, now_ms)
         .and_then(|d| d.to_f64())
-        .filter(|v| v.is_finite() && *v > 0.0)
-    else {
-        return 0.0;
-    };
+        .filter(|v| v.is_finite() && *v > 0.0)?;
     let spot_mid_usd = spot_mid_native * fx;
     if spot_mid_usd <= 0.0 {
-        return 0.0;
+        return None;
     }
-    (((perp_mid_usd - spot_mid_usd) / spot_mid_usd) * 10_000.0).clamp(-300.0, 300.0) as f32
+    Some((((perp_mid_usd - spot_mid_usd) / spot_mid_usd) * 10_000.0).clamp(-300.0, 300.0) as f32)
 }
 
 fn compute_funding_features(
@@ -1029,7 +1360,7 @@ fn compute_funding_features(
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     now_ms: i64,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, bool) {
     let primary_tick = store.get_funding(primary_ex, symbol);
     let primary_hrs = store.funding_interval_hours(primary_ex, symbol).max(1);
     let primary_bps = primary_tick
@@ -1038,16 +1369,22 @@ fn compute_funding_features(
             let scale = Decimal::from(8) / Decimal::from(primary_hrs);
             (f.funding_rate_bps() * scale).to_f32()
         })
-        .unwrap_or(0.0);
+        .unwrap_or(f32::NAN);
 
     let cycle_ms = i64::from(primary_hrs) * 3_600_000;
-    let rem_ms = primary_tick
-        .as_ref()
-        .filter(|t| t.next_funding_time_ms > now_ms)
-        .map(|t| (t.next_funding_time_ms - now_ms).min(cycle_ms))
-        .unwrap_or_else(|| cycle_ms - now_ms.rem_euclid(cycle_ms));
-    let min_to_next = ((rem_ms.max(0) as f64) / 60_000.0).clamp(0.0, 480.0) as f32;
-    let min_since_last = (((cycle_ms - rem_ms).max(0) as f64) / 60_000.0).clamp(0.0, 480.0) as f32;
+    let (min_to_next, min_since_last) = if let Some(ref tick) = primary_tick {
+        let rem_ms = if tick.next_funding_time_ms > now_ms {
+            (tick.next_funding_time_ms - now_ms).min(cycle_ms)
+        } else {
+            cycle_ms - now_ms.rem_euclid(cycle_ms)
+        };
+        (
+            ((rem_ms.max(0) as f64) / 60_000.0).clamp(0.0, 480.0) as f32,
+            (((cycle_ms - rem_ms).max(0) as f64) / 60_000.0).clamp(0.0, 480.0) as f32,
+        )
+    } else {
+        (f32::NAN, f32::NAN)
+    };
 
     let mut min_f = f32::MAX;
     let mut max_f = f32::MIN;
@@ -1067,8 +1404,9 @@ fn compute_funding_features(
             cnt += 1;
         }
     }
-    let spread = if cnt >= 2 { max_f - min_f } else { 0.0 };
-    (primary_bps, spread, min_to_next, min_since_last)
+    let has_cross = cnt >= 2;
+    let spread = if has_cross { max_f - min_f } else { f32::NAN };
+    (primary_bps, spread, min_to_next, min_since_last, has_cross)
 }
 
 fn compute_prior_extremes(ring: &VecDeque<TimedBarPoint>, fallback_mid: f64) -> (f64, f64) {
@@ -1097,7 +1435,7 @@ fn compute_rolling_return_stats(
 
     let lookup_warmed_ret = |horizon_ms: i64, min_bars: usize, min_span_ms: i64| -> f32 {
         if ring.len() < min_bars && span_ms < min_span_ms {
-            return 0.0;
+            return f32::NAN;
         }
         let target_ts = now_ms - horizon_ms;
         let anchor = ring
@@ -1107,7 +1445,7 @@ fn compute_rolling_return_stats(
             .or_else(|| ring.front());
         match anchor {
             Some(p) if p.mid > 0.0 => (((cur_mid - p.mid) / p.mid) * 10_000.0) as f32,
-            _ => 0.0,
+            _ => f32::NAN,
         }
     };
 
@@ -1125,7 +1463,7 @@ fn compute_rolling_return_stats(
         .collect();
     recent_pts.reverse();
     if recent_pts.len() < 4 {
-        return (r15s, r1m, r5m, r15m, 5.0, 0.0);
+        return (r15s, r1m, r5m, r15m, f32::NAN, f32::NAN);
     }
 
     let prior_slice = &recent_pts[..recent_pts.len() - 1];
@@ -1183,13 +1521,24 @@ fn compute_rolling_return_stats(
 }
 
 fn assign_cross_sectional_ranks(snaps: &mut [SymbolFeatureSnapshot]) {
-    let btc_1m = snaps
+    let btc_warmed = snaps
         .iter()
         .find(|s| s.symbol == "BTC/USDT")
         .or_else(|| snaps.iter().find(|s| s.symbol == "BTC/USDC"))
-        .map_or(0.0, |s| s.ret_1m_bps);
+        .filter(|s| s.has_full_1m_bars())
+        .map(|s| s.ret_1m_bps);
     for s in snaps.iter_mut() {
-        s.btc_lead_ret_1m_bps = btc_1m;
+        match btc_warmed {
+            Some(ret_1m) => {
+                s.btc_lead_ret_1m_bps = ret_1m;
+                s.availability_mask |= FEAT_HAS_BTC_LEAD_1M;
+            }
+            None => {
+                // BTC 1m 领航数据缺失或尚未完成 1m 预热时显式置 NaN 且清除可用位，强制下游冲击门 Fail-Closed。
+                s.btc_lead_ret_1m_bps = f32::NAN;
+                s.availability_mask &= !FEAT_HAS_BTC_LEAD_1M;
+            }
+        }
     }
     let n = snaps.len();
     if n <= 1 {
@@ -1198,48 +1547,95 @@ fn assign_cross_sectional_ranks(snaps: &mut [SymbolFeatureSnapshot]) {
     let mut scored: Vec<(usize, f32)> = snaps
         .iter()
         .enumerate()
+        .filter(|(_, s)| s.ret_15m_bps.is_finite() && s.realized_vol_5m_bps.is_finite())
         .map(|(i, s)| (i, s.ret_15m_bps / s.realized_vol_5m_bps.max(4.0)))
         .collect();
+    if scored.len() <= 1 {
+        return;
+    }
     scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let denom = (n - 1) as f32;
+    let denom = (scored.len() - 1) as f32;
     for (rank, (orig_idx, _)) in scored.into_iter().enumerate() {
         snaps[orig_idx].xs_momentum_rank = (rank as f32) / denom;
     }
 }
 
-/// 双指针时间对齐两币对在 `now_ms` 之前的对数中间价序列（容忍 `<= 3,000ms` 采样抖动，剔除当前帧防止均值自稀释前视泄漏）。
-fn align_prior_log_price_series(
-    ring_a: &VecDeque<TimedBarPoint>,
-    ring_b: &VecDeque<TimedBarPoint>,
-    now_ms: i64,
+/// 双指针严格因果对齐两币对在当前小时桶 `cur_hour_bucket_ms` 之前的 1 小时聚合对数价格序列（零前视泄漏）。
+fn align_prior_hourly_log_series(
+    ring_a: &VecDeque<HourlyStatBar>,
+    ring_b: &VecDeque<HourlyStatBar>,
+    cur_hour_bucket_ms: i64,
 ) -> Vec<(i64, f64, f64)> {
-    const PAIR_ALIGN_TOLERANCE_MS: i64 = 3_000;
-    let vec_a: Vec<TimedBarPoint> = ring_a
+    let vec_a: Vec<HourlyStatBar> = ring_a
         .iter()
         .copied()
-        .filter(|p| p.ts_ms < now_ms && p.mid > 1e-12)
+        .filter(|b| b.bucket_ms < cur_hour_bucket_ms && b.close_usd > 1e-12)
         .collect();
-    let vec_b: Vec<TimedBarPoint> = ring_b
+    let vec_b: Vec<HourlyStatBar> = ring_b
         .iter()
         .copied()
-        .filter(|p| p.ts_ms < now_ms && p.mid > 1e-12)
+        .filter(|b| b.bucket_ms < cur_hour_bucket_ms && b.close_usd > 1e-12)
         .collect();
     let (mut i, mut j) = (0usize, 0usize);
     let mut out = Vec::with_capacity(vec_a.len().min(vec_b.len()));
     while i < vec_a.len() && j < vec_b.len() {
-        let dt = vec_a[i].ts_ms - vec_b[j].ts_ms;
-        if dt.abs() <= PAIR_ALIGN_TOLERANCE_MS {
-            let ts = vec_a[i].ts_ms.max(vec_b[j].ts_ms);
-            out.push((ts, vec_a[i].mid.ln(), vec_b[j].mid.ln()));
+        let ta = vec_a[i].bucket_ms;
+        let tb = vec_b[j].bucket_ms;
+        if ta == tb {
+            out.push((ta, vec_a[i].log_price, vec_b[j].log_price));
             i += 1;
             j += 1;
-        } else if dt < 0 {
+        } else if ta < tb {
             i += 1;
         } else {
             j += 1;
         }
     }
     out
+}
+
+/// 通过 AR(1)/OU 回归 `Δr_t = alpha + lambda * r_{t-1} + eps_t` 估计均值回归半衰期（小时）：
+/// 仅当 `lambda < -1e-4` 且半衰期严格落在 `[MIN_OU_HALF_LIFE_HOURS, MAX_OU_HALF_LIFE_HOURS]` 时有效，随机游走或发散序列严格 Fail-Closed 返回 `None`。
+fn estimate_ou_half_life_hours(residuals: &[f64]) -> Option<f64> {
+    if residuals.len() < 12 {
+        return None;
+    }
+    let m = (residuals.len() - 1) as f64;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    for win in residuals.windows(2) {
+        sum_x += win[0];
+        sum_y += win[1] - win[0];
+    }
+    let mean_x = sum_x / m;
+    let mean_y = sum_y / m;
+    let mut var_x = 0.0f64;
+    let mut cov_xy = 0.0f64;
+    for win in residuals.windows(2) {
+        let cx = win[0] - mean_x;
+        let cy = (win[1] - win[0]) - mean_y;
+        var_x += cx * cx;
+        cov_xy += cx * cy;
+    }
+    if var_x <= 1e-14 {
+        return None;
+    }
+    let lambda = cov_xy / var_x;
+    if !lambda.is_finite() || lambda >= -1e-4 || lambda <= -1.95 {
+        return None;
+    }
+    let phi = 1.0 + lambda;
+    if phi <= 1e-6 || phi >= 1.0 {
+        return None;
+    }
+    let half_life = -std::f64::consts::LN_2 / phi.ln();
+    if half_life.is_finite()
+        && (MIN_OU_HALF_LIFE_HOURS..=MAX_OU_HALF_LIFE_HOURS).contains(&half_life)
+    {
+        Some(half_life)
+    } else {
+        None
+    }
 }
 
 /// 基于对齐后的对数价格差分估计 OLS 对冲系数 `beta` 与收益率相关系数；任一腿出现零方差横盘时 Fail-Closed 返回 `None`。
@@ -1300,6 +1696,7 @@ fn compute_residual_zscore_stats(
     if mean_crossings < 2 {
         return None;
     }
+    let ou_half_life_hours = estimate_ou_half_life_hours(&residuals)?;
     let var_s = residuals
         .iter()
         .map(|s| (s - mean_s) * (s - mean_s))
@@ -1321,6 +1718,7 @@ fn compute_residual_zscore_stats(
         spread_std_bps,
         spread_dev_bps,
         zscore,
+        ou_half_life_hours,
         aligned_bars: n,
     })
 }

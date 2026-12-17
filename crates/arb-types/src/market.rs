@@ -4,6 +4,15 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 
+use crate::Side;
+
+/// 认定盘口具备真实多档 L2 深度的最低单边档位阈值（低于该档位数一律视为纯 BBO 盘口）。
+pub const MIN_MULTI_LEVEL_L2_DEPTH: usize = 5;
+/// 纯 BBO 模式下单笔吃单允许消耗可见一档挂单量的最高安全占比（50%，防止盲穿未观测二档深度）。
+pub const DEFAULT_MAX_BBO_TOP1_PARTICIPATION: Decimal = dec!(0.50);
+/// 纯 BBO 模式下单边吃单的最小保守未观测滑点冲击惩罚（bps，严禁把 1 档 BBO 当成 0 滑点无限深度）。
+pub const MIN_BBO_UNOBSERVED_IMPACT_BPS: Decimal = dec!(1.5);
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExchangeId {
@@ -296,6 +305,64 @@ impl OrderBookSnapshot {
             quote_qty: total_quote,
             worst_price,
         })
+    }
+
+    /// 判断当前盘口是否具备真实多档 L2 深度（买卖双边均至少包含 `MIN_MULTI_LEVEL_L2_DEPTH` 档有效价位）。
+    pub fn has_multi_level_l2(&self) -> bool {
+        self.bids.len() >= MIN_MULTI_LEVEL_L2_DEPTH && self.asks.len() >= MIN_MULTI_LEVEL_L2_DEPTH
+    }
+
+    /// 判断当前盘口是否仅包含顶层 BBO（或不足 5 档多级深度）。
+    pub fn is_bbo_only(&self) -> bool {
+        !self.has_multi_level_l2()
+    }
+
+    /// 统一核算真实多档 L2 VWAP 或纯 BBO 保守执行成交结果及冲击成本（bps）：
+    /// - 多档 L2 盘口按精确多档 VWAP 穿透核算相对 BBO 的真实冲击基点；
+    /// - 纯 BBO 盘口强制校验下单量不超过可见一档挂单量的 `max_bbo_participation`（默认 50%），并叠加保守未观测滑点冲击惩罚（最低 `1.5 bps`）；
+    /// - 盘口倒挂、缺失或深度不足时严格 Fail-Closed 返回 `None`。
+    pub fn quote_executable_base(
+        &self,
+        side: Side,
+        base_qty: Decimal,
+        max_bbo_participation: Decimal,
+    ) -> Option<(VwapFill, Decimal)> {
+        if base_qty <= Decimal::ZERO {
+            return None;
+        }
+        let best_bid = self.best_bid()?;
+        let best_ask = self.best_ask()?;
+        if best_bid.price <= Decimal::ZERO
+            || best_ask.price <= Decimal::ZERO
+            || best_ask.price < best_bid.price
+        {
+            return None;
+        }
+        if self.has_multi_level_l2() {
+            let (fill, bbo_px) = match side {
+                Side::Buy => (self.vwap_buy_base(base_qty)?, best_ask.price),
+                Side::Sell => (self.vwap_sell_base(base_qty)?, best_bid.price),
+            };
+            let impact_bps = (((fill.avg_price - bbo_px).abs() / bbo_px) * dec!(10000)).round_dp(4);
+            return Some((fill, impact_bps));
+        }
+
+        let top1_qty = match side {
+            Side::Buy => best_ask.quantity,
+            Side::Sell => best_bid.quantity,
+        };
+        let cap_ratio = max_bbo_participation.clamp(dec!(0.05), dec!(1.0));
+        if top1_qty <= Decimal::ZERO || base_qty > top1_qty * cap_ratio {
+            return None;
+        }
+        let fill = match side {
+            Side::Buy => self.vwap_buy_base(base_qty)?,
+            Side::Sell => self.vwap_sell_base(base_qty)?,
+        };
+        let participation = (base_qty / top1_qty).max(Decimal::ZERO);
+        let spread = self.spread_bps().unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+        let impact_bps = (MIN_BBO_UNOBSERVED_IMPACT_BPS + spread * participation).round_dp(4);
+        Some((fill, impact_bps))
     }
 }
 

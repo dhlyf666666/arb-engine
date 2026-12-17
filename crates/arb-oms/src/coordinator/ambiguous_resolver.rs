@@ -396,8 +396,18 @@ impl ExecutionCoordinator {
         let rtt_diff = rtt0.abs_diff(rtt1);
 
         if !is_live || rtt_diff < HIGH_LATENCY_ASYMMETRY_THRESHOLD_MS {
-            let req0 = self.build_adaptive_taker_request(leg0, leg0.quantity, false, false);
-            let req1 = self.build_adaptive_taker_request(leg1, leg1.quantity, false, false);
+            let req0 = self.build_edge_bounded_taker_request(
+                leg0,
+                leg0.quantity,
+                ctx.opp.net_edge_bps,
+                false,
+            );
+            let req1 = self.build_edge_bounded_taker_request(
+                leg1,
+                leg1.quantity,
+                ctx.opp.net_edge_bps,
+                false,
+            );
             self.persist_wal_intent(ctx, vec![req0.clone(), req1.clone()])?;
             let (res0, res1) = tokio::join!(
                 self.dispatch_tracked_order(ctx.instance_id, 0, req0.clone(), ctx.now_ms),
@@ -429,9 +439,18 @@ impl ExecutionCoordinator {
             (1usize, leg1, 0usize, leg0)
         };
 
-        let slow_req = self.build_adaptive_taker_request(slow_leg, slow_leg.quantity, false, true);
-        let pre_fast_req =
-            self.build_adaptive_taker_request(fast_leg, fast_leg.quantity, false, false);
+        let slow_req = self.build_edge_bounded_taker_request(
+            slow_leg,
+            slow_leg.quantity,
+            ctx.opp.net_edge_bps,
+            true,
+        );
+        let pre_fast_req = self.build_edge_bounded_taker_request(
+            fast_leg,
+            fast_leg.quantity,
+            ctx.opp.net_edge_bps,
+            false,
+        );
         let fast_cid = pre_fast_req.client_order_id.clone();
         let wal_legs = if leg0_is_slower {
             vec![slow_req.clone(), pre_fast_req]

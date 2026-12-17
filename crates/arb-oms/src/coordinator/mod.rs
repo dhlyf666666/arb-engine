@@ -264,6 +264,10 @@ impl ExecutionCoordinator {
             intent_id: ctx.opp.id,
             instance_id: ctx.instance_id.map(str::to_string),
             strategy: ctx.opp.strategy,
+            algorithm: Some(ctx.opp.resolved_algorithm()),
+            exit_plan: ctx.opp.exit_plan.clone(),
+            is_exit_intent: ctx.opp.is_reduce_only_exit(),
+            target_position_id: None,
             route_key: ctx.opp.route_key.clone(),
             expected_legs_count: ctx.opp.legs.len(),
             scoped_accounts,
@@ -337,12 +341,37 @@ impl ExecutionCoordinator {
     ) -> LegExecutionResult {
         let acc_scope = self.active_account_scope_for(req.exchange);
         if req.is_rollback || req.reduce_only {
-            let _ = self.risk.check_and_consume_escape_quota(
+            if let Err(reason) = self.risk.check_and_consume_escape_quota(
                 Some(&acc_scope),
                 req.exchange,
                 &req.symbol,
                 sent_ms,
-            );
+            ) {
+                warn!(
+                    exchange = %req.exchange,
+                    symbol = %req.symbol,
+                    reason = %reason,
+                    "逃生限频配额耗尽，Fail-Closed 阻断本次撤单/回滚/减仓外发"
+                );
+                return LegExecutionResult {
+                    leg_index,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: Decimal::ZERO,
+                    fee_usd: Decimal::ZERO,
+                    fee_in_base_qty: Decimal::ZERO,
+                    success: false,
+                    is_rollback: req.is_rollback,
+                    certainty: OrderDeliveryCertainty::RejectedZeroExposure,
+                    exchange_order_id: None,
+                    error: Some(reason.to_string()),
+                    latency_us: 0,
+                };
+            }
         }
         self.order_fsm.register_pending_order_for_instance(
             &acc_scope,
@@ -407,12 +436,20 @@ impl ExecutionCoordinator {
     ) -> Option<MakerOrderProgress> {
         let now_ms = Utc::now().timestamp_millis();
         let acc_scope = self.active_account_scope_for(req.exchange);
-        let _ = self.risk.check_and_consume_escape_quota(
+        if let Err(reason) = self.risk.check_and_consume_escape_quota(
             Some(&acc_scope),
             req.exchange,
             &req.symbol,
             now_ms,
-        );
+        ) {
+            warn!(
+                exchange = %req.exchange,
+                symbol = %req.symbol,
+                reason = %reason,
+                "撤单逃生限频配额已满，跳过本轮撤单请求等待退避"
+            );
+            return None;
+        }
         let _ = self
             .order_fsm
             .mark_pending_cancel(&req.client_order_id, now_ms);
@@ -635,7 +672,7 @@ impl ExecutionCoordinator {
     ) -> ExecutionReport {
         let ctx = ExecCycleContext::new(opp, instance_id);
         let leg0 = &opp.legs[0];
-        let req0 = self.build_adaptive_taker_request(leg0, leg0.quantity, false, false);
+        let req0 = self.build_edge_bounded_taker_request(leg0, leg0.quantity, opp.net_edge_bps, false);
         if let Err(err) = self.persist_wal_intent(&ctx, vec![req0.clone()]) {
             return self.fail_closed_on_wal_error(&ctx, err);
         }
@@ -767,6 +804,44 @@ impl ExecutionCoordinator {
             }
         }
         let slip_bps = self.effective_taker_slip_bps(leg.exchange);
+        let mut req = Self::build_request_with_slip_bps(&adjusted, qty, false, slip_bps);
+        if let Some(raw_lim) = req.limit_price {
+            req.limit_price = Some(self.quantize_limit_price_for_venue(
+                leg.exchange,
+                &leg.symbol,
+                leg.instrument,
+                req.side,
+                raw_lim,
+            ));
+        }
+        req
+    }
+
+    /// 按策略净边际与链路 RTT 构建紧约束开仓 IOC 限价委托（严禁开仓滑点领口大于策略自身净边际）。
+    pub(super) fn build_edge_bounded_taker_request(
+        &self,
+        leg: &PlannedLeg,
+        qty: Decimal,
+        net_edge_bps: Decimal,
+        refresh_live_bbo: bool,
+    ) -> OrderRequest {
+        let mut adjusted = leg.clone();
+        if refresh_live_bbo {
+            if let Some(book) = self
+                .store
+                .get_book(leg.exchange, &leg.symbol, leg.instrument)
+            {
+                let live_px = match leg.side {
+                    Side::Buy => book.best_ask().map(|l| l.price),
+                    Side::Sell => book.best_bid().map(|l| l.price),
+                };
+                if let Some(px) = live_px.filter(|p| *p > Decimal::ZERO) {
+                    adjusted.expected_price = px;
+                }
+            }
+        }
+        let rtt_ms = self.venue_rtt_ms(leg.exchange);
+        let slip_bps = crate::types::compute_tight_entry_ioc_collar_bps(net_edge_bps, rtt_ms);
         let mut req = Self::build_request_with_slip_bps(&adjusted, qty, false, slip_bps);
         if let Some(raw_lim) = req.limit_price {
             req.limit_price = Some(self.quantize_limit_price_for_venue(

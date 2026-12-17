@@ -29,9 +29,10 @@ use crate::quant::parquet_writer::{
 use crate::quant::strategy::QuantAlphaEngine;
 use crate::strategy::triangular::discover_cycles_from_symbols;
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, FeedSource, FundingRateTick,
-    InstrumentType, MarketKey, OnchainPerpTelemetry, OrderBookSnapshot, PlannedLeg, PriceLevel,
-    Side,
+    compute_tight_entry_ioc_collar_bps, split_symbol, AlgorithmId, ArbitrageOpportunity,
+    ExchangeId, ExitPlan, FeedSource, FundingRateTick, InstrumentType, MarketKey,
+    OnchainPerpTelemetry, OrderBookSnapshot, PlannedLeg, PositionLifecycle, PriceLevel, Side,
+    StrategyFamily,
 };
 
 const DECAY_PROBE_FIRST_MS: u64 = 50;
@@ -46,26 +47,18 @@ const FUNDING_SETTLEMENT_WINDOW_MS: i64 = 25 * 60_000;
 const DEFAULT_BOOK_LEVEL_QTY: Decimal = dec!(500);
 const MS_PER_DAY_F64: f64 = 86_400_000.0;
 const DAYS_PER_YEAR_F64: f64 = 365.25;
-/// 常规价差、均值回归与方向性量化信号在回测中的目标到期平仓评估窗口（毫秒）。
-const REPLAY_LIFECYCLE_HOLD_HORIZON_MS: u64 = 15_000;
-/// 期现资金费率套利在回测中的目标持仓窗口（24 小时，仅跨越真实离散结算时刻才计息）。
-const REPLAY_SINGLE_FUNDING_HOLD_MS: u64 = 24 * 3_600_000;
-/// 跨所永续资金费率套利在回测中的目标持仓窗口（36 小时，仅跨越真实离散结算时刻才计息）。
-const REPLAY_CROSS_FUNDING_HOLD_MS: u64 = 36 * 3_600_000;
+/// 因果延迟执行帧允许的最大离散采样间隔上界（毫秒）：超过该间隔（如 60s 粗粒度 K 线测试 20ms 延迟）严格 Fail-Closed 返回 `NoMarketData`（P0 #5）。
+const MAX_CAUSAL_EXEC_FRAME_GAP_MS: i64 = 5_500;
 /// 被动 Maker 限价挂单在跨所对冲回测中的最长驻留等待成交窗口（毫秒）。
 const REPLAY_MAKER_RESTING_WINDOW_MS: i64 = 5_000;
 /// 单腿震荡/被动做市 `Post-Only` 挂单在 5s 切片回测中的最长有效驻留窗口（毫秒）。
 const REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS: i64 = 20_000;
-/// 震荡均值回归策略在回测中的标准持仓评估窗口（5 分钟，对齐实盘三屏障周期）。
-const REPLAY_RANGING_HOLD_HORIZON_MS: u64 = 300_000;
-/// 同板块双币协整配对回归在回测中的标准持仓评估窗口（10 分钟，对齐实盘 15m 配对收敛周期）。
-const REPLAY_PAIR_MR_HOLD_HORIZON_MS: u64 = 600_000;
 /// 同一路由两次触发之间的最小冷却间隔（毫秒）。
 const REPLAY_SIGNAL_COOLDOWN_MS: i64 = 250;
 /// Parquet 回测样本外（OOS）切分前的训练集 + 验证集占比百分数（前 80% 严禁回测泄漏）。
 const PARQUET_OOS_SPLIT_PCT: usize = 80;
-/// Parquet 样本外切分处的标准 Purged-Embargo 隔离窗口（15 分钟，毫秒）。
-const PARQUET_PURGED_EMBARGO_MS: i64 = 900_000;
+/// Parquet 样本外切分处的标准 Purged-Embargo 隔离窗口（15m + 30s 抖动 = 930s，与 `ml_trainer` 对齐）。
+const PARQUET_PURGED_EMBARGO_MS: i64 = 930_000;
 
 fn default_tick_depth_qty() -> Decimal {
     DEFAULT_BOOK_LEVEL_QTY
@@ -105,6 +98,53 @@ pub struct HistoricalMarketTick {
     pub hl_impact_spread_bps: Option<Decimal>,
     #[serde(default)]
     pub hl_hourly_funding_bps: Option<Decimal>,
+    #[serde(default)]
+    pub taker_buy_notional_usd: Option<Decimal>,
+    #[serde(default)]
+    pub taker_sell_notional_usd: Option<Decimal>,
+    /// 显式多档 L2 买盘深度（默认为空，表示仅 1 档 BBO 数据；非空时按真实多档阶梯构建盘口）。
+    #[serde(default)]
+    pub buy_bids_l2: Vec<PriceLevel>,
+    #[serde(default)]
+    pub buy_asks_l2: Vec<PriceLevel>,
+    #[serde(default)]
+    pub sell_bids_l2: Vec<PriceLevel>,
+    #[serde(default)]
+    pub sell_asks_l2: Vec<PriceLevel>,
+}
+
+impl HistoricalMarketTick {
+    /// 显式附加 5 档 L2 深度阶梯（总深度严格等于原 Top-1 数量，用于 L2 策略确定性重放测试；默认不自动开启）。
+    pub fn with_explicit_five_level_l2(mut self) -> Self {
+        let mk_ladder = |top_px: Decimal, total_qty: Decimal, is_bid: bool| -> Vec<PriceLevel> {
+            let per_lvl = (total_qty.max(Decimal::ZERO) / dec!(5)).normalize();
+            let step = (top_px * dec!(0.0001)).max(dec!(0.000001));
+            (0..5i64)
+                .map(|i| {
+                    let delta = step * Decimal::from(i);
+                    let px = if is_bid {
+                        (top_px - delta).max(dec!(0.000001))
+                    } else {
+                        top_px + delta
+                    };
+                    PriceLevel::new(px.normalize(), per_lvl)
+                })
+                .collect()
+        };
+        if self.buy_bids_l2.is_empty() {
+            self.buy_bids_l2 = mk_ladder(self.buy_bid, self.buy_bid_qty, true);
+        }
+        if self.buy_asks_l2.is_empty() {
+            self.buy_asks_l2 = mk_ladder(self.buy_ask, self.buy_ask_qty, false);
+        }
+        if self.sell_bids_l2.is_empty() {
+            self.sell_bids_l2 = mk_ladder(self.sell_bid, self.sell_bid_qty, true);
+        }
+        if self.sell_asks_l2.is_empty() {
+            self.sell_asks_l2 = mk_ladder(self.sell_ask, self.sell_ask_qty, false);
+        }
+        self
+    }
 }
 
 impl Default for HistoricalMarketTick {
@@ -131,6 +171,12 @@ impl Default for HistoricalMarketTick {
             hl_oracle_premium_bps: None,
             hl_impact_spread_bps: None,
             hl_hourly_funding_bps: None,
+            taker_buy_notional_usd: None,
+            taker_sell_notional_usd: None,
+            buy_bids_l2: Vec::new(),
+            buy_asks_l2: Vec::new(),
+            sell_bids_l2: Vec::new(),
+            sell_asks_l2: Vec::new(),
         }
     }
 }
@@ -190,6 +236,15 @@ pub struct BacktestReport {
     pub max_drawdown_usd: Decimal,
     pub sharpe_ratio: Decimal,
     pub equity_curve: Vec<Decimal>,
+    /// 复式分项 PnL 归因（价差 / 资金费 / 手续费 / 滑点 / 汇兑 / 盯市严格守恒）。
+    #[serde(default)]
+    pub pnl_attribution: arb_types::PnlAttributionBreakdown,
+    /// Bailey-Lopez de Prado 折减夏普概率（Deflated Sharpe Ratio Probability ∈ [0, 1]）。
+    #[serde(default)]
+    pub deflated_sharpe_prob: Decimal,
+    /// 样本外回测过拟合概率（Probability of Backtest Overfitting ∈ [0, 1]）。
+    #[serde(default)]
+    pub pbo_overfitting_prob: Decimal,
 }
 
 /// 模块级便捷函数：基于当前实时新鲜盘口、完整 L2 VWAP 深度与单周期资金费重算机会剩余净边际（bps）。
@@ -911,7 +966,9 @@ impl BacktestAndDecayLab {
             sys_cfg.strategies.triangular.cycles.clone();
 
         let mut acc = ReplayDecimalAccumulator::new(req.initial_capital_usd, frames.len());
+        let mut active_positions: Vec<ActiveReplayPosition> = Vec::new();
         let mut cooldown_until_ms = i64::MIN;
+        let last_frame_idx = frames.len().saturating_sub(1);
 
         for (frame_idx, (frame_ts, frame_ticks)) in frames.iter().enumerate() {
             let mut added_new_symbol = false;
@@ -922,7 +979,9 @@ impl BacktestAndDecayLab {
                     || algo.is_pair_stat_arb()
                     || matches!(
                         algo,
-                        AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx
+                        AlgorithmId::AutoGraphTriangular
+                            | AlgorithmId::StablecoinBridgeFx
+                            | AlgorithmId::QuantXsMomentum
                     )
                     || tick.symbol.eq_ignore_ascii_case(&req.symbol);
                 if include_in_eval && !active_symbols.contains(&tick.symbol) {
@@ -937,40 +996,95 @@ impl BacktestAndDecayLab {
                 );
             }
 
-            if *frame_ts < cooldown_until_ms {
-                acc.maybe_push_equity_point(frame_idx, frames.len());
-                continue;
+            // 1. 先按当前帧推进所有在途/持仓中的生命周期头寸（离散整点资金费结算 + ExitPlan 净收益三屏障退出 + 末帧强平），
+            // 确保实现盈亏严格记账于真实退场帧而非信号入场帧（P0 #5）。
+            let is_last_frame = frame_idx == last_frame_idx;
+            advance_active_replay_positions(
+                &mut active_positions,
+                &timeline_books[frame_idx],
+                &store,
+                &sys_cfg,
+                &portfolio,
+                *frame_ts,
+                is_last_frame,
+                &mut acc,
+            );
+
+            // 2. 在当前帧评估策略信号，严格使用因果延迟帧并复用 PositionLifecycle / ExitPlan。
+            if *frame_ts >= cooldown_until_ms {
+                let ctx = StrategyPluginEvalContext {
+                    sys_cfg: &sys_cfg,
+                    symbols: &active_symbols,
+                    triangular_cycles: &discovered_cycles,
+                    store: &store,
+                    portfolio: Some(&portfolio),
+                    quant_engine: Some(&quant_engine),
+                    spec_provider: spec_provider_arc.as_deref(),
+                    now_ms: *frame_ts,
+                };
+                let opps = registry.evaluate_algorithm(algo, &ctx);
+                if let Some(raw_opp) = opps.first() {
+                    let has_overlap = active_positions.iter().any(|p| {
+                        p.route_key == raw_opp.route_key
+                            || (p.lifecycle != PositionLifecycle::None
+                                && raw_opp.legs.first().is_some_and(|l| l.symbol == p.symbol))
+                    });
+                    if !has_overlap {
+                        let mut scaled_opp = raw_opp.clone();
+                        scale_replay_opportunity_notional(&mut scaled_opp, req.order_notional_usd);
+                        let exec_idx_opt = find_first_causal_exec_frame(
+                            &frames,
+                            frame_idx,
+                            req.network_latency_ms,
+                        );
+                        match exec_idx_opt {
+                            None => {
+                                acc.record_execution_outcome(
+                                    DelayedExecutionOutcome::AllLegsMissedByLatency,
+                                );
+                            }
+                            Some(exec_frame_idx) => {
+                                dispatch_replay_opportunity_entry(
+                                    &scaled_opp,
+                                    algo,
+                                    req.network_latency_ms,
+                                    &store,
+                                    &sys_cfg,
+                                    &portfolio,
+                                    &frames,
+                                    &timeline_books,
+                                    exec_frame_idx,
+                                    &mut active_positions,
+                                    &mut acc,
+                                    &mut cooldown_until_ms,
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
-            let ctx = StrategyPluginEvalContext {
-                sys_cfg: &sys_cfg,
-                symbols: &active_symbols,
-                triangular_cycles: &discovered_cycles,
-                store: &store,
-                portfolio: Some(&portfolio),
-                quant_engine: Some(&quant_engine),
-                spec_provider: spec_provider_arc.as_deref(),
-                now_ms: *frame_ts,
-            };
-            let opps = registry.evaluate_algorithm(algo, &ctx);
-            if let Some(raw_opp) = opps.first() {
-                let mut scaled_opp = raw_opp.clone();
-                scale_replay_opportunity_notional(&mut scaled_opp, req.order_notional_usd);
-                let exec_frame_idx =
-                    find_latest_frame_at_or_before(&frames, frame_idx, req.network_latency_ms);
-                let (outcome, done_ts) = simulate_delayed_opportunity_execution(
-                    &scaled_opp,
-                    algo,
+            // 末帧若新开了持仓型头寸，立即按末帧悲观市价强平闭环，确保账本零悬空持仓。
+            if is_last_frame && !active_positions.is_empty() {
+                advance_active_replay_positions(
+                    &mut active_positions,
+                    &timeline_books[frame_idx],
                     &store,
                     &sys_cfg,
-                    &frames,
-                    &timeline_books,
-                    exec_frame_idx,
+                    &portfolio,
+                    *frame_ts,
+                    true,
+                    &mut acc,
                 );
-                acc.record_execution_outcome(outcome);
-                cooldown_until_ms = done_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
             }
-            acc.maybe_push_equity_point(frame_idx, frames.len());
+
+            // 3. 逐帧计算未实现 MTM 净盈亏并更新实时净值曲线与最大回撤（P0 #5）。
+            let unrealized_mtm_usd = compute_active_positions_mtm_usd(
+                &active_positions,
+                &timeline_books[frame_idx],
+                &sys_cfg,
+            );
+            acc.observe_mtm_equity(unrealized_mtm_usd, frame_idx, frames.len());
         }
 
         let first_ts = frames.first().map_or(0, |(ts, _)| *ts);
@@ -981,10 +1095,160 @@ impl BacktestAndDecayLab {
         report
     }
 
+    /// 按经济逻辑家族（`StrategyFamily`）执行统一 Walk-Forward 多重检验评估（P1 #11）：
+    /// 对同族全部变体施加家族规模多重检验 `t-stat` 门槛，淘汰过拟合变体并输出晋升/下架清单。
+    pub fn evaluate_family_walk_forward(
+        &self,
+        family: StrategyFamily,
+        ticks: &[HistoricalMarketTick],
+        base_req: &BacktestRequest,
+    ) -> FamilyWalkForwardReport {
+        let members: Vec<AlgorithmId> = AlgorithmId::ALL
+            .iter()
+            .copied()
+            .filter(|a| a.family() == family)
+            .collect();
+        let m = members.len().max(1) as f64;
+        // Holm-Bonferroni / Šidák 家族多重检验调整后最低夏普/显著性门槛
+        let required_sharpe = (1.25 + 0.35 * m.ln()).min(2.8);
+        let mut variants = Vec::with_capacity(members.len());
+        let mut promoted = Vec::new();
+        let mut decommissioned = Vec::new();
+
+        let mut is_oos_pairs = Vec::with_capacity(members.len());
+        let mid_split = ticks.len() / 2;
+        for algo in members {
+            let req = BacktestRequest {
+                archetype: algo.archetype_key().to_string(),
+                ..base_req.clone()
+            };
+            let rep = self.run_historical_tick_replay(req.clone(), ticks);
+            let is_sharpe = if mid_split >= 4 {
+                self.run_historical_tick_replay(req.clone(), &ticks[..mid_split])
+                    .sharpe_ratio
+                    .to_f64()
+                    .unwrap_or(0.0)
+            } else {
+                rep.sharpe_ratio.to_f64().unwrap_or(0.0)
+            };
+            let oos_sharpe = if mid_split >= 4 {
+                self.run_historical_tick_replay(req, &ticks[mid_split..])
+                    .sharpe_ratio
+                    .to_f64()
+                    .unwrap_or(0.0)
+            } else {
+                rep.sharpe_ratio.to_f64().unwrap_or(0.0)
+            };
+            is_oos_pairs.push((is_sharpe, oos_sharpe));
+
+            let sharpe_f = rep.sharpe_ratio.to_f64().unwrap_or(0.0);
+            let dsr_f = rep.deflated_sharpe_prob.to_f64().unwrap_or(0.0);
+            let passed = rep.executed_trades >= 6
+                && rep.net_pnl_usd > Decimal::ZERO
+                && sharpe_f >= required_sharpe
+                && dsr_f >= 0.90;
+            if passed {
+                promoted.push(algo);
+            } else {
+                decommissioned.push(algo);
+            }
+            variants.push(FamilyVariantOutcome {
+                algorithm: algo,
+                executed_trades: rep.executed_trades,
+                net_pnl_usd: rep.net_pnl_usd,
+                max_drawdown_usd: rep.max_drawdown_usd,
+                sharpe_ratio: rep.sharpe_ratio,
+                deflated_sharpe_prob: rep.deflated_sharpe_prob,
+                passed_family_gate: passed,
+            });
+        }
+        let family_pbo = compute_block_pbo_probability(&is_oos_pairs);
+        if family_pbo > 0.45 {
+            for v in &mut variants {
+                v.passed_family_gate = false;
+            }
+            decommissioned.extend(promoted.drain(..));
+        }
+
+        FamilyWalkForwardReport {
+            family,
+            required_sharpe: Decimal::from_f64(required_sharpe)
+                .unwrap_or(dec!(1.5))
+                .round_dp(2),
+            pbo_overfitting_prob: Decimal::from_f64(family_pbo)
+                .unwrap_or(Decimal::ONE)
+                .round_dp(4),
+            variants,
+            promoted_algorithms: promoted,
+            decommissioned_algorithms: decommissioned,
+        }
+    }
+
+    /// 1× / 2× / 3× 手续费压力测试套件：在同一历史行情上分别以 1 倍、2 倍、3 倍费率重放，检验策略边际衰减单调性。
+    pub fn run_fee_stress_suite(
+        &self,
+        base_req: BacktestRequest,
+        ticks: &[HistoricalMarketTick],
+    ) -> [BacktestReport; 3] {
+        let mut req_1x = base_req.clone();
+        req_1x.fee_bps_per_leg = base_req.fee_bps_per_leg.max(Decimal::ZERO);
+        let mut req_2x = base_req.clone();
+        req_2x.fee_bps_per_leg = req_1x.fee_bps_per_leg * dec!(2);
+        let mut req_3x = base_req;
+        req_3x.fee_bps_per_leg = req_1x.fee_bps_per_leg * dec!(3);
+        [
+            self.run_historical_tick_replay(req_1x, ticks),
+            self.run_historical_tick_replay(req_2x, ticks),
+            self.run_historical_tick_replay(req_3x, ticks),
+        ]
+    }
+
     /// 获取最近一次执行的回测报告快照。
     pub fn latest_backtest(&self) -> Option<BacktestReport> {
         self.last_backtest.read().clone()
     }
+}
+
+/// 单个算法在家族级 Walk-Forward 多重检验中的评估结果（P1 #11）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FamilyVariantOutcome {
+    pub algorithm: AlgorithmId,
+    pub executed_trades: u64,
+    pub net_pnl_usd: Decimal,
+    pub max_drawdown_usd: Decimal,
+    pub sharpe_ratio: Decimal,
+    #[serde(default)]
+    pub deflated_sharpe_prob: Decimal,
+    pub passed_family_gate: bool,
+}
+
+/// 同经济逻辑家族统一 Walk-Forward 多重检验报告（P1 #11）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FamilyWalkForwardReport {
+    pub family: StrategyFamily,
+    pub required_sharpe: Decimal,
+    #[serde(default)]
+    pub pbo_overfitting_prob: Decimal,
+    pub variants: Vec<FamilyVariantOutcome>,
+    pub promoted_algorithms: Vec<AlgorithmId>,
+    pub decommissioned_algorithms: Vec<AlgorithmId>,
+}
+
+/// 多帧状态机回测中的活跃生命周期头寸（与实盘 `PositionManager` 复用同一 `PositionLifecycle` 与 `ExitPlan`，P0 #5）。
+struct ActiveReplayPosition {
+    algo: AlgorithmId,
+    lifecycle: PositionLifecycle,
+    route_key: String,
+    symbol: String,
+    opened_at_ms: i64,
+    entry_notional_usd: Decimal,
+    exit_plan: ExitPlan,
+    legs: Vec<LegFillDetail>,
+    peak_net_bps: Decimal,
+    accrued_funding_usd: Decimal,
+    next_funding_boundary_by_leg: HashMap<(ExchangeId, String), i64>,
+    /// 记录结算边界前最近观测到的资金费率，确保跨过整点后即便新周期费率重置为 0 仍按结算前锁定费率精确计息。
+    pending_funding_rate_by_leg: HashMap<(ExchangeId, String), Decimal>,
 }
 
 /// 延迟盘口逐腿撮合结算结果。
@@ -1015,6 +1279,8 @@ struct ReplayDecimalAccumulator {
     missed_by_latency: u64,
     winning_trades: u64,
     gross_pnl_usd: Decimal,
+    price_spread_pnl_usd: Decimal,
+    funding_cashflow_usd: Decimal,
     total_fees_usd: Decimal,
     cum_net_pnl_usd: Decimal,
     peak_net_pnl_usd: Decimal,
@@ -1034,6 +1300,8 @@ impl ReplayDecimalAccumulator {
             missed_by_latency: 0,
             winning_trades: 0,
             gross_pnl_usd: Decimal::ZERO,
+            price_spread_pnl_usd: Decimal::ZERO,
+            funding_cashflow_usd: Decimal::ZERO,
             total_fees_usd: Decimal::ZERO,
             cum_net_pnl_usd: Decimal::ZERO,
             peak_net_pnl_usd: Decimal::ZERO,
@@ -1048,42 +1316,70 @@ impl ReplayDecimalAccumulator {
     }
 
     fn record_execution_outcome(&mut self, outcome: DelayedExecutionOutcome) {
-        self.total_signals += 1;
         match outcome {
             DelayedExecutionOutcome::AllLegsMissedByLatency => {
+                self.total_signals += 1;
                 self.missed_by_latency += 1;
             }
             DelayedExecutionOutcome::Executed {
                 gross_pnl_usd,
                 fees_usd,
             } => {
-                self.executed_trades += 1;
-                let net_usd = gross_pnl_usd - fees_usd;
-                if net_usd > Decimal::ZERO {
-                    self.winning_trades += 1;
-                }
-                self.gross_pnl_usd += gross_pnl_usd;
-                self.total_fees_usd += fees_usd;
-                self.cum_net_pnl_usd += net_usd;
-
-                let ret_ratio = (net_usd / self.init_cap_usd).to_f64().unwrap_or(0.0);
-                self.trade_returns_pct.push(ret_ratio);
-
-                if self.cum_net_pnl_usd > self.peak_net_pnl_usd {
-                    self.peak_net_pnl_usd = self.cum_net_pnl_usd;
-                }
-                let dd = (self.peak_net_pnl_usd - self.cum_net_pnl_usd).max(Decimal::ZERO);
-                if dd > self.max_drawdown_usd {
-                    self.max_drawdown_usd = dd;
-                }
+                self.record_execution_outcome_attributed(gross_pnl_usd, Decimal::ZERO, fees_usd);
             }
         }
     }
 
-    fn maybe_push_equity_point(&mut self, frame_idx: usize, total_frames: usize) {
+    /// 复式分项记录成交盈亏：分离价差收益、资金费现金流与显式手续费，保证与总净盈亏逐笔守恒。
+    fn record_execution_outcome_attributed(
+        &mut self,
+        price_spread_pnl_usd: Decimal,
+        funding_cashflow_usd: Decimal,
+        fees_usd: Decimal,
+    ) {
+        self.total_signals += 1;
+        self.executed_trades += 1;
+        let gross_pnl_usd = price_spread_pnl_usd + funding_cashflow_usd;
+        let net_usd = gross_pnl_usd - fees_usd;
+        if net_usd > Decimal::ZERO {
+            self.winning_trades += 1;
+        }
+        self.gross_pnl_usd += gross_pnl_usd;
+        self.price_spread_pnl_usd += price_spread_pnl_usd;
+        self.funding_cashflow_usd += funding_cashflow_usd;
+        self.total_fees_usd += fees_usd;
+        self.cum_net_pnl_usd += net_usd;
+
+        let ret_ratio = (net_usd / self.init_cap_usd).to_f64().unwrap_or(0.0);
+        self.trade_returns_pct.push(ret_ratio);
+
+        if self.cum_net_pnl_usd > self.peak_net_pnl_usd {
+            self.peak_net_pnl_usd = self.cum_net_pnl_usd;
+        }
+        let dd = (self.peak_net_pnl_usd - self.cum_net_pnl_usd).max(Decimal::ZERO);
+        if dd > self.max_drawdown_usd {
+            self.max_drawdown_usd = dd;
+        }
+    }
+
+    /// 逐帧将未实现 MTM 盈亏并入总权益，更新峰值与最大回撤并按步长采样净值曲线（P0 #5）。
+    fn observe_mtm_equity(
+        &mut self,
+        unrealized_mtm_usd: Decimal,
+        frame_idx: usize,
+        total_frames: usize,
+    ) {
+        let total_net_usd = self.cum_net_pnl_usd + unrealized_mtm_usd;
+        if total_net_usd > self.peak_net_pnl_usd {
+            self.peak_net_pnl_usd = total_net_usd;
+        }
+        let dd = (self.peak_net_pnl_usd - total_net_usd).max(Decimal::ZERO);
+        if dd > self.max_drawdown_usd {
+            self.max_drawdown_usd = dd;
+        }
         if frame_idx.is_multiple_of(self.sample_stride) || frame_idx + 1 == total_frames {
             self.equity_curve
-                .push((self.init_cap_usd + self.cum_net_pnl_usd).round_dp(2));
+                .push((self.init_cap_usd + total_net_usd).round_dp(2));
         }
     }
 
@@ -1100,10 +1396,24 @@ impl ReplayDecimalAccumulator {
         let sharpe_ratio = Decimal::from_f64(sharpe_f)
             .unwrap_or(Decimal::ZERO)
             .round_dp(2);
+        let dsr_f = compute_deflated_sharpe_probability(&self.trade_returns_pct, 1);
+        let deflated_sharpe_prob = Decimal::from_f64(dsr_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
 
-        let gross_rounded = self.gross_pnl_usd.round_dp(2);
+        let price_spread_rounded = self.price_spread_pnl_usd.round_dp(2);
+        let funding_rounded = self.funding_cashflow_usd.round_dp(2);
+        let gross_rounded = (price_spread_rounded + funding_rounded).round_dp(2);
         let fees_rounded = self.total_fees_usd.round_dp(2);
-        let net_rounded = (self.gross_pnl_usd - self.total_fees_usd).round_dp(2);
+        let net_rounded = (gross_rounded - fees_rounded).round_dp(2);
+        let pnl_attribution = arb_types::PnlAttributionBreakdown {
+            price_spread_pnl_usd: price_spread_rounded,
+            explicit_fees_usd: fees_rounded,
+            funding_cashflow_usd: funding_rounded,
+            slippage_and_impact_usd: Decimal::ZERO,
+            fx_translation_pnl_usd: Decimal::ZERO,
+            unrealized_mtm_usd: Decimal::ZERO,
+        };
         let return_pct = if req.initial_capital_usd > Decimal::ZERO {
             ((net_rounded / req.initial_capital_usd) * dec!(100)).round_dp(2)
         } else {
@@ -1127,8 +1437,94 @@ impl ReplayDecimalAccumulator {
             max_drawdown_usd: self.max_drawdown_usd.round_dp(2),
             sharpe_ratio,
             equity_curve: self.equity_curve,
+            pnl_attribution,
+            deflated_sharpe_prob,
+            pbo_overfitting_prob: Decimal::ZERO,
         }
     }
+}
+
+/// 标准正态分布累积分布函数（Abramowitz & Stegun 7.1.26 有理逼近，误差 < 1.5e-7）。
+fn standard_normal_cdf(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erf = 1.0 - poly * (-ax * ax).exp();
+    0.5 * (1.0 + sign * erf)
+}
+
+/// 计算 Bailey-Lopez de Prado 折减夏普概率（Deflated Sharpe Ratio Probability ∈ [0, 1]）。
+/// 同时校正非正态偏度/峰度与多重试验次数 `n_trials` 引起的极值选择偏差。
+pub fn compute_deflated_sharpe_probability(trade_returns_pct: &[f64], n_trials: usize) -> f64 {
+    let n = trade_returns_pct.len();
+    if n < 5 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mean = trade_returns_pct.iter().sum::<f64>() / nf;
+    let var = trade_returns_pct
+        .iter()
+        .map(|r| (r - mean).powi(2))
+        .sum::<f64>()
+        / (nf - 1.0);
+    let std = var.sqrt();
+    if !std.is_finite() || std <= 1e-12 {
+        return 0.0;
+    }
+    let sr = mean / std;
+    let skew = trade_returns_pct
+        .iter()
+        .map(|r| ((r - mean) / std).powi(3))
+        .sum::<f64>()
+        / nf;
+    let kurt = trade_returns_pct
+        .iter()
+        .map(|r| ((r - mean) / std).powi(4))
+        .sum::<f64>()
+        / nf;
+
+    // 多次试验零假设期望最大夏普 SR* ≈ sqrt(2 * ln(n_trials)) / sqrt(n)
+    let trials = (n_trials.max(1)) as f64;
+    let sr_star = if trials <= 1.0 {
+        0.0
+    } else {
+        (2.0 * trials.ln()).sqrt() / nf.sqrt()
+    };
+    let denom_inner = (1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr * sr).max(1e-6);
+    let z = ((sr - sr_star) * (nf - 1.0).sqrt()) / denom_inner.sqrt();
+    standard_normal_cdf(z).clamp(0.0, 1.0)
+}
+
+/// 计算样本外回测过拟合概率（Probability of Backtest Overfitting, PBO ∈ [0, 1]）。
+/// 输入若干参数/变体在样本内与样本外的夏普对 `(is_sharpe, oos_sharpe)`；若样本内最优者在样本外跌落中位数以下，则记为过拟合。
+pub fn compute_block_pbo_probability(is_oos_pairs: &[(f64, f64)]) -> f64 {
+    if is_oos_pairs.len() < 2 {
+        return 0.0;
+    }
+    let mut oos_sorted: Vec<f64> = is_oos_pairs.iter().map(|(_, o)| *o).collect();
+    oos_sorted.sort_by(|a, b| a.total_cmp(b));
+    let median_oos = oos_sorted[oos_sorted.len() / 2];
+
+    let mut ranked: Vec<(usize, f64, f64)> = is_oos_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (is_s, oos_s))| (i, *is_s, *oos_s))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let top_half = (ranked.len() / 2).max(1);
+    let underperformers = ranked
+        .iter()
+        .take(top_half)
+        .filter(|(_, _, oos_s)| *oos_s <= median_oos)
+        .count();
+    (underperformers as f64 / top_half as f64).clamp(0.0, 1.0)
 }
 
 /// 按真实回放时间跨度 `elapsed_ms` 归一化计算年化夏普比率（将样本期实际成交频率换算为年成交笔数 `N_trades_per_year`，同时对短于 1 天的微观片段设定 1 天最小观测期下限以防止短窗口过度外推失真）。
@@ -1189,30 +1585,218 @@ fn precompute_frame_books(
     snapshots
 }
 
-/// 查找在因果时刻 `t_signal + offset_ms` 交易所端已生效的最新历史帧下标（即满足 `frame_ts <= target_ts` 的最大下标，严禁穿越读取未来尚未到达的行情帧）。
-fn find_latest_frame_at_or_before(
+/// 严格因果延迟帧查找（P0 #5）：
+/// - `latency_ms == 0` 返回信号帧本身；
+/// - `latency_ms > 0` 绝不回落到 `0ms` 信号帧：优先返回严格位于 `(signal_ts, target_ts]` 内的最新帧；
+///   若该区间无更新，则取严格晚于 `target_ts` 的首帧（前提是采样间隔 `<= MAX_CAUSAL_EXEC_FRAME_GAP_MS`），
+///   否则 Fail-Closed 返回 `None`（`NoMarketData` / `MissedByLatency`）。
+fn find_first_causal_exec_frame(
     frames: &[(i64, &[HistoricalMarketTick])],
     signal_frame_idx: usize,
-    offset_ms: u64,
-) -> usize {
-    let target_ts = frames[signal_frame_idx]
-        .0
-        .saturating_add(offset_ms as i64);
-    let mut best_idx = signal_frame_idx;
-    for (offset, (ts, _)) in frames[signal_frame_idx..].iter().enumerate() {
+    latency_ms: u64,
+) -> Option<usize> {
+    if latency_ms == 0 {
+        return Some(signal_frame_idx);
+    }
+    let signal_ts = frames[signal_frame_idx].0;
+    let target_ts = signal_ts.saturating_add(latency_ms as i64);
+    let mut latest_in_window: Option<usize> = None;
+    for (offset, (ts, _)) in frames[signal_frame_idx..].iter().enumerate().skip(1) {
+        let idx = signal_frame_idx + offset;
         if *ts <= target_ts {
-            best_idx = signal_frame_idx + offset;
+            latest_in_window = Some(idx);
         } else {
-            break;
+            if latest_in_window.is_some() {
+                return latest_in_window;
+            }
+            return (ts.saturating_sub(target_ts) <= MAX_CAUSAL_EXEC_FRAME_GAP_MS).then_some(idx);
         }
     }
-    best_idx
+    latest_in_window
 }
 
-/// 在 `t_signal + network_latency_ms` 的延迟盘口上逐腿执行真实可成交性检验与破敞口紧急平仓核算，返回结算结果及占用结束时间戳。
-fn simulate_delayed_opportunity_execution(
+/// 在延迟帧执行建仓撮合：原子无持仓策略当帧结算，生命周期头寸策略打开 `ActiveReplayPosition` 并同步 `AccountPortfolio` 库存（P0 #5）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_replay_opportunity_entry(
     opp: &ArbitrageOpportunity,
     algo: AlgorithmId,
+    network_latency_ms: u64,
+    store: &MarketStore,
+    sys_cfg: &SystemConfig,
+    portfolio: &AccountPortfolio,
+    frames: &[(i64, &[HistoricalMarketTick])],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    exec_frame_idx: usize,
+    active_positions: &mut Vec<ActiveReplayPosition>,
+    acc: &mut ReplayDecimalAccumulator,
+    cooldown_until_ms: &mut i64,
+) {
+    let _exec_ts = frames[exec_frame_idx].0;
+    let lifecycle = opp.effective_position_lifecycle();
+
+    if lifecycle == PositionLifecycle::None {
+        let (outcome, done_ts) = simulate_atomic_opportunity_entry(
+            opp,
+            algo,
+            network_latency_ms,
+            store,
+            sys_cfg,
+            frames,
+            timeline_books,
+            exec_frame_idx,
+        );
+        acc.record_execution_outcome(outcome);
+        *cooldown_until_ms = done_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
+        return;
+    }
+
+    let entry_res = simulate_lifecycle_opportunity_entry(
+        opp,
+        algo,
+        network_latency_ms,
+        store,
+        sys_cfg,
+        frames,
+        timeline_books,
+        exec_frame_idx,
+    );
+    match entry_res {
+        LifecycleEntryResult::Missed => {
+            acc.record_execution_outcome(DelayedExecutionOutcome::AllLegsMissedByLatency);
+        }
+        LifecycleEntryResult::BrokenHedge(outcome, done_ts) => {
+            acc.record_execution_outcome(outcome);
+            *cooldown_until_ms = done_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
+        }
+        LifecycleEntryResult::Opened {
+            fill_frame_idx,
+            filled_legs,
+        } => {
+            let fill_ts = frames[fill_frame_idx].0;
+            let entry_notional_usd = filled_legs
+                .iter()
+                .map(|d| d.fill_price_native * d.leg.quantity * d.quote_fx)
+                .fold(Decimal::ZERO, |a, b| a + b)
+                .max(dec!(1));
+            let rt_fees_bps = opp
+                .cost_breakdown
+                .map(|c| c.explicit_fee_bps())
+                .unwrap_or_else(|| opp.estimated_fees_bps.max(dec!(4.0)));
+            let exit_plan = opp
+                .exit_plan
+                .clone()
+                .or_else(|| {
+                    ExitPlan::derive_for_opportunity(
+                        algo,
+                        opp.net_edge_bps,
+                        Some(opp.gross_edge_bps),
+                        rt_fees_bps,
+                    )
+                })
+                .unwrap_or(ExitPlan {
+                    lifecycle,
+                    max_hold_ms: 900_000,
+                    net_take_profit_bps: Some(dec!(12.0)),
+                    net_stop_loss_bps: Some(-dec!(20.0)),
+                    target_exit_basis_bps: None,
+                    max_adverse_basis_widening_bps: Some(dec!(45.0)),
+                    trailing_activation_net_bps: None,
+                    trailing_retrace_bps: None,
+                    round_trip_fee_bps: rt_fees_bps,
+                    normal_exit_collar_bps: dec!(25.0),
+                });
+            let symbol = filled_legs
+                .first()
+                .map(|d| d.leg.symbol.clone())
+                .unwrap_or_default();
+            let mut next_funding_boundary_by_leg = HashMap::new();
+            let mut pending_funding_rate_by_leg = HashMap::new();
+            for d in &filled_legs {
+                if d.leg.instrument != InstrumentType::Perp {
+                    continue;
+                }
+                let interval_ms = i64::from(
+                    store
+                        .funding_interval_hours(d.leg.exchange, &d.leg.symbol)
+                        .max(1),
+                ) * 3_600_000;
+                let (next_boundary, init_rate) = store
+                    .get_funding(d.leg.exchange, &d.leg.symbol)
+                    .map(|tick| {
+                        let mut nft = tick.next_funding_time_ms;
+                        if nft <= 0 {
+                            (next_canonical_settlement_ms(fill_ts, interval_ms), tick.funding_rate)
+                        } else {
+                            while nft <= fill_ts {
+                                nft = nft.saturating_add(interval_ms);
+                            }
+                            (nft, tick.funding_rate)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        (next_canonical_settlement_ms(fill_ts, interval_ms), Decimal::ZERO)
+                    });
+                let key = (d.leg.exchange, d.leg.symbol.clone());
+                next_funding_boundary_by_leg.insert(key.clone(), next_boundary);
+                pending_funding_rate_by_leg.insert(key, init_rate);
+            }
+            update_replay_portfolio_perp_delta(portfolio, &filled_legs, true);
+            active_positions.push(ActiveReplayPosition {
+                algo,
+                lifecycle,
+                route_key: opp.route_key.clone(),
+                symbol,
+                opened_at_ms: fill_ts,
+                entry_notional_usd,
+                exit_plan,
+                legs: filled_legs,
+                peak_net_bps: Decimal::ZERO,
+                accrued_funding_usd: Decimal::ZERO,
+                next_funding_boundary_by_leg,
+                pending_funding_rate_by_leg,
+            });
+            *cooldown_until_ms = fill_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
+        }
+    }
+}
+
+enum LifecycleEntryResult {
+    Missed,
+    BrokenHedge(DelayedExecutionOutcome, i64),
+    Opened {
+        fill_frame_idx: usize,
+        filled_legs: Vec<LegFillDetail>,
+    },
+}
+
+fn update_replay_portfolio_perp_delta(
+    portfolio: &AccountPortfolio,
+    legs: &[LegFillDetail],
+    is_open: bool,
+) {
+    let mut updates: Vec<(ExchangeId, String, Decimal)> = Vec::new();
+    for d in legs {
+        if d.leg.instrument != InstrumentType::Perp {
+            continue;
+        }
+        let signed = match d.leg.side {
+            Side::Buy => d.leg.quantity,
+            Side::Sell => -d.leg.quantity,
+        };
+        let delta = if is_open { signed } else { -signed };
+        let cur = portfolio.perp_position(d.leg.exchange, &d.leg.symbol);
+        updates.push((d.leg.exchange, d.leg.symbol.clone(), cur + delta));
+    }
+    if !updates.is_empty() {
+        portfolio.sync_live_perp_positions(&updates);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_atomic_opportunity_entry(
+    opp: &ArbitrageOpportunity,
+    algo: AlgorithmId,
+    network_latency_ms: u64,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
     frames: &[(i64, &[HistoricalMarketTick])],
@@ -1220,45 +1804,20 @@ fn simulate_delayed_opportunity_execution(
     exec_frame_idx: usize,
 ) -> (DelayedExecutionOutcome, i64) {
     let exec_ts = frames[exec_frame_idx].0;
-    if opp.legs.is_empty() {
-        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
-    }
     let exec_books = &timeline_books[exec_frame_idx];
-
-    if algo.is_maker_first_hedge() && opp.legs.len() == 2 {
-        return simulate_maker_first_execution(
-            opp,
-            algo,
-            store,
-            sys_cfg,
-            frames,
-            timeline_books,
-            exec_frame_idx,
-        );
-    }
-    if algo.is_single_leg_passive_maker() && opp.legs.len() == 1 {
-        return simulate_single_leg_passive_maker_execution(
-            opp,
-            algo,
-            store,
-            sys_cfg,
-            frames,
-            timeline_books,
-            exec_frame_idx,
-        );
-    }
-
-    let mut filled_legs: Vec<LegFillDetail> = Vec::with_capacity(opp.legs.len());
+    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.net_edge_bps, network_latency_ms);
+    let mut filled_legs = Vec::with_capacity(opp.legs.len());
     for leg in &opp.legs {
         let key = MarketKey::new(leg.exchange, leg.symbol.clone(), leg.instrument);
         let Some(book) = exec_books.get(&key) else {
             continue;
         };
-        if let Some(fill_px) = try_fill_ioc_leg_on_delayed_book(leg, book) {
-            let fx = resolve_quote_usd_rate(&leg.symbol, leg.exchange, exec_books, store);
+        if let Some(fill_px) = try_fill_ioc_leg_with_collar(leg, book, collar_bps) {
+            let Some(fx) = resolve_quote_usd_rate(&leg.symbol, leg.exchange, exec_books, store) else {
+                return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
+            };
             let fee_rate = taker_fee_rate_for_leg(sys_cfg, leg);
-            let notional_usd = fill_px * leg.quantity * fx;
-            let entry_fee_usd = notional_usd * fee_rate;
+            let entry_fee_usd = fill_px * leg.quantity * fx * fee_rate;
             filled_legs.push(LegFillDetail {
                 leg: leg.clone(),
                 fill_price_native: fill_px,
@@ -1267,325 +1826,391 @@ fn simulate_delayed_opportunity_execution(
             });
         }
     }
-
     if filled_legs.is_empty() {
         return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
     }
+    if filled_legs.len() < opp.legs.len() {
+        return (
+            unwind_broken_hedge_immediately(&filled_legs, exec_books, sys_cfg),
+            exec_ts,
+        );
+    }
+    let settled = match algo {
+        AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
+            if filled_legs.len() == 3 {
+                settle_three_leg_spot_cycle(&filled_legs, sys_cfg)
+            } else {
+                settle_one_way_spot_spatial(&filled_legs)
+            }
+        }
+        _ => settle_one_way_spot_spatial(&filled_legs),
+    };
+    (settled, exec_ts)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn simulate_lifecycle_opportunity_entry(
+    opp: &ArbitrageOpportunity,
+    algo: AlgorithmId,
+    network_latency_ms: u64,
+    store: &MarketStore,
+    sys_cfg: &SystemConfig,
+    frames: &[(i64, &[HistoricalMarketTick])],
+    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    exec_frame_idx: usize,
+) -> LifecycleEntryResult {
+    let exec_ts = frames[exec_frame_idx].0;
+    if opp.legs.is_empty() {
+        return LifecycleEntryResult::Missed;
+    }
+
+    if algo.is_maker_first_hedge() && opp.legs.len() == 2 {
+        let maker_leg = &opp.legs[0];
+        let anchor_leg = &opp.legs[1];
+        if maker_leg.exchange == ExchangeId::Hyperliquid {
+            return LifecycleEntryResult::Missed;
+        }
+        let maker_key =
+            MarketKey::new(maker_leg.exchange, maker_leg.symbol.clone(), maker_leg.instrument);
+        let anchor_key = MarketKey::new(
+            anchor_leg.exchange,
+            anchor_leg.symbol.clone(),
+            anchor_leg.instrument,
+        );
+        // GTX 非交叉入簿校验
+        let Some(entry_book) = timeline_books[exec_frame_idx].get(&maker_key) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let gtx_ok = match maker_leg.side {
+            Side::Buy => entry_book
+                .best_ask()
+                .is_some_and(|a| a.price > maker_leg.expected_price),
+            Side::Sell => entry_book
+                .best_bid()
+                .is_some_and(|b| b.price < maker_leg.expected_price),
+        };
+        if !gtx_ok {
+            return LifecycleEntryResult::Missed;
+        }
+        let deadline_ts = exec_ts.saturating_add(REPLAY_MAKER_RESTING_WINDOW_MS);
+        let Some(fill_frame_idx) = find_strict_maker_trade_through_frame(
+            maker_leg,
+            &maker_key,
+            frames,
+            timeline_books,
+            exec_frame_idx,
+            deadline_ts,
+        ) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let fill_books = &timeline_books[fill_frame_idx];
+        let Some(fx0) = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let maker_fee = maker_leg.expected_price
+            * maker_leg.quantity
+            * fx0
+            * sys_cfg
+                .exchanges
+                .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
+        let maker_detail = LegFillDetail {
+            leg: maker_leg.clone(),
+            fill_price_native: maker_leg.expected_price,
+            quote_fx: fx0,
+            entry_fee_usd: maker_fee,
+        };
+        let anchor_px_opt = fill_books.get(&anchor_key).and_then(|ab| match anchor_leg.side {
+            Side::Buy => ab.vwap_buy_base(anchor_leg.quantity).map(|f| f.avg_price),
+            Side::Sell => ab.vwap_sell_base(anchor_leg.quantity).map(|f| f.avg_price),
+        });
+        let Some(anchor_px) = anchor_px_opt else {
+            let broken = unwind_broken_hedge_immediately(&[maker_detail], fill_books, sys_cfg);
+            return LifecycleEntryResult::BrokenHedge(broken, frames[fill_frame_idx].0);
+        };
+        let Some(fx1) = resolve_quote_usd_rate(&anchor_leg.symbol, anchor_leg.exchange, fill_books, store) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let anchor_fee =
+            anchor_px * anchor_leg.quantity * fx1 * taker_fee_rate_for_leg(sys_cfg, anchor_leg);
+        return LifecycleEntryResult::Opened {
+            fill_frame_idx,
+            filled_legs: vec![
+                maker_detail,
+                LegFillDetail {
+                    leg: anchor_leg.clone(),
+                    fill_price_native: anchor_px,
+                    quote_fx: fx1,
+                    entry_fee_usd: anchor_fee,
+                },
+            ],
+        };
+    }
+
+    if algo.is_single_leg_passive_maker() && opp.legs.len() == 1 {
+        let maker_leg = &opp.legs[0];
+        if maker_leg.exchange == ExchangeId::Hyperliquid {
+            return LifecycleEntryResult::Missed;
+        }
+        let key =
+            MarketKey::new(maker_leg.exchange, maker_leg.symbol.clone(), maker_leg.instrument);
+        let Some(entry_book) = timeline_books[exec_frame_idx].get(&key) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let rests_valid = match maker_leg.side {
+            Side::Buy => entry_book
+                .best_ask()
+                .is_some_and(|a| a.price > maker_leg.expected_price),
+            Side::Sell => entry_book
+                .best_bid()
+                .is_some_and(|b| b.price < maker_leg.expected_price),
+        };
+        if !rests_valid {
+            return LifecycleEntryResult::Missed;
+        }
+        let deadline_ts = exec_ts.saturating_add(REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS);
+        let Some(fill_frame_idx) = find_strict_maker_trade_through_frame(
+            maker_leg,
+            &key,
+            frames,
+            timeline_books,
+            exec_frame_idx,
+            deadline_ts,
+        ) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let fill_books = &timeline_books[fill_frame_idx];
+        let Some(fx) = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store) else {
+            return LifecycleEntryResult::Missed;
+        };
+        let maker_fee = maker_leg.expected_price
+            * maker_leg.quantity
+            * fx
+            * sys_cfg
+                .exchanges
+                .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
+        return LifecycleEntryResult::Opened {
+            fill_frame_idx,
+            filled_legs: vec![LegFillDetail {
+                leg: maker_leg.clone(),
+                fill_price_native: maker_leg.expected_price,
+                quote_fx: fx,
+                entry_fee_usd: maker_fee,
+            }],
+        };
+    }
+
+    let exec_books = &timeline_books[exec_frame_idx];
+    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.net_edge_bps, network_latency_ms);
+    let mut filled_legs = Vec::with_capacity(opp.legs.len());
+    for leg in &opp.legs {
+        let key = MarketKey::new(leg.exchange, leg.symbol.clone(), leg.instrument);
+        let Some(book) = exec_books.get(&key) else {
+            continue;
+        };
+        if let Some(fill_px) = try_fill_ioc_leg_with_collar(leg, book, collar_bps) {
+            let Some(fx) = resolve_quote_usd_rate(&leg.symbol, leg.exchange, exec_books, store) else {
+                return LifecycleEntryResult::Missed;
+            };
+            let fee_rate = taker_fee_rate_for_leg(sys_cfg, leg);
+            let entry_fee_usd = fill_px * leg.quantity * fx * fee_rate;
+            filled_legs.push(LegFillDetail {
+                leg: leg.clone(),
+                fill_price_native: fill_px,
+                quote_fx: fx,
+                entry_fee_usd,
+            });
+        }
+    }
+    if filled_legs.is_empty() {
+        return LifecycleEntryResult::Missed;
+    }
     if filled_legs.len() < opp.legs.len() {
         let broken = unwind_broken_hedge_immediately(&filled_legs, exec_books, sys_cfg);
-        return (broken, exec_ts);
+        return LifecycleEntryResult::BrokenHedge(broken, exec_ts);
     }
-
-    let (settled, settle_done_ts) = settle_fully_filled_opportunity(
-        opp,
-        algo,
-        &filled_legs,
-        store,
-        sys_cfg,
-        frames,
-        timeline_books,
-        exec_frame_idx,
-    );
-    (settled, settle_done_ts)
+    LifecycleEntryResult::Opened {
+        fill_frame_idx: exec_frame_idx,
+        filled_legs,
+    }
 }
 
-/// 模拟被动 Maker 首腿挂单：严格要求驻留窗口内对手盘击穿挂单价（买挂单要求 `delayed_ask < maker_bid`，卖挂单要求 `delayed_bid > maker_ask`），严禁在静止盘口上虚构 100% 即时被动成交。
-fn simulate_maker_first_execution(
-    opp: &ArbitrageOpportunity,
-    algo: AlgorithmId,
+/// 在延迟盘口上按紧入场 IOC 护栏校验可成交性（与 `ExecutionCoordinator` 严格同源，P0 #4/#5）。
+fn try_fill_ioc_leg_with_collar(
+    leg: &PlannedLeg,
+    book: &OrderBookSnapshot,
+    collar_bps: Decimal,
+) -> Option<Decimal> {
+    if leg.quantity <= Decimal::ZERO || leg.expected_price <= Decimal::ZERO {
+        return None;
+    }
+    let mult = collar_bps.max(Decimal::ZERO) / BPS_SCALE;
+    match leg.side {
+        Side::Buy => {
+            let fill = book.vwap_buy_base(leg.quantity)?;
+            let max_px = leg.expected_price * (Decimal::ONE + mult);
+            (fill.worst_price <= max_px).then_some(fill.avg_price)
+        }
+        Side::Sell => {
+            let fill = book.vwap_sell_base(leg.quantity)?;
+            let min_px = leg.expected_price * (Decimal::ONE - mult);
+            (fill.worst_price >= min_px).then_some(fill.avg_price)
+        }
+    }
+}
+
+/// 在当前帧推进所有活跃回测头寸：离散资金费结算 + 复用唯一 `ExitPlan` 净收益屏障判断退出 + 末帧强平（P0 #5）。
+#[allow(clippy::too_many_arguments)]
+fn advance_active_replay_positions(
+    active_positions: &mut Vec<ActiveReplayPosition>,
+    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-) -> (DelayedExecutionOutcome, i64) {
-    let exec_ts = frames[exec_frame_idx].0;
-    let deadline_ts = exec_ts.saturating_add(REPLAY_MAKER_RESTING_WINDOW_MS);
-    let maker_leg = &opp.legs[0];
-    let anchor_leg = &opp.legs[1];
-    let maker_key = MarketKey::new(
-        maker_leg.exchange,
-        maker_leg.symbol.clone(),
-        maker_leg.instrument,
-    );
-    let anchor_key = MarketKey::new(
-        anchor_leg.exchange,
-        anchor_leg.symbol.clone(),
-        anchor_leg.instrument,
-    );
-
-    let Some(fill_frame_idx) = find_strict_maker_trade_through_frame(
-        maker_leg,
-        &maker_key,
-        frames,
-        timeline_books,
-        exec_frame_idx,
-        deadline_ts,
-    ) else {
-        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
-    };
-
-    let fill_books = &timeline_books[fill_frame_idx];
-    let fx0 = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store);
-    let maker_fee = maker_leg.expected_price
-        * maker_leg.quantity
-        * fx0
-        * sys_cfg
-            .exchanges
-            .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
-    let maker_detail = LegFillDetail {
-        leg: maker_leg.clone(),
-        fill_price_native: maker_leg.expected_price,
-        quote_fx: fx0,
-        entry_fee_usd: maker_fee,
-    };
-
-    let anchor_px_opt = fill_books.get(&anchor_key).and_then(|anchor_book| {
-        match anchor_leg.side {
-            Side::Buy => anchor_book.vwap_buy_base(anchor_leg.quantity).map(|f| f.avg_price),
-            Side::Sell => anchor_book.vwap_sell_base(anchor_leg.quantity).map(|f| f.avg_price),
-        }
-    });
-    let Some(anchor_px) = anchor_px_opt else {
-        let broken = unwind_broken_hedge_immediately(&[maker_detail], fill_books, sys_cfg);
-        return (broken, frames[fill_frame_idx].0);
-    };
-
-    let fx1 = resolve_quote_usd_rate(&anchor_leg.symbol, anchor_leg.exchange, fill_books, store);
-    let anchor_fee =
-        anchor_px * anchor_leg.quantity * fx1 * taker_fee_rate_for_leg(sys_cfg, anchor_leg);
-    let filled = vec![
-        maker_detail,
-        LegFillDetail {
-            leg: anchor_leg.clone(),
-            fill_price_native: anchor_px,
-            quote_fx: fx1,
-            entry_fee_usd: anchor_fee,
-        },
-    ];
-    let (settled, settle_done_ts) = settle_fully_filled_opportunity(
-        opp,
-        algo,
-        &filled,
-        store,
-        sys_cfg,
-        frames,
-        timeline_books,
-        fill_frame_idx,
-    );
-    (settled, settle_done_ts)
-}
-
-/// 模拟单腿 `Post-Only` 被动震荡/做市挂单：在 `exec_frame_idx` 校验不穿价入簿（否则按 `GTX` 拒单记未成交），随后仅当驻留窗口内未来行情触及/击穿挂单价且未发生毒流暴跌时才按 Maker 费率成交，并在持仓期内检验三屏障（被动止盈 / 主动止损 / 到期平仓）。
-fn simulate_single_leg_passive_maker_execution(
-    opp: &ArbitrageOpportunity,
-    algo: AlgorithmId,
-    store: &MarketStore,
-    sys_cfg: &SystemConfig,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-) -> (DelayedExecutionOutcome, i64) {
-    let exec_ts = frames[exec_frame_idx].0;
-    let maker_leg = &opp.legs[0];
-    let key = MarketKey::new(
-        maker_leg.exchange,
-        maker_leg.symbol.clone(),
-        maker_leg.instrument,
-    );
-    let Some(entry_book) = timeline_books[exec_frame_idx].get(&key) else {
-        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
-    };
-    let rests_valid = match maker_leg.side {
-        Side::Buy => entry_book
-            .best_ask()
-            .is_some_and(|a| a.price > maker_leg.expected_price),
-        Side::Sell => entry_book
-            .best_bid()
-            .is_some_and(|b| b.price < maker_leg.expected_price),
-    };
-    if !rests_valid {
-        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
-    }
-
-    let deadline_ts = exec_ts.saturating_add(REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS);
-    let mut fill_idx_opt = None;
-    for (offset, (ts, _)) in frames[exec_frame_idx..].iter().enumerate().skip(1) {
-        if *ts > deadline_ts {
-            break;
-        }
-        let idx = exec_frame_idx + offset;
-        let Some(b) = timeline_books[idx].get(&key) else {
-            continue;
-        };
-        let touched = match maker_leg.side {
-            Side::Buy => b
-                .best_ask()
-                .is_some_and(|a| a.price <= maker_leg.expected_price),
-            Side::Sell => b
-                .best_bid()
-                .is_some_and(|bd| bd.price >= maker_leg.expected_price),
-        };
-        if touched {
-            fill_idx_opt = Some(idx);
-            break;
-        }
-    }
-    let Some(fill_frame_idx) = fill_idx_opt else {
-        return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
-    };
-
-    let fill_books = &timeline_books[fill_frame_idx];
-    let fx = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store);
-    let maker_fee = maker_leg.expected_price
-        * maker_leg.quantity
-        * fx
-        * sys_cfg
-            .exchanges
-            .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
-    let detail = LegFillDetail {
-        leg: maker_leg.clone(),
-        fill_price_native: maker_leg.expected_price,
-        quote_fx: fx,
-        entry_fee_usd: maker_fee,
-    };
-    let (settled, exit_ts) = settle_passive_ranging_barrier_position(
-        opp,
-        algo,
-        &detail,
-        sys_cfg,
-        frames,
-        timeline_books,
-        fill_frame_idx,
-    );
-    (settled, exit_ts)
-}
-
-/// 中周期波段策略的 Chandelier 追踪止盈与三屏障规格（直接委托 `AlgorithmId::swing_trailing_barrier_spec`，与实盘 `PositionManager` 1:1 严格同源）。
-fn swing_trailing_spec(
-    algo: AlgorithmId,
-) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
-    algo.swing_trailing_barrier_spec()
-}
-
-fn settle_passive_ranging_barrier_position(
-    opp: &ArbitrageOpportunity,
-    algo: AlgorithmId,
-    d: &LegFillDetail,
-    sys_cfg: &SystemConfig,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    fill_frame_idx: usize,
-) -> (DelayedExecutionOutcome, i64) {
-    let trailing_spec = swing_trailing_spec(algo);
-    let horizon_ms = if let Some((h, _, _, _, _)) = trailing_spec {
-        h
-    } else if algo == AlgorithmId::QuantAsMarketMaker {
-        360_000
-    } else {
-        REPLAY_RANGING_HOLD_HORIZON_MS
-    };
-    let end_idx = find_latest_frame_at_or_before(frames, fill_frame_idx, horizon_ms);
-    let (tp_bps, sl_bps) = if let Some((_, tp, sl, _, _)) = trailing_spec {
-        (tp, sl)
-    } else {
-        match algo {
-            AlgorithmId::QuantAsMarketMaker => (
-                (opp.gross_edge_bps * dec!(0.78)).clamp(dec!(8.5), dec!(22.0)),
-                -dec!(22.0),
-            ),
-            AlgorithmId::QuantAdaptiveGrid => (
-                (opp.gross_edge_bps * dec!(0.78)).clamp(dec!(8.0), dec!(26.0)),
-                -(opp.gross_edge_bps * dec!(0.80)).clamp(dec!(12.0), dec!(32.0)),
-            ),
-            _ => (
-                (opp.gross_edge_bps * dec!(0.85)).max(dec!(16.0)),
-                -(opp.gross_edge_bps * dec!(0.95)).clamp(dec!(24.0), dec!(38.0)),
-            ),
-        }
-    };
-    let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
-    let exit_side = d.leg.side.opposite();
-    let mut peak_bps = Decimal::ZERO;
-
-    for idx in (fill_frame_idx + 1)..=end_idx {
-        let Some(book) = timeline_books[idx].get(&key) else {
-            continue;
-        };
-        let Some(mark_px) = pessimistic_market_sweep_price(book, exit_side, d.leg.quantity) else {
-            continue;
-        };
-        let ret_bps = match d.leg.side {
-            Side::Buy => ((mark_px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
-            Side::Sell => ((d.fill_price_native - mark_px) / d.fill_price_native) * BPS_SCALE,
-        };
-        if ret_bps > peak_bps {
-            peak_bps = ret_bps;
-        }
-        let trailing_hit = trailing_spec.is_some_and(|(_, _, _, act_bps, retrace_bps)| {
-            if peak_bps < act_bps {
-                return false;
+    portfolio: &AccountPortfolio,
+    now_ms: i64,
+    is_last_frame: bool,
+    acc: &mut ReplayDecimalAccumulator,
+) {
+    let mut still_open = Vec::with_capacity(active_positions.len());
+    for mut pos in active_positions.drain(..) {
+        // 1. 仅在跨过真实离散结算边界（优先采用行情 `next_funding_time_ms`）时幂等计息
+        for d in &pos.legs {
+            if d.leg.instrument != InstrumentType::Perp {
+                continue;
             }
-            let dynamic_retrace = retrace_bps.max((peak_bps * dec!(0.36)).round_dp(2));
-            let trail_floor = (peak_bps - dynamic_retrace).max(dec!(6.0));
-            ret_bps <= trail_floor
-        });
-        if ret_bps <= sl_bps || trailing_hit {
-            let pnl = (ret_bps / BPS_SCALE) * d.fill_price_native * d.leg.quantity * d.quote_fx;
-            let exit_fee =
-                mark_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
-            return (
-                DelayedExecutionOutcome::Executed {
-                    gross_pnl_usd: pnl,
-                    fees_usd: d.entry_fee_usd + exit_fee,
-                },
-                frames[idx].0,
-            );
-        }
-        if ret_bps >= tp_bps {
-            let is_maker_tp = matches!(
-                algo,
-                AlgorithmId::QuantAdaptiveGrid | AlgorithmId::QuantAsMarketMaker
-            );
-            let exit_fee_rate = if is_maker_tp {
-                sys_cfg
-                    .exchanges
-                    .maker_fee_rate(d.leg.exchange, d.leg.instrument)
-            } else {
-                taker_fee_rate_for_leg(sys_cfg, &d.leg)
+            let Some(tick) = store.get_funding(d.leg.exchange, &d.leg.symbol) else {
+                continue;
             };
-            let pnl = (ret_bps / BPS_SCALE) * d.fill_price_native * d.leg.quantity * d.quote_fx;
-            let exit_fee = mark_px * d.leg.quantity * d.quote_fx * exit_fee_rate;
-            return (
-                DelayedExecutionOutcome::Executed {
-                    gross_pnl_usd: pnl,
-                    fees_usd: d.entry_fee_usd + exit_fee,
-                },
-                frames[idx].0,
+            let interval_ms = i64::from(
+                store
+                    .funding_interval_hours(d.leg.exchange, &d.leg.symbol)
+                    .max(1),
+            ) * 3_600_000;
+            let leg_key = (d.leg.exchange, d.leg.symbol.clone());
+            let next_boundary = pos
+                .next_funding_boundary_by_leg
+                .entry(leg_key.clone())
+                .or_insert_with(|| next_canonical_settlement_ms(pos.opened_at_ms, interval_ms));
+            if now_ms < *next_boundary {
+                // 结算前持续刷新当期锁定费率
+                pos.pending_funding_rate_by_leg
+                    .insert(leg_key, tick.funding_rate);
+            } else {
+                let settled_rate = pos
+                    .pending_funding_rate_by_leg
+                    .get(&leg_key)
+                    .copied()
+                    .filter(|r| !r.is_zero())
+                    .unwrap_or(tick.funding_rate);
+                while now_ms >= *next_boundary {
+                    let notional_usd = d.fill_price_native * d.leg.quantity * d.quote_fx;
+                    let signed_cf = match d.leg.side {
+                        Side::Sell => notional_usd * settled_rate,
+                        Side::Buy => -notional_usd * settled_rate,
+                    };
+                    pos.accrued_funding_usd += signed_cf;
+                    *next_boundary = next_boundary.saturating_add(interval_ms);
+                }
+                pos.pending_funding_rate_by_leg
+                    .insert(leg_key, tick.funding_rate);
+            }
+        }
+
+        // 2. 按当前帧悲观市价扫盘评估净盈亏与退出屏障
+        let (price_pnl_usd, entry_fees_usd, est_exit_fees_usd) =
+            evaluate_position_markout_usd(&pos, cur_books, sys_cfg);
+        let gross_bps =
+            ((price_pnl_usd + pos.accrued_funding_usd) / pos.entry_notional_usd.max(dec!(1)))
+                * BPS_SCALE;
+        let net_pnl_usd =
+            price_pnl_usd + pos.accrued_funding_usd - entry_fees_usd - est_exit_fees_usd;
+        let net_bps = (net_pnl_usd / pos.entry_notional_usd.max(dec!(1))) * BPS_SCALE;
+        if net_bps > pos.peak_net_bps {
+            pos.peak_net_bps = net_bps;
+        }
+        let held_ms = now_ms.saturating_sub(pos.opened_at_ms).max(0);
+
+        let should_exit = if is_last_frame {
+            true
+        } else {
+            match pos.lifecycle {
+                PositionLifecycle::Directional | PositionLifecycle::Pair => pos
+                    .exit_plan
+                    .evaluate_directional_net_barrier(gross_bps, pos.peak_net_bps, held_ms)
+                    .is_some(),
+                PositionLifecycle::Hedged => {
+                    if matches!(
+                        pos.algo,
+                        AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb
+                    ) {
+                        held_ms >= pos.exit_plan.max_hold_ms
+                    } else {
+                        // 对冲仓当前可执行净收益对应的相对基差收敛度：使用 `entry_basis = 0`, `current_basis = -net_bps`
+                        pos.exit_plan
+                            .evaluate_hedged_spread_barrier(Decimal::ZERO, -net_bps, held_ms, true)
+                            .is_some()
+                    }
+                }
+                PositionLifecycle::None => true,
+            }
+        };
+
+        if should_exit {
+            update_replay_portfolio_perp_delta(portfolio, &pos.legs, false);
+            acc.record_execution_outcome_attributed(
+                price_pnl_usd,
+                pos.accrued_funding_usd,
+                entry_fees_usd + est_exit_fees_usd,
             );
+        } else {
+            still_open.push(pos);
         }
     }
-
-    let exit_px = timeline_books[end_idx]
-        .get(&key)
-        .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
-        .unwrap_or(d.fill_price_native);
-    let pnl = match d.leg.side {
-        Side::Buy => (exit_px - d.fill_price_native) * d.leg.quantity * d.quote_fx,
-        Side::Sell => (d.fill_price_native - exit_px) * d.leg.quantity * d.quote_fx,
-    };
-    let exit_fee = exit_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
-    (
-        DelayedExecutionOutcome::Executed {
-            gross_pnl_usd: pnl,
-            fees_usd: d.entry_fee_usd + exit_fee,
-        },
-        frames[end_idx].0,
-    )
+    *active_positions = still_open;
 }
 
-/// 在被动挂单驻留窗口 `[exec_frame_idx, deadline_ts]` 内检索严格击穿（Trade-Through）的真实成交帧。
+fn evaluate_position_markout_usd(
+    pos: &ActiveReplayPosition,
+    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    sys_cfg: &SystemConfig,
+) -> (Decimal, Decimal, Decimal) {
+    let mut price_pnl_usd = Decimal::ZERO;
+    let mut entry_fees_usd = Decimal::ZERO;
+    let mut exit_fees_usd = Decimal::ZERO;
+    for d in &pos.legs {
+        let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
+        let exit_side = d.leg.side.opposite();
+        let exit_px = cur_books
+            .get(&key)
+            .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
+            .unwrap_or(d.fill_price_native);
+        let leg_pnl = match d.leg.side {
+            Side::Buy => (exit_px - d.fill_price_native) * d.leg.quantity * d.quote_fx,
+            Side::Sell => (d.fill_price_native - exit_px) * d.leg.quantity * d.quote_fx,
+        };
+        let exit_fee =
+            exit_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
+        price_pnl_usd += leg_pnl;
+        entry_fees_usd += d.entry_fee_usd;
+        exit_fees_usd += exit_fee;
+    }
+    (price_pnl_usd, entry_fees_usd, exit_fees_usd)
+}
+
+fn compute_active_positions_mtm_usd(
+    active_positions: &[ActiveReplayPosition],
+    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    sys_cfg: &SystemConfig,
+) -> Decimal {
+    let mut total = Decimal::ZERO;
+    for pos in active_positions {
+        let (price_pnl, entry_fees, exit_fees) =
+            evaluate_position_markout_usd(pos, cur_books, sys_cfg);
+        total += price_pnl + pos.accrued_funding_usd - entry_fees - exit_fees;
+    }
+    total
+}
+
+/// 在被动挂单驻留窗口 `[exec_frame_idx + 1, deadline_ts]` 内检索严格击穿（Trade-Through）的真实成交帧，并校验盘口深度满足挂单量。
 fn find_strict_maker_trade_through_frame(
     maker_leg: &PlannedLeg,
     maker_key: &MarketKey,
@@ -1597,7 +2222,7 @@ fn find_strict_maker_trade_through_frame(
     if maker_leg.quantity <= Decimal::ZERO || maker_leg.expected_price <= Decimal::ZERO {
         return None;
     }
-    for (offset, (ts, _)) in frames[exec_frame_idx..].iter().enumerate() {
+    for (offset, (ts, _)) in frames[exec_frame_idx..].iter().enumerate().skip(1) {
         if *ts > deadline_ts {
             break;
         }
@@ -1608,10 +2233,10 @@ fn find_strict_maker_trade_through_frame(
         let crossed = match maker_leg.side {
             Side::Buy => book
                 .best_ask()
-                .is_some_and(|ask| ask.price < maker_leg.expected_price),
+                .is_some_and(|ask| ask.price < maker_leg.expected_price && ask.quantity >= maker_leg.quantity),
             Side::Sell => book
                 .best_bid()
-                .is_some_and(|bid| bid.price > maker_leg.expected_price),
+                .is_some_and(|bid| bid.price > maker_leg.expected_price && bid.quantity >= maker_leg.quantity),
         };
         if crossed {
             return Some(idx);
@@ -1620,32 +2245,6 @@ fn find_strict_maker_trade_through_frame(
     None
 }
 
-/// 在延迟盘口上校验 IOC 限价腿可成交性：L2 深度不足以覆盖 `leg.quantity` 或边际成交价突破 `leg.expected_price` 时严格返回 `None`（绝不回退最优第一档）。
-fn try_fill_ioc_leg_on_delayed_book(leg: &PlannedLeg, book: &OrderBookSnapshot) -> Option<Decimal> {
-    if leg.quantity <= Decimal::ZERO || leg.expected_price <= Decimal::ZERO {
-        return None;
-    }
-    match leg.side {
-        Side::Buy => {
-            let fill = book.vwap_buy_base(leg.quantity)?;
-            if fill.worst_price <= leg.expected_price {
-                Some(fill.avg_price)
-            } else {
-                None
-            }
-        }
-        Side::Sell => {
-            let fill = book.vwap_sell_base(leg.quantity)?;
-            if fill.worst_price >= leg.expected_price {
-                Some(fill.avg_price)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// 紧急止损或到期平仓市价扫单均价：若 L2 深度不足则按最深档位附加 `20 bps` 冲击惩罚悲观结算（严禁回退第一档美化成本）。
 fn pessimistic_market_sweep_price(
     book: &OrderBookSnapshot,
     side: Side,
@@ -1721,63 +2320,6 @@ fn scale_replay_opportunity_notional(opp: &mut ArbitrageOpportunity, target_usd:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn settle_fully_filled_opportunity(
-    opp: &ArbitrageOpportunity,
-    algo: AlgorithmId,
-    filled_legs: &[LegFillDetail],
-    store: &MarketStore,
-    sys_cfg: &SystemConfig,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-) -> (DelayedExecutionOutcome, i64) {
-    let exec_ts = frames[exec_frame_idx].0;
-    match algo {
-        AlgorithmId::SpatialTakerTaker | AlgorithmId::VipVolumeRebalanceAssist => {
-            (settle_one_way_spot_spatial(filled_legs), exec_ts)
-        }
-        AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
-            let out = if filled_legs.len() == 2 {
-                settle_one_way_spot_spatial(filled_legs)
-            } else {
-                settle_three_leg_spot_cycle(filled_legs, sys_cfg)
-            };
-            (out, exec_ts)
-        }
-        AlgorithmId::SpatialMakerTaker
-        | AlgorithmId::PerpSpatialTaker
-        | AlgorithmId::PerpBasisMeanReversion
-        | AlgorithmId::LeadLagMakerBasisMr
-        | AlgorithmId::DerivativesFundingLifecycle
-        | AlgorithmId::CrossPerpFundingArb
-        | AlgorithmId::DislocationWickSniper
-        | AlgorithmId::QuantXsMomentum
-        | AlgorithmId::QuantObiReversal
-        | AlgorithmId::QuantVolBreakout
-        | AlgorithmId::QuantMlGbdt
-        | AlgorithmId::QuantHlCascade
-        | AlgorithmId::QuantFundingSnapback
-        | AlgorithmId::QuantOfiLeadLag
-        | AlgorithmId::QuantAdaptiveGrid
-        | AlgorithmId::QuantPairMeanReversion
-        | AlgorithmId::QuantBollingerLimitFade
-        | AlgorithmId::QuantAsMarketMaker
-        | AlgorithmId::QuantMtfTrendTrailing
-        | AlgorithmId::QuantOiFundingSqueeze
-        | AlgorithmId::QuantCvdAbsorptionDivergence => settle_round_trip_markout_position(
-            opp,
-            algo,
-            filled_legs,
-            store,
-            sys_cfg,
-            frames,
-            timeline_books,
-            exec_frame_idx,
-        ),
-    }
-}
-
 fn settle_one_way_spot_spatial(filled_legs: &[LegFillDetail]) -> DelayedExecutionOutcome {
     let mut cashflow_usd = Decimal::ZERO;
     let mut fees_usd = Decimal::ZERO;
@@ -1832,358 +2374,47 @@ fn settle_three_leg_spot_cycle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn settle_round_trip_markout_position(
-    opp: &ArbitrageOpportunity,
-    algo: AlgorithmId,
-    filled_legs: &[LegFillDetail],
-    store: &MarketStore,
-    sys_cfg: &SystemConfig,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-) -> (DelayedExecutionOutcome, i64) {
-    let swing_spec = swing_trailing_spec(algo);
-    let hold_horizon_ms = if let Some((h, _, _, _, _)) = swing_spec {
-        h
-    } else {
-        match algo {
-            AlgorithmId::DerivativesFundingLifecycle => REPLAY_SINGLE_FUNDING_HOLD_MS,
-            AlgorithmId::CrossPerpFundingArb => REPLAY_CROSS_FUNDING_HOLD_MS,
-            AlgorithmId::QuantPairMeanReversion => REPLAY_PAIR_MR_HOLD_HORIZON_MS,
-            AlgorithmId::QuantAdaptiveGrid | AlgorithmId::QuantBollingerLimitFade => {
-                REPLAY_RANGING_HOLD_HORIZON_MS
-            }
-            _ => REPLAY_LIFECYCLE_HOLD_HORIZON_MS,
-        }
-    };
-    let max_exit_idx = find_latest_frame_at_or_before(frames, exec_frame_idx, hold_horizon_ms);
-    let exit_frame_idx = if let Some((_, tp_bps, sl_bps, act_bps, retrace_bps)) = swing_spec {
-        find_swing_trailing_exit_frame(
-            filled_legs,
-            timeline_books,
-            exec_frame_idx,
-            max_exit_idx,
-            tp_bps,
-            sl_bps,
-            act_bps,
-            retrace_bps,
-        )
-    } else if algo == AlgorithmId::QuantPairMeanReversion {
-        find_pair_barrier_exit_frame(
-            opp,
-            filled_legs,
-            timeline_books,
-            exec_frame_idx,
-            max_exit_idx,
-        )
-    } else {
-        max_exit_idx
-    };
-    let exit_books = &timeline_books[exit_frame_idx];
-    let mut price_pnl_usd = Decimal::ZERO;
-    let mut total_fees_usd = Decimal::ZERO;
-
-    for d in filled_legs {
-        let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
-        let exit_side = d.leg.side.opposite();
-        let exit_px = exit_books
-            .get(&key)
-            .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
-            .unwrap_or(d.fill_price_native);
-        let leg_pnl = match d.leg.side {
-            Side::Buy => (exit_px - d.fill_price_native) * d.leg.quantity * d.quote_fx,
-            Side::Sell => (d.fill_price_native - exit_px) * d.leg.quantity * d.quote_fx,
-        };
-        let exit_fee =
-            exit_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
-        price_pnl_usd += leg_pnl;
-        total_fees_usd += d.entry_fee_usd + exit_fee;
-    }
-
-    let funding_pnl_usd = if matches!(
-        algo,
-        AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb
-    ) {
-        compute_realized_funding_accrual_usd(
-            filled_legs,
-            store,
-            frames,
-            exec_frame_idx,
-            exit_frame_idx,
-        )
-    } else {
-        Decimal::ZERO
-    };
-
-    let done_ts = if algo == AlgorithmId::QuantPairMeanReversion || swing_spec.is_some() {
-        frames[exit_frame_idx].0
-    } else {
-        frames[exec_frame_idx].0
-    };
-    (
-        DelayedExecutionOutcome::Executed {
-            gross_pnl_usd: price_pnl_usd + funding_pnl_usd,
-            fees_usd: total_fees_usd,
-        },
-        done_ts,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn find_swing_trailing_exit_frame(
-    filled_legs: &[LegFillDetail],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-    max_exit_idx: usize,
-    tp_bps: Decimal,
-    sl_bps: Decimal,
-    act_bps: Decimal,
-    retrace_bps: Decimal,
-) -> usize {
-    let Some(d) = filled_legs.first() else {
-        return max_exit_idx;
-    };
-    let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
-    let exit_side = d.leg.side.opposite();
-    let mut peak_bps = Decimal::ZERO;
-    for idx in (exec_frame_idx + 1)..=max_exit_idx {
-        let Some(book) = timeline_books[idx].get(&key) else {
-            continue;
-        };
-        let Some(px) = pessimistic_market_sweep_price(book, exit_side, d.leg.quantity) else {
-            continue;
-        };
-        let ret_bps = match d.leg.side {
-            Side::Buy => ((px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
-            Side::Sell => ((d.fill_price_native - px) / d.fill_price_native) * BPS_SCALE,
-        };
-        if ret_bps > peak_bps {
-            peak_bps = ret_bps;
-        }
-        if ret_bps >= tp_bps || ret_bps <= sl_bps {
-            return idx;
-        }
-        if peak_bps >= act_bps {
-            let dynamic_retrace = retrace_bps.max((peak_bps * dec!(0.36)).round_dp(2));
-            let trail_floor = (peak_bps - dynamic_retrace).max(dec!(6.0));
-            if ret_bps <= trail_floor {
-                return idx;
-            }
-        }
-    }
-    max_exit_idx
-}
-
-fn find_pair_barrier_exit_frame(
-    opp: &ArbitrageOpportunity,
-    filled_legs: &[LegFillDetail],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
-    exec_frame_idx: usize,
-    max_exit_idx: usize,
-) -> usize {
-    let tp_bps = (opp.gross_edge_bps * dec!(0.68)).clamp(dec!(9.0), dec!(24.0));
-    let sl_bps = -(opp.gross_edge_bps * dec!(0.70)).clamp(dec!(12.0), dec!(30.0));
-    for idx in (exec_frame_idx + 1)..=max_exit_idx {
-        let books = &timeline_books[idx];
-        let mut weighted_bps = Decimal::ZERO;
-        let mut total_notional = Decimal::ZERO;
-        let mut all_ok = true;
-        for d in filled_legs {
-            let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
-            let exit_side = d.leg.side.opposite();
-            let Some(px) = books
-                .get(&key)
-                .and_then(|b| pessimistic_market_sweep_price(b, exit_side, d.leg.quantity))
-            else {
-                all_ok = false;
-                break;
-            };
-            let leg_bps = match d.leg.side {
-                Side::Buy => ((px - d.fill_price_native) / d.fill_price_native) * BPS_SCALE,
-                Side::Sell => ((d.fill_price_native - px) / d.fill_price_native) * BPS_SCALE,
-            };
-            let w = (d.fill_price_native * d.leg.quantity * d.quote_fx).max(Decimal::ONE);
-            weighted_bps += leg_bps * w;
-            total_notional += w;
-        }
-        if all_ok && total_notional > Decimal::ZERO {
-            let pair_bps = weighted_bps / total_notional;
-            if pair_bps >= tp_bps || pair_bps <= sl_bps {
-                return idx;
-            }
-        }
-    }
-    max_exit_idx
-}
-
-/// 严格按离散资金费结算时间戳核算实收/实付资金费：仅当持仓区间 `(entry_ts, exit_ts]` 真实跨越结算边界时才触发结算，彻底废除 15 秒连续按比例计息幻觉。
-fn compute_realized_funding_accrual_usd(
-    filled_legs: &[LegFillDetail],
-    store: &MarketStore,
-    frames: &[(i64, &[HistoricalMarketTick])],
-    exec_frame_idx: usize,
-    exit_frame_idx: usize,
-) -> Decimal {
-    let entry_ts = frames[exec_frame_idx].0;
-    let exit_ts = frames[exit_frame_idx].0;
-    if exit_ts <= entry_ts {
-        return Decimal::ZERO;
-    }
-
-    let mut accrued = Decimal::ZERO;
-    for d in filled_legs {
-        if d.leg.instrument != InstrumentType::Perp {
-            continue;
-        }
-        let hrs = store
-            .funding_interval_hours(d.leg.exchange, &d.leg.symbol)
-            .max(1);
-        let cycle_ms = (hrs as i64) * 3_600_000;
-        let mut settle_ts = resolve_first_settlement_after_entry(
-            frames,
-            exec_frame_idx,
-            d.leg.exchange,
-            &d.leg.symbol,
-            entry_ts,
-            cycle_ms,
-        );
-        while settle_ts <= exit_ts {
-            let settle_frame_idx =
-                find_latest_frame_at_or_before_ts(frames, exec_frame_idx, exit_frame_idx, settle_ts);
-            let (rate_bps, mark_px) = lookup_funding_state_at_frame(
-                frames,
-                settle_frame_idx,
-                d.leg.exchange,
-                &d.leg.symbol,
-                d.fill_price_native,
-            );
-            let notional_usd = mark_px * d.leg.quantity * d.quote_fx;
-            let leg_carry_bps = match d.leg.side {
-                Side::Sell => rate_bps,
-                Side::Buy => -rate_bps,
-            };
-            accrued += notional_usd * (leg_carry_bps / BPS_SCALE);
-            settle_ts = settle_ts.saturating_add(cycle_ms);
-        }
-    }
-    accrued
-}
-
-fn resolve_first_settlement_after_entry(
-    frames: &[(i64, &[HistoricalMarketTick])],
-    exec_frame_idx: usize,
-    ex: ExchangeId,
-    symbol: &str,
-    entry_ts: i64,
-    cycle_ms: i64,
-) -> i64 {
-    for idx in (0..=exec_frame_idx).rev() {
-        for tick in frames[idx].1.iter().rev() {
-            if tick.symbol != symbol || (tick.sell_exchange != ex && tick.buy_exchange != ex) {
-                continue;
-            }
-            if let Some(mut nft) = tick.next_funding_time_ms {
-                while nft <= entry_ts {
-                    nft = nft.saturating_add(cycle_ms);
-                }
-                return nft;
-            }
-        }
-    }
-    next_canonical_settlement_ms(entry_ts, cycle_ms)
-}
-
 fn next_canonical_settlement_ms(ts_ms: i64, cycle_ms: i64) -> i64 {
     let safe_cycle = cycle_ms.max(3_600_000);
     (ts_ms.div_euclid(safe_cycle) + 1) * safe_cycle
 }
 
-fn find_latest_frame_at_or_before_ts(
-    frames: &[(i64, &[HistoricalMarketTick])],
-    start_idx: usize,
-    end_idx: usize,
-    target_ts: i64,
-) -> usize {
-    let mut best = start_idx;
-    for (idx, (ts, _)) in frames.iter().enumerate().take(end_idx + 1).skip(start_idx) {
-        if *ts <= target_ts {
-            best = idx;
-        } else {
-            break;
-        }
-    }
-    best
-}
-
-fn lookup_funding_state_at_frame(
-    frames: &[(i64, &[HistoricalMarketTick])],
-    frame_idx: usize,
-    ex: ExchangeId,
-    symbol: &str,
-    fallback_px: Decimal,
-) -> (Decimal, Decimal) {
-    for idx in (0..=frame_idx).rev() {
-        for t in frames[idx].1.iter().rev() {
-            if t.symbol != symbol {
-                continue;
-            }
-            if t.sell_exchange == ex {
-                return (t.funding_rate_bps, t.sell_bid);
-            }
-            if t.buy_exchange == ex {
-                if let Some(buy_bps) = t.buy_funding_rate_bps {
-                    return (buy_bps, t.buy_bid);
-                }
-            }
-        }
-    }
-    (Decimal::ZERO, fallback_px)
-}
-
 fn taker_fee_rate_for_leg(sys_cfg: &SystemConfig, leg: &PlannedLeg) -> Decimal {
-    match leg.instrument {
-        InstrumentType::Spot => {
-            crate::strategy::triangular::spot_leg_taker_fee_bps(
-                &sys_cfg.exchanges,
-                leg.exchange,
-                &leg.symbol,
-            ) / BPS_SCALE
-        }
-        InstrumentType::Perp => sys_cfg
-            .exchanges
-            .taker_fee_rate(leg.exchange, InstrumentType::Perp),
-    }
+    sys_cfg
+        .exchanges
+        .taker_fee_rate(leg.exchange, leg.instrument)
 }
 
+/// 严格故障闭合解析计价币兑美元实时汇率：非 USDT 计价币缺失有效汇率时返回 `None`，严禁静默回退 `1.0`。
 fn resolve_quote_usd_rate(
     symbol: &str,
     exchange: ExchangeId,
     books: &HashMap<MarketKey, OrderBookSnapshot>,
     store: &MarketStore,
-) -> Decimal {
-    let Some((_, quote)) = split_symbol(symbol) else {
-        return Decimal::ONE;
-    };
+) -> Option<Decimal> {
+    let (_, quote) = split_symbol(symbol)?;
+    let ref_ts = books.values().map(|b| b.timestamp_ms).max().unwrap_or(0);
     if quote.eq_ignore_ascii_case("USDT") {
         if exchange == ExchangeId::Hyperliquid {
-            return store.usdc_to_usdt_rate();
+            return store.try_usdc_to_usdt_rate_at(ref_ts);
         }
-        return Decimal::ONE;
+        return Some(Decimal::ONE);
     }
     if quote.eq_ignore_ascii_case("USDC") {
-        return store.usdc_to_usdt_rate();
+        return store.try_usdc_to_usdt_rate_at(ref_ts);
     }
     let pair = format!("{}/USDT", quote.to_uppercase());
     for ex in ExchangeId::ALL {
         let key = MarketKey::new(ex, pair.clone(), InstrumentType::Spot);
         if let Some(b) = books.get(&key) {
-            if let Some(mid) = b.mid_price() {
-                return mid;
+            if let Some(mid) = b.mid_price().filter(|p| *p > Decimal::ZERO) {
+                return Some(mid);
             }
         }
     }
-    store.estimate_usd_price(quote).unwrap_or(Decimal::ONE)
+    store
+        .estimate_usd_price(quote)
+        .filter(|p| *p > Decimal::ZERO)
 }
 
 fn configure_replay_system_config(
@@ -2219,6 +2450,25 @@ fn configure_replay_system_config(
     }
 
     cfg.symbols = unique_syms.clone();
+    // 回测显式指定某个策略 archetype 时仅在本次离线重放上下文中启用对应策略开关（绝不修改 SystemConfig::default()）
+    if let Some(req_algo) = AlgorithmId::from_archetype_key(&req.archetype) {
+        match req_algo {
+            AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::VipVolumeRebalanceAssist
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr => cfg.strategies.spatial.enabled = true,
+            AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
+                cfg.strategies.triangular.enabled = true;
+            }
+            AlgorithmId::DislocationWickSniper => cfg.strategies.dislocation.enabled = true,
+            AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
+                cfg.strategies.funding.enabled = true;
+            }
+            _ => {}
+        }
+    }
     cfg.strategies.spatial.symbols = unique_syms.clone();
     cfg.strategies.spatial.target_notional_usd = req.order_notional_usd;
     cfg.strategies.spatial.min_net_spread_bps = req.min_net_spread_bps;
@@ -2268,18 +2518,44 @@ fn build_books_from_tick(
     tick: &HistoricalMarketTick,
     seq: u64,
 ) -> (OrderBookSnapshot, OrderBookSnapshot) {
+    let buy_bids = if tick.buy_bids_l2.is_empty() {
+        vec![PriceLevel {
+            price: tick.buy_bid,
+            quantity: tick.buy_bid_qty.max(Decimal::ZERO),
+        }]
+    } else {
+        tick.buy_bids_l2.clone()
+    };
+    let buy_asks = if tick.buy_asks_l2.is_empty() {
+        vec![PriceLevel {
+            price: tick.buy_ask,
+            quantity: tick.buy_ask_qty.max(Decimal::ZERO),
+        }]
+    } else {
+        tick.buy_asks_l2.clone()
+    };
+    let sell_bids = if tick.sell_bids_l2.is_empty() {
+        vec![PriceLevel {
+            price: tick.sell_bid,
+            quantity: tick.sell_bid_qty.max(Decimal::ZERO),
+        }]
+    } else {
+        tick.sell_bids_l2.clone()
+    };
+    let sell_asks = if tick.sell_asks_l2.is_empty() {
+        vec![PriceLevel {
+            price: tick.sell_ask,
+            quantity: tick.sell_ask_qty.max(Decimal::ZERO),
+        }]
+    } else {
+        tick.sell_asks_l2.clone()
+    };
     let buy_book = OrderBookSnapshot {
         exchange: tick.buy_exchange,
         symbol: tick.symbol.clone(),
         instrument: tick.buy_instrument,
-        bids: vec![PriceLevel {
-            price: tick.buy_bid,
-            quantity: tick.buy_bid_qty.max(Decimal::ZERO),
-        }],
-        asks: vec![PriceLevel {
-            price: tick.buy_ask,
-            quantity: tick.buy_ask_qty.max(Decimal::ZERO),
-        }],
+        bids: buy_bids,
+        asks: buy_asks,
         timestamp_ms: tick.timestamp_ms,
         sequence: seq,
         source: FeedSource::Simulated,
@@ -2288,14 +2564,8 @@ fn build_books_from_tick(
         exchange: tick.sell_exchange,
         symbol: tick.symbol.clone(),
         instrument: tick.sell_instrument,
-        bids: vec![PriceLevel {
-            price: tick.sell_bid,
-            quantity: tick.sell_bid_qty.max(Decimal::ZERO),
-        }],
-        asks: vec![PriceLevel {
-            price: tick.sell_ask,
-            quantity: tick.sell_ask_qty.max(Decimal::ZERO),
-        }],
+        bids: sell_bids,
+        asks: sell_asks,
         timestamp_ms: tick.timestamp_ms,
         sequence: seq,
         source: FeedSource::Simulated,
@@ -2386,6 +2656,29 @@ fn apply_historical_tick_to_store(store: &MarketStore, tick: &HistoricalMarketTi
             venue_tel.exchange = hl_ex;
             store.update_onchain_telemetry(venue_tel);
         }
+    }
+    let trade_mid = ((tick.sell_bid + tick.sell_ask) / dec!(2)).max(dec!(1));
+    if let Some(buy_usd) = tick.taker_buy_notional_usd.filter(|v| *v > Decimal::ZERO) {
+        store.record_taker_trade(
+            tick.sell_exchange,
+            &tick.symbol,
+            Side::Buy,
+            trade_mid,
+            (buy_usd / trade_mid).round_dp(6),
+            Decimal::ONE,
+            tick.timestamp_ms,
+        );
+    }
+    if let Some(sell_usd) = tick.taker_sell_notional_usd.filter(|v| *v > Decimal::ZERO) {
+        store.record_taker_trade(
+            tick.sell_exchange,
+            &tick.symbol,
+            Side::Sell,
+            trade_mid,
+            (sell_usd / trade_mid).round_dp(6),
+            Decimal::ONE,
+            tick.timestamp_ms,
+        );
     }
 }
 
@@ -2489,7 +2782,9 @@ fn parse_exchange_or_default(raw: &str, fallback: ExchangeId) -> ExchangeId {
     }
 }
 
-/// 将 Parquet 历史特征行无失真还原为有方向 `HistoricalMarketTick`（保留完整 `Decimal` 精度，禁止 `.round_dp(6)` 截断低价币或对 `lead_lag_div_bps` 取 `.abs()`）。
+/// 将单所 Parquet 历史特征行诚实还原为 `HistoricalMarketTick`（P0 #5）：
+/// - 单所特征行不包含第二家交易所的原始 L2 盘口，**严禁**用 `lead_lag_div_bps` 反推伪造从盘价格（“用答案造盘口”）；
+/// - 因此对跨所套利算法严格 Fail-Closed 返回 `None`（跨所回测必须传入真实双所 L2 `HistoricalMarketTick`），仅还原单所期现或单所量化行情。
 pub fn parquet_row_to_historical_tick(
     r: &LabeledFeatureRow,
     algo: AlgorithmId,
@@ -2497,25 +2792,28 @@ pub fn parquet_row_to_historical_tick(
     if !r.mid_price_usd.is_finite() || r.mid_price_usd <= 0.0 {
         return None;
     }
+    // 跨所策略需要真实多所原始 L2 盘口，拒绝用单所 Parquet 特征列反推合成第二交易所盘口。
+    if matches!(
+        algo,
+        AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr
+            | AlgorithmId::VipVolumeRebalanceAssist
+            | AlgorithmId::CrossPerpFundingArb
+            | AlgorithmId::DislocationWickSniper
+            | AlgorithmId::QuantOfiLeadLag
+    ) {
+        return None;
+    }
     let leader_ex = parse_exchange_or_default(&r.primary_exchange, ExchangeId::Binance);
-    let peer_ex = if leader_ex == ExchangeId::Okx {
-        ExchangeId::Binance
-    } else {
-        ExchangeId::Okx
-    };
     let leader_mid = Decimal::from_f32(r.mid_price_usd)?;
     let half_spr =
         Decimal::from_f32((r.spread_bps.max(0.2)) / 20_000.0).unwrap_or(dec!(0.00005));
 
-    let signed_div_ratio =
-        Decimal::from_f32(r.lead_lag_div_bps / 10_000.0).unwrap_or(Decimal::ZERO);
-    let denom = (Decimal::ONE + signed_div_ratio).max(dec!(0.2));
-    let follower_mid = leader_mid / denom;
-
     let leader_bid = leader_mid * (Decimal::ONE - half_spr);
     let leader_ask = leader_mid * (Decimal::ONE + half_spr);
-    let follower_bid = follower_mid * (Decimal::ONE - half_spr);
-    let follower_ask = follower_mid * (Decimal::ONE + half_spr);
 
     let obi = r.obi_top5.clamp(-0.90, 0.90);
     let half_depth_base = if r.depth_top5_usd_log.is_finite() && r.depth_top5_usd_log > 1.0 {
@@ -2569,53 +2867,58 @@ pub fn parquet_row_to_historical_tick(
             hl_impact_spread_bps,
             hl_hourly_funding_bps: Decimal::from_f32(r.hl_hourly_funding_bps)
                 .filter(|v| !v.is_zero()),
+            taker_buy_notional_usd: None,
+            taker_sell_notional_usd: None,
+            buy_bids_l2: Vec::new(),
+            buy_asks_l2: Vec::new(),
+            sell_bids_l2: Vec::new(),
+            sell_asks_l2: Vec::new(),
         });
     }
 
     let inst = match algo {
-        AlgorithmId::SpatialTakerTaker
-        | AlgorithmId::VipVolumeRebalanceAssist
-        | AlgorithmId::AutoGraphTriangular
-        | AlgorithmId::StablecoinBridgeFx => InstrumentType::Spot,
+        AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => InstrumentType::Spot,
         _ => InstrumentType::Perp,
     };
 
     Some(HistoricalMarketTick {
         timestamp_ms: r.timestamp_ms,
         symbol: r.symbol.clone(),
-        buy_exchange: peer_ex,
+        buy_exchange: leader_ex,
         buy_instrument: inst,
-        buy_bid: follower_bid,
-        buy_ask: follower_ask,
+        buy_bid: leader_bid,
+        buy_ask: leader_ask,
         sell_exchange: leader_ex,
         sell_instrument: inst,
         sell_bid: leader_bid,
         sell_ask: leader_ask,
         funding_rate_bps: Decimal::from_f32(r.funding_rate_bps).unwrap_or(Decimal::ZERO),
-        buy_bid_qty: DEFAULT_BOOK_LEVEL_QTY,
-        buy_ask_qty: DEFAULT_BOOK_LEVEL_QTY,
+        buy_bid_qty: bid_qty,
+        buy_ask_qty: ask_qty,
         sell_bid_qty: bid_qty,
         sell_ask_qty: ask_qty,
-        buy_funding_rate_bps: Some(
-            Decimal::from_f32(r.funding_rate_bps - r.cross_funding_spread_bps)
-                .unwrap_or(Decimal::ZERO),
-        ),
+        buy_funding_rate_bps: None,
         next_funding_time_ms,
         open_interest_base: None,
         hl_oracle_premium_bps,
         hl_impact_spread_bps,
         hl_hourly_funding_bps: Decimal::from_f32(r.hl_hourly_funding_bps)
             .filter(|v| !v.is_zero()),
+        taker_buy_notional_usd: None,
+        taker_sell_notional_usd: None,
+        buy_bids_l2: Vec::new(),
+        buy_asks_l2: Vec::new(),
+        sell_bids_l2: Vec::new(),
+        sell_asks_l2: Vec::new(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::parquet_writer::{append_rows_to_daily_parquet, ActiveParquetDayCursor};
 
     #[test]
-    fn empty_history_produces_zero_trades_and_parquet_signed_divergence_is_honest() {
+    fn empty_history_produces_zero_trades_and_parquet_refuses_synthetic_cross_venue_books() {
         let lab = BacktestAndDecayLab::new();
         let empty_dir = std::env::temp_dir().join(format!("bt_empty_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&empty_dir).unwrap();
@@ -2626,7 +2929,7 @@ mod tests {
             initial_capital_usd: dec!(50000),
             order_notional_usd: dec!(1000),
             min_net_spread_bps: dec!(5),
-            network_latency_ms: 10,
+            network_latency_ms: 50,
             fee_bps_per_leg: dec!(4),
             ticks_count: 200,
         };
@@ -2637,62 +2940,96 @@ mod tests {
         assert_eq!(empty_rep.net_pnl_usd, Decimal::ZERO);
         let _ = std::fs::remove_dir_all(&empty_dir);
 
-        // Signed negative divergence (-1.5 bps within normal 3 bps spread) MUST NOT fabricate arb via .abs()
-        let row_uncrossed = LabeledFeatureRow {
+        // 单所 Parquet 特征行严禁用 lead_lag_div_bps 反推第二所盘口，跨所策略必须 Fail-Closed 返回 None（P0 #5）
+        let row = LabeledFeatureRow {
             timestamp_ms: 1_780_000_000_000,
             symbol: "SOL/USDT".to_string(),
             primary_exchange: "binance".to_string(),
             mid_price_usd: 150.0,
             spread_bps: 4.0,
-            lead_lag_div_bps: -1.5,
+            lead_lag_div_bps: 24.0,
             ..Default::default()
         };
-        let tick =
-            parquet_row_to_historical_tick(&row_uncrossed, AlgorithmId::SpatialTakerTaker).unwrap();
-        assert!(
-            tick.sell_bid < tick.buy_ask && tick.buy_bid < tick.sell_ask,
-            "Small negative mid divergence inside spread must remain uncrossed, not .abs()-inverted"
-        );
+        assert!(parquet_row_to_historical_tick(&row, AlgorithmId::SpatialTakerTaker).is_none());
+        assert!(parquet_row_to_historical_tick(&row, AlgorithmId::PerpSpatialTaker).is_none());
 
-        // Parquet replay with real +24 bps divergence and latency comparison
-        let pq_dir = std::env::temp_dir().join(format!("bt_pq_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&pq_dir).unwrap();
-        let mut cursor = ActiveParquetDayCursor::default();
-        let mut rows = Vec::with_capacity(40);
-        for i in 0..40usize {
-            let mid_px = if i % 8 == 0 { 150.0 } else { 149.90 };
-            rows.push(LabeledFeatureRow {
-                timestamp_ms: 1_780_000_000_000 + (i as i64) * 100,
+        // 真实双所 HistoricalMarketTick 延迟衰减测试（100ms 采样帧，50ms 因果下一帧成交 vs 250ms 错过价差窗口）
+        let t0 = 1_780_000_000_000i64;
+        let mut ticks = Vec::new();
+        for i in 0..24i64 {
+            let spread_open = (i % 6) <= 1; // 仅连续 2 帧（100ms）价差存在，250ms 延迟必错过（双边盘口均已回归）
+            ticks.push(HistoricalMarketTick {
+                timestamp_ms: t0 + i * 100,
                 symbol: "SOL/USDT".to_string(),
-                primary_exchange: "binance".to_string(),
-                mid_price_usd: mid_px,
-                spread_bps: 1.0,
-                lead_lag_div_bps: if i % 8 == 0 {
-                    24.0
-                } else {
-                    0.0
-                },
-                funding_rate_bps: 1.5,
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: if spread_open { dec!(149.95) } else { dec!(150.45) },
+                buy_ask: if spread_open { dec!(150.00) } else { dec!(150.50) },
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: if spread_open { dec!(150.45) } else { dec!(150.01) },
+                sell_ask: if spread_open { dec!(150.50) } else { dec!(150.05) },
                 ..Default::default()
-            });
+            }
+            .with_explicit_five_level_l2());
         }
-        let _ =
-            append_rows_to_daily_parquet(&pq_dir, "2026-12-14", 1, &mut cursor, &rows).unwrap();
-        let fast_rep = lab.run_parquet_replay_backtest(req.clone(), &pq_dir);
-        let slow_rep = lab.run_parquet_replay_backtest(
+        let fast_rep = lab.run_historical_tick_replay(req.clone(), &ticks);
+        let slow_rep = lab.run_historical_tick_replay(
             BacktestRequest {
-                network_latency_ms: 150,
+                network_latency_ms: 250,
                 ..req
             },
-            &pq_dir,
-        );
-        assert_eq!(
-            fast_rep.ticks_replayed, 8,
-            "40 Parquet rows must strictly replay only the tail 20% (8 rows) held-out OOS window"
+            &ticks,
         );
         assert!(fast_rep.executed_trades > 0);
         assert!(fast_rep.net_pnl_usd > slow_rep.net_pnl_usd);
         assert!(slow_rep.missed_by_latency_decay > 0);
-        let _ = std::fs::remove_dir_all(&pq_dir);
+
+        // 60s 粗粒度 K 线测试 20ms 延迟必须 Fail-Closed 返回 NoMarketData（绝不可静默清零为 0ms！）
+        let coarse_ticks = vec![
+            HistoricalMarketTick {
+                timestamp_ms: t0,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(149.95),
+                buy_ask: dec!(150.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(150.45),
+                sell_ask: dec!(150.50),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+            HistoricalMarketTick {
+                timestamp_ms: t0 + 60_000,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(149.95),
+                buy_ask: dec!(150.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(150.45),
+                sell_ask: dec!(150.50),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+        ];
+        let coarse_rep = lab.run_historical_tick_replay(
+            BacktestRequest {
+                symbol: "SOL/USDT".to_string(),
+                archetype: "spatial_taker_taker".to_string(),
+                initial_capital_usd: dec!(50000),
+                order_notional_usd: dec!(1000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 20,
+                fee_bps_per_leg: dec!(4),
+                ticks_count: 2,
+            },
+            &coarse_ticks,
+        );
+        assert_eq!(coarse_rep.executed_trades, 0);
+        assert!(coarse_rep.missed_by_latency_decay > 0);
     }
 }

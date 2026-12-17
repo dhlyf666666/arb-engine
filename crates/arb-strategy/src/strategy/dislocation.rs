@@ -14,8 +14,8 @@ use crate::plugin::{
 };
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType, OrderBookSnapshot,
-    PlannedLeg, Side, StrategyKind, VwapFill,
+    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, ExitPlan, InstrumentType,
+    OpportunityIntentKind, OrderBookSnapshot, PlannedLeg, Side, StrategyKind, VwapFill,
 };
 
 /// 插针回归狙击额外瞬时冲击缓冲（bps）。
@@ -59,9 +59,12 @@ impl<'a> DislocationEvalContext<'a> {
             .filter(|fx| *fx > Decimal::ZERO)
     }
 
-    fn spec(&self, ex: ExchangeId, inst: InstrumentType) -> Option<StrategyMarketSpec> {
-        self.spec_provider
-            .and_then(|p| p.market_spec(ex, self.symbol, inst))
+    /// 当注入了 `MarketSpecProvider` 时严格 Fail-Closed：缺失规格直接返回 `None`。
+    fn spec(&self, ex: ExchangeId, inst: InstrumentType) -> Option<Option<StrategyMarketSpec>> {
+        match self.spec_provider {
+            Some(p) => p.market_spec(ex, self.symbol, inst).map(Some),
+            None => Some(None),
+        }
     }
 }
 
@@ -188,6 +191,9 @@ impl DislocationWickSniperStrategy {
 
     /// 检测目标从盘向下插针机会：`legs[0]` 先行吃入目标从盘低价买单（现货买单自动配平扣减基础币手续费），`legs[1]` 在主交易所卖出对冲锁仓。
     fn evaluate_downward_wick(ctx: &DislocationEvalContext<'_>) -> Option<ArbitrageOpportunity> {
+        if !ctx.target_book.has_multi_level_l2() {
+            return None;
+        }
         if ctx
             .store
             .detect_adverse_toxic_jump(ctx.primary_anchor, ctx.symbol, Side::Sell, ctx.now_ms)
@@ -205,8 +211,8 @@ impl DislocationWickSniperStrategy {
         }
 
         let (hedge_inst, hedge_book, _) = Self::select_anchor_sell_hedge(ctx, probe_buy.base_qty)?;
-        let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst);
-        let anchor_spec = ctx.spec(ctx.primary_anchor, hedge_inst);
+        let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst)?;
+        let anchor_spec = ctx.spec(ctx.primary_anchor, hedge_inst)?;
         let buy_fee_rate = ctx.exchanges.taker_fee_rate(ctx.target_ex, ctx.target_inst);
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
@@ -304,6 +310,20 @@ impl DislocationWickSniperStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: if ctx.target_inst == InstrumentType::Perp
+                || hedge_inst == InstrumentType::Perp
+            {
+                ExitPlan::derive_for_opportunity(
+                    AlgorithmId::DislocationWickSniper,
+                    net_bps,
+                    Some(gross_bps),
+                    total_friction_bps,
+                )
+            } else {
+                None
+            },
+            cost_breakdown: None,
         })
     }
 
@@ -354,8 +374,8 @@ impl DislocationWickSniperStrategy {
             return None;
         }
         let (buy_inst, hedge_book, _) = Self::select_anchor_buy_hedge(ctx, raw_approx_qty)?;
-        let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst);
-        let anchor_spec = ctx.spec(ctx.primary_anchor, buy_inst);
+        let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst)?;
+        let anchor_spec = ctx.spec(ctx.primary_anchor, buy_inst)?;
         let anchor_buy_fee_rate = ctx.exchanges.taker_fee_rate(ctx.primary_anchor, buy_inst);
         let sized = compute_matched_dual_leg_sizing(
             raw_approx_qty,
@@ -467,6 +487,20 @@ impl DislocationWickSniperStrategy {
                 ),
             ],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: if ctx.target_inst == InstrumentType::Perp
+                || buy_inst == InstrumentType::Perp
+            {
+                ExitPlan::derive_for_opportunity(
+                    AlgorithmId::DislocationWickSniper,
+                    net_bps,
+                    Some(gross_bps),
+                    total_friction_bps,
+                )
+            } else {
+                None
+            },
+            cost_breakdown: None,
         })
     }
 

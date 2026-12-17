@@ -25,8 +25,8 @@ use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::positions::{DirectionalLivePosition, HedgedPosition, PositionPersistHook};
 use crate::types::{
-    split_symbol, ExchangeId, InstrumentType, MakerOrderProgress, OrderDeliveryCertainty,
-    OrderRequest, OrderType, Side, StrategyKind,
+    split_symbol, AlgorithmId, ExchangeId, ExitPlan, InstrumentType, MakerOrderProgress,
+    OrderDeliveryCertainty, OrderRequest, OrderType, Side, StrategyKind,
 };
 
 const EXEC_WAL_TABLE: TableDefinition<&str, &str> = TableDefinition::new("arb_worker_exec_wal_v7");
@@ -59,6 +59,18 @@ pub struct InFlightDualLegWalRecord {
     pub intent_id: Uuid,
     pub instance_id: Option<String>,
     pub strategy: StrategyKind,
+    /// 强类型子策略算法枚举（用于重启后严格按 `PositionLifecycle` 还原持仓，绝不靠字符串前缀猜）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<AlgorithmId>,
+    /// 建仓时锁定的扣费感知 `ExitPlan`（重启恢复原样重建，绝不硬编码 18 bps）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_plan: Option<ExitPlan>,
+    /// 标识本条 WAL 是否为退场平仓意图（崩溃重启时用于核销目标持仓的 `Closing` 状态）。
+    #[serde(default)]
+    pub is_exit_intent: bool,
+    /// 若为退场平仓 WAL，关联被平持仓 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_position_id: Option<Uuid>,
     pub route_key: String,
     /// 本次交易机会计划总腿数（`1` / `2` / `3`），彻底封死 Maker 首腿或三角第 0 跳崩溃时因 `legs.len() == 1` 被误判为单腿策略漏平！
     #[serde(default)]
@@ -108,6 +120,16 @@ pub struct OrphanRecoveryReport {
     pub intent_id: Uuid,
     pub instance_id: Option<String>,
     pub strategy: StrategyKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<AlgorithmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_plan: Option<ExitPlan>,
+    #[serde(default)]
+    pub is_exit_intent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_position_id: Option<Uuid>,
+    #[serde(default)]
+    pub dispatched_at_ms: i64,
     pub route_key: String,
     pub expected_legs_count: usize,
     pub scoped_accounts: BTreeMap<ExchangeId, String>,
@@ -473,6 +495,11 @@ impl ExecutionCrashWal {
             intent_id: rec.intent_id,
             instance_id: rec.instance_id.clone(),
             strategy: rec.strategy,
+            algorithm: rec.algorithm,
+            exit_plan: rec.exit_plan.clone(),
+            is_exit_intent: rec.is_exit_intent,
+            target_position_id: rec.target_position_id,
+            dispatched_at_ms: rec.dispatched_at_ms,
             route_key: rec.route_key.clone(),
             expected_legs_count: rec.resolved_expected_legs_count(),
             scoped_accounts: rec.scoped_accounts.clone(),
@@ -1057,6 +1084,10 @@ mod tests {
                 intent_id,
                 instance_id: Some("inst-spatial-btc-live".into()),
                 strategy: StrategyKind::Spatial,
+                algorithm: Some(AlgorithmId::PerpSpatialTaker),
+                exit_plan: None,
+                is_exit_intent: false,
+                target_position_id: None,
                 route_key: "spatial:binance->okx:BTC/USDT".into(),
                 expected_legs_count: 2,
                 scoped_accounts: BTreeMap::new(),
@@ -1160,6 +1191,10 @@ mod tests {
             intent_id: Uuid::new_v4(),
             instance_id: Some("inst-maker-okx".into()),
             strategy: StrategyKind::Spatial,
+            algorithm: Some(AlgorithmId::SpatialMakerTaker),
+            exit_plan: None,
+            is_exit_intent: false,
+            target_position_id: None,
             route_key: "maker_taker:ETH/USDT:okx:binance".into(),
             expected_legs_count: 2,
             scoped_accounts: BTreeMap::new(),
@@ -1213,6 +1248,10 @@ mod tests {
             intent_id,
             instance_id: Some("inst-rb-safe".into()),
             strategy: StrategyKind::Spatial,
+            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            exit_plan: None,
+            is_exit_intent: false,
+            target_position_id: None,
             route_key: "spatial:binance->okx:BTC/USDT".into(),
             expected_legs_count: 2,
             scoped_accounts: BTreeMap::new(),
@@ -1332,6 +1371,10 @@ mod tests {
             intent_id: Uuid::new_v4(),
             instance_id: Some("inst-fail-closed".into()),
             strategy: StrategyKind::Spatial,
+            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            exit_plan: None,
+            is_exit_intent: false,
+            target_position_id: None,
             route_key: "spatial:binance->okx:ETH/USDT".into(),
             expected_legs_count: 2,
             scoped_accounts: BTreeMap::new(),

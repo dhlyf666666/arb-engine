@@ -427,9 +427,6 @@ impl MarketStore {
         ask: PriceLevel,
         timestamp_ms: i64,
     ) {
-        if !is_tier1_anchor_venue(exchange) {
-            return;
-        }
         let bid_px = decimal_to_f64_fast(bid.price);
         let ask_px = decimal_to_f64_fast(ask.price);
         let mid = (bid_px + ask_px) * 0.5;
@@ -453,12 +450,14 @@ impl MarketStore {
             ring.push(timestamp_ms, mid, obi);
             ring.velocity_bps_per_sec(timestamp_ms)
         };
-        if let Some(vel) = sampled_vel {
-            let epoch = (timestamp_ms.max(0) as u64) / ANCHOR_VELOCITY_BUCKET_MS;
-            let vel_centi_bps = ((vel.max(0.0) * 100.0).round() as u64).min(0x00FF_FFFF);
-            let packed = (epoch << 24) | vel_centi_bps;
-            let bucket_idx = (epoch as usize) & (ANCHOR_VELOCITY_BUCKETS - 1);
-            self.anchor_velocity_buckets[bucket_idx].fetch_max(packed, Ordering::Relaxed);
+        if is_tier1_anchor_venue(exchange) {
+            if let Some(vel) = sampled_vel {
+                let epoch = (timestamp_ms.max(0) as u64) / ANCHOR_VELOCITY_BUCKET_MS;
+                let vel_centi_bps = ((vel.max(0.0) * 100.0).round() as u64).min(0x00FF_FFFF);
+                let packed = (epoch << 24) | vel_centi_bps;
+                let bucket_idx = (epoch as usize) & (ANCHOR_VELOCITY_BUCKETS - 1);
+                self.anchor_velocity_buckets[bucket_idx].fetch_max(packed, Ordering::Relaxed);
+            }
         }
     }
 
@@ -977,7 +976,7 @@ impl MarketStore {
         Ok(())
     }
 
-    /// 检测一线主盘在过去 350ms 内是否正在发生不利于 `hedge_side` 对冲方向的单边强平/毒流急跳；命中时返回急跳幅度（bps）。
+    /// 检测任意交易所（覆盖全部 6 家交易所，含 Hyperliquid/Hotcoin/Astralx）在过去 350ms 内是否正在发生不利于 `hedge_side` 对冲方向的单边强平/毒流急跳；命中时返回急跳幅度（bps）。
     pub fn detect_adverse_toxic_jump(
         &self,
         anchor_ex: ExchangeId,
@@ -985,9 +984,6 @@ impl MarketStore {
         hedge_side: Side,
         now_ms: i64,
     ) -> Option<Decimal> {
-        if !is_tier1_anchor_venue(anchor_ex) {
-            return None;
-        }
         let sym_id_opt = self.interner.lookup(symbol);
         for inst in [InstrumentType::Perp, InstrumentType::Spot] {
             let jump_opt = if let Some(sym_id) = sym_id_opt {
@@ -1103,16 +1099,13 @@ impl MarketStore {
     }
 
     /// 严格故障闭合（Fail-Closed）查询 `1 USDC` 折合 `USDT` 汇率：
-    /// - 若任意锚定所存在 `USDC/USDT` 盘口但价格跌破 `0.97` 或升破 `1.03`（脱锚），立即返回 `None` 熔断拒单（绝不回退 `1.0`）！
-    /// - 若已加载的 `USDC/USDT` 盘口全部超时过期，或实盘（`has_live_ws_books == true`）尚未订阅水合 `USDC/USDT`，同样返回 `None`！
-    /// - 仅在纯离线合成单测（未接入任何 `LiveWs` 流且未显式注入 `USDC/USDT` 夹具）下返回 `Some(1.0)`。
+    /// - 若任意锚定所存在新鲜 `USDC/USDT` 盘口且价格位于 `[0.97, 1.03]` 理性区间，返回其中间价；
+    /// - 若无盘口、盘口超时过期或发生脱锚，一律返回 `None` 熔断拒单（严禁静默回退 `1.0`）。
     pub fn try_usdc_to_usdt_rate_at(&self, now_ms: i64) -> Option<Decimal> {
-        let mut saw_any_peg_book = false;
         for ex in [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit] {
             let Some(book) = self.get_book(ex, "USDC/USDT", InstrumentType::Spot) else {
                 continue;
             };
-            saw_any_peg_book = true;
             if now_ms < book.timestamp_ms
                 || now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS
             {
@@ -1124,11 +1117,7 @@ impl MarketStore {
             }
             return Some(mid);
         }
-        if saw_any_peg_book || self.has_live_ws_books.load(Ordering::Relaxed) {
-            None
-        } else {
-            Some(Decimal::ONE)
-        }
+        None
     }
 
     /// 查询 `1 USDC` 折合 `USDT` 汇率；若处于脱锚或实盘未水合态返回 `Decimal::ZERO`（下游严格优先调用 `try_usdc_to_usdt_rate_at`）。

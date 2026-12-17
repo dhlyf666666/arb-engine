@@ -44,20 +44,13 @@ use crate::risk::RiskEngine;
 use crate::runtime::{ClusterRuntime, LatencyStage};
 use crate::strategy::StrategyEngine;
 use crate::types::{
-    AccountFeeOverride, AlgorithmId, ArbitrageOpportunity, ExchangeId, ExecutionReport,
+    AccountFeeOverride, ArbitrageOpportunity, ExchangeId, ExecutionReport,
     ExecutionStatus, InstrumentType, LegExecutionResult, NodeRole, OrderDeliveryCertainty,
     StrategyAssignmentLease, StrategyKind, WorkerControlCommand, WorkerControlCommandAck,
 };
 use arb_oms::order_fsm::{OrderFsmUpdateInput, OrderLifecycleState};
 use arb_venues::user_stream::PrivateUserStreamEvent;
 
-const DEDUP_WINDOW_QUANT_XS_MS: i64 = 180_000;
-const DEDUP_WINDOW_QUANT_BREAKOUT_MS: i64 = 60_000;
-const DEDUP_WINDOW_QUANT_HL_CASCADE_MS: i64 = 45_000;
-const DEDUP_WINDOW_QUANT_OBI_MS: i64 = 20_000;
-const DEDUP_WINDOW_FUNDING_MS: i64 = 120_000;
-const DEDUP_WINDOW_SPATIAL_MS: i64 = 1_500;
-const DEDUP_STATIC_SPREAD_SUPPRESS_MS: i64 = 60_000;
 const CANARY_LIVE_MAX_NOTIONAL_USD: i64 = 250;
 /// 实盘单笔开仓名义金额随机微抖动幅度上限（`±300 bps` 即 `±3.00%`），消除固定整数金额机械套利指纹。
 const LIVE_NOTIONAL_JITTER_MAX_BPS: i64 = 300;
@@ -218,6 +211,10 @@ impl WorkerExecutionNode {
         coordinator.attach_position_manager(position_mgr.clone());
         coordinator.attach_oms_accounting(oms.clone());
         coordinator.attach_catalog(catalog.clone());
+        // 统一退场门禁：将 Crash-WAL、独立逃生限频与 OrderFsmRegistry 注入 PositionManager（P0 #8）
+        position_mgr.attach_crash_wal(exec_wal.clone());
+        position_mgr.attach_risk_engine(risk_engine.clone());
+        position_mgr.attach_order_fsm(coordinator.order_fsm().clone());
 
         let cluster = ClusterRuntime::new(NodeRole::StrategyShard, cfg.cluster.worker_shards);
         let triangles: Vec<(String, String, String)> = cfg
@@ -1344,6 +1341,10 @@ impl WorkerExecutionNode {
         if !self.are_escape_exits_allowed() {
             return;
         }
+        // 按 `(position_id, settlement_ts)` 幂等结算整点离散资金费，避免 Worker 侧 `accrued_funding_usd` 恒为 0 且杜绝高频脉冲重复计息（P0 #7）
+        let _ = self
+            .position_mgr
+            .settle_funding_interval(&self.store, &self.portfolio);
         let auto_exit_ids = self.position_mgr.mark_to_market(
             &self.store,
             self.config_mgr
@@ -1367,10 +1368,10 @@ impl WorkerExecutionNode {
             {
                 continue;
             }
-            // 在 Kill-Switch / 排空 / 控制面失联暂停新单期间，仅放行 <15% 强平护盾与基差止损逃生退场，不执行低年化折腾换仓
+            // 在 Kill-Switch / 排空 / 控制面失联暂停新单期间，放行 <15% 强平护盾与全部非吃息对冲仓（基差/双永续/挂单/插针）的 ExitPlan 只减仓收敛退场
             if entries_paused
                 && pos.distance_to_liq_pct >= dec!(15.0)
-                && !pos.is_basis_reversion()
+                && pos.is_funding()
             {
                 continue;
             }
@@ -1601,6 +1602,9 @@ mod leverage_tests {
                 leg(ExchangeId::Hyperliquid, "ATOM/USDT"),
             ],
             detected_at_ms: 0,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         let first = (instance.into(), ExchangeId::Binance, "ATOM/USDT".into());
         let second = (instance.into(), ExchangeId::Hyperliquid, "ATOM/USDT".into());

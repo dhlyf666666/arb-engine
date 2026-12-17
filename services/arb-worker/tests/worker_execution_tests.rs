@@ -16,6 +16,14 @@ use arb_worker::types::{
     ExchangeId, FeedSource, InstrumentType, OrderBookSnapshot, PriceLevel, SandboxStatus,
 };
 
+fn paper_l2_worker_config() -> SystemConfig {
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.strategies.spatial.enabled = true;
+    cfg.strategies.triangular.enabled = true;
+    cfg.strategies.dislocation.enabled = true;
+    cfg
+}
+
 fn make_book(
     exchange: ExchangeId,
     symbol: &str,
@@ -24,18 +32,33 @@ fn make_book(
     asks: Vec<(Decimal, Decimal)>,
     ts_ms: i64,
 ) -> OrderBookSnapshot {
+    let (bid_levels, ask_levels) = if bids.len() == 1 && asks.len() == 1 && symbol != "USDC/USDT" {
+        let (top_bid, total_bq) = bids[0];
+        let (top_ask, total_aq) = asks[0];
+        let min_px = dec!(0.000000001);
+        let step = ((top_ask - top_bid).abs() / dec!(2)).max(min_px);
+        let b_lvl = (total_bq / dec!(5)).normalize();
+        let a_lvl = (total_aq / dec!(5)).normalize();
+        (
+            (0..5i64)
+                .map(|i| PriceLevel::new((top_bid - step * Decimal::from(i)).max(min_px), b_lvl))
+                .collect(),
+            (0..5i64)
+                .map(|i| PriceLevel::new(top_ask + step * Decimal::from(i), a_lvl))
+                .collect(),
+        )
+    } else {
+        (
+            bids.into_iter().map(|(p, q)| PriceLevel::new(p, q)).collect(),
+            asks.into_iter().map(|(p, q)| PriceLevel::new(p, q)).collect(),
+        )
+    };
     OrderBookSnapshot {
         exchange,
         symbol: symbol.to_string(),
         instrument,
-        bids: bids
-            .into_iter()
-            .map(|(p, q)| PriceLevel::new(p, q))
-            .collect(),
-        asks: asks
-            .into_iter()
-            .map(|(p, q)| PriceLevel::new(p, q))
-            .collect(),
+        bids: bid_levels,
+        asks: ask_levels,
         timestamp_ms: ts_ms,
         sequence: 1,
         source: FeedSource::Simulated,
@@ -98,7 +121,7 @@ fn test_split_brain_lease_fencer_autonomous_ttl_safe_hold() {
 
 #[tokio::test]
 async fn test_worker_execution_node_sharded_arbitrage_and_single_leg_rollback() {
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
 
     node.store.update_book(make_book(
@@ -133,7 +156,7 @@ async fn test_worker_execution_node_sharded_arbitrage_and_single_leg_rollback() 
 
 #[tokio::test]
 async fn test_headless_worker_probe_router_exposes_only_health_and_metrics() {
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let app = build_worker_probe_router(WorkerHttpState {
         node_id: "worker-tokyo-01".to_string(),
         region: "ap-northeast-1".to_string(),
@@ -180,7 +203,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
         WorkerNodeStatus, WorkerRuntimeConfigSync,
     };
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let sync = WorkerCommandSyncResponse {
         ok: true,
         node_id: "worker-tokyo-01".to_string(),
@@ -332,7 +355,7 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
         WorkerCommandSyncResponse, WorkerNodeStatus,
     };
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
 
     // Lease ONLY OKX BTC/USDT FundingRate (`allowed_exchanges = [Okx]`) onto this worker node
@@ -381,10 +404,10 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
     };
     apply_control_plane_sync(&node, &sync);
 
-    // Seed lucrative FundingRate on Binance BTC/USDT (18 bps/8h) AND OKX BTC/USDT (15 bps/8h, clears 4-leg round-trip fees + 25% net APR floor)
+    // Seed lucrative FundingRate on Binance BTC/USDT (40 bps/8h) AND OKX BTC/USDT (36 bps/8h, clears 2x VIP0 conservative cost)
     for (ex, rate) in [
-        (ExchangeId::Binance, dec!(0.0018)),
-        (ExchangeId::Okx, dec!(0.0015)),
+        (ExchangeId::Binance, dec!(0.0040)),
+        (ExchangeId::Okx, dec!(0.0036)),
     ] {
         node.store.update_book(make_book(
             ex,
@@ -448,7 +471,7 @@ async fn test_hotcoin_worker_ws_tuple_funding_and_stale_book_rejection() {
     }
 
     // 验证盘口过期 (>12s) 时执行节点绝不产生虚假跨所套利信号
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
     node.store.update_book(make_book(
         ExchangeId::Binance,
@@ -482,7 +505,7 @@ fn test_zero_copy_bbo_monotonic_merge_and_direct_shard_routing() {
     };
     use arb_worker::market::okx::{build_okx_inst_lookup, ingest_okx_ws_frame};
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
     let syms = vec!["BTC/USDT".to_string()];
 
@@ -653,27 +676,19 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
         discover_cycles_from_symbols, TriangularArbitrageStrategy,
     };
     use arb_worker::types::{
-        FeedSource, FundingRateTick, OrderBookSnapshot, PlacementPolicy, PriceLevel,
-        StrategyAssignmentLease,
+        FeedSource, FundingRateTick, PlacementPolicy, StrategyAssignmentLease,
     };
 
     let spatial_detector = SpatialArbitrageStrategy::dynamic();
-    let mut cfg = SystemConfig::paper_sandbox_default();
+    let mut cfg = paper_l2_worker_config();
     cfg.strategies.spatial.min_net_spread_bps = dec!(1.8);
     cfg.strategies.spatial.target_notional_usd = dec!(500);
     cfg.strategies.spatial.symbols = vec!["ARB/USDT".to_string()];
     let store = MarketStore::new();
     let now = 1_752_975_000_000i64;
 
-    let mk_book = |ex, sym: &str, inst, bid, ask| OrderBookSnapshot {
-        exchange: ex,
-        symbol: sym.to_string(),
-        instrument: inst,
-        bids: vec![PriceLevel::new(bid, dec!(5000))],
-        asks: vec![PriceLevel::new(ask, dec!(5000))],
-        timestamp_ms: now,
-        sequence: 1,
-        source: FeedSource::Simulated,
+    let mk_book = |ex, sym: &str, inst, bid: Decimal, ask: Decimal| {
+        make_book(ex, sym, inst, vec![(bid, dec!(5000))], vec![(ask, dec!(5000))], now)
     };
 
     // 1. Sub-Spot-Taker spread (~30 bps): Spot Taker-Taker 4-leg round-trip (2*(10+20)=60 bps fees) CANNOT profit,
@@ -784,8 +799,8 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Bybit,
         symbol: "ARB/USDT".to_string(),
-        funding_rate: dec!(-0.000850),
-        mark_price: dec!(1.0001),
+        funding_rate: dec!(-0.001600),
+        mark_price: dec!(1.0000),
         index_price: dec!(1.0000),
         next_funding_time_ms: now + 900_000,
         timestamp_ms: now,
@@ -794,7 +809,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hotcoin,
         symbol: "ARB/USDT".to_string(),
-        funding_rate: dec!(0.000750),
+        funding_rate: dec!(0.001600),
         mark_price: dec!(1.0000),
         index_price: dec!(1.0000),
         next_funding_time_ms: now + 900_000,
@@ -938,6 +953,9 @@ fn test_worker_astralx_usdt_filter_and_zero_hop_multi_algo_decay_probe() {
             },
         ],
         detected_at_ms: now,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     let mt_net = measure_opportunity_current_net_bps(&store, &maker_taker_opp).unwrap();
     assert_eq!(mt_net.round_dp(2), dec!(6.20));
@@ -982,25 +1000,29 @@ fn test_worker_quant_strategies_and_snappy_parquet_feature_alignment() {
     let quant = QuantAlphaEngine::new_with_horizons(5_000, 15_000);
     let store = MarketStore::new();
     let cfg = SystemConfig::default();
+    let pf = arb_worker::execution::portfolio::AccountPortfolio::new_paper(
+        &cfg.paper,
+        &cfg.exchanges.enabled_exchanges(),
+    );
     let syms = vec!["SOL/USDT".to_string(), "ETH/USDT".to_string()];
-    let t0 = Utc::now().timestamp_millis() - 95_000;
+    let t0 = Utc::now().timestamp_millis() - 335_000;
 
-    // Causal 5s sampling across 0..90s warms full 1m (>=12 bars & >=55s) before step 13 dip AND matures +15s label horizon!
+    // Causal 5s sampling across 0..330s warms full 5m (>=60 bars & >=285s) before step 61 dip AND matures +15s label horizon!
     let mut obi_triggered = false;
-    for step in 0..18 {
+    for step in 0..66 {
         let ts = t0 + (step as i64) * 5_000;
-        let sol_px = if step < 13 {
+        let sol_px = if step < 61 {
             if step % 2 == 0 {
                 dec!(150.00)
             } else {
                 dec!(150.02)
             }
-        } else if step == 13 {
-            dec!(149.00)
+        } else if step == 61 {
+            dec!(147.20)
         } else {
             dec!(149.40)
         };
-        let (bid_q, ask_q) = if step < 13 {
+        let (bid_q, ask_q) = if step < 61 {
             (dec!(100), dec!(100))
         } else {
             (dec!(950), dec!(120))
@@ -1021,7 +1043,7 @@ fn test_worker_quant_strategies_and_snappy_parquet_feature_alignment() {
             vec![(dec!(3400.4), dec!(50))],
             ts,
         ));
-        if let Some((snaps, sigs)) = quant.poll_cycle(&syms, &store, &cfg.exchanges, ts) {
+        if let Some((snaps, sigs)) = quant.poll_cycle(&syms, &store, &cfg.exchanges, &pf, ts) {
             collector.ingest_snapshots(&snaps, ts);
             if sigs
                 .iter()
@@ -1060,7 +1082,7 @@ fn test_asymmetric_book_staleness_and_toxic_anchor_jump_shield() {
     use arb_worker::types::Side;
 
     let store = MarketStore::new();
-    let cfg = SystemConfig::paper_sandbox_default();
+    let cfg = paper_l2_worker_config();
     let now = 1_760_000_000_000i64;
 
     // 1. LiveWs asymmetric clock: Tier-2 Hotcoin resting book at 2,800ms (with fresh WS heartbeat) is valid,
@@ -1081,8 +1103,8 @@ fn test_asymmetric_book_staleness_and_toxic_anchor_jump_shield() {
         ExchangeId::Binance,
         "BTC/USDT",
         InstrumentType::Perp,
-        vec![(dec!(95200), dec!(5))],
-        vec![(dec!(95210), dec!(5))],
+        vec![(dec!(95300), dec!(5))],
+        vec![(dec!(95310), dec!(5))],
         now - 700,
     );
     bn_stale.source = FeedSource::LiveWs;
@@ -1100,13 +1122,23 @@ fn test_asymmetric_book_staleness_and_toxic_anchor_jump_shield() {
         "Stalled 700ms Binance BTC/USDT LiveWs book must never trigger ghost arbitrage"
     );
 
-    // Refresh Binance to now -> signal appears; then inject -10 bps waterfall drop in 120ms -> toxic shield blocks!
+    // Refresh Binance to now (fresh L2 + BBO) -> signal appears; then inject -10 bps waterfall drop in 120ms -> toxic shield blocks!
+    let mut bn_fresh = make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(95300), dec!(8))],
+        vec![(dec!(95310), dec!(8))],
+        now,
+    );
+    bn_fresh.source = FeedSource::LiveWs;
+    store.update_book(bn_fresh);
     store.update_bbo(BboUpdate {
         exchange: ExchangeId::Binance,
         symbol: "BTC/USDT",
         instrument: InstrumentType::Perp,
-        best_bid: PriceLevel::new(dec!(95200), dec!(8)),
-        best_ask: PriceLevel::new(dec!(95210), dec!(8)),
+        best_bid: PriceLevel::new(dec!(95300), dec!(8)),
+        best_ask: PriceLevel::new(dec!(95310), dec!(8)),
         timestamp_ms: now,
         sequence: 10,
     });
@@ -1337,6 +1369,9 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
             },
         ],
         detected_at_ms: now,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
 
     // Anchor already moved down to 0.9990 -> immediate cancel, 0 fill, 0 hedge!
@@ -1390,7 +1425,7 @@ async fn test_dynamic_1h_cross_perp_funding_basis_mr_exit_and_wallet_gate() {
     use arb_worker::strategy::funding::FundingRateStrategy;
     use arb_worker::types::{AssetWalletStatus, FundingRateTick};
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
 
     // 1. Dynamic 1h funding on Binance (+4 bps/1h = 96 bps/day = 350.4% APR) vs 8h Bybit (+1 bps/8h = 3 bps/day = 10.95% APR)
@@ -1553,7 +1588,7 @@ fn test_worker_hyperliquid_eip712_fx_and_1h_funding() {
     let signed = signer.sign_order_action(&wire, 1_735_000_000_000, None, true).unwrap();
     assert!(matches!(signed.signature.v, 27 | 28));
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
     node.store.update_book(make_book(
         ExchangeId::Binance,
@@ -1636,7 +1671,7 @@ fn test_worker_hyperliquid_eip712_fx_and_1h_funding() {
 fn test_worker_hyperliquid_onchain_liquidation_cascade() {
     use arb_worker::types::OnchainPerpTelemetry;
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let cfg = node.config_mgr.get();
     let symbols = vec!["SOL/USDT".to_string()];
     let base_ts = Utc::now().timestamp_millis() - 150_000;
@@ -1669,11 +1704,19 @@ fn test_worker_hyperliquid_onchain_liquidation_cascade() {
         }
         let _ = node
             .quant_engine
-            .poll_cycle(&symbols, &node.store, &cfg.exchanges, ts);
+            .poll_cycle(&symbols, &node.store, &cfg.exchanges, &node.portfolio, ts);
     }
 
     let flush_ts = base_ts + 6 * 16_000;
     let flush_px = dec!(146.20);
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        flush_ts,
+    ));
     node.store.update_onchain_telemetry(OnchainPerpTelemetry {
         exchange: ExchangeId::Hyperliquid,
         symbol: "SOL/USDT".to_string(),
@@ -1700,7 +1743,7 @@ fn test_worker_hyperliquid_onchain_liquidation_cascade() {
     }
     let (_, quant_opps) = node
         .quant_engine
-        .poll_cycle(&symbols, &node.store, &cfg.exchanges, flush_ts)
+        .poll_cycle(&symbols, &node.store, &cfg.exchanges, &node.portfolio, flush_ts)
         .expect("16s elapsed poll_cycle must evaluate");
     assert!(
         quant_opps
@@ -1781,7 +1824,7 @@ fn test_worker_per_lease_loss_budget_parsing_and_sub_heartbeat_cutoff() {
     assert_eq!(budgets.get("strat-a-guarded"), Some(&dec!(5.00)));
     assert!(!budgets.contains_key("strat-b-unlimited"));
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     node.sync_lease_loss_budgets(budgets, true);
     assert!(!node.is_lease_loss_budget_exhausted("strat-a-guarded"));
     assert!(!node.is_lease_loss_budget_exhausted("strat-b-unlimited"));
@@ -1949,7 +1992,15 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
         }
     });
     let (sync, meta) = parse_sync_response_metadata(raw_sync).expect("parse sync metadata");
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        now,
+    ));
     for (sym, px) in [("ATOM/USDT", dec!(1.00)), ("ADA/USDT", dec!(0.125))] {
         for ex in [ExchangeId::Binance, ExchangeId::Hyperliquid] {
             node.store.update_book(make_book(
@@ -1980,7 +2031,7 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
     );
 
     // 4. Tier-1 CEX (Binance) Post-Only Maker -> Hyperliquid IOC Taker hedge is generated
-    let mut sys_cfg = SystemConfig::paper_sandbox_default();
+    let mut sys_cfg = paper_l2_worker_config();
     sys_cfg.exchanges.hyperliquid.enabled = true;
     sys_cfg.strategies.spatial.symbols = vec!["LINK/USDT".to_string()];
     sys_cfg.strategies.spatial.min_net_spread_bps = dec!(4.0);
@@ -2092,6 +2143,9 @@ fn make_live_perp_test_opp(
             },
         ],
         detected_at_ms: now_ms,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     }
 }
 
@@ -2435,7 +2489,7 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hyperliquid,
         symbol: "ATOM/USDT".to_string(),
-        funding_rate: dec!(-0.00018),
+        funding_rate: dec!(-0.00050),
         mark_price: dec!(5.0005),
         index_price: dec!(5.0005),
         next_funding_time_ms: now + 40 * 60_000,
@@ -2465,10 +2519,18 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
     );
 
     // 2. 进入整点结算前 10 分钟窗口 -> 触发建仓，且实盘协调器自动将 Binance 腿置为 Post-Only Maker 被动挂单！
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        now,
+    ));
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hyperliquid,
         symbol: "ATOM/USDT".to_string(),
-        funding_rate: dec!(-0.00028),
+        funding_rate: dec!(-0.00045),
         mark_price: dec!(5.0005),
         index_price: dec!(5.0005),
         next_funding_time_ms: now + 10 * 60_000,
@@ -2558,6 +2620,14 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
         .record_hedged_opportunity_entry(hl_long_bn_short, &rep, &store);
     assert_eq!(node.position_mgr.open_count(), 1);
     let small_pos_store = MarketStore::new();
+    small_pos_store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        now,
+    ));
     small_pos_store.set_funding_interval_hours(ExchangeId::Hyperliquid, "ATOM/USDT", 1);
     small_pos_store.set_funding_interval_hours(ExchangeId::Binance, "ATOM/USDT", 8);
     for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
@@ -2676,6 +2746,9 @@ async fn test_funding_entry_exit_pnl_and_cross_stablecoin_fx_accounting() {
             },
         ],
         detected_at_ms: now,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     let mut open_rep = node.coordinator.execute_opportunity(&funding_opp).await;
     assert_eq!(open_rep.status, arb_worker::types::ExecutionStatus::Filled);
@@ -2772,7 +2845,7 @@ async fn test_funding_entry_exit_pnl_and_cross_stablecoin_fx_accounting() {
     node.store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hyperliquid,
         symbol: "OP/USDT".to_string(),
-        funding_rate: dec!(-0.00032), // Long receives +3.2 bps/1h (< 3.5 bps BN 8h charge at coincident boundary, but +38.4 bps > friction post-boundary!)
+        funding_rate: dec!(-0.00052), // Long receives +5.2 bps/1h (< 6.0 bps BN 8h charge at coincident boundary, clears 2x VIP0 cost post-boundary!)
         mark_price: dec!(1.0000),
         index_price: dec!(1.0000),
         next_funding_time_ms: t2 + 10 * 60_000,
@@ -2782,7 +2855,7 @@ async fn test_funding_entry_exit_pnl_and_cross_stablecoin_fx_accounting() {
     node.store.update_funding(FundingRateTick {
         exchange: ExchangeId::Binance,
         symbol: "OP/USDT".to_string(),
-        funding_rate: dec!(-0.00035), // Short PAYS -3.5 bps at the SAME 08:00 UTC boundary!
+        funding_rate: dec!(-0.00060), // Short PAYS -6.0 bps at the SAME 08:00 UTC boundary!
         mark_price: dec!(1.0000),
         index_price: dec!(1.0000),
         next_funding_time_ms: t2 + 10 * 60_000,
@@ -2805,6 +2878,24 @@ async fn test_funding_entry_exit_pnl_and_cross_stablecoin_fx_accounting() {
     );
 
     // Once 08:00 UTC passes (BN next settlement is +7h10m away, HL next settlement is +10m away), entry is safe and fires!
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        t2 + 1_000,
+    ));
+    node.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "OP/USDT".to_string(),
+        funding_rate: dec!(-0.00048),
+        mark_price: dec!(1.0000),
+        index_price: dec!(1.0000),
+        next_funding_time_ms: t2 + 10 * 60_000,
+        timestamp_ms: t2 + 1_000,
+        source: FeedSource::LiveWs,
+    });
     node.store.update_funding(FundingRateTick {
         exchange: ExchangeId::Binance,
         symbol: "OP/USDT".to_string(),
@@ -2873,7 +2964,7 @@ async fn test_lead_maker_basis_reversion_triple_barrier_and_50col_parquet() {
 
     // 2. Verify lead_basis_mr full-cycle signal -> entry (-fees) -> 82% reversion auto-close (+profit)
     let spatial_detector = SpatialArbitrageStrategy::dynamic();
-    let mut sys_cfg = SystemConfig::paper_sandbox_default();
+    let mut sys_cfg = paper_l2_worker_config();
     sys_cfg.exchanges.hyperliquid.enabled = true;
     sys_cfg.exchanges.hyperliquid.maker_fee_bps = dec!(1.5);
     sys_cfg.exchanges.hyperliquid.perp_taker_fee_bps = dec!(4.5);
@@ -2910,6 +3001,14 @@ async fn test_lead_maker_basis_reversion_triple_barrier_and_50col_parquet() {
     );
 
     // Dislocate HL Perp -32 bps cheaper than Binance Perp (clears 4-leg lifecycle fees + exit half-spread ~21.0 bps at 82% capture)
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(500_000))],
+        vec![(dec!(1.0001), dec!(500_000))],
+        now,
+    ));
     node.store.update_book(make_book(
         ExchangeId::Hyperliquid,
         "ETC/USDT",
@@ -3028,6 +3127,9 @@ async fn test_lead_maker_basis_reversion_triple_barrier_and_50col_parquet() {
             reduce_only: false,
         }],
         detected_at_ms: now + 6_000,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     let dir_entry = node.coordinator.execute_opportunity(&dir_opp).await;
     assert_eq!(dir_entry.status, ExecutionStatus::Filled);
@@ -3166,7 +3268,10 @@ async fn test_high_volume_symbol_normalizer_delta_store_and_bounded_outbox_pipel
                 },
             ],
             detected_at_ms: now,
-        };
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
+    };
         let _ = outbox.try_enqueue_opportunity_with_probe(opp, store.clone());
         if idx % 256 == 0 {
             outbox.drain_ingress_and_spawn_probes(true);
@@ -3338,6 +3443,9 @@ async fn test_high_latency_execution_lead_stagger_and_nonblocking_shard_isolatio
             },
         ],
         detected_at_ms: Utc::now().timestamp_millis(),
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     let rep = coord.execute_opportunity(&test_opp).await;
     assert_eq!(rep.status, ExecutionStatus::RolledBack);
@@ -3350,7 +3458,7 @@ async fn test_high_latency_execution_lead_stagger_and_nonblocking_shard_isolatio
     assert_eq!(rep.total_fees_usd, Decimal::ZERO);
 
     // 2. 验证分片非阻塞调度器：即便某笔被动做市挂单驻留 >1,000ms，分片评估仍在微秒/毫秒级立即返回且不阻塞其他币对成交
-    let paper_cfg = SystemConfig::paper_sandbox_default();
+    let paper_cfg = paper_l2_worker_config();
     let node = WorkerExecutionNode::from_system_config(paper_cfg);
     let now = Utc::now().timestamp_millis();
     // BTC 触发被动 Maker-Taker（模拟盘若未吃单将驻留 1,100ms），ETH 触发瞬时双腿套利
@@ -3540,6 +3648,9 @@ fn test_worker_audit_remediations_lease_fencing_breaker_vwap_and_outbox() {
             },
         ],
         detected_at_ms: now,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     assert!(
         !node.verify_preflight_edge_survival(&opp, "live-spatial-1", now),
@@ -3572,8 +3683,20 @@ fn test_worker_audit_remediations_lease_fencing_breaker_vwap_and_outbox() {
         ExchangeId::Binance,
         "SOL/USDT",
         InstrumentType::Spot,
-        vec![(dec!(149.90), dec!(50.0))],
-        vec![(dec!(150.00), dec!(15.0)), (dec!(150.05), dec!(30.0))],
+        vec![
+            (dec!(149.90), dec!(15.0)),
+            (dec!(149.85), dec!(15.0)),
+            (dec!(149.80), dec!(10.0)),
+            (dec!(149.75), dec!(10.0)),
+            (dec!(149.70), dec!(10.0)),
+        ],
+        vec![
+            (dec!(150.00), dec!(15.0)),
+            (dec!(150.05), dec!(30.0)),
+            (dec!(150.10), dec!(10.0)),
+            (dec!(150.15), dec!(10.0)),
+            (dec!(150.20), dec!(10.0)),
+        ],
         now,
     ));
     assert!(
@@ -3707,6 +3830,9 @@ fn test_phase0_3_live_strict_zero_paper_balance_hydration_and_perp_exclusivity()
             },
         ],
         detected_at_ms: now,
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
     };
     assert!(
         node.risk_engine
@@ -3837,7 +3963,7 @@ async fn test_phase0_3_all18_quota_clamp_vwap_verification_and_bounded_64_queue_
     };
     use uuid::Uuid;
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
     node.fencer.acquire_or_renew_monotonic(1, 30_000);
 
@@ -3988,7 +4114,10 @@ async fn test_phase0_3_all18_quota_clamp_vwap_verification_and_bounded_64_queue_
                 },
             ],
             detected_at_ms: now,
-        };
+        intent_kind: arb_worker::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
+    };
         assert!(
             !node.verify_scaled_l2_vwap_depth(&mut scaled_opp, &valid_lease),
             "Post-scale L2 VWAP must reject thin book across {} ({:?})",
@@ -4035,7 +4164,7 @@ async fn test_phase0_3_all18_quota_clamp_vwap_verification_and_bounded_64_queue_
 
     // 4. 64-slot bounded execution queue backpressure shedding: burst 72 distinct symbols synchronously without yielding ->
     // 64 enter the bounded channel, 8 are cleanly shed via TrySendError::Full (0 unbounded tokio::spawn, 0 leaked RAII reservations)!
-    let mut burst_cfg = SystemConfig::paper_sandbox_default();
+    let mut burst_cfg = paper_l2_worker_config();
     burst_cfg.risk.cooldown_ms_per_route = 0;
     let burst_syms: Vec<String> = (0..72).map(|i| format!("COIN{i}/USDT")).collect();
     burst_cfg.symbols = burst_syms.clone();
@@ -4115,7 +4244,7 @@ async fn test_phase0_3_monotonic_lease_fencer_escape_exits_idempotent_commands_a
     assert!(!fencer.is_lease_valid_at(t0 + Duration::from_millis(5_400)));
 
     // 2. Decoupled new_entries_paused vs escape_exits_allowed + Idempotent WorkerControlCommand + OrderFsmRegistry tracking
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     node.fencer.acquire_or_renew_monotonic(10, 30_000);
     let now = Utc::now().timestamp_millis();
 
@@ -4131,7 +4260,7 @@ async fn test_phase0_3_monotonic_lease_fencer_escape_exits_idempotent_commands_a
     }
 
     // Open a 5x Dual-Perp hedged position
-    let open_opp = make_live_perp_test_opp(
+    let mut open_opp = make_live_perp_test_opp(
         "cross_funding:SOL/USDT:binance:bybit",
         "SOL/USDT",
         ExchangeId::Binance,
@@ -4139,6 +4268,8 @@ async fn test_phase0_3_monotonic_lease_fencer_escape_exits_idempotent_commands_a
         ExchangeId::Bybit,
         now,
     );
+    open_opp.legs[0].expected_price = dec!(10.01);
+    open_opp.legs[1].expected_price = dec!(10.00);
     let mut open_rep = node.coordinator.execute_opportunity(&open_opp).await;
     assert_eq!(open_rep.status, arb_worker::types::ExecutionStatus::Filled);
     open_rep.strategy = arb_worker::types::StrategyKind::FundingRate;
@@ -4223,4 +4354,203 @@ async fn test_phase0_3_monotonic_lease_fencer_escape_exits_idempotent_commands_a
         .await;
     assert!(node.is_new_entries_paused());
     assert!(!node.fencer.is_lease_valid_now());
+}
+
+/// 审计回归测试 (P0 #1 / #7 / #9)：验证 PerpSpatialTaker 成交登记、防同币对重复叠加与自动收敛退场；
+/// 同时验证风控拒绝不污染去重表，以及 `funding.max_open_positions` 与 `ReduceOnlyExit` 退场绕过防重复开仓门禁。
+#[tokio::test]
+async fn test_worker_audit_p0_1_p0_7_p0_9_lifecycle_flip_exit_and_post_risk_dedup() {
+    use arb_worker::types::StrategyAssignmentLease;
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.risk.cooldown_ms_per_route = 0;
+    cfg.strategies.spatial.symbols = vec!["SOL/USDT".to_string()];
+    cfg.strategies.spatial.min_net_spread_bps = dec!(5.0);
+    cfg.strategies.spatial.target_notional_usd = dec!(500);
+    cfg.strategies.funding.enabled = false;
+    cfg.strategies.triangular.enabled = false;
+    cfg.strategies.dislocation.enabled = false;
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.okx.enabled = true;
+    cfg.exchanges.hotcoin.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hyperliquid.enabled = false;
+
+    let node = WorkerExecutionNode::from_system_config(cfg);
+    let now = Utc::now().timestamp_millis();
+    let mk_perp_lease = |id: &str, notional: Decimal| StrategyAssignmentLease {
+        instance_id: id.into(),
+        strategy_name: "Perp Spatial Taker".into(),
+        archetype_key: "perp_spatial_taker".into(),
+        stage_key: "production_live".into(),
+        assigned_node_id: Some("w1".into()),
+        pinned_node_id: None,
+        placement_policy: arb_worker::types::PlacementPolicy::LatencyAffinity,
+        primary_venue_affinity: ExchangeId::Binance,
+        lease_epoch: 1,
+        lease_expires_at_ms: now + 60_000,
+        lease_ttl_remaining_ms: 60_000,
+        symbols: vec!["SOL/USDT".into()],
+        account_ids: Vec::new(),
+        primary_exchange: Some(ExchangeId::Binance),
+        target_exchanges: vec![ExchangeId::Okx],
+        allowed_exchanges: vec![ExchangeId::Okx, ExchangeId::Binance],
+        symbol_routing_rules: Vec::new(),
+        depth_tier_key: "l2_top5".into(),
+        min_net_spread_bps: dec!(5.0),
+        order_notional_usd: notional,
+        allocated_capital_usd: dec!(10_000),
+        enabled: true,
+        max_loss_usd: Decimal::ZERO,
+        remaining_loss_budget_usd: None,
+        target_leverage: dec!(3),
+        pause_new_orders: false,
+        claimed_accounts: Default::default(),
+    };
+    let mk_sync = |lease: StrategyAssignmentLease| arb_worker::types::WorkerCommandSyncResponse {
+        ok: true,
+        node_id: "w1".into(),
+        status: arb_worker::types::WorkerNodeStatus::Online,
+        config_version: 1,
+        node_lease_epoch: 1,
+        lease_expires_at_ms: now + 60_000,
+        lease_ttl_remaining_ms: 60_000,
+        drain_requested: false,
+        risk_quota: arb_worker::types::NodeRiskQuota::default(),
+        assigned_leases: vec![lease],
+        pending_sim_scenarios: Vec::new(),
+        control_commands: Vec::new(),
+        runtime_config: None,
+    };
+    arb_worker::agent::apply_control_plane_sync(
+        &node,
+        &mk_sync(mk_perp_lease("inst-perp-spatial", dec!(500))),
+    );
+
+    // 1. P0 #1: PerpSpatialTaker 成交后自动进入 PositionManager，二次同币对评估被防重拦截，价差收敛后自动退出！
+    node.store.update_book(make_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(149.40), dec!(500))],
+        vec![(dec!(149.45), dec!(500))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(150.10), dec!(500))],
+        vec![(dec!(150.15), dec!(500))],
+        now,
+    ));
+    node.evaluate_dirty_batch(&["SOL/USDT".to_string()]).await;
+    assert_eq!(
+        node.position_mgr.open_count(),
+        1,
+        "PerpSpatialTaker fill must register into PositionManager (opps={}, fills={}, notices={:?})",
+        node.opportunities_total(),
+        node.fills_total(),
+        node.snapshot_instance_gate_notices()
+    );
+    let fills_after_first = node.fills_total();
+    // 再次扫描同一价差：has_open_opportunity_position 必须阻止同币对重复叠加
+    node.evaluate_dirty_batch(&["SOL/USDT".to_string()]).await;
+    assert_eq!(
+        node.fills_total(),
+        fills_after_first,
+        "Duplicate PerpSpatialTaker stacking on same symbol must be blocked while position is open"
+    );
+    // 价差完全收敛并跨过退出点差（Okx bid 150.04 > Binance ask 150.00 -> current_exec_basis <= 0 bps）-> 自动平仓闭环
+    node.store.update_book(make_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(150.04), dec!(500))],
+        vec![(dec!(150.06), dec!(500))],
+        now + 5_000,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(149.98), dec!(500))],
+        vec![(dec!(150.00), dec!(500))],
+        now + 5_000,
+    ));
+    node.evaluate_and_execute_lifecycle_exits().await;
+    assert_eq!(
+        node.position_mgr.open_count(),
+        0,
+        "PerpSpatialTaker must auto-exit via ExitPlan when cross-venue basis converges"
+    );
+
+    // 2. P0 #9: 被风控拒绝的信号不得污染 signal_dedup；解除风控限制后同一路由可立即成交
+    let mut dedup_cfg = SystemConfig::paper_sandbox_default();
+    dedup_cfg.risk.cooldown_ms_per_route = 0;
+    dedup_cfg.risk.max_order_notional_usd = dec!(10); // 故意设置极低上限触发风控拒绝
+    dedup_cfg.strategies.spatial.symbols = vec!["SOL/USDT".to_string()];
+    dedup_cfg.strategies.spatial.min_net_spread_bps = dec!(5.0);
+    dedup_cfg.strategies.spatial.target_notional_usd = dec!(200);
+    dedup_cfg.strategies.funding.enabled = false;
+    dedup_cfg.strategies.triangular.enabled = false;
+    dedup_cfg.strategies.dislocation.enabled = false;
+    dedup_cfg.exchanges.binance.enabled = true;
+    dedup_cfg.exchanges.okx.enabled = true;
+    dedup_cfg.exchanges.hotcoin.enabled = false;
+    dedup_cfg.exchanges.bybit.enabled = false;
+    dedup_cfg.exchanges.astralx.enabled = false;
+    dedup_cfg.exchanges.hyperliquid.enabled = false;
+    let dedup_node = WorkerExecutionNode::from_system_config(dedup_cfg);
+    arb_worker::agent::apply_control_plane_sync(
+        &dedup_node,
+        &mk_sync(mk_perp_lease("inst-perp-spatial-dedup", dec!(200))),
+    );
+    dedup_node
+        .config_mgr
+        .update_with(false, |c| {
+            c.risk.max_order_notional_usd = dec!(10);
+            Ok(())
+        })
+        .unwrap();
+    dedup_node.store.update_book(make_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(149.40), dec!(500))],
+        vec![(dec!(149.45), dec!(500))],
+        now,
+    ));
+    dedup_node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(150.10), dec!(500))],
+        vec![(dec!(150.15), dec!(500))],
+        now,
+    ));
+    dedup_node
+        .evaluate_dirty_batch(&["SOL/USDT".to_string()])
+        .await;
+    assert_eq!(
+        dedup_node.fills_total(),
+        0,
+        "Order above max_order_notional_usd must be rejected by RiskEngine"
+    );
+    // 立即调高限额后重放同一币对：若旧 bug 在风控前写了 signal_dedup，此处会被压制 60s 导致 0 成交
+    dedup_node
+        .config_mgr
+        .update_with(false, |c| {
+            c.risk.max_order_notional_usd = dec!(5_000);
+            Ok(())
+        })
+        .unwrap();
+    dedup_node
+        .evaluate_dirty_batch(&["SOL/USDT".to_string()])
+        .await;
+    assert_eq!(
+        dedup_node.fills_total(),
+        1,
+        "Risk-rejected opportunity must NOT poison signal_dedup; once risk limit is lifted it executes immediately"
+    );
 }

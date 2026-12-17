@@ -20,8 +20,8 @@ use crate::plugin::{
 };
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType, OrderBookSnapshot,
-    PlannedLeg, Side, StrategyKind,
+    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType,
+    OpportunityIntentKind, OrderBookSnapshot, PlannedLeg, Side, StrategyKind,
 };
 
 /// 稳定币桥梁汇率套利相对普通三币种循环的最低净利门槛折算系数。
@@ -56,15 +56,6 @@ pub fn is_stablecoin_bridge_cycle(cycle: &TriangularCycleConfig) -> bool {
     .filter(|a| is_stablecoin_asset(a))
     .count();
     stable_cnt >= 2
-}
-
-/// 计算单条现货腿在指定交易所上的吃单费率（bps），严格以 `ExchangesConfig` 为唯一事实源（禁止硬编码免佣促销覆盖）。
-pub fn spot_leg_taker_fee_bps(
-    exchanges: &ExchangesConfig,
-    ex: ExchangeId,
-    _symbol: &str,
-) -> Decimal {
-    exchanges.get(ex).taker_fee_bps
 }
 
 fn find_connecting_pair(pair_set: &HashSet<String>, asset_x: &str, asset_y: &str) -> Option<String> {
@@ -521,9 +512,9 @@ impl TriangularArbitrageStrategy {
             )
         };
 
-        let f1_bps = spot_leg_taker_fee_bps(ctx.exchanges, ex, s1);
-        let f2_bps = spot_leg_taker_fee_bps(ctx.exchanges, ex, s2);
-        let f3_bps = spot_leg_taker_fee_bps(ctx.exchanges, ex, s3);
+        let f1_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
+        let f2_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
+        let f3_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
         let spec1 = ctx.spot_spec(ex, s1);
         let spec2 = ctx.spot_spec(ex, s2);
         let spec3 = ctx.spot_spec(ex, s3);
@@ -652,6 +643,9 @@ impl TriangularArbitrageStrategy {
             annualized_yield_pct: None,
             legs: vec![step1.planned_leg, step2.planned_leg, step3.planned_leg],
             detected_at_ms: ctx.now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         })
     }
 
@@ -798,8 +792,8 @@ impl TriangularArbitrageStrategy {
             return None;
         }
 
-        let buy_fee_bps = spot_leg_taker_fee_bps(exchanges, buy_ex, pair);
-        let sell_fee_bps = spot_leg_taker_fee_bps(exchanges, sell_ex, pair);
+        let buy_fee_bps = exchanges.fee_bps(buy_ex, InstrumentType::Spot, false);
+        let sell_fee_bps = exchanges.fee_bps(sell_ex, InstrumentType::Spot, false);
         let buy_fee_rate = buy_fee_bps / BPS_SCALE;
         let sell_fee_rate = sell_fee_bps / BPS_SCALE;
         let buy_spec = spec_provider.and_then(|p| p.market_spec(buy_ex, pair, InstrumentType::Spot));
@@ -901,6 +895,9 @@ impl TriangularArbitrageStrategy {
                 },
             ],
             detected_at_ms: now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         })
     }
 

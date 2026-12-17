@@ -300,51 +300,26 @@ impl LiveRestExecutor {
         }
     }
 
-    /// 在实盘发单前对全拓扑委托（单腿量化、双腿同币对套利、异币对截面多空、三腿闭环）强制执行最小步长向下取整与交易所 `min_notional` 门槛预检。
+    /// 在实盘发单前对全拓扑委托（单腿量化、双腿同币对套利、异币对截面多空、三腿闭环）强制执行最小步长与 `min_notional` 门槛预检；
+    /// 同币对双腿严格调用 `arb_types::realign_same_symbol_dual_leg_sizing` 唯一事实源，绝不抹平现货买腿基础币手续费 gross-up！
     pub async fn align_live_opportunity_lots(&self, opp: &mut ArbitrageOpportunity) -> bool {
         if opp.legs.is_empty() {
             return false;
         }
         let sys_cfg = self.config_mgr.get_arc();
         let mut leg_constraints = Vec::with_capacity(opp.legs.len());
-        let mut common_step = dec!(0.000001);
-        let mut min_qty_floor = Decimal::ZERO;
-        let mut min_notional_floor = Decimal::ZERO;
-
         for leg in &opp.legs {
             let (step, min_qty, min_notional) = self
                 .resolve_venue_lot_constraints(&sys_cfg, leg.exchange, leg.instrument, &leg.symbol)
                 .await;
-            common_step = common_step.max(step);
-            min_qty_floor = min_qty_floor.max(min_qty);
-            min_notional_floor = min_notional_floor.max(min_notional);
             leg_constraints.push((step, min_qty, min_notional));
         }
 
-        if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
-            let raw_qty = opp.legs[0].quantity.min(opp.legs[1].quantity);
-            let aligned_qty = quantize_down_to_step(raw_qty, common_step);
-            if aligned_qty <= Decimal::ZERO || aligned_qty < min_qty_floor {
-                return false;
-            }
-            for leg in &mut opp.legs {
-                if leg.expected_price > Decimal::ZERO {
-                    let leg_usd = self
-                        .store
-                        .quote_to_usd(&leg.symbol, aligned_qty * leg.expected_price);
-                    if leg_usd < min_notional_floor {
-                        return false;
-                    }
-                }
-                leg.quantity = aligned_qty;
-            }
-            if opp.legs[0].expected_price > Decimal::ZERO {
-                opp.notional_usd = self
-                    .store
-                    .quote_to_usd(&opp.legs[0].symbol, aligned_qty * opp.legs[0].expected_price)
-                    .round_dp(2);
-            }
-            return true;
+        if opp.legs.len() == 2
+            && opp.legs[0].symbol == opp.legs[1].symbol
+            && opp.legs[0].side != opp.legs[1].side
+        {
+            return self.align_same_symbol_dual_leg_ssot(opp, &sys_cfg, &leg_constraints);
         }
 
         for (leg, (step, min_qty, min_notional)) in
@@ -370,6 +345,91 @@ impl LiveRestExecutor {
                 .quote_to_usd(
                     &opp.legs[0].symbol,
                     opp.legs[0].quantity * opp.legs[0].expected_price,
+                )
+                .round_dp(2);
+        }
+        true
+    }
+
+    fn align_same_symbol_dual_leg_ssot(
+        &self,
+        opp: &mut ArbitrageOpportunity,
+        sys_cfg: &SystemConfig,
+        leg_constraints: &[(Decimal, Decimal, Decimal)],
+    ) -> bool {
+        let (buy_idx, sell_idx) = if opp.legs[0].side == Side::Buy {
+            (0usize, 1usize)
+        } else {
+            (1usize, 0usize)
+        };
+        let buy_leg = &opp.legs[buy_idx];
+        let sell_leg = &opp.legs[sell_idx];
+        let (b_step, b_min_qty, b_min_notional) = leg_constraints[buy_idx];
+        let (s_step, s_min_qty, s_min_notional) = leg_constraints[sell_idx];
+
+        let is_buy_maker = buy_idx == 0 && opp.resolved_algorithm().is_maker_first_hedge();
+        let spot_buy_fee_rate = if buy_leg.instrument == InstrumentType::Spot {
+            if is_buy_maker {
+                sys_cfg
+                    .exchanges
+                    .maker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+            } else {
+                sys_cfg
+                    .exchanges
+                    .taker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+            }
+        } else {
+            Decimal::ZERO
+        };
+
+        let buy_px_usd = if buy_leg.expected_price > Decimal::ZERO {
+            self.store
+                .quote_to_usd(&buy_leg.symbol, buy_leg.expected_price)
+        } else {
+            Decimal::ZERO
+        };
+        let sell_px_usd = if sell_leg.expected_price > Decimal::ZERO {
+            self.store
+                .quote_to_usd(&sell_leg.symbol, sell_leg.expected_price)
+        } else {
+            Decimal::ZERO
+        };
+
+        let Some(sized) = crate::types::realign_same_symbol_dual_leg_sizing(
+            crate::types::DualLegRealignInput {
+                buy_qty: buy_leg.quantity,
+                sell_qty: sell_leg.quantity,
+                buy_instrument: buy_leg.instrument,
+                spot_buy_fee_rate,
+                buy_price_usd: buy_px_usd,
+                sell_price_usd: sell_px_usd,
+                buy_spec: crate::types::StrategyMarketSpec::new(
+                    Decimal::ZERO,
+                    b_step.max(dec!(0.00000001)),
+                    b_min_qty,
+                    b_min_notional,
+                    Decimal::ONE,
+                ),
+                sell_spec: crate::types::StrategyMarketSpec::new(
+                    Decimal::ZERO,
+                    s_step.max(dec!(0.00000001)),
+                    s_min_qty,
+                    s_min_notional,
+                    Decimal::ONE,
+                ),
+            },
+        ) else {
+            return false;
+        };
+
+        opp.legs[buy_idx].quantity = sized.buy_order_qty;
+        opp.legs[sell_idx].quantity = sized.sell_order_qty;
+        if opp.legs[sell_idx].expected_price > Decimal::ZERO {
+            opp.notional_usd = self
+                .store
+                .quote_to_usd(
+                    &opp.legs[sell_idx].symbol,
+                    sized.sell_order_qty * opp.legs[sell_idx].expected_price,
                 )
                 .round_dp(2);
         }
@@ -505,10 +565,10 @@ impl LiveRestExecutor {
         }
     }
 
-    /// 在极端缺少交易所成交均价时按委托类型解析安全参考价（`PostOnly` 优先挂单限价；吃单优先实时对手盘 BBO 而非滑点保护领口价）。
-    fn resolve_degraded_fill_price(&self, req: &OrderRequest, raw_fill_px: Decimal) -> Decimal {
+    /// 在极端缺少交易所成交均价时按委托类型解析安全参考价（`PostOnly` 优先挂单限价；吃单优先实时对手盘 BBO）；若三者全缺则严格 Fail-Closed 返回 `None`，绝不伪造 `$1.00`。
+    fn resolve_degraded_fill_price(&self, req: &OrderRequest, raw_fill_px: Decimal) -> Option<Decimal> {
         if raw_fill_px > Decimal::ZERO {
-            return raw_fill_px;
+            return Some(raw_fill_px);
         }
         let book_px = self
             .store
@@ -520,9 +580,9 @@ impl LiveRestExecutor {
             .filter(|p| *p > Decimal::ZERO);
         let limit_px = req.limit_price.filter(|p| *p > Decimal::ZERO);
         if req.order_type == OrderType::PostOnly {
-            limit_px.or(book_px).unwrap_or(Decimal::ONE)
+            limit_px.or(book_px)
         } else {
-            book_px.or(limit_px).unwrap_or(Decimal::ONE)
+            book_px.or(limit_px)
         }
     }
 
@@ -542,7 +602,15 @@ impl LiveRestExecutor {
         } else {
             sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
         };
-        let fill_px = self.resolve_degraded_fill_price(req, raw_fill_px);
+        let Some(fill_px) = self.resolve_degraded_fill_price(req, raw_fill_px) else {
+            warn!(
+                exchange = %req.exchange,
+                symbol = %req.symbol,
+                order_id = %exchange_order_id,
+                "成交均价、限价与实时盘口全部缺失，拒绝伪造 $1.00 价格入账，等待权威对账核实"
+            );
+            return (Decimal::ZERO, Decimal::ZERO);
+        };
         let is_spot_buy = req.instrument == InstrumentType::Spot
             && req.side == Side::Buy
             && fee_rate > Decimal::ZERO;
@@ -724,7 +792,28 @@ impl ExchangeExecutor for LiveRestExecutor {
                     };
                 }
 
-                let fill_px = self.resolve_degraded_fill_price(&req, raw_avg_px);
+                let Some(fill_px) = self.resolve_degraded_fill_price(&req, raw_avg_px) else {
+                    return LegExecutionResult {
+                        leg_index,
+                        exchange: req.exchange,
+                        symbol: req.symbol,
+                        instrument: req.instrument,
+                        side: req.side,
+                        requested_qty: req.quantity,
+                        filled_qty: filled_qty.normalize(),
+                        avg_fill_price: Decimal::ZERO,
+                        fee_usd: Decimal::ZERO,
+                        fee_in_base_qty: Decimal::ZERO,
+                        success: false,
+                        is_rollback: req.is_rollback,
+                        certainty: OrderDeliveryCertainty::AmbiguousTimeout,
+                        exchange_order_id: Some(order_id),
+                        error: Some(
+                            "Exchange reported fill without valid fill price or fresh book; escalated to Ambiguous reconciliation".to_string(),
+                        ),
+                        latency_us,
+                    };
+                };
                 let (fee_usd, fee_in_base_qty) =
                     self.settle_monotonic_order_fill(&req, &order_id, filled_qty, fill_px);
 
@@ -952,6 +1041,9 @@ mod tests {
                 reduce_only: false,
             }],
             detected_at_ms: 1_780_000_000_000,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
         };
         assert!(
             !exec.align_live_opportunity_lots(&mut dust_bn).await,
@@ -962,5 +1054,106 @@ mod tests {
         valid_bn.notional_usd = dec!(25.0);
         valid_bn.legs[0].quantity = dec!(250.0);
         assert!(exec.align_live_opportunity_lots(&mut valid_bn).await);
+    }
+
+    #[tokio::test]
+    async fn dual_leg_spot_perp_align_preserves_spot_buy_fee_gross_up() {
+        let mut cfg = SystemConfig::paper_sandbox_default();
+        cfg.exchanges.binance.taker_fee_bps = dec!(7.5);
+        let cfg_mgr = ConfigManager::new_in_memory(cfg);
+        let store = MarketStore::new();
+        let pf = AccountPortfolio::new_live();
+        let cat = InstrumentCatalog::new();
+        cat.upsert_spec(crate::catalog::InstrumentSpec {
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            base_asset: "SOL".to_string(),
+            quote_asset: "USDT".to_string(),
+            price_tick: dec!(0.01),
+            qty_step: dec!(0.001),
+            min_qty: dec!(0.001),
+            min_notional_usd: dec!(5),
+            contract_multiplier: Decimal::ONE,
+            funding_interval_hours: 0,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+        cat.upsert_spec(crate::catalog::InstrumentSpec {
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            base_asset: "SOL".to_string(),
+            quote_asset: "USDT".to_string(),
+            price_tick: dec!(0.01),
+            qty_step: dec!(0.01),
+            min_qty: dec!(0.01),
+            min_notional_usd: dec!(5),
+            contract_multiplier: Decimal::ONE,
+            funding_interval_hours: 8,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+        let exec = LiveRestExecutor::new(cfg_mgr, CredentialVault::default(), store, pf)
+            .with_catalog(cat);
+        let mut opp = ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: crate::types::StrategyKind::FundingRate,
+            algorithm: Some(crate::types::AlgorithmId::DerivativesFundingLifecycle),
+            route_key: "funding:SOL/USDT:binance".to_string(),
+            summary: "spot-perp gross-up test".to_string(),
+            gross_edge_bps: dec!(25),
+            estimated_fees_bps: dec!(15),
+            net_edge_bps: dec!(10),
+            expected_profit_usd: dec!(2.0),
+            notional_usd: dec!(2000),
+            annualized_yield_pct: Some(dec!(30)),
+            legs: vec![
+                crate::types::PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "SOL/USDT".to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Buy,
+                    expected_price: dec!(100),
+                    quantity: dec!(20.02),
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+                crate::types::PlannedLeg {
+                    leg_index: 1,
+                    exchange: ExchangeId::Binance,
+                    symbol: "SOL/USDT".to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: dec!(100.1),
+                    quantity: dec!(20.00),
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+            ],
+            detected_at_ms: 1_780_000_000_000,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
+        };
+        assert!(exec.align_live_opportunity_lots(&mut opp).await);
+        let buy_qty = opp.legs[0].quantity;
+        let sell_qty = opp.legs[1].quantity;
+        assert_eq!(sell_qty, dec!(20));
+        assert!(
+            buy_qty > sell_qty,
+            "spot buy leg must NOT be flattened down to sell_qty"
+        );
+        assert!(
+            buy_qty * (Decimal::ONE - dec!(0.00075)) >= sell_qty,
+            "net received spot base ({}) must cover short perp ({})",
+            buy_qty * (Decimal::ONE - dec!(0.00075)),
+            sell_qty
+        );
     }
 }

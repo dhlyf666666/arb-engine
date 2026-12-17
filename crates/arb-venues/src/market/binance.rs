@@ -343,19 +343,32 @@ fn ingest_binance_mark_price(
     updated
 }
 
-/// 启动 Binance 现货低延迟行情流：同时订阅 `0ms` `@bookTicker` 与 `100ms` `@depth5` 深度保护。
+/// 启动 Binance 现货低延迟行情流（默认纯 BBO `@bookTicker`，绝不隐式订阅多档 L2）。
 pub async fn run_binance_spot_feed(
     cfg: ExchangeEndpointConfig,
     symbols: Vec<String>,
     store: MarketStore,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_binance_spot_feed_with_depth(cfg, symbols, false, store, shutdown).await;
+}
+
+/// 按显式深度模式启动 Binance 现货低延迟行情流：仅当 `include_l2_depth == true` 时附加 `@depth5@100ms` 多档深度流。
+pub async fn run_binance_spot_feed_with_depth(
+    cfg: ExchangeEndpointConfig,
+    symbols: Vec<String>,
+    include_l2_depth: bool,
+    store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut streams = Vec::with_capacity(symbols.len() * 2);
+    let mut streams = Vec::with_capacity(symbols.len() * if include_l2_depth { 2 } else { 1 });
     for sym in &symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Spot).to_ascii_lowercase();
         streams.push(format!("{}@bookTicker", ex_sym));
-        streams.push(format!("{}@depth5@100ms", ex_sym));
+        if include_l2_depth {
+            streams.push(format!("{}@depth5@100ms", ex_sym));
+        }
     }
     let url = build_combined_url(&cfg.spot_ws_url, &streams);
     let symbol_map = build_binance_symbol_lookup(&symbols, InstrumentType::Spot);
@@ -395,20 +408,34 @@ pub async fn run_binance_spot_feed(
     }
 }
 
-/// 启动 Binance U 本位永续低延迟行情流：将「盘口快车道（`@bookTicker` + `@depth5@100ms`）」与「成交/资金费平面（`@aggTrade` + `@markPrice@1s`）」物理拆分为双条独立连接，防止大额成交突发流量阻塞 BBO 或触发对端发送缓冲溢出断连。
+/// 启动 Binance U 本位永续低延迟行情流（默认纯 BBO `@bookTicker` + 资金费/标记价，绝不隐式订阅多档 L2）。
 pub async fn run_binance_perp_feed(
     cfg: ExchangeEndpointConfig,
     perp_symbols: Vec<String>,
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
-    let mut book_streams = Vec::with_capacity(perp_symbols.len() * 2);
+    run_binance_perp_feed_with_depth(cfg, perp_symbols, false, store, shutdown).await;
+}
+
+/// 按显式深度模式启动 Binance U 本位永续低延迟行情流：将盘口快车道与成交/资金费平面物理拆分，仅在 `include_l2_depth == true` 时订阅 `@depth5@100ms`。
+pub async fn run_binance_perp_feed_with_depth(
+    cfg: ExchangeEndpointConfig,
+    perp_symbols: Vec<String>,
+    include_l2_depth: bool,
+    store: MarketStore,
+    shutdown: watch::Receiver<bool>,
+) {
+    let mut book_streams =
+        Vec::with_capacity(perp_symbols.len() * if include_l2_depth { 2 } else { 1 });
     let mut flow_streams = Vec::with_capacity(perp_symbols.len() * 2);
     for sym in &perp_symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Perp).to_ascii_lowercase();
         book_streams.push(format!("{}@bookTicker", ex_sym));
-        book_streams.push(format!("{}@depth5@100ms", ex_sym));
+        if include_l2_depth {
+            book_streams.push(format!("{}@depth5@100ms", ex_sym));
+        }
         flow_streams.push(format!("{}@aggTrade", ex_sym));
         flow_streams.push(format!("{}@markPrice@1s", ex_sym));
     }

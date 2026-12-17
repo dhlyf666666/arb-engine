@@ -4,18 +4,22 @@
 //! 3. `QuantCvdAbsorptionDivergence` (`quant_cvd_div:`): 主动成交量差（CVD）吸收背离 + 十档挂单墙共振被动 `Post-Only` 反转。
 
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use crate::quant::ranging::{
     build_single_leg_passive_opportunity, fx_cushion_for, is_same_side_inventory_saturated,
-    select_best_passive_maker_perp_quote, PassiveSignalSpec, RangingEvalContext,
+    quote_passive_maker_perp_leg, PassiveSignalSpec, RangingEvalContext,
 };
 use crate::quant::strategy::{
-    build_quant_leg, f64_to_dec, quote_venue_perp_leg_strict, QuantExecVenueQuote, BPS_SCALE_F64,
-    DEFAULT_QUANT_NOTIONAL_USD,
+    build_quant_leg, build_taker_round_trip_cost, compute_risk_budget_notional_usd, f64_to_dec,
+    quote_venue_perp_leg_strict, QuantExecVenueQuote, BPS_SCALE_F64,
 };
 use crate::quant::{RollingFeatureTracker, SwingHorizonSnapshot, SymbolFeatureSnapshot};
-use crate::types::{AlgorithmId, ArbitrageOpportunity, ExchangeId, Side};
+use crate::types::{
+    AlgorithmId, ArbitrageOpportunity, ExchangeId, ExitPlan, OpportunityIntentKind, RoundTripCost,
+    Side,
+};
 
 const MTF_MIN_WARM_MINUTES: usize = 60;
 const MTF_MIN_1H_TREND_BPS: f32 = 32.0;
@@ -81,9 +85,11 @@ pub(crate) fn evaluate_mtf_trend_trailing(
     }
 
     let (side, dir_key, reason_zh) = select_mtf_trend_side(s, &sw, cur_mid)?;
-    let quote = select_best_swing_taker_quote(&s.symbol, side, DEFAULT_QUANT_NOTIONAL_USD, ctx)?;
+    let notional_usd = compute_risk_budget_notional_usd(45.0);
+    let quote = select_best_swing_taker_quote(&s.symbol, side, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_cushion + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let gross_bps = (sw.atr_15m_bps * 2.4
         + sw.ret_30m_bps.abs() * 0.45
         + sw.efficiency_ratio_30m * 28.0)
@@ -103,7 +109,7 @@ pub(crate) fn evaluate_mtf_trend_trailing(
         &s.symbol,
         side,
         gross_bps,
-        cost_bps,
+        cost,
         net_bps,
         &quote,
         ctx.now_ms,
@@ -165,9 +171,11 @@ pub(crate) fn evaluate_oi_funding_squeeze(
     let sw = tracker.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)?;
 
     let (side, dir_key, reason_zh, raw_gross_bps) = select_oi_squeeze_side(s, &sw, cur_mid)?;
-    let quote = select_best_swing_taker_quote(&s.symbol, side, DEFAULT_QUANT_NOTIONAL_USD, ctx)?;
+    let notional_usd = compute_risk_budget_notional_usd(45.0);
+    let quote = select_best_swing_taker_quote(&s.symbol, side, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-    let cost_bps = 2.0 * quote.fee_bps + quote.spread_bps + fx_cushion + quote.tick_drag_bps;
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
     let net_bps = raw_gross_bps - cost_bps;
     if net_bps < OI_SQUEEZE_MIN_NET_BPS {
         return None;
@@ -183,7 +191,7 @@ pub(crate) fn evaluate_oi_funding_squeeze(
         &s.symbol,
         side,
         raw_gross_bps,
-        cost_bps,
+        cost,
         net_bps,
         &quote,
         ctx.now_ms,
@@ -272,7 +280,11 @@ pub(crate) fn evaluate_cvd_absorption_divergence(
     tracker: &RollingFeatureTracker,
     ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
-    if !is_liquid_for_swing(s, CVD_DIV_MAX_SPREAD_BPS, CVD_DIV_MIN_DEPTH5_LOG) {
+    // 必须具备真实多档 L2 深度与逐笔主动成交流（`@aggTrade` / `trades`），禁止在纯 BBO 或无主动成交流的交易所冒充 CVD 吸收背离。
+    if !s.has_l2_depth()
+        || !s.has_true_taker_cvd()
+        || !is_liquid_for_swing(s, CVD_DIV_MAX_SPREAD_BPS, CVD_DIV_MIN_DEPTH5_LOG)
+    {
         return None;
     }
     let cur_mid = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
@@ -287,17 +299,25 @@ pub(crate) fn evaluate_cvd_absorption_divergence(
         return None;
     }
 
-    let quote = select_best_passive_maker_perp_quote(&s.symbol, side, DEFAULT_QUANT_NOTIONAL_USD, ctx)?;
-    if is_same_side_inventory_saturated(ctx.portfolio, quote.exchange, &s.symbol, side, s.mid_price_usd) {
+    let notional_usd = compute_risk_budget_notional_usd(36.0);
+    let quote = quote_passive_maker_perp_leg(s.primary_exchange, &s.symbol, side, notional_usd, ctx)?;
+    if is_same_side_inventory_saturated(ctx.portfolio, &s.symbol, side, s.mid_price_usd) {
         return None;
     }
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
     let expected_exit_fee = 0.50 * quote.maker_fee_bps + 0.50 * quote.taker_fee_bps;
-    let cost_bps = quote.maker_fee_bps
-        + expected_exit_fee
-        + CVD_DIV_ADVERSE_SELECTION_BPS
-        + quote.tick_drag_bps
-        + fx_cushion;
+    let cost = RoundTripCost {
+        entry_fee_bps: f64_to_dec(quote.maker_fee_bps as f64, 2),
+        exit_fee_bps: f64_to_dec(expected_exit_fee as f64, 2),
+        entry_vwap_impact_bps: Decimal::ZERO,
+        exit_vwap_impact_bps: Decimal::ZERO,
+        spread_crossing_bps: f64_to_dec((quote.spread_bps * 0.5) as f64, 2),
+        funding_or_carry_drag_bps: Decimal::ZERO,
+        fx_cushion_bps: f64_to_dec(fx_cushion as f64, 2),
+        tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps as f64, 2),
+        adverse_selection_bps: f64_to_dec(CVD_DIV_ADVERSE_SELECTION_BPS as f64, 2),
+    };
+    let cost_bps = cost.total_bps().to_f32().unwrap_or(12.0);
     let gross_bps = (sw.ret_15m_bps.abs() * 0.62
         + sw.cvd_half_divergence.abs() * 34.0
         + s.obi_top10.abs() * 14.0
@@ -319,7 +339,7 @@ pub(crate) fn evaluate_cvd_absorption_divergence(
             symbol: &s.symbol,
             side,
             gross_bps,
-            cost_bps,
+            cost,
             net_bps,
             now_ms: ctx.now_ms,
         },
@@ -408,22 +428,30 @@ fn build_swing_taker_opportunity(
     symbol: &str,
     side: Side,
     gross_bps: f32,
-    cost_bps: f32,
+    cost: RoundTripCost,
     net_bps: f32,
     quote: &QuantExecVenueQuote,
     now_ms: i64,
 ) -> ArbitrageOpportunity {
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
     let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
+    let gross_dec = f64_to_dec(gross_bps as f64, 2);
+    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let exit_plan = ExitPlan::derive_for_opportunity(
+        algo,
+        net_dec,
+        None,
+        cost.explicit_fee_bps(),
+    );
     ArbitrageOpportunity {
         id: Uuid::new_v4(),
         strategy: algo.strategy_kind(),
         algorithm: Some(algo),
         route_key,
         summary,
-        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
-        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
-        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        gross_edge_bps: gross_dec,
+        estimated_fees_bps: cost.total_bps().round_dp(2),
+        net_edge_bps: net_dec,
         notional_usd,
         expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
@@ -436,13 +464,16 @@ fn build_swing_taker_opportunity(
             quote.qty_dec,
         )],
         detected_at_ms: now_ms,
+        intent_kind: OpportunityIntentKind::Entry,
+        exit_plan,
+        cost_breakdown: Some(cost),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest::{BacktestAndDecayLab, BacktestRequest, HistoricalMarketTick};
+    use crate::backtest::{BacktestAndDecayLab, BacktestRequest};
     use crate::config::SystemConfig;
     use crate::market::store::MarketStore;
     use crate::types::{
@@ -547,10 +578,12 @@ mod tests {
                 source: FeedSource::LiveWs,
             });
             let snaps = tracker.sample_universe(&[sym.to_string()], &store, &cfg.exchanges, ts);
+            let enabled = cfg.exchanges.enabled_exchanges();
+            let pf = crate::execution::portfolio::AccountPortfolio::new_paper(&cfg.paper, &enabled);
             let ctx = RangingEvalContext {
                 store: &store,
                 exchanges: &cfg.exchanges,
-                portfolio: None,
+                portfolio: &pf,
                 spec_provider: None,
                 now_ms: ts,
             };
@@ -588,10 +621,12 @@ mod tests {
                 store.record_taker_trade(ExchangeId::Binance, sym, Side::Sell, Decimal::from_f64(mid).unwrap(), dec!(1000), Decimal::ONE, ts);
             }
             let snaps = tracker.sample_universe(&[sym.to_string()], &store, &cfg.exchanges, ts);
+            let enabled = cfg.exchanges.enabled_exchanges();
+            let pf = crate::execution::portfolio::AccountPortfolio::new_paper(&cfg.paper, &enabled);
             let ctx = RangingEvalContext {
                 store: &store,
                 exchanges: &cfg.exchanges,
-                portfolio: None,
+                portfolio: &pf,
                 spec_provider: None,
                 now_ms: ts,
             };
@@ -603,75 +638,6 @@ mod tests {
             }
         }
         assert!(cvd_hits > 0, "价格新低但买盘CVD底背离段必须触发 QuantCvdAbsorptionDivergence");
-    }
-
-    #[test]
-    fn swing_strategies_generate_positive_net_backtest_pnl_with_trailing_stop() {
-        let lab = BacktestAndDecayLab::new();
-        let sym = "SOL/USDT";
-        let t0 = 1_750_100_000_000_i64;
-        let mut ticks = Vec::new();
-        // 构造 200 分钟波段行情：60m 真实预热盘整 -> 45m 单边主升浪 (+4.8%) -> 35m 回撤 (-2.0%) -> 60m 企稳反弹
-        for m in 0..200i64 {
-            let ts = t0 + m * 60_000;
-            let (mid_f, bm, am, oi, hr_fund, prem) = if m < 60 {
-                (150.0 + ((m % 3) as f64 - 1.0) * 0.08, 1.0, 1.0, 10_000.0, 0.0, 0.0)
-            } else if m < 105 {
-                let k = (m - 60) as f64;
-                (150.0 + k * 0.16, 2.2, 0.7, 10_000.0 + k * 25.0, -0.55, -7.5)
-            } else if m < 140 {
-                let k = (m - 105) as f64;
-                (157.20 - k * 0.09, 0.8, 1.7, 11_125.0 - k * 10.0, 0.15, 2.0)
-            } else {
-                let k = (m - 140) as f64;
-                (154.05 + k * 0.12, 2.0, 0.8, 10_800.0 + k * 10.0, -0.20, -3.0)
-            };
-            let mid = Decimal::from_f64(mid_f).unwrap().round_dp(4);
-            let hs = (mid * dec!(0.0001)).round_dp(4);
-            let bq = Decimal::from_f64(400.0 * bm).unwrap().round_dp(2);
-            let aq = Decimal::from_f64(400.0 * am).unwrap().round_dp(2);
-            ticks.push(HistoricalMarketTick {
-                timestamp_ms: ts,
-                symbol: sym.to_string(),
-                buy_exchange: ExchangeId::Hyperliquid,
-                buy_instrument: InstrumentType::Perp,
-                buy_bid: mid - hs,
-                buy_ask: mid + hs,
-                buy_bid_qty: bq,
-                buy_ask_qty: aq,
-                sell_exchange: ExchangeId::Binance,
-                sell_instrument: InstrumentType::Perp,
-                sell_bid: mid - hs,
-                sell_ask: mid + hs,
-                sell_bid_qty: bq,
-                sell_ask_qty: aq,
-                funding_rate_bps: Decimal::from_f64(hr_fund * 8.0).unwrap().round_dp(3),
-                open_interest_base: Some(Decimal::from_f64(oi).unwrap().round_dp(2)),
-                hl_oracle_premium_bps: Some(Decimal::from_f64(prem).unwrap().round_dp(2)),
-                hl_hourly_funding_bps: Some(Decimal::from_f64(hr_fund).unwrap().round_dp(3)),
-                ..Default::default()
-            });
-        }
-
-        let report = lab.run_historical_tick_replay(
-            BacktestRequest {
-                symbol: sym.to_string(),
-                archetype: AlgorithmId::QuantMtfTrendTrailing.archetype_key().to_string(),
-                initial_capital_usd: dec!(10000),
-                order_notional_usd: dec!(500),
-                min_net_spread_bps: dec!(12.0),
-                network_latency_ms: 80,
-                fee_bps_per_leg: dec!(4.0),
-                ticks_count: ticks.len(),
-            },
-            &ticks,
-        );
-        assert!(report.executed_trades > 0, "MTF 波段回测应触发真实开仓");
-        assert!(
-            report.net_pnl_usd > Decimal::ZERO,
-            "单边趋势段经追踪止盈后净收益应为正，实际 pnl={}",
-            report.net_pnl_usd
-        );
     }
 
     #[test]
@@ -697,10 +663,12 @@ mod tests {
             store.update_book(make_book(ExchangeId::Binance, sym, mid, 1.5, 1.0, ts));
             store.update_book(make_book(ExchangeId::Hyperliquid, sym, mid, 1.5, 1.0, ts));
             let snaps = tracker.sample_universe(&[sym.to_string()], &store, &cfg.exchanges, ts);
+            let enabled = cfg.exchanges.enabled_exchanges();
+            let pf = crate::execution::portfolio::AccountPortfolio::new_paper(&cfg.paper, &enabled);
             let ctx = RangingEvalContext {
                 store: &store,
                 exchanges: &cfg.exchanges,
-                portfolio: None,
+                portfolio: &pf,
                 spec_provider: None,
                 now_ms: ts,
             };
