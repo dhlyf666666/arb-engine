@@ -47,13 +47,17 @@ impl ExchangeExecutor for ScriptedExecutor {
                 filled_qty: req.quantity,
                 avg_fill_price: fill_px,
                 fee_usd: dec!(0.5),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: true,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("rb-ord-1".to_string()),
                 error: None,
                 latency_us: 120,
+                execution_microstructure: None,
             };
         }
 
@@ -73,13 +77,17 @@ impl ExchangeExecutor for ScriptedExecutor {
                 filled_qty: *qty,
                 avg_fill_price: *px,
                 fee_usd: dec!(0.4),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some(format!("ord-{}", leg_index)),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
             },
             ScriptedLegBehavior::AmbiguousTimeoutThenReconcile(_) => LegExecutionResult {
                 leg_index,
@@ -91,13 +99,17 @@ impl ExchangeExecutor for ScriptedExecutor {
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: false,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::AmbiguousTimeout,
                 exchange_order_id: None,
                 error: Some("HTTP transport timeout".to_string()),
                 latency_us: 3500_000,
+                execution_microstructure: None,
             },
         }
     }
@@ -121,15 +133,16 @@ impl ExchangeExecutor for ScriptedExecutor {
 
 fn sample_two_leg_opp() -> ArbitrageOpportunity {
     ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::SpatialTakerTaker),
+        algorithm: AlgorithmId::SpatialTakerTaker,
         route_key: "ETH/USDT:binance->okx".to_string(),
         summary: "Buy ETH/USDT Binance @ 2000 / Sell OKX @ 2005".to_string(),
-        gross_edge_bps: dec!(25),
-        estimated_fees_bps: dec!(10),
-        net_edge_bps: dec!(14),
-        expected_profit_usd: dec!(2.8),
+        raw_spread_bps: dec!(25),
+        estimated_cost_bps: dec!(10),
+        factor_score_bps: dec!(14),
+        edge_estimate: None,
         notional_usd: dec!(2000),
         annualized_yield_pct: None,
         legs: vec![
@@ -160,6 +173,7 @@ fn sample_two_leg_opp() -> ArbitrageOpportunity {
         intent_kind: crate::types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     }
 }
 
@@ -266,7 +280,10 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                 filled_qty: filled,
                 avg_fill_price: dec!(2000),
                 fee_usd: dec!(0.3),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: filled > Decimal::ZERO,
                 is_rollback: true,
                 certainty: if filled > Decimal::ZERO {
@@ -277,6 +294,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                 exchange_order_id: Some("rb-seq".into()),
                 error: (filled <= Decimal::ZERO).then(|| "rollback rejected".into()),
                 latency_us: 90,
+                execution_microstructure: None,
             };
         }
         if req.order_type == OrderType::PostOnly {
@@ -290,13 +308,17 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: req.limit_price.unwrap_or(dec!(2000)),
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("maker-ord-1".into()),
                 error: None,
                 latency_us: 60,
+                execution_microstructure: None,
             };
         }
         if leg_index == 0 {
@@ -312,13 +334,17 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                 filled_qty: actual_fill,
                 avg_fill_price: px,
                 fee_usd: dec!(0.4),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: base_fee,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("ord-0".into()),
                 error: None,
                 latency_us: 70,
+                execution_microstructure: None,
             };
         }
         if let Some((qty, px)) = self.leg1_fill_opt {
@@ -333,13 +359,17 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                     filled_qty: Decimal::ZERO,
                     avg_fill_price: Decimal::ZERO,
                     fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: false,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::RejectedZeroExposure,
                     exchange_order_id: None,
                     error: Some("IOC expired".into()),
                     latency_us: 80,
+                    execution_microstructure: None,
                 };
             }
             let actual_fill = if qty >= req.quantity { req.quantity } else { qty };
@@ -353,13 +383,17 @@ impl ExchangeExecutor for SequenceProbeExecutor {
                 filled_qty: actual_fill,
                 avg_fill_price: px,
                 fee_usd: dec!(0.4),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some(format!("ord-{}", leg_index)),
                 error: None,
                 latency_us: 80,
+                execution_microstructure: None,
             };
         }
         LegExecutionResult {
@@ -372,13 +406,17 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             fee_usd: Decimal::ZERO,
+            authoritative_fee_usd: None,
             fee_in_base_qty: Decimal::ZERO,
+            account_id: None,
+            quote_to_usd_fx: Some(Decimal::ONE),
             success: false,
             is_rollback: false,
             certainty: OrderDeliveryCertainty::AmbiguousTimeout,
             exchange_order_id: None,
             error: Some("timeout".into()),
             latency_us: 3_500_000,
+            execution_microstructure: None,
         }
     }
 
@@ -494,7 +532,7 @@ async fn maker_cancel_vs_fill_race_queries_final_fill_and_executes_anchor_hedge(
     );
 
     let mut opp = sample_two_leg_opp();
-    opp.algorithm = Some(AlgorithmId::SpatialMakerTaker);
+    opp.algorithm = AlgorithmId::SpatialMakerTaker;
     let report = coord.execute_opportunity(&opp).await;
     assert_eq!(report.status, ExecutionStatus::Filled);
     let sent = exec.dispatched.lock();
@@ -579,13 +617,17 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
                     filled_qty: req.quantity,
                     avg_fill_price: dec!(2000),
                     fee_usd: dec!(0.5),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: true,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("tri-rb".into()),
                     error: None,
                     latency_us: 50,
+                    execution_microstructure: None,
                 };
             }
             if leg_index == 0 {
@@ -599,13 +641,17 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
                     filled_qty: dec!(1.0),
                     avg_fill_price: dec!(2000),
                     fee_usd: dec!(2.0),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: dec!(0.001),
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("tri-0".into()),
                     error: None,
                     latency_us: 50,
+                    execution_microstructure: None,
                 };
             }
             // Leg 1 模拟失败，同时检验传入的 SOL 买单数量及后续针对 Leg 0 净持仓 0.999 ETH 的回滚量
@@ -619,13 +665,17 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: false,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::RejectedZeroExposure,
                 exchange_order_id: None,
                 error: Some("SOL/ETH depth moved".into()),
                 latency_us: 50,
+                execution_microstructure: None,
             }
         }
     }
@@ -644,15 +694,16 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
     coord.attach_catalog(arb_venues::catalog::InstrumentCatalog::new());
 
     let tri_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Triangular,
-        algorithm: None,
+        algorithm: AlgorithmId::AutoGraphTriangular,
         route_key: "tri:binance:USDT->ETH->SOL->USDT".into(),
         summary: "Triangular".into(),
-        gross_edge_bps: dec!(35),
-        estimated_fees_bps: dec!(20),
-        net_edge_bps: dec!(15),
-        expected_profit_usd: dec!(3.0),
+        raw_spread_bps: dec!(35),
+        estimated_cost_bps: dec!(20),
+        factor_score_bps: dec!(15),
+        edge_estimate: None,
         notional_usd: dec!(2000),
         annualized_yield_pct: None,
         legs: vec![
@@ -694,6 +745,7 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
         intent_kind: crate::types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     };
 
     let rep = coord.execute_opportunity(&tri_opp).await;
@@ -810,13 +862,17 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: false,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::RejectedZeroExposure,
                 exchange_order_id: None,
                 error: Some("GTX Post-Only order would cross book".to_string()),
                 latency_us: 850,
+                execution_microstructure: None,
             }
         }
     }
@@ -835,16 +891,17 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
     );
 
     let opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantAdaptiveGrid),
+        algorithm: AlgorithmId::QuantAdaptiveGrid,
         route_key: "quant_grid:SOL/USDT:long:binance".to_string(),
         summary: "ATR grid passive buy".to_string(),
-        gross_edge_bps: dec!(22.0),
-        estimated_fees_bps: dec!(6.5),
-        net_edge_bps: dec!(15.5),
+        raw_spread_bps: dec!(22.0),
+        estimated_cost_bps: dec!(6.5),
+        factor_score_bps: dec!(15.5),
+        edge_estimate: None,
         notional_usd: dec!(100.0),
-        expected_profit_usd: dec!(0.155),
         annualized_yield_pct: None,
         legs: vec![PlannedLeg {
             leg_index: 0,
@@ -861,6 +918,7 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
         intent_kind: crate::types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     };
 
     // 连续 5 次 GTX 拒单：必须走 PostOnly 且绝不触发 3 次连续失败熔断器！

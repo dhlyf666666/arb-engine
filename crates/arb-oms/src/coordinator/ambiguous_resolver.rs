@@ -399,13 +399,13 @@ impl ExecutionCoordinator {
             let req0 = self.build_edge_bounded_taker_request(
                 leg0,
                 leg0.quantity,
-                ctx.opp.net_edge_bps,
+                ctx.opp.effective_ranking_bps(),
                 false,
             );
             let req1 = self.build_edge_bounded_taker_request(
                 leg1,
                 leg1.quantity,
-                ctx.opp.net_edge_bps,
+                ctx.opp.effective_ranking_bps(),
                 false,
             );
             self.persist_wal_intent(ctx, vec![req0.clone(), req1.clone()])?;
@@ -442,13 +442,13 @@ impl ExecutionCoordinator {
         let slow_req = self.build_edge_bounded_taker_request(
             slow_leg,
             slow_leg.quantity,
-            ctx.opp.net_edge_bps,
+            ctx.opp.effective_ranking_bps(),
             true,
         );
         let pre_fast_req = self.build_edge_bounded_taker_request(
             fast_leg,
             fast_leg.quantity,
-            ctx.opp.net_edge_bps,
+            ctx.opp.effective_ranking_bps(),
             false,
         );
         let fast_cid = pre_fast_req.client_order_id.clone();
@@ -518,6 +518,7 @@ impl ExecutionCoordinator {
         LegExecutionResult {
             leg_index,
             exchange: leg.exchange,
+            account_id: None,
             symbol: leg.symbol.clone(),
             instrument: leg.instrument,
             side: leg.side,
@@ -525,13 +526,16 @@ impl ExecutionCoordinator {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             fee_usd: Decimal::ZERO,
+            authoritative_fee_usd: None,
             fee_in_base_qty: Decimal::ZERO,
+            quote_to_usd_fx: None,
             success: false,
             is_rollback: false,
             certainty: OrderDeliveryCertainty::RejectedZeroExposure,
             exchange_order_id: None,
             error: Some(reason.to_string()),
             latency_us: 0,
+            execution_microstructure: None,
         }
     }
 

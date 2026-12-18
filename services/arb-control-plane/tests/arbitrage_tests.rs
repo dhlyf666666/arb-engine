@@ -286,8 +286,8 @@ fn test_spatial_arbitrage_detection_after_fees() {
     assert_eq!(opps.len(), 1);
     let opp = &opps[0];
     assert_eq!(opp.strategy, StrategyKind::Spatial);
-    assert!(opp.net_edge_bps > dec!(14.0));
-    assert!(opp.expected_profit_usd > Decimal::ZERO);
+    assert!(opp.effective_ranking_bps() > dec!(14.0));
+    assert!(opp.edge_estimate.is_none());
     assert_eq!(opp.legs[0].exchange, ExchangeId::Binance);
     assert_eq!(opp.legs[1].exchange, ExchangeId::Okx);
 }
@@ -374,7 +374,7 @@ fn test_triangular_arbitrage_cycle_detection() {
     let top = &opps[0];
     assert_eq!(top.strategy, StrategyKind::Triangular);
     assert_eq!(top.legs.len(), 3);
-    assert!(top.net_edge_bps > dec!(40.0));
+    assert!(top.effective_ranking_bps() > dec!(40.0));
 }
 
 #[tokio::test]
@@ -1535,7 +1535,7 @@ async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_g
         .find(|o| o.strategy == StrategyKind::Dislocation)
         .expect("Dislocation Wick Sniper must detect -320 bps single-venue wick when dual anchors agree")
         .clone();
-    assert!(dislocation_opp.net_edge_bps > dec!(280));
+    assert!(dislocation_opp.effective_ranking_bps() > dec!(280));
     assert_eq!(dislocation_opp.legs[0].exchange, ExchangeId::Bybit);
     assert_eq!(dislocation_opp.legs[0].instrument, InstrumentType::Spot);
     assert_eq!(dislocation_opp.legs[1].exchange, ExchangeId::Binance);
@@ -1564,7 +1564,8 @@ async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_g
         1,
         "Hedged DislocationWickSniper entry must register into PositionManager lifecycle (P0 #1)"
     );
-    assert!(snap.recent_executions[0].expected_profit_usd > dec!(15.0));
+    assert!(snap.recent_executions[0].notional_usd > Decimal::ZERO);
+    assert!(snap.recent_executions[0].calibrated_ev_usd.is_none());
 
     // 3. Iron Guard A: Suspend SOL deposits/withdrawals on Bybit -> RiskEngine MUST veto Dislocation snipe!
     engine.risk_engine.clear_cooldown();
@@ -1585,7 +1586,7 @@ async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_g
 
     // 4. Iron Guard B: Catastrophic -2000 bps (-20%) exploit drop exceeds max_dislocation_bps (1200 bps) -> Blocked!
     let mut exploit_opp = dislocation_opp.clone();
-    exploit_opp.gross_edge_bps = dec!(2000);
+    exploit_opp.raw_spread_bps = dec!(2000);
     let err_exploit = engine
         .risk_engine
         .validate_opportunity(&exploit_opp, &engine.store, &engine.portfolio, now)
@@ -2885,13 +2886,17 @@ async fn test_live_cloud_postgres_and_mysql_hot_switch_when_env_present() {
             .unwrap();
 
         let sample_exec = ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_instance_id: None,
             execution_id: uuid::Uuid::new_v4(),
             opportunity_id: uuid::Uuid::new_v4(),
+            round_trip_id: uuid::Uuid::new_v4(),
+            execution_role: arb_control_plane::types::ExecutionRole::Entry,
+            cost_model_version: None,
             strategy: StrategyKind::Spatial,
             summary: format!("Live {:?} BTC/USDT Spatial Fill", driver),
             status: ExecutionStatus::Filled,
-            expected_profit_usd: dec!(3.50),
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(3.25),
             total_fees_usd: dec!(0.65),
             notional_usd: dec!(1500),
@@ -3122,16 +3127,17 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
     // 3. Verify Strategy A (`AutoGraphTriangular` on Binance BTC) accepts Binance triangles and rejects OKX triangles
     for (ex, should_match) in [(ExchangeId::Binance, true), (ExchangeId::Okx, false)] {
         let fake_tri = arb_control_plane::types::ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Triangular,
-            algorithm: Some(arb_control_plane::types::AlgorithmId::AutoGraphTriangular),
+            algorithm: arb_control_plane::types::AlgorithmId::AutoGraphTriangular,
             route_key: format!("tri:{}:USDT-BTC-ETH", ex.as_str()),
             summary: "Tri test".to_string(),
-            gross_edge_bps: dec!(25.0),
-            estimated_fees_bps: dec!(18.0),
-            net_edge_bps: dec!(7.0),
+            raw_spread_bps: dec!(25.0),
+            estimated_cost_bps: dec!(18.0),
+            factor_score_bps: dec!(7.0),
+            edge_estimate: None,
             notional_usd: dec!(1000),
-            expected_profit_usd: dec!(0.70),
             annualized_yield_pct: None,
             legs: vec![arb_control_plane::types::PlannedLeg {
                 leg_index: 0,
@@ -3148,6 +3154,7 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         assert_eq!(
             strat_a_binance_btc.matches_opportunity(&fake_tri, Some(&engine.account_registry)),
@@ -3275,16 +3282,17 @@ async fn test_per_asset_wallet_deposit_withdraw_propagates_to_base_quote_risk_an
 
     // RiskEngine must block Spatial Spot opportunity on OKX ETH/USDT even though ETH itself is open, because Quote coin USDT deposit is suspended!
     let spatial_opp = arb_control_plane::types::ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialTakerTaker),
+        algorithm: arb_control_plane::types::AlgorithmId::SpatialTakerTaker,
         route_key: "spatial:binance->okx:ETH/USDT".to_string(),
         summary: "Spatial ETH/USDT".to_string(),
-        gross_edge_bps: dec!(35.0),
-        estimated_fees_bps: dec!(16.0),
-        net_edge_bps: dec!(19.0),
+        raw_spread_bps: dec!(35.0),
+        estimated_cost_bps: dec!(16.0),
+        factor_score_bps: dec!(19.0),
+        edge_estimate: None,
         notional_usd: dec!(1000),
-        expected_profit_usd: dec!(1.90),
         annualized_yield_pct: None,
         legs: vec![
             arb_control_plane::types::PlannedLeg {
@@ -3314,6 +3322,7 @@ async fn test_per_asset_wallet_deposit_withdraw_propagates_to_base_quote_risk_an
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
     let risk_err = engine
         .risk_engine
@@ -3402,22 +3411,24 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
 
     let make_opp = |strategy: StrategyKind, legs: Vec<PlannedLeg>| {
         arb_control_plane::types::ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy,
-            algorithm: None,
+            algorithm: arb_types::AlgorithmId::DerivativesFundingLifecycle,
             route_key: "test-route".to_string(),
             summary: "test".to_string(),
-            gross_edge_bps: dec!(30),
-            estimated_fees_bps: dec!(12),
-            net_edge_bps: dec!(18),
+            raw_spread_bps: dec!(30),
+            estimated_cost_bps: dec!(12),
+            factor_score_bps: dec!(18),
+            edge_estimate: None,
             notional_usd: dec!(1000),
-            expected_profit_usd: dec!(1.8),
             annualized_yield_pct: Some(dec!(30)),
             legs,
             detected_at_ms: now,
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         }
     };
 
@@ -3844,16 +3855,17 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
         ..Default::default()
     });
     let make_spatial = |ex0: ExchangeId, ex1: ExchangeId| ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: None,
+        algorithm: arb_types::AlgorithmId::DerivativesFundingLifecycle,
         route_key: format!("spatial:BTC/USDT:{}:{}", ex0.as_str(), ex1.as_str()),
         summary: "Spatial role test".to_string(),
-        gross_edge_bps: dec!(25.0),
-        estimated_fees_bps: dec!(15.0),
-        net_edge_bps: dec!(10.0),
+        raw_spread_bps: dec!(25.0),
+        estimated_cost_bps: dec!(15.0),
+        factor_score_bps: dec!(10.0),
+        edge_estimate: None,
         notional_usd: dec!(500),
-        expected_profit_usd: dec!(0.50),
         annualized_yield_pct: None,
         legs: vec![
             PlannedLeg {
@@ -3883,6 +3895,7 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
     assert!(spatial_inst.matches_opportunity(
         &make_spatial(ExchangeId::Astralx, ExchangeId::Binance),
@@ -4310,16 +4323,17 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
     let mut burst_opps = Vec::new();
     for _ in 0..8 {
         burst_opps.push(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialTakerTaker),
+            algorithm: arb_control_plane::types::AlgorithmId::SpatialTakerTaker,
             route_key: "spatial:BTC/USDT:binance:okx".to_string(),
             summary: "Buy Binance / Sell OKX".to_string(),
-            gross_edge_bps: dec!(22.5),
-            estimated_fees_bps: dec!(17.5),
-            net_edge_bps: dec!(5.0),
+            raw_spread_bps: dec!(22.5),
+            estimated_cost_bps: dec!(17.5),
+            factor_score_bps: dec!(5.0),
+            edge_estimate: None,
             notional_usd: dec!(1000),
-            expected_profit_usd: dec!(0.50),
             annualized_yield_pct: None,
             legs: vec![
                 PlannedLeg {
@@ -4349,6 +4363,7 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         });
     }
 
@@ -4751,16 +4766,17 @@ async fn test_opportunity_persistence_recovery_and_security_audit_hardening() {
         let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
         let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir)).unwrap();
         let opp = arb_control_plane::types::ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: saved_opp_id,
             strategy: StrategyKind::Spatial,
-            algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialTakerTaker),
+            algorithm: arb_control_plane::types::AlgorithmId::SpatialTakerTaker,
             route_key: "spatial:binance->okx:BTC/USDT".to_string(),
             summary: "Buy Binance 95000 -> Sell OKX 95120".to_string(),
-            gross_edge_bps: dec!(12.6),
-            estimated_fees_bps: dec!(8.0),
-            net_edge_bps: dec!(4.6),
+            raw_spread_bps: dec!(12.6),
+            estimated_cost_bps: dec!(8.0),
+            factor_score_bps: dec!(4.6),
+            edge_estimate: None,
             notional_usd: dec!(1500),
-            expected_profit_usd: dec!(0.69),
             annualized_yield_pct: None,
             legs: vec![arb_control_plane::types::PlannedLeg {
                 leg_index: 0,
@@ -4777,6 +4793,7 @@ async fn test_opportunity_persistence_recovery_and_security_audit_hardening() {
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         assert!(engine.ingest_remote_opportunity(opp));
         assert_eq!(engine.dashboard_snapshot().stats.opportunities_detected, 1);
@@ -4977,22 +4994,24 @@ async fn test_opportunity_persistence_recovery_and_security_audit_hardening() {
         );
         // Verify 14-day retention maintenance keeps recent opportunities intact and prunes expired (>14d) entries
         let expired_opp = arb_control_plane::types::ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialTakerTaker),
+            algorithm: arb_control_plane::types::AlgorithmId::SpatialTakerTaker,
             route_key: "spatial:okx->bybit:ETH/USDT".to_string(),
             summary: "Expired 20d old opp".to_string(),
-            gross_edge_bps: dec!(10.0),
-            estimated_fees_bps: dec!(6.0),
-            net_edge_bps: dec!(4.0),
+            raw_spread_bps: dec!(10.0),
+            estimated_cost_bps: dec!(6.0),
+            factor_score_bps: dec!(4.0),
+            edge_estimate: None,
             notional_usd: dec!(1000),
-            expected_profit_usd: dec!(0.40),
             annualized_yield_pct: None,
             legs: Vec::new(),
             detected_at_ms: now_ms - 20 * MS_PER_UTC_DAY,
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         engine2.db.insert_opportunity(&expired_opp).unwrap();
         assert_eq!(engine2.db.count_opportunities().unwrap(), 2);
@@ -5024,17 +5043,22 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let now_ms = Utc::now().timestamp_millis();
 
-    let mk_opp = |rk: &str, strat: StrategyKind, sym: &str, bps: Decimal| ArbitrageOpportunity {
+    let mk_opp = |rk: &str,
+                  strat: StrategyKind,
+                  algorithm: arb_types::AlgorithmId,
+                  sym: &str,
+                  bps: Decimal| ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
         strategy: strat,
-        algorithm: None,
+        algorithm,
         route_key: rk.to_string(),
         summary: format!("{} test signal", rk),
-        gross_edge_bps: bps + dec!(10.0),
-        estimated_fees_bps: dec!(10.0),
-        net_edge_bps: bps,
+        raw_spread_bps: bps + dec!(10.0),
+        estimated_cost_bps: dec!(10.0),
+        factor_score_bps: bps,
+        edge_estimate: None,
         notional_usd: dec!(1000),
-        expected_profit_usd: (dec!(1000) * bps) / dec!(10000),
         annualized_yield_pct: None,
         legs: vec![PlannedLeg {
             leg_index: 0,
@@ -5048,10 +5072,11 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
             reduce_only: false,
         }],
         detected_at_ms: now_ms,
-            intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
-            exit_plan: None,
-            cost_breakdown: None,
-        };
+        intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
+        exit_plan: None,
+        cost_breakdown: None,
+        cost_estimate: None,
+    };
 
     // 1. Ingest diverse algorithm signals, verify per-algorithm leaderboard ranking & observation matrix API
     {
@@ -5062,30 +5087,35 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         let o1 = mk_opp(
             "cross_funding:ARB/USDT:bybit:hotcoin",
             StrategyKind::FundingRate,
+            arb_types::AlgorithmId::CrossPerpFundingArb,
             "ARB/USDT",
             dec!(14.5),
         );
         let o2 = mk_opp(
             "cross_funding:SUI/USDT:okx:hotcoin",
             StrategyKind::FundingRate,
+            arb_types::AlgorithmId::CrossPerpFundingArb,
             "SUI/USDT",
             dec!(18.5),
         );
         let o3 = mk_opp(
             "perp_spatial:DOGE/USDT:binance:hotcoin",
             StrategyKind::Spatial,
+            arb_types::AlgorithmId::PerpSpatialTaker,
             "DOGE/USDT",
             dec!(6.2),
         );
         let o4 = mk_opp(
             "maker_taker:XRP/USDT:astralx:binance",
             StrategyKind::Spatial,
+            arb_types::AlgorithmId::SpatialMakerTaker,
             "XRP/USDT",
             dec!(4.8),
         );
         let o5 = mk_opp(
             "stable_bridge:binance:USDT-USDC-SOL:fwd",
             StrategyKind::Triangular,
+            arb_types::AlgorithmId::StablecoinBridgeFx,
             "USDC/USDT",
             dec!(2.4),
         );
@@ -5102,7 +5132,7 @@ async fn test_nine_algorithm_leaderboard_hydration_and_observation_matrix_deploy
         assert_eq!(stats.len(), 24);
         assert_eq!(stats[0].algorithm_key, "cross_funding");
         assert_eq!(stats[0].opportunities_count, 2);
-        assert_eq!(stats[0].avg_net_edge_bps, dec!(16.50));
+        assert_eq!(stats[0].avg_factor_score_bps, dec!(16.50));
 
         // Deploy 14-algorithm (9 Arbitrage + 4 Rule Quant + 1 Auto-GBDT) ShadowPaper observation matrix via Admin HTTP API
         let app = build_router(engine.clone());
@@ -5311,16 +5341,17 @@ async fn test_warm_latency_sync_astralx_usdt_filter_and_multi_algo_decay_probe()
     });
 
     let cross_funding_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::FundingRate,
-        algorithm: Some(arb_control_plane::types::AlgorithmId::CrossPerpFundingArb),
+        algorithm: arb_control_plane::types::AlgorithmId::CrossPerpFundingArb,
         route_key: "cross_funding:FIL/USDT:bybit:hotcoin".to_string(),
         summary: "FIL/USDT Cross-Perp Carry".to_string(),
-        gross_edge_bps: dec!(29.0),
-        estimated_fees_bps: dec!(11.0),
-        net_edge_bps: dec!(18.0),
+        raw_spread_bps: dec!(29.0),
+        estimated_cost_bps: dec!(11.0),
+        factor_score_bps: dec!(18.0),
+        edge_estimate: None,
         notional_usd: dec!(1000),
-        expected_profit_usd: dec!(1.80),
         annualized_yield_pct: Some(dec!(49.2)),
         legs: vec![
             PlannedLeg {
@@ -5350,6 +5381,7 @@ async fn test_warm_latency_sync_astralx_usdt_filter_and_multi_algo_decay_probe()
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
     let cur_net =
         BacktestAndDecayLab::measure_opportunity_current_net_bps(&store, &cross_funding_opp)
@@ -5362,7 +5394,7 @@ async fn test_warm_latency_sync_astralx_usdt_filter_and_multi_algo_decay_probe()
         opportunity_id: cross_funding_opp.id,
         symbol: "FIL/USDT".to_string(),
         route_key: cross_funding_opp.route_key.clone(),
-        initial_net_edge_bps: dec!(18.0),
+        initial_factor_score_bps: dec!(18.0),
         edge_after_50ms_bps: dec!(17.8),
         edge_after_150ms_bps: dec!(17.5),
         survived_50ms: true,
@@ -5756,16 +5788,17 @@ fn test_concurrent_dashboard_snapshot_and_telemetry_write_never_deadlocks() {
                 s.spawn(move || {
                     for iter in 0..220 {
                         let opp = ArbitrageOpportunity {
+                            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                             id: uuid::Uuid::new_v4(),
                             strategy: StrategyKind::Spatial,
-                            algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialMakerTaker),
+                            algorithm: arb_control_plane::types::AlgorithmId::SpatialMakerTaker,
                             route_key: format!("maker_taker:BNB/USDT:w{}:i{}", writer_idx, iter),
                             summary: "Concurrent test signal".to_string(),
-                            gross_edge_bps: dec!(12.0),
-                            estimated_fees_bps: dec!(8.0),
-                            net_edge_bps: dec!(4.0),
+                            raw_spread_bps: dec!(12.0),
+                            estimated_cost_bps: dec!(8.0),
+                            factor_score_bps: dec!(4.0),
+                            edge_estimate: None,
                             notional_usd: dec!(1500),
-                            expected_profit_usd: dec!(0.60),
                             annualized_yield_pct: None,
                             legs: vec![PlannedLeg {
                                 leg_index: 0,
@@ -5782,6 +5815,7 @@ fn test_concurrent_dashboard_snapshot_and_telemetry_write_never_deadlocks() {
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
                         let _ = eng_w.ingest_remote_opportunity(opp);
                     }
@@ -6646,16 +6680,17 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
 
     // 1. Sub-threshold candidate (+4.30 bps < 8.00 bps) is recorded for proximity display
     let sub_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialMakerTaker),
+        algorithm: arb_control_plane::types::AlgorithmId::SpatialMakerTaker,
         route_key: "maker_taker:AERO/USDT:sell-hyperliquid:buy-binance".to_string(),
         summary: "Hyperliquid Maker Sell / Binance Perp Buy".to_string(),
-        gross_edge_bps: dec!(9.30),
-        estimated_fees_bps: dec!(5.00),
-        net_edge_bps: dec!(4.30),
+        raw_spread_bps: dec!(9.30),
+        estimated_cost_bps: dec!(5.00),
+        factor_score_bps: dec!(4.30),
+        edge_estimate: None,
         notional_usd: dec!(25),
-        expected_profit_usd: dec!(0.0108),
         annualized_yield_pct: None,
         legs: vec![
             PlannedLeg {
@@ -6685,6 +6720,7 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
     engine.rule_engine.observe_opportunity_for_instances(
         &sub_opp,
@@ -6695,10 +6731,14 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
 
     // 2. Attribution of a real dual-leg execution report to the ProductionLive strategy
     let fill_exec = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         // 策略明细只展示有明确开仓实例的执行回报。
         execution_instance_id: Some(live_inst.instance_id.clone()),
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: sub_opp.id,
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Atomic,
+        cost_model_version: None,
         strategy: StrategyKind::Spatial,
         summary: "Hyperliquid Maker Sell / Binance Perp Buy".to_string(),
         status: ExecutionStatus::Filled,
@@ -6714,13 +6754,17 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
                 filled_qty: dec!(20),
                 avg_fill_price: dec!(1.2525),
                 fee_usd: dec!(0.0038),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("hl-101".to_string()),
                 error: None,
                 latency_us: 14_200,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
             LegExecutionResult {
                 leg_index: 1,
@@ -6732,17 +6776,21 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
                 filled_qty: dec!(20),
                 avg_fill_price: dec!(1.2500),
                 fee_usd: dec!(0.0112),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("bn-202".to_string()),
                 error: None,
                 latency_us: 1_400,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
         ],
         rollback_results: Vec::new(),
-        expected_profit_usd: dec!(0.0350),
+        calibrated_ev_usd: None,
         realized_pnl_usd: dec!(0.0350),
         total_fees_usd: dec!(0.0150),
         total_latency_us: 14_200,
@@ -7252,14 +7300,18 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         .set_spot_balance(ExchangeId::Binance, "SOL", dec!(2.0));
     // Record attributed Spot Buy execution for `inst-wick-dislocation-sniper` (CP-P0-03: sell-spot only liquidates strategy-owned net spot inventory!)
     engine.record_execution(arb_control_plane::types::ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         execution_id: uuid::Uuid::new_v4(),
         execution_instance_id: Some("inst-wick-dislocation-sniper".to_string()),
         opportunity_id: uuid::Uuid::new_v4(),
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Entry,
+        cost_model_version: None,
         strategy: StrategyKind::Dislocation,
         summary: "SOL Spot Wick Entry".to_string(),
         status: ExecutionStatus::Filled,
         notional_usd: dec!(300.0),
-        expected_profit_usd: dec!(1.5),
+        calibrated_ev_usd: None,
         realized_pnl_usd: Decimal::ZERO,
         total_fees_usd: dec!(0.3),
         leg_results: vec![arb_control_plane::types::LegExecutionResult {
@@ -7272,13 +7324,17 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
             filled_qty: dec!(2.0),
             avg_fill_price: dec!(150.0),
             fee_usd: dec!(0.3),
+            authoritative_fee_usd: None,
             success: true,
             is_rollback: false,
             certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
             exchange_order_id: Some("bn-spot-sol-1".to_string()),
             error: None,
             latency_us: 120,
+            execution_microstructure: None,
             fee_in_base_qty: Decimal::ZERO,
+            account_id: None,
+            quote_to_usd_fx: Some(Decimal::ONE),
         }],
         rollback_results: Vec::new(),
         total_latency_us: 120,
@@ -7589,9 +7645,80 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
     assert_eq!(lease_a.remaining_loss_budget_usd, Some(dec!(10.0)));
 
     // Step 1: -$4.50 realized loss alone does NOT trip the $10.00 limit
-    engine
-        .rule_engine
-        .record_instance_pnl("strat-loss-guard-a", dec!(-4.50), false);
+    let mk_loss_exec = |loss_usd: Decimal, ts: i64| {
+        let eid = uuid::Uuid::new_v4();
+        arb_control_plane::types::ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            execution_id: eid,
+            execution_instance_id: Some("strat-loss-guard-a".into()),
+            opportunity_id: eid,
+            round_trip_id: eid,
+            execution_role: arb_control_plane::types::ExecutionRole::Atomic,
+            cost_model_version: None,
+            strategy: StrategyKind::Spatial,
+            summary: format!("Loss test -${loss_usd}"),
+            status: ExecutionStatus::Filled,
+            notional_usd: dec!(1000),
+            calibrated_ev_usd: None,
+            realized_pnl_usd: -loss_usd,
+            total_fees_usd: Decimal::ZERO,
+            leg_results: vec![
+                arb_control_plane::types::LegExecutionResult {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "SOL/USDT".into(),
+                    instrument: InstrumentType::Spot,
+                    side: arb_control_plane::types::Side::Buy,
+                    requested_qty: Decimal::ONE,
+                    filled_qty: Decimal::ONE,
+                    avg_fill_price: dec!(1000),
+                    fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: true,
+                    is_rollback: false,
+                    certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some(format!("lg-buy-{ts}")),
+                    error: None,
+                    latency_us: 100,
+                    execution_microstructure: None,
+                },
+                arb_control_plane::types::LegExecutionResult {
+                    leg_index: 1,
+                    exchange: ExchangeId::Okx,
+                    symbol: "SOL/USDT".into(),
+                    instrument: InstrumentType::Spot,
+                    side: arb_control_plane::types::Side::Sell,
+                    requested_qty: Decimal::ONE,
+                    filled_qty: Decimal::ONE,
+                    avg_fill_price: dec!(1000) - loss_usd,
+                    fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: true,
+                    is_rollback: false,
+                    certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some(format!("lg-sell-{ts}")),
+                    error: None,
+                    latency_us: 100,
+                    execution_microstructure: None,
+                },
+            ],
+            rollback_results: Vec::new(),
+            total_latency_us: 200,
+            timestamp_ms: ts,
+            notes: "loss guard canonical test".into(),
+        }
+    };
+    engine.rule_engine.record_instance_execution(
+        "strat-loss-guard-a",
+        &mk_loss_exec(dec!(4.50), now + 1),
+        false,
+    );
     assert!(engine
         .evaluate_all_strategies_loss_protection()
         .await
@@ -7704,9 +7831,11 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
     );
 
     // Step 3: Even after additional realized loss (-$11.50 total), manual toggle(enabled=true) re-arms baseline
-    engine
-        .rule_engine
-        .record_instance_pnl("strat-loss-guard-a", dec!(-7.00), false);
+    engine.rule_engine.record_instance_execution(
+        "strat-loss-guard-a",
+        &mk_loss_exec(dec!(7.00), now + 2),
+        false,
+    );
     let app = build_router(engine.clone());
     let bearer = login_bearer(&app, "/api/auth/login", "admin", "admin123").await;
     let rearm_res = app
@@ -7800,14 +7929,18 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
     });
 
     let mut exec = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         execution_instance_id: Some("carry-a".into()),
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: uuid::Uuid::new_v4(),
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Entry,
+        cost_model_version: None,
         strategy: StrategyKind::FundingRate,
         summary: "ATOM/USDT Cross-Perp Carry".to_string(),
         status: ExecutionStatus::Filled,
         notional_usd: dec!(25.0),
-        expected_profit_usd: dec!(0.15),
+        calibrated_ev_usd: None,
         realized_pnl_usd: dec!(-0.02),
         total_fees_usd: dec!(0.02),
         leg_results: vec![
@@ -7821,13 +7954,17 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
                 filled_qty: dec!(25.32),
                 avg_fill_price: dec!(0.9860),
                 fee_usd: dec!(0.01),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("hl-1".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
             LegExecutionResult {
                 leg_index: 1,
@@ -7839,13 +7976,17 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
                 filled_qty: dec!(25.32),
                 avg_fill_price: dec!(0.9862),
                 fee_usd: dec!(0.01),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("bn-1".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
         ],
         rollback_results: Vec::new(),
@@ -7918,16 +8059,17 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
 
     // 3. Static 1-tick spread spam is suppressed until spread jumps >= 0.5 bps
     let mk_atom_opp = |edge_bps: Decimal| ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialMakerTaker),
+        algorithm: arb_control_plane::types::AlgorithmId::SpatialMakerTaker,
         route_key: "maker_taker:ATOM/USDT:bybit:binance".to_string(),
         summary: "Static tick spread test".to_string(),
-        gross_edge_bps: edge_bps + dec!(7.8),
-        estimated_fees_bps: dec!(7.8),
-        net_edge_bps: edge_bps,
+        raw_spread_bps: edge_bps + dec!(7.8),
+        estimated_cost_bps: dec!(7.8),
+        factor_score_bps: edge_bps,
+        edge_estimate: None,
         notional_usd: dec!(1500),
-        expected_profit_usd: dec!(0.35),
         annualized_yield_pct: None,
         legs: vec![PlannedLeg {
             leg_index: 0,
@@ -7944,6 +8086,7 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
     assert!(engine.ingest_remote_opportunity(mk_atom_opp(dec!(2.35))));
     assert!(!engine.ingest_remote_opportunity(mk_atom_opp(dec!(2.36))));
@@ -8020,14 +8163,18 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
         .unwrap_or_else(|| "carry-inst".to_string());
 
     let open_exec = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         execution_instance_id: Some(inst_id.clone()),
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: uuid::Uuid::new_v4(),
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Entry,
+        cost_model_version: None,
         strategy: StrategyKind::FundingRate,
         summary: "ATOM Cross-Perp Open".to_string(),
         status: ExecutionStatus::Filled,
         notional_usd: dec!(50.0),
-        expected_profit_usd: dec!(0.10),
+        calibrated_ev_usd: None,
         realized_pnl_usd: dec!(-0.04),
         total_fees_usd: dec!(0.04),
         leg_results: vec![
@@ -8041,13 +8188,17 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
                 filled_qty: dec!(10),
                 avg_fill_price: dec!(5.0000),
                 fee_usd: dec!(0.02),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("bn-open".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
             LegExecutionResult {
                 leg_index: 1,
@@ -8059,13 +8210,17 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
                 filled_qty: dec!(10),
                 avg_fill_price: dec!(5.0010),
                 fee_usd: dec!(0.02),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: false,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("hl-open".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
         ],
         rollback_results: Vec::new(),
@@ -8139,14 +8294,18 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
 
     // 3. Worker unwind report archives HedgedPosition instead of opening a reversed duplicate
     let close_exec = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         execution_instance_id: Some(inst_id),
         execution_id: uuid::Uuid::new_v4(),
         opportunity_id: pos.id,
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Entry,
+        cost_model_version: None,
         strategy: StrategyKind::FundingRate,
         summary: "ATOM Unwind".to_string(),
         status: ExecutionStatus::Filled,
         notional_usd: dec!(50.0),
-        expected_profit_usd: Decimal::ZERO,
+        calibrated_ev_usd: None,
         realized_pnl_usd: dec!(-0.03),
         total_fees_usd: dec!(0.04),
         leg_results: vec![
@@ -8160,13 +8319,17 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
                 filled_qty: dec!(10),
                 avg_fill_price: dec!(5.0000),
                 fee_usd: dec!(0.02),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: true,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("bn-close".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
             LegExecutionResult {
                 leg_index: 1,
@@ -8178,13 +8341,17 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
                 filled_qty: dec!(10),
                 avg_fill_price: dec!(5.0000),
                 fee_usd: dec!(0.02),
+                authoritative_fee_usd: None,
                 success: true,
                 is_rollback: true,
                 certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("hl-close".to_string()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
             },
         ],
         rollback_results: Vec::new(),
@@ -8214,14 +8381,18 @@ async fn test_high_throughput_wal_batch_dedup_and_zero_dom_ws_slicing() {
     let now = Utc::now().timestamp_millis();
 
     let mk_exec = |pnl: Decimal| ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         execution_id: dup_exec_id,
         execution_instance_id: Some("live-inst-1".to_string()),
         opportunity_id: Uuid::new_v4(),
+        round_trip_id: uuid::Uuid::new_v4(),
+        execution_role: arb_control_plane::types::ExecutionRole::Entry,
+        cost_model_version: None,
         strategy: StrategyKind::Spatial,
         summary: "batch-exec".to_string(),
         status: ExecutionStatus::Filled,
         notional_usd: dec!(100),
-        expected_profit_usd: dec!(0.15),
+        calibrated_ev_usd: None,
         realized_pnl_usd: pnl,
         total_fees_usd: dec!(0.04),
         leg_results: Vec::new(),
@@ -8246,22 +8417,24 @@ async fn test_high_throughput_wal_batch_dedup_and_zero_dom_ws_slicing() {
     ];
     for idx in 0..80 {
         wal_ops.push(WalPersistenceOp::Opportunity(Box::new(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(arb_control_plane::types::AlgorithmId::SpatialMakerTaker),
+            algorithm: arb_control_plane::types::AlgorithmId::SpatialMakerTaker,
             route_key: format!("maker_taker:COIN{idx}/USDT:hotcoin:binance"),
             summary: "opp".to_string(),
-            gross_edge_bps: dec!(15),
-            estimated_fees_bps: dec!(5),
-            net_edge_bps: dec!(10),
+            raw_spread_bps: dec!(15),
+            estimated_cost_bps: dec!(5),
+            factor_score_bps: dec!(10),
+            edge_estimate: None,
             notional_usd: dec!(100),
-            expected_profit_usd: dec!(0.10),
             annualized_yield_pct: None,
             legs: Vec::new(),
             detected_at_ms: now + idx,
             intent_kind: arb_control_plane::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })));
     }
     store.insert_wal_batch(&wal_ops).unwrap();

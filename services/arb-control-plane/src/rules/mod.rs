@@ -6,17 +6,61 @@ pub use instances::*;
 pub use presets::*;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
+use rand::RngCore;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::accounts::AccountRegistry;
 use crate::config::TriangularCycleConfig;
+use crate::security::SecretCipher;
 use crate::subscription::{DepthTier, PushSpeed, SubscriptionTopic};
 use crate::types::{split_symbol, ExchangeId, InstrumentType};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const REPORT_SEAL_KEY_STATE_KEY: &str = "validation_report_seal_key_enc";
+const MAX_VALIDATION_FOLDS: usize = 12;
+const MAX_VALIDATION_DATASET_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VALIDATION_TICKS: usize = 250_000;
+
+/// P0-4 服务端受控原始 L2 验证运行请求（杜绝外部提交自填统计 JSON；名义区间与持有期边界严格由实际 OOS 成交样本推导）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteValidationRunRequest {
+    pub report_id: String,
+    pub algorithm: arb_types::AlgorithmId,
+    pub cost_model_version: String,
+    /// 受控 `raw_l2_datasets_root` 下的单级相对目录名（严禁 `..` 或路径分隔符）。
+    pub dataset_name: String,
+    pub symbol: String,
+    pub initial_capital_usd: Decimal,
+    pub order_notional_usd: Decimal,
+    pub min_net_spread_bps: Decimal,
+    pub network_latency_ms: u64,
+    pub folds: usize,
+    pub purge_ms: i64,
+    pub holdout_fraction: f64,
+}
+
+/// 方案 A：冷启动保守先验成本表服务端生成请求（零手填费率/P90 字段，仅指定受控原始 L2 数据集、短期 TTL 与保守安全乘数）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapPublicPriorCostRequest {
+    pub version: String,
+    /// 受控 `raw_l2_datasets_root` 下的单级相对目录名（严禁 `..` 或路径分隔符）。
+    pub dataset_name: String,
+    /// 有效期截止时间戳（服务端强制校验 `now_ms < valid_until_ms <= now_ms + 7d`）。
+    pub valid_until_ms: i64,
+    /// 保守安全乘数（服务端强制校验 `1.50 <= conservative_multiplier <= 5.00`）。
+    pub conservative_multiplier: Decimal,
+}
 
 pub(crate) fn default_rule_entity_version() -> u64 {
     1
@@ -377,7 +421,111 @@ pub struct RuleAndInstanceEngine {
     rules: Arc<RwLock<HashMap<String, SymbolRoutingRule>>>,
     instances: Arc<RwLock<HashMap<String, StrategyInstance>>>,
     runtime_acc: Arc<RwLock<HashMap<String, InstanceRuntimeAccumulator>>>,
+    /// T1 全系统唯一规范闭环账本单一事实源（实例卡片、风控与 UI 均由此只读投影）。
+    round_trip_ledger: arb_ledger::CanonicalRoundTripLedger,
+    /// T0 实盘准入唯一样本外验证与成本模型注册表（默认空，无模型绑定一律 Fail-Closed）。
+    validation_store: Arc<RwLock<arb_types::ValidationStore>>,
+    /// P0-4 服务端验证报告与经验成本表 HMAC-SHA256 签封私钥（CSPRNG `OsRng` 生成，经 `SecretCipher` 加密持久化于 `governance_state`；读取/解密/持久化任一环节失败均 Fail-Closed 为 `Err`）。
+    report_seal_key: Arc<Result<[u8; 32], String>>,
+    /// P0-4 受控原始 L2 数据集根目录（服务端只从该目录内读取原始 L2 分片运行验证）。
+    raw_l2_datasets_root: Arc<RwLock<PathBuf>>,
     db: Option<crate::persistence::RelationalStore>,
+}
+
+/// Fail-Closed 从治理状态表解密恢复或首次初始化 32 字节报告签封私钥：
+/// - 读库失败、既有密文解析/解密失败、或首次初始化加密/落盘/回读验证失败时，一律记录告警并返回 `Err`；
+/// - 严禁在既有密文解密失败时静默覆盖持久化密钥，严禁在未成功落盘时签发任何封条。
+fn load_or_init_report_seal_key(
+    db: Option<&crate::persistence::RelationalStore>,
+) -> Result<[u8; 32], String> {
+    let cipher = SecretCipher::from_env();
+    let Some(store) = db else {
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        return Ok(key);
+    };
+    let existing = store
+        .load_governance_state_json(REPORT_SEAL_KEY_STATE_KEY)
+        .map_err(|e| {
+            let msg = format!("Fail-Closed: failed to read report_seal_key from governance_state: {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+    if let Some(raw) = existing {
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            let msg = format!("Fail-Closed: corrupted report_seal_key JSON in governance_state (refusing to overwrite): {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+        let enc = val
+            .get("key_enc")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                let msg = "Fail-Closed: report_seal_key record missing key_enc field (refusing to overwrite)".to_string();
+                tracing::error!("{msg}");
+                msg
+            })?;
+        let hex_key = cipher.decrypt(enc).map_err(|e| {
+            let msg = format!("Fail-Closed: failed to decrypt persisted report_seal_key (refusing to overwrite): {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+        let bytes = hex::decode(hex_key.trim()).map_err(|e| {
+            let msg = format!("Fail-Closed: persisted report_seal_key hex decode failed (refusing to overwrite): {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+        if bytes.len() != 32 {
+            let msg = format!(
+                "Fail-Closed: persisted report_seal_key length mismatch ({} != 32, refusing to overwrite)",
+                bytes.len()
+            );
+            tracing::error!("{msg}");
+            return Err(msg);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        return Ok(out);
+    }
+
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    let hex_key = hex::encode(key);
+    let enc = cipher.encrypt(&hex_key).map_err(|e| {
+        let msg = format!("Fail-Closed: failed to encrypt new report_seal_key: {e}");
+        tracing::error!("{msg}");
+        msg
+    })?;
+    let payload = serde_json::json!({ "key_enc": enc });
+    let raw = serde_json::to_string(&payload).map_err(|e| {
+        let msg = format!("Fail-Closed: failed to serialize new report_seal_key: {e}");
+        tracing::error!("{msg}");
+        msg
+    })?;
+    store
+        .upsert_governance_state_json(
+            REPORT_SEAL_KEY_STATE_KEY,
+            chrono::Utc::now().timestamp_millis(),
+            &raw,
+        )
+        .map_err(|e| {
+            let msg = format!("Fail-Closed: failed to persist new report_seal_key to governance_state: {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+    let verified = store
+        .load_governance_state_json(REPORT_SEAL_KEY_STATE_KEY)
+        .map_err(|e| {
+            let msg = format!("Fail-Closed: failed to verify persisted report_seal_key read-back: {e}");
+            tracing::error!("{msg}");
+            msg
+        })?;
+    if verified.as_deref() != Some(raw.as_str()) {
+        let msg = "Fail-Closed: report_seal_key persistence read-back verification mismatch".to_string();
+        tracing::error!("{msg}");
+        return Err(msg);
+    }
+    Ok(key)
 }
 
 impl Default for RuleAndInstanceEngine {
@@ -400,10 +548,20 @@ impl RuleAndInstanceEngine {
         db: Option<crate::persistence::RelationalStore>,
         seed_demo_data: bool,
     ) -> Self {
+        let seal_key = load_or_init_report_seal_key(db.as_ref());
+        let datasets_root = std::env::var("ARB_RAW_L2_DATASETS_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data/raw_l2_datasets"));
         let eng = Self {
             rules: Arc::new(RwLock::new(HashMap::new())),
             instances: Arc::new(RwLock::new(HashMap::new())),
             runtime_acc: Arc::new(RwLock::new(HashMap::new())),
+            round_trip_ledger: arb_ledger::CanonicalRoundTripLedger::new(),
+            validation_store: Arc::new(RwLock::new(arb_types::ValidationStore::new())),
+            report_seal_key: Arc::new(seal_key),
+            raw_l2_datasets_root: Arc::new(RwLock::new(datasets_root)),
             db,
         };
 
@@ -416,7 +574,193 @@ impl RuleAndInstanceEngine {
         eng
     }
 
-    /// 从持久化后端重新水合全部币对路由规则与策略实例（供存量旧表一键导入 `arb_v7_*` 后热刷新内存状态）。
+    /// 验证状态表被篡改或签封私钥不可用时，立即强制暂停所有 `CanaryLive` / `ProductionLive` 策略实例的新开仓权限并持久化告警。
+    fn quarantine_live_instances_on_validation_tamper(&self, reason: &str) {
+        tracing::error!("{reason}");
+        let to_persist: Vec<StrategyInstance> = {
+            let mut guard = self.instances.write();
+            let mut changed = Vec::new();
+            for inst in guard.values_mut() {
+                if matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                ) && !inst.pause_new_orders
+                {
+                    inst.pause_new_orders = true;
+                    inst.version = inst.version.max(1).saturating_add(1);
+                    changed.push(inst.clone());
+                }
+            }
+            changed
+        };
+        for inst in &to_persist {
+            self.persist_instance(inst);
+        }
+    }
+
+    /// 核验成本表的服务端 HMAC 封条与建表时刻完整性（供 `reload_from_db` 重启水合与报告验签共用）。
+    fn verify_cost_table_for_hydration(
+        &self,
+        table: &arb_types::EmpiricalCostTable,
+    ) -> anyhow::Result<()> {
+        self.verify_cost_table_provenance_seal(table)?;
+        let harvested_at = table.provenance.as_ref().map_or(0, |p| p.harvested_at_ms);
+        table
+            .validate_integrity(harvested_at)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(())
+    }
+
+    /// 针对给定 `ValidationStore` 复核验证报告的服务端 HMAC-SHA256 封条、T3 硬门禁与成本表摘要绑定。
+    fn verify_report_provenance_seal_against_store(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+        vs: &arb_types::ValidationStore,
+    ) -> anyhow::Result<()> {
+        let key = self.require_report_seal_key()?;
+        anyhow::ensure!(
+            report.is_promotable,
+            "Validation report '{}' is marked non-promotable",
+            report.report_id
+        );
+        if let Err(reasons) = report.verify_promotion_gates() {
+            anyhow::bail!(
+                "Validation report '{}' failed T3 promotion gates: {}",
+                report.report_id,
+                reasons.join(", ")
+            );
+        }
+        let Some(hex_sig) = report
+            .provenance
+            .server_seal_hmac
+            .strip_prefix("hmac-sha256:")
+        else {
+            anyhow::bail!(
+                "Validation report '{}' missing valid hmac-sha256 server seal",
+                report.report_id
+            );
+        };
+        let sig_bytes = hex::decode(hex_sig)
+            .map_err(|_| anyhow::anyhow!("invalid hex in server_seal_hmac"))?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(report.seal_signing_payload().as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "Validation report '{}' failed constant-time server HMAC seal verification (forged or cross-instance report)",
+                report.report_id
+            )
+        })?;
+        let cost_table = vs
+            .get_cost_table(&report.cost_model_version)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Bound cost_model_version '{}' not found in ValidationStore",
+                    report.cost_model_version
+                )
+            })?;
+        self.verify_cost_table_for_hydration(cost_table)?;
+        anyhow::ensure!(
+            report.cost_table_origin == cost_table.origin(),
+            "Report '{}' cost_table_origin {:?} mismatches bound cost table origin {:?}",
+            report.report_id,
+            report.cost_table_origin,
+            cost_table.origin()
+        );
+        let expected_cost_sha = cost_table.canonical_sha256();
+        anyhow::ensure!(
+            report.provenance.cost_table_sha256 == expected_cost_sha,
+            "Bound cost_table_sha256 mismatch for report '{}' (expected {}, got {})",
+            report.report_id,
+            expected_cost_sha,
+            report.provenance.cost_table_sha256
+        );
+        Ok(())
+    }
+
+    /// 重启水合时逐字段复核持久化 `ApprovedModelRecord` 与其绑定已验签报告及成本表的严格一致性（防 DB 落地后篡改）。
+    fn verify_model_record_against_store(
+        &self,
+        rec: &arb_types::ApprovedModelRecord,
+        vs: &arb_types::ValidationStore,
+    ) -> anyhow::Result<()> {
+        self.require_report_seal_key()?;
+        anyhow::ensure!(
+            !rec.model_hash.trim().is_empty() && !rec.model_id.trim().is_empty(),
+            "ApprovedModelRecord has empty model_hash or model_id"
+        );
+        anyhow::ensure!(
+            rec.data_fidelity == arb_types::DataFidelity::RawL2,
+            "ApprovedModelRecord '{}' has non-RawL2 data_fidelity {:?}",
+            rec.model_hash,
+            rec.data_fidelity
+        );
+        let report_id = rec
+            .validation_report_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ApprovedModelRecord '{}' missing validation_report_id",
+                    rec.model_hash
+                )
+            })?;
+        let rep = vs.get_report(report_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "ApprovedModelRecord '{}' references missing/unverified report '{}'",
+                rec.model_hash,
+                report_id
+            )
+        })?;
+        anyhow::ensure!(
+            rec.validation_report_sha256.as_deref() == Some(rep.report_sha256.as_str()),
+            "ApprovedModelRecord '{}' validation_report_sha256 mismatch against report '{}'",
+            rec.model_hash,
+            report_id
+        );
+        let fields_match = rec.algorithm == rep.algorithm
+            && rec.cost_model_version == rep.cost_model_version
+            && rec.cost_table_origin == rep.cost_table_origin
+            && rec.allowed_symbols == rep.allowed_symbols
+            && rec.allowed_venues == rep.allowed_venues
+            && rec.allowed_regimes == rep.allowed_regimes
+            && rec.min_notional_usd == rep.min_notional_usd
+            && rec.max_notional_usd == rep.max_notional_usd
+            && rec.horizon_ms == rep.horizon_ms
+            && rec.oos_start_ms == rep.oos_start_ms
+            && rec.oos_end_ms == rep.oos_end_ms
+            && rec.oos_mean_gross_bps == rep.oos_mean_gross_bps
+            && rec.oos_lower_gross_bps == rep.oos_lower_gross_bps
+            && rec.oos_p_win == rep.oos_p_win
+            && rec.calibration_bins == rep.calibration_bins;
+        anyhow::ensure!(
+            fields_match,
+            "ApprovedModelRecord '{}' fields were tampered relative to sealed report '{}'",
+            rec.model_hash,
+            report_id
+        );
+        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior {
+            let cost_exp = vs
+                .cost_version_valid_until(&rec.cost_model_version)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ConservativePublicPrior cost_model_version '{}' missing during model verification",
+                        rec.cost_model_version
+                    )
+                })?;
+            anyhow::ensure!(
+                rec.valid_until_ms <= cost_exp
+                    && rec.max_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                "ConservativePublicPrior model '{}' violates TTL or Canary notional cap",
+                rec.model_hash
+            );
+        }
+        Ok(())
+    }
+
+    /// 从持久化后端重新水合全部币对路由规则、策略实例与已验签的 `ValidationStore`：
+    /// 重启时强制校验 `report_seal_key` 可用，并按 `成本表 -> 报告 -> 模型` 依赖顺序逐条复核 HMAC 封条与绑定一致性；
+    /// 密钥不可用或任意持久化验证记录验签/一致性失败时，一律 Fail-Closed 清空可用 `ValidationStore` 并暂停所有实盘/灰度实例。
     pub fn reload_from_db(&self) -> (usize, usize) {
         let mut loaded_rules = 0usize;
         let mut loaded_instances = 0usize;
@@ -441,6 +785,98 @@ impl RuleAndInstanceEngine {
                         loaded_instances += 1;
                     }
                 }
+            }
+
+            if let Err(err) = self.require_report_seal_key() {
+                *self.validation_store.write() = arb_types::ValidationStore::new();
+                self.quarantine_live_instances_on_validation_tamper(&format!(
+                    "Fail-Closed reload_from_db: seal key unavailable ({err}); ValidationStore cleared and live/canary instances paused"
+                ));
+                return (loaded_rules, loaded_instances);
+            }
+
+            let (tables, reports, models) = match (
+                store.load_cost_models(),
+                store.load_validation_reports(),
+                store.load_validation_models(),
+            ) {
+                (Ok(t), Ok(r), Ok(m)) => (t, r, m),
+                (t_res, r_res, m_res) => {
+                    *self.validation_store.write() = arb_types::ValidationStore::new();
+                    self.quarantine_live_instances_on_validation_tamper(&format!(
+                        "Fail-Closed reload_from_db: DB validation table read error (cost={:?}, reports={:?}, models={:?})",
+                        t_res.err(),
+                        r_res.err(),
+                        m_res.err()
+                    ));
+                    return (loaded_rules, loaded_instances);
+                }
+            };
+
+            let mut hydrated_vs = arb_types::ValidationStore::new();
+            for tbl in tables {
+                if let Err(err) = self
+                    .verify_cost_table_for_hydration(&tbl)
+                    .and_then(|_| hydrated_vs.register_cost_table(tbl).map_err(|e| anyhow::anyhow!(e)))
+                {
+                    *self.validation_store.write() = arb_types::ValidationStore::new();
+                    self.quarantine_live_instances_on_validation_tamper(&format!(
+                        "Fail-Closed reload_from_db: persisted EmpiricalCostTable failed seal verification ({err})"
+                    ));
+                    return (loaded_rules, loaded_instances);
+                }
+            }
+            for rep in reports {
+                if let Err(err) = self
+                    .verify_report_provenance_seal_against_store(&rep, &hydrated_vs)
+                    .and_then(|_| hydrated_vs.register_report(rep).map_err(|e| anyhow::anyhow!(e)))
+                {
+                    *self.validation_store.write() = arb_types::ValidationStore::new();
+                    self.quarantine_live_instances_on_validation_tamper(&format!(
+                        "Fail-Closed reload_from_db: persisted VerifiableValidationReport failed seal verification ({err})"
+                    ));
+                    return (loaded_rules, loaded_instances);
+                }
+            }
+            for rec in models {
+                if let Err(err) = self
+                    .verify_model_record_against_store(&rec, &hydrated_vs)
+                    .and_then(|_| hydrated_vs.register_model(rec).map_err(|e| anyhow::anyhow!(e)))
+                {
+                    *self.validation_store.write() = arb_types::ValidationStore::new();
+                    self.quarantine_live_instances_on_validation_tamper(&format!(
+                        "Fail-Closed reload_from_db: persisted ApprovedModelRecord failed report binding verification ({err})"
+                    ));
+                    return (loaded_rules, loaded_instances);
+                }
+            }
+            *self.validation_store.write() = hydrated_vs;
+
+            // 对绑定了缺失或已撤销模型的实盘/灰度实例强制保持暂停新开仓
+            let missing_model_instances: Vec<StrategyInstance> = {
+                let vs = self.validation_store.read();
+                let mut i_guard = self.instances.write();
+                let mut changed = Vec::new();
+                for inst in i_guard.values_mut() {
+                    if matches!(
+                        inst.stage,
+                        InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                    ) && !inst.pause_new_orders
+                    {
+                        if let Some(ref mh) = inst.approved_model_hash {
+                            let valid = vs.get_model(mh).is_some_and(|m| !m.revoked);
+                            if !valid {
+                                inst.pause_new_orders = true;
+                                inst.version = inst.version.max(1).saturating_add(1);
+                                changed.push(inst.clone());
+                            }
+                        }
+                    }
+                }
+                changed
+            };
+            for inst in &missing_model_instances {
+                self.persist_instance(inst);
             }
         }
         (loaded_rules, loaded_instances)
@@ -485,6 +921,1009 @@ impl RuleAndInstanceEngine {
         for i in &inst_snap {
             self.persist_instance(i);
         }
+    }
+
+    /// 返回规范闭环账本只读/写入句柄。
+    pub fn round_trip_ledger(&self) -> &arb_ledger::CanonicalRoundTripLedger {
+        &self.round_trip_ledger
+    }
+
+    /// 获取当前样本外验证模型与成本版本注册表快照（供 `WorkerRuntimeConfigSync` 与管控面准入使用）。
+    pub fn validation_store_snapshot(&self) -> arb_types::ValidationStore {
+        self.validation_store.read().clone()
+    }
+
+    /// 原子替换样本外验证模型与成本版本注册表。
+    pub fn replace_validation_store(&self, store: arb_types::ValidationStore) {
+        *self.validation_store.write() = store;
+    }
+
+    /// 设置受控原始 L2 数据集根目录（供配置初始化与集成测试注入隔离目录）。
+    pub fn set_raw_l2_datasets_root(&self, root: PathBuf) {
+        *self.raw_l2_datasets_root.write() = root;
+    }
+
+    /// 获取已持久化校验通过的服务端 HMAC 签封私钥；初始化/解密/落盘失败时一律 Fail-Closed 报错。
+    fn require_report_seal_key(&self) -> anyhow::Result<&[u8; 32]> {
+        self.report_seal_key
+            .as_ref()
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("Server seal key unavailable: {err}"))
+    }
+
+    /// 判断策略实例当前是否绑定了冷启动保守先验（`ConservativePublicPrior`）模型或成本表。
+    pub(super) fn instance_bound_to_public_prior(&self, inst: &StrategyInstance) -> bool {
+        let vs = self.validation_store.read();
+        let model_prior = inst
+            .approved_model_hash
+            .as_deref()
+            .and_then(|h| vs.get_model(h))
+            .is_some_and(|m| m.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior);
+        let cost_prior = inst
+            .approved_cost_model_version
+            .as_deref()
+            .and_then(|v| vs.get_cost_table(v))
+            .is_some_and(|t| t.origin() == arb_types::CostTableOrigin::ConservativePublicPrior);
+        model_prior || cost_prior
+    }
+
+    /// 使用服务端 CSPRNG 私钥为验证报告计算 HMAC-SHA256 不可伪造封条（`hmac-sha256:<64-hex>`）。
+    fn compute_report_seal_hmac(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> anyhow::Result<String> {
+        let key = self.require_report_seal_key()?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(report.seal_signing_payload().as_bytes());
+        Ok(format!(
+            "hmac-sha256:{}",
+            hex::encode(mac.finalize().into_bytes())
+        ))
+    }
+
+    /// 使用服务端 CSPRNG 私钥为服务端构建的 `EmpiricalCostTable` 计算 HMAC-SHA256 不可伪造封条。
+    fn compute_cost_table_seal_hmac(
+        &self,
+        table: &arb_types::EmpiricalCostTable,
+    ) -> anyhow::Result<String> {
+        let key = self.require_report_seal_key()?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(table.seal_signing_payload().as_bytes());
+        Ok(format!(
+            "hmac-sha256:{}",
+            hex::encode(mac.finalize().into_bytes())
+        ))
+    }
+
+    /// 独立复核 `EmpiricalCostTable` 的服务端溯源封条（常时间 HMAC 校验，杜绝手工注册低 P90 成本表驱动验证通过）。
+    pub fn verify_cost_table_provenance_seal(
+        &self,
+        table: &arb_types::EmpiricalCostTable,
+    ) -> anyhow::Result<()> {
+        let key = self.require_report_seal_key()?;
+        let prov = table.provenance.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "EmpiricalCostTable '{}' lacks server provenance (unprovenanced manual cost tables are rejected)",
+                table.version
+            )
+        })?;
+        anyhow::ensure!(
+            prov.source_execution_count > 0
+                && prov.source_execution_ids_sha256.starts_with("sha256:")
+                && prov.source_execution_ids_sha256.len() == 71,
+            "EmpiricalCostTable '{}' has invalid provenance metadata",
+            table.version
+        );
+        if prov.origin == arb_types::CostTableOrigin::ConservativePublicPrior {
+            anyhow::ensure!(
+                prov.conservative_multiplier >= arb_types::MIN_PUBLIC_PRIOR_MULTIPLIER,
+                "ConservativePublicPrior '{}' multiplier {} below minimum {}",
+                table.version,
+                prov.conservative_multiplier,
+                arb_types::MIN_PUBLIC_PRIOR_MULTIPLIER
+            );
+            anyhow::ensure!(
+                table.valid_until_ms.saturating_sub(prov.harvested_at_ms)
+                    <= arb_types::MAX_PUBLIC_PRIOR_TTL_MS,
+                "ConservativePublicPrior '{}' TTL exceeds 7-day cap",
+                table.version
+            );
+            for bkey in table.buckets.keys() {
+                anyhow::ensure!(
+                    bkey.bucket.bounds_usd().1 <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                    "ConservativePublicPrior '{}' bucket {:?} exceeds Canary cap ${}",
+                    table.version,
+                    bkey.bucket,
+                    arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD
+                );
+            }
+        }
+        let Some(hex_sig) = prov.server_seal_hmac.strip_prefix("hmac-sha256:") else {
+            anyhow::bail!(
+                "EmpiricalCostTable '{}' missing valid hmac-sha256 server seal",
+                table.version
+            );
+        };
+        let sig_bytes = hex::decode(hex_sig)
+            .map_err(|_| anyhow::anyhow!("invalid hex in cost table server_seal_hmac"))?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(table.seal_signing_payload().as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "EmpiricalCostTable '{}' failed constant-time server HMAC seal verification (forged or unharvested table)",
+                table.version
+            )
+        })?;
+        Ok(())
+    }
+
+    /// 独立复核验证报告的服务端 HMAC-SHA256 封条、数据集分片摘要、成本表哈希绑定与全部 T3 晋级硬门禁。
+    pub fn verify_report_provenance_seal(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> anyhow::Result<()> {
+        let vs = self.validation_store.read();
+        self.verify_report_provenance_seal_against_store(report, &vs)
+    }
+
+    /// 从受控 `raw_l2_datasets_root/<ds_name>` 安全加载并校验全部原始多档 L2 JSONL 分片（供验证运行与冷启动先验成本表共用）。
+    fn load_controlled_raw_l2_dataset(
+        &self,
+        ds_name: &str,
+    ) -> anyhow::Result<(
+        Vec<arb_types::DatasetShardDigest>,
+        String,
+        Vec<arb_strategy::backtest::HistoricalMarketTick>,
+    )> {
+        anyhow::ensure!(
+            !ds_name.is_empty()
+                && !ds_name.contains('/')
+                && !ds_name.contains('\\')
+                && !ds_name.contains("..")
+                && !ds_name.contains('\0'),
+            "dataset_name must be a safe single-segment directory name"
+        );
+        let root_path = self.raw_l2_datasets_root.read().clone();
+        let canonical_root = std::fs::canonicalize(&root_path).map_err(|e| {
+            anyhow::anyhow!(
+                "raw_l2_datasets_root '{}' unavailable: {}",
+                root_path.display(),
+                e
+            )
+        })?;
+        let candidate_dir = canonical_root.join(ds_name);
+        let canonical_dir = std::fs::canonicalize(&candidate_dir).map_err(|e| {
+            anyhow::anyhow!(
+                "dataset directory '{}' unavailable under controlled root: {}",
+                ds_name,
+                e
+            )
+        })?;
+        anyhow::ensure!(
+            canonical_dir.starts_with(&canonical_root) && canonical_dir.is_dir(),
+            "dataset path escapes controlled raw_l2_datasets_root"
+        );
+
+        let mut shard_paths: Vec<PathBuf> = std::fs::read_dir(&canonical_dir)?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            })
+            .collect();
+        shard_paths.sort();
+        anyhow::ensure!(
+            !shard_paths.is_empty(),
+            "dataset '{}' contains zero *.jsonl raw L2 shards",
+            ds_name
+        );
+
+        let mut dataset_shards = Vec::with_capacity(shard_paths.len());
+        let mut all_ticks: Vec<arb_strategy::backtest::HistoricalMarketTick> = Vec::new();
+        let mut total_dataset_bytes = 0u64;
+        let mut manifest_hasher = Sha256::new();
+        manifest_hasher.update(b"arb_dataset_manifest_v1:");
+
+        for shard_path in &shard_paths {
+            let file_name = shard_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let meta = std::fs::metadata(shard_path)?;
+            total_dataset_bytes = total_dataset_bytes.saturating_add(meta.len());
+            anyhow::ensure!(
+                total_dataset_bytes <= MAX_VALIDATION_DATASET_BYTES,
+                "dataset '{}' exceeds maximum size cap ({} bytes > {} bytes)",
+                ds_name,
+                total_dataset_bytes,
+                MAX_VALIDATION_DATASET_BYTES
+            );
+            let bytes = std::fs::read(shard_path)?;
+            let mut file_hasher = Sha256::new();
+            file_hasher.update(&bytes);
+            let shard_sha = format!("sha256:{}", hex::encode(file_hasher.finalize()));
+            manifest_hasher.update(file_name.as_bytes());
+            manifest_hasher.update(b":");
+            manifest_hasher.update(shard_sha.as_bytes());
+            manifest_hasher.update(b"\n");
+
+            let text = std::str::from_utf8(&bytes).map_err(|e| {
+                anyhow::anyhow!("shard '{}' is not valid UTF-8: {}", file_name, e)
+            })?;
+            let mut tick_count = 0u64;
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            for (line_no, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let tick: arb_strategy::backtest::HistoricalMarketTick =
+                    serde_json::from_str(trimmed).map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to parse RawL2 tick in '{}:{}': {}",
+                            file_name,
+                            line_no + 1,
+                            e
+                        )
+                    })?;
+                let valid_l2 = tick.buy_bids_l2.len() >= 2
+                    && tick.buy_asks_l2.len() >= 2
+                    && tick.sell_bids_l2.len() >= 2
+                    && tick.sell_asks_l2.len() >= 2
+                    && tick.buy_bid > Decimal::ZERO
+                    && tick.buy_ask > tick.buy_bid
+                    && tick.sell_bid > Decimal::ZERO
+                    && tick.sell_ask > tick.sell_bid;
+                anyhow::ensure!(
+                    valid_l2,
+                    "shard '{}:{}' fails strict RawL2 multi-level depth check (buy_bids={}, buy_asks={}, sell_bids={}, sell_asks={})",
+                    file_name,
+                    line_no + 1,
+                    tick.buy_bids_l2.len(),
+                    tick.buy_asks_l2.len(),
+                    tick.sell_bids_l2.len(),
+                    tick.sell_asks_l2.len()
+                );
+                min_ts = min_ts.min(tick.timestamp_ms);
+                max_ts = max_ts.max(tick.timestamp_ms);
+                tick_count += 1;
+                anyhow::ensure!(
+                    all_ticks.len() < MAX_VALIDATION_TICKS,
+                    "dataset '{}' exceeds maximum tick cap ({})",
+                    ds_name,
+                    MAX_VALIDATION_TICKS
+                );
+                all_ticks.push(tick);
+            }
+            anyhow::ensure!(
+                tick_count > 0,
+                "shard '{}' contains zero RawL2 ticks",
+                file_name
+            );
+            dataset_shards.push(arb_types::DatasetShardDigest {
+                file_name,
+                byte_len: bytes.len() as u64,
+                sha256: shard_sha,
+                tick_count,
+                min_ts_ms: min_ts,
+                max_ts_ms: max_ts,
+            });
+        }
+
+        all_ticks.sort_by_key(|t| t.timestamp_ms);
+        let dataset_manifest_sha256 =
+            format!("sha256:{}", hex::encode(manifest_hasher.finalize()));
+        Ok((dataset_shards, dataset_manifest_sha256, all_ticks))
+    }
+
+    /// 方案 A：由控制面服务端基于受控原始多档 L2 数据集 + VIP0 公开费率下限自动计算并签封冷启动保守先验成本表：
+    /// - 拒绝一切调用方手填费率或 P90 数值；
+    /// - 强制安全乘数 `>= 1.50x`、有效期 `<= 7 天`、仅生成 Canary 规模桶（`Micro25` / `Small100`，`<= $250`）；
+    /// - 标记 `CostTableOrigin::ConservativePublicPrior`，硬性阻断 `ProductionLive` 绑定与准入。
+    pub fn bootstrap_public_prior_cost_table(
+        &self,
+        req: BootstrapPublicPriorCostRequest,
+        sys_cfg: &arb_config::SystemConfig,
+        now_ms: i64,
+    ) -> anyhow::Result<arb_types::EmpiricalCostTable> {
+        let version = req.version.trim();
+        anyhow::ensure!(!version.is_empty(), "cost table version must be non-empty");
+        anyhow::ensure!(
+            req.valid_until_ms > now_ms
+                && req.valid_until_ms.saturating_sub(now_ms) <= arb_types::MAX_PUBLIC_PRIOR_TTL_MS,
+            "ConservativePublicPrior valid_until_ms must be within (now_ms, now_ms + 7 days]"
+        );
+        anyhow::ensure!(
+            req.conservative_multiplier >= arb_types::MIN_PUBLIC_PRIOR_MULTIPLIER
+                && req.conservative_multiplier <= dec!(5.0),
+            "ConservativePublicPrior conservative_multiplier ({}) must be within [1.5, 5.0]",
+            req.conservative_multiplier
+        );
+        self.require_report_seal_key()?;
+        {
+            let vs = self.validation_store.read();
+            anyhow::ensure!(
+                vs.get_cost_table(version).is_none(),
+                "append-only violation: cost_model version '{}' already exists",
+                version
+            );
+        }
+
+        let (_shards, dataset_manifest_sha256, all_ticks) =
+            self.load_controlled_raw_l2_dataset(req.dataset_name.trim())?;
+        let mult = req.conservative_multiplier;
+        let canary_buckets = [
+            (arb_types::NotionalBucket::Micro25, dec!(50)),
+            (arb_types::NotionalBucket::Small100, dec!(250)),
+        ];
+
+        let mut prev_bbo: HashMap<(ExchangeId, String, InstrumentType), (Decimal, Decimal)> =
+            HashMap::new();
+        let mut obs: Vec<arb_types::CostObservation> = Vec::new();
+
+        for tick in &all_ticks {
+            let sym = tick.symbol.trim().to_ascii_uppercase();
+            let fx_base_bps = if sym.ends_with("/USDT") {
+                dec!(0.5)
+            } else {
+                dec!(1.5)
+            };
+            let mut books_to_sample = vec![(
+                tick.buy_exchange,
+                tick.buy_instrument,
+                &tick.buy_bids_l2,
+                &tick.buy_asks_l2,
+            )];
+            if (tick.sell_exchange, tick.sell_instrument)
+                != (tick.buy_exchange, tick.buy_instrument)
+            {
+                books_to_sample.push((
+                    tick.sell_exchange,
+                    tick.sell_instrument,
+                    &tick.sell_bids_l2,
+                    &tick.sell_asks_l2,
+                ));
+            }
+            for (ex, inst, bids_l2, asks_l2) in books_to_sample {
+                let mut snap = arb_types::OrderBookSnapshot {
+                    exchange: ex,
+                    symbol: sym.clone(),
+                    instrument: inst,
+                    bids: bids_l2.clone(),
+                    asks: asks_l2.clone(),
+                    timestamp_ms: tick.timestamp_ms,
+                    sequence: 0,
+                    source: arb_types::FeedSource::Simulated,
+                };
+                snap.bids.sort_by(|a, b| b.price.cmp(&a.price));
+                snap.asks.sort_by(|a, b| a.price.cmp(&b.price));
+                let (Some(best_bid), Some(best_ask)) = (snap.best_bid(), snap.best_ask()) else {
+                    continue;
+                };
+                if best_bid.price <= Decimal::ZERO || best_ask.price <= best_bid.price {
+                    continue;
+                }
+                let mid = (best_bid.price + best_ask.price) / dec!(2);
+                let raw_half_spread_bps =
+                    ((best_ask.price - best_bid.price) / (dec!(2) * mid) * dec!(10000)).round_dp(4);
+
+                let bbo_key = (ex, sym.clone(), inst);
+                let (adv_buy_bps, adv_sell_bps) =
+                    if let Some((prev_bid, prev_ask)) = prev_bbo.get(&bbo_key).copied() {
+                        let up = (((best_ask.price - prev_ask) / mid) * dec!(10000))
+                            .max(Decimal::ZERO)
+                            .min(dec!(100))
+                            .round_dp(4);
+                        let dn = (((prev_bid - best_bid.price) / mid) * dec!(10000))
+                            .max(Decimal::ZERO)
+                            .min(dec!(100))
+                            .round_dp(4);
+                        (up, dn)
+                    } else {
+                        (dec!(1.0), dec!(1.0))
+                    };
+                prev_bbo.insert(bbo_key, (best_bid.price, best_ask.price));
+
+                let taker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                    ex,
+                    inst,
+                    crate::types::OrderType::IocLimit,
+                )
+                .max(sys_cfg.exchanges.taker_fee_rate(ex, inst) * dec!(10000));
+                let maker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                    ex,
+                    inst,
+                    crate::types::OrderType::PostOnly,
+                )
+                .max(sys_cfg.exchanges.maker_fee_rate(ex, inst) * dec!(10000))
+                .max(Decimal::ZERO);
+
+                for (bucket, bucket_upper_usd) in canary_buckets {
+                    let qty = (bucket_upper_usd / mid).max(dec!(0.00000001));
+                    for side in [crate::types::Side::Buy, crate::types::Side::Sell] {
+                        let raw_vwap_impact = match side {
+                            crate::types::Side::Buy => snap
+                                .vwap_buy_base(qty)
+                                .map(|f| {
+                                    (((f.avg_price - best_ask.price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                })
+                                .unwrap_or_else(|| {
+                                    let worst = snap
+                                        .asks
+                                        .last()
+                                        .map(|w| w.price)
+                                        .unwrap_or(best_ask.price);
+                                    (((worst - best_ask.price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                        + dec!(10.0)
+                                }),
+                            crate::types::Side::Sell => snap
+                                .vwap_sell_base(qty)
+                                .map(|f| {
+                                    (((best_bid.price - f.avg_price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                })
+                                .unwrap_or_else(|| {
+                                    let worst = snap
+                                        .bids
+                                        .last()
+                                        .map(|w| w.price)
+                                        .unwrap_or(best_bid.price);
+                                    (((best_bid.price - worst) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                        + dec!(10.0)
+                                }),
+                        };
+                        let adv_move = match side {
+                            crate::types::Side::Buy => adv_buy_bps,
+                            crate::types::Side::Sell => adv_sell_bps,
+                        };
+                        // 1. IocLimit 吃单保守先验观测
+                        obs.push(arb_types::CostObservation {
+                            key: arb_types::CostBucketKey::new(
+                                ex,
+                                &sym,
+                                inst,
+                                side,
+                                crate::types::OrderType::IocLimit,
+                                bucket,
+                            ),
+                            timestamp_ms: tick.timestamp_ms,
+                            explicit_fee_bps: (taker_fee_floor * mult).round_dp(4),
+                            half_spread_bps: (raw_half_spread_bps * mult).round_dp(4),
+                            vwap_impact_bps: (raw_vwap_impact * mult).round_dp(4),
+                            realization_slippage_bps: (adv_move.max(dec!(1.0)) * mult).round_dp(4),
+                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                        });
+                        // 2. PostOnly 被动挂单保守先验观测（计入逆向选择扫穿与最小步长损耗）
+                        obs.push(arb_types::CostObservation {
+                            key: arb_types::CostBucketKey::new(
+                                ex,
+                                &sym,
+                                inst,
+                                side,
+                                crate::types::OrderType::PostOnly,
+                                bucket,
+                            ),
+                            timestamp_ms: tick.timestamp_ms,
+                            explicit_fee_bps: (maker_fee_floor * mult).round_dp(4),
+                            half_spread_bps: Decimal::ZERO,
+                            vwap_impact_bps: (raw_half_spread_bps
+                                .max(adv_move)
+                                .max(dec!(2.0))
+                                * mult)
+                                .round_dp(4),
+                            realization_slippage_bps: (dec!(0.5) * mult).round_dp(4),
+                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut table = arb_types::EmpiricalCostTable::from_observations(
+            version,
+            req.valid_until_ms,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &obs,
+        );
+        table.provenance = Some(arb_types::CostTableProvenance {
+            origin: arb_types::CostTableOrigin::ConservativePublicPrior,
+            harvest_run_id: uuid::Uuid::new_v4(),
+            source_execution_count: all_ticks.len() as u64,
+            source_execution_ids_sha256: dataset_manifest_sha256,
+            harvested_at_ms: now_ms,
+            conservative_multiplier: mult,
+            server_seal_hmac: String::new(),
+        });
+        let seal = self.compute_cost_table_seal_hmac(&table)?;
+        if let Some(ref mut prov) = table.provenance {
+            prov.server_seal_hmac = seal;
+        }
+        if let Err(err) = table.validate_integrity(now_ms) {
+            anyhow::bail!("ConservativePublicPrior cost table integrity check failed: {err}");
+        }
+        self.verify_cost_table_provenance_seal(&table)?;
+        self.validation_store
+            .write()
+            .register_cost_table(table.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref store) = self.db {
+            store.insert_cost_model(&table)?;
+        }
+        Ok(table)
+    }
+
+    /// P0-4 服务端受控执行原始 L2 多折 Purged OOS 块验证并签发不可伪造封条：
+    /// 彻底移除外部手工提交数字报告入口，仅允许服务端在受控 `raw_l2_datasets_root/<dataset_name>` 上直接执行评估并只追加落盘。
+    pub fn execute_and_seal_validation_run(
+        &self,
+        req: ExecuteValidationRunRequest,
+        now_ms: i64,
+    ) -> anyhow::Result<arb_types::VerifiableValidationReport> {
+        let report_id = req.report_id.trim();
+        anyhow::ensure!(!report_id.is_empty(), "report_id must be non-empty");
+        anyhow::ensure!(
+            req.order_notional_usd > Decimal::ZERO && req.initial_capital_usd > Decimal::ZERO,
+            "order_notional_usd and initial_capital_usd must be > 0"
+        );
+        anyhow::ensure!(
+            (4..=MAX_VALIDATION_FOLDS).contains(&req.folds),
+            "folds ({}) must be within [4, {}]",
+            req.folds,
+            MAX_VALIDATION_FOLDS
+        );
+        let ds_name = req.dataset_name.trim();
+        let cost_table = {
+            let vs = self.validation_store.read();
+            anyhow::ensure!(
+                vs.get_report(report_id).is_none(),
+                "append-only violation: validation report '{}' already exists",
+                report_id
+            );
+            vs.get_cost_table(req.cost_model_version.trim())
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cost_model_version '{}' must be registered before executing validation run",
+                        req.cost_model_version
+                    )
+                })?
+        };
+        if let Err(err) = cost_table.validate_integrity(now_ms) {
+            anyhow::bail!("Bound EmpiricalCostTable integrity failed: {err}");
+        }
+        // P0-4: 仅允许经服务端签封的 EmpiricalCostTable 参与验证运行，杜绝手工注册低成本表造假
+        self.verify_cost_table_provenance_seal(&cost_table)?;
+        if cost_table.origin() == arb_types::CostTableOrigin::ConservativePublicPrior {
+            anyhow::ensure!(
+                req.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                "ConservativePublicPrior cost table '{}' only permits Canary validation notional <= ${} (got ${})",
+                cost_table.version,
+                arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                req.order_notional_usd
+            );
+        }
+
+        let (dataset_shards, dataset_manifest_sha256, all_ticks) =
+            self.load_controlled_raw_l2_dataset(ds_name)?;
+
+        // Fail-Closed: 核验经验成本表真实覆盖数据集全部观测腿与名义桶（杜绝仅检查首帧导致后续分片漏检）
+        let mut observed_legs: BTreeSet<(ExchangeId, String, InstrumentType, crate::types::Side)> =
+            BTreeSet::new();
+        for t in &all_ticks {
+            let sym = t.symbol.trim().to_ascii_uppercase();
+            observed_legs.insert((
+                t.buy_exchange,
+                sym.clone(),
+                t.buy_instrument,
+                crate::types::Side::Buy,
+            ));
+            if (t.sell_exchange, t.sell_instrument) != (t.buy_exchange, t.buy_instrument) {
+                observed_legs.insert((
+                    t.sell_exchange,
+                    sym,
+                    t.sell_instrument,
+                    crate::types::Side::Sell,
+                ));
+            }
+        }
+        let is_round_trip =
+            req.algorithm.position_lifecycle() != arb_types::PositionLifecycle::None;
+        let allows_post_only =
+            req.algorithm.is_single_leg_passive_maker() || req.algorithm.is_maker_first_hedge();
+        for (ex, sym, inst, side) in observed_legs {
+            let probe_ioc = arb_types::CostLegQuery {
+                exchange: ex,
+                symbol: sym.clone(),
+                instrument: inst,
+                entry_side: side,
+                entry_order_type: crate::types::OrderType::IocLimit,
+                exit_order_type: crate::types::OrderType::IocLimit,
+                round_trip: is_round_trip,
+            };
+            let covered_ioc = cost_table
+                .estimate_round_trip(&[probe_ioc], req.order_notional_usd, now_ms)
+                .is_some();
+            let covered_post_only = allows_post_only
+                && cost_table
+                    .estimate_round_trip(
+                        &[arb_types::CostLegQuery {
+                            exchange: ex,
+                            symbol: sym.clone(),
+                            instrument: inst,
+                            entry_side: side,
+                            entry_order_type: crate::types::OrderType::PostOnly,
+                            exit_order_type: crate::types::OrderType::IocLimit,
+                            round_trip: is_round_trip,
+                        }],
+                        req.order_notional_usd,
+                        now_ms,
+                    )
+                    .is_some();
+            anyhow::ensure!(
+                covered_ioc || covered_post_only,
+                "EmpiricalCostTable '{}' does not cover dataset leg {:?} {:?} {} {:?} (round_trip={}) at notional {}",
+                cost_table.version,
+                ex,
+                inst,
+                sym,
+                side,
+                is_round_trip,
+                req.order_notional_usd
+            );
+        }
+
+        let lab = arb_strategy::backtest::BacktestAndDecayLab::new();
+        lab.bind_cost_table(cost_table.clone());
+        let bt_req = arb_strategy::backtest::BacktestRequest {
+            symbol: req.symbol.clone(),
+            archetype: req.algorithm.archetype_key().to_string(),
+            initial_capital_usd: req.initial_capital_usd,
+            order_notional_usd: req.order_notional_usd,
+            min_net_spread_bps: req.min_net_spread_bps,
+            network_latency_ms: req.network_latency_ms,
+            fee_bps_per_leg: Decimal::ZERO,
+            ticks_count: all_ticks.len(),
+        };
+        let eval = lab.evaluate_purged_oos_block_validation(
+            req.algorithm,
+            &all_ticks,
+            &bt_req,
+            arb_types::DataFidelity::RawL2,
+            req.folds,
+            req.purge_ms,
+            req.holdout_fraction,
+        );
+
+        let provenance = arb_types::ValidationRunProvenance {
+            server_run_id: uuid::Uuid::new_v4(),
+            executor_binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            dataset_shards,
+            dataset_manifest_sha256,
+            evaluation_methodology: eval.evaluation_methodology.clone(),
+            cost_model_version: cost_table.version.clone(),
+            cost_table_sha256: cost_table.canonical_sha256(),
+            executed_at_ms: now_ms,
+            server_seal_hmac: String::new(),
+        };
+        let mut report = eval.to_verifiable_report(
+            report_id.to_string(),
+            cost_table.version.clone(),
+            cost_table.origin(),
+            provenance,
+        );
+        report.provenance.server_seal_hmac = self.compute_report_seal_hmac(&report)?;
+
+        if let Err(reasons) = report.verify_promotion_gates() {
+            anyhow::bail!(
+                "Server-executed validation run '{}' did not pass T3 promotion gates: {}",
+                report.report_id,
+                reasons.join(", ")
+            );
+        }
+        report.is_promotable = true;
+        report.rejection_reasons.clear();
+
+        self.validation_store
+            .write()
+            .register_report(report.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref store) = self.db {
+            store.insert_validation_report(&report)?;
+        }
+        Ok(report)
+    }
+
+    /// T4 登记已通过服务端受控原始 L2 验证的模型记录：
+    /// 强制核验绑定报告的服务端 HMAC-SHA256 封条、数据集分片溯源、成本表摘要与全部晋级硬门禁，
+    /// 并由服务端直接从报告覆写 OOS 统计字段、规模区间、白名单与多桶条件校准表（严格 append-only）。
+    pub fn register_validation_model(
+        &self,
+        mut rec: arb_types::ApprovedModelRecord,
+        now_ms: i64,
+    ) -> anyhow::Result<arb_types::ApprovedModelRecord> {
+        anyhow::ensure!(
+            !rec.model_hash.trim().is_empty() && !rec.model_id.trim().is_empty(),
+            "model_hash and model_id must be non-empty"
+        );
+        anyhow::ensure!(
+            rec.data_fidelity == arb_types::DataFidelity::RawL2,
+            "Only DataFidelity::RawL2 calibrated models may be registered for live admission"
+        );
+        anyhow::ensure!(
+            rec.valid_until_ms > now_ms,
+            "Model valid_until_ms must be strictly in the future"
+        );
+        let report_id = rec
+            .validation_report_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("validation_report_id is required for T4 governance audit trail"))?
+            .to_string();
+        let verified_report = {
+            let vs = self.validation_store.read();
+            anyhow::ensure!(
+                vs.get_model(&rec.model_hash).is_none(),
+                "append-only violation: model_hash '{}' already registered",
+                rec.model_hash
+            );
+            vs.get_report(&report_id).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "validation_report_id '{}' not found in server ValidationStore; execute server validation run first",
+                    report_id
+                )
+            })?
+        };
+        self.verify_report_provenance_seal(&verified_report)?;
+        anyhow::ensure!(
+            rec.validation_report_sha256.as_deref() == Some(verified_report.report_sha256.as_str()),
+            "validation_report_sha256 mismatch for report '{}'",
+            report_id
+        );
+        anyhow::ensure!(
+            rec.algorithm == verified_report.algorithm,
+            "Model algorithm {:?} does not match bound report algorithm {:?}",
+            rec.algorithm,
+            verified_report.algorithm
+        );
+        // 服务端权威覆写：杜绝调用方在请求体中自报夸大的 OOS 毛收益、空白名单、来源分级或单桶校准表
+        rec.data_fidelity = verified_report.data_fidelity;
+        rec.cost_model_version = verified_report.cost_model_version.clone();
+        rec.cost_table_origin = verified_report.cost_table_origin;
+        rec.allowed_symbols = verified_report.allowed_symbols.clone();
+        rec.allowed_venues = verified_report.allowed_venues.clone();
+        rec.allowed_regimes = verified_report.allowed_regimes.clone();
+        rec.min_notional_usd = verified_report.min_notional_usd;
+        rec.max_notional_usd = verified_report.max_notional_usd;
+        rec.horizon_ms = verified_report.horizon_ms;
+        rec.oos_start_ms = verified_report.oos_start_ms;
+        rec.oos_end_ms = verified_report.oos_end_ms;
+        rec.oos_mean_gross_bps = verified_report.oos_mean_gross_bps;
+        rec.oos_lower_gross_bps = verified_report.oos_lower_gross_bps;
+        rec.oos_p_win = verified_report.oos_p_win;
+        rec.sample_n = verified_report.oos_total_trades.min(u32::MAX as u64) as u32;
+        rec.independent_clusters = verified_report.oos_independent_clusters;
+        rec.calibration_bins = verified_report.calibration_bins.clone();
+        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior {
+            let cost_exp = self
+                .validation_store
+                .read()
+                .cost_version_valid_until(&rec.cost_model_version)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ConservativePublicPrior cost_model_version '{}' missing from ValidationStore",
+                        rec.cost_model_version
+                    )
+                })?;
+            anyhow::ensure!(
+                rec.valid_until_ms <= cost_exp,
+                "Model calibrated on ConservativePublicPrior cannot outlive prior cost table TTL (model={}, cost_table={})",
+                rec.valid_until_ms,
+                cost_exp
+            );
+            anyhow::ensure!(
+                rec.max_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                "Model calibrated on ConservativePublicPrior exceeds Canary notional cap ${}",
+                arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD
+            );
+        }
+
+        self.validation_store
+            .write()
+            .register_model(rec.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref store) = self.db {
+            store.insert_validation_model(&rec)?;
+        }
+        Ok(rec)
+    }
+
+    /// T4 撤销指定已登记模型哈希：立即单向置 `revoked = true` 落盘，并冻结所有绑定该模型的实盘/灰度实例新开仓。
+    pub fn revoke_validation_model(&self, model_hash: &str) -> anyhow::Result<Vec<String>> {
+        {
+            let mut vs = self.validation_store.write();
+            if !vs.revoke_model(model_hash) {
+                anyhow::bail!("model_hash '{}' not found in ValidationStore", model_hash);
+            }
+        }
+        if let Some(ref store) = self.db {
+            store.revoke_validation_model_status(model_hash)?;
+        }
+        let mut frozen = Vec::new();
+        let to_persist: Vec<StrategyInstance> = {
+            let mut guard = self.instances.write();
+            let mut list = Vec::new();
+            for inst in guard.values_mut() {
+                if inst.approved_model_hash.as_deref() == Some(model_hash) {
+                    inst.pause_new_orders = true;
+                    inst.version = inst.version.max(1).saturating_add(1);
+                    frozen.push(inst.instance_id.clone());
+                    list.push(inst.clone());
+                }
+            }
+            list
+        };
+        for inst in &to_persist {
+            self.persist_instance(inst);
+        }
+        Ok(frozen)
+    }
+
+    /// T2/P0-1/P0-4 从历史已确认成交回报批量采集全摩擦经验成本观测，加盖服务端 CSPRNG HMAC 封条并仅追加落盘
+    /// （已彻底删除无溯源的人工直接注册成本表入口）。
+    pub fn harvest_cost_table_from_executions(
+        &self,
+        version: impl Into<String>,
+        valid_until_ms: i64,
+        executions: &[crate::types::ExecutionReport],
+        now_ms: i64,
+    ) -> anyhow::Result<arb_types::EmpiricalCostTable> {
+        let mut obs = Vec::new();
+        let mut source_exec_ids: BTreeSet<String> = BTreeSet::new();
+        for rep in executions {
+            let mut contributed = false;
+            for leg in &rep.leg_results {
+                if let Some(o) =
+                    arb_types::CostObservation::from_leg_execution(leg, rep.timestamp_ms)
+                {
+                    obs.push(o);
+                    contributed = true;
+                }
+            }
+            if contributed {
+                source_exec_ids.insert(rep.execution_id.to_string());
+            }
+        }
+        let mut id_hasher = Sha256::new();
+        id_hasher.update(b"arb_cost_harvest_exec_ids_v1:");
+        for id in &source_exec_ids {
+            id_hasher.update(id.as_bytes());
+            id_hasher.update(b"\n");
+        }
+        let source_execution_ids_sha256 =
+            format!("sha256:{}", hex::encode(id_hasher.finalize()));
+
+        let mut table = arb_types::EmpiricalCostTable::from_observations(
+            version,
+            valid_until_ms,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &obs,
+        );
+        table.provenance = Some(arb_types::CostTableProvenance {
+            origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
+            harvest_run_id: uuid::Uuid::new_v4(),
+            source_execution_count: source_exec_ids.len() as u64,
+            source_execution_ids_sha256,
+            harvested_at_ms: now_ms,
+            conservative_multiplier: Decimal::ONE,
+            server_seal_hmac: String::new(),
+        });
+        let seal = self.compute_cost_table_seal_hmac(&table)?;
+        if let Some(ref mut prov) = table.provenance {
+            prov.server_seal_hmac = seal;
+        }
+        if let Err(err) = table.validate_integrity(now_ms) {
+            anyhow::bail!("EmpiricalCostTable integrity check failed: {err}");
+        }
+        self.verify_cost_table_provenance_seal(&table)?;
+        self.validation_store
+            .write()
+            .register_cost_table(table.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref store) = self.db {
+            store.insert_cost_model(&table)?;
+        }
+        Ok(table)
+    }
+
+    /// T4 将已通过审核的 `RawL2` 模型与经验成本表绑定到指定策略实例，写入可追溯审计元数据并持久化。
+    pub fn bind_instance_calibration(
+        &self,
+        instance_id: &str,
+        model_hash: &str,
+        cost_model_version: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<StrategyInstance> {
+        let (rec, cost_exp, cost_origin) = {
+            let vs = self.validation_store.read();
+            let rec = vs
+                .get_model(model_hash)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("model_hash '{}' not registered", model_hash))?;
+            let cost_exp = vs
+                .cost_version_valid_until(cost_model_version)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("cost_model_version '{}' not registered", cost_model_version)
+                })?;
+            let cost_origin = vs
+                .get_cost_table(cost_model_version)
+                .map_or(rec.cost_table_origin, arb_types::EmpiricalCostTable::origin);
+            (rec, cost_exp, cost_origin)
+        };
+        anyhow::ensure!(!rec.revoked, "Cannot bind revoked model '{}'", model_hash);
+        anyhow::ensure!(
+            rec.data_fidelity == arb_types::DataFidelity::RawL2,
+            "Cannot bind non-RawL2 model '{}'",
+            model_hash
+        );
+        anyhow::ensure!(
+            rec.valid_until_ms > now_ms && cost_exp > now_ms,
+            "Model or cost table has already expired"
+        );
+        anyhow::ensure!(
+            rec.cost_model_version == cost_model_version,
+            "Model '{}' requires cost_model_version '{}', got '{}'",
+            model_hash,
+            rec.cost_model_version,
+            cost_model_version
+        );
+        let is_public_prior = rec.cost_table_origin
+            == arb_types::CostTableOrigin::ConservativePublicPrior
+            || cost_origin == arb_types::CostTableOrigin::ConservativePublicPrior;
+        let updated = {
+            let mut guard = self.instances.write();
+            let inst = guard
+                .get_mut(instance_id)
+                .ok_or_else(|| anyhow::anyhow!("instance '{}' not found", instance_id))?;
+            let inst_algo = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key())
+                .ok_or_else(|| anyhow::anyhow!("unknown instance archetype"))?;
+            anyhow::ensure!(
+                rec.algorithm == inst_algo,
+                "Model algorithm {:?} does not match instance algorithm {:?}",
+                rec.algorithm,
+                inst_algo
+            );
+            if is_public_prior {
+                anyhow::ensure!(
+                    inst.stage != InstanceLifecycleStage::ProductionLive,
+                    "ConservativePublicPrior model '{}' cannot be bound to ProductionLive instance '{}' (CanaryLive only)",
+                    model_hash,
+                    instance_id
+                );
+                anyhow::ensure!(
+                    inst.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                    "ConservativePublicPrior model '{}' requires instance order_notional_usd <= ${} (got ${})",
+                    model_hash,
+                    arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                    inst.order_notional_usd
+                );
+            }
+            inst.approved_model_hash = Some(rec.model_hash.clone());
+            inst.approved_cost_model_version = Some(cost_model_version.to_string());
+            inst.validation_report_id = rec.validation_report_id.clone();
+            inst.model_expires_at_ms = Some(rec.valid_until_ms.min(cost_exp));
+            inst.version = inst.version.max(1).saturating_add(1);
+            inst.clone()
+        };
+        self.persist_instance(&updated);
+        Ok(updated)
     }
 
 
@@ -666,7 +2105,7 @@ impl RuleAndInstanceEngine {
                 }
                 if opp.strategy == StrategyKind::Spatial {
                     if let Some(min_override) = rule.min_net_spread_bps_override {
-                        if opp.net_edge_bps < min_override {
+                        if opp.effective_ranking_bps() < min_override {
                             return false;
                         }
                     }

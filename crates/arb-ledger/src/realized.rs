@@ -37,6 +37,25 @@ impl Amounts {
     }
 }
 
+/// 交易所结算流水中解析出的单笔权威资金费结算记录（携带原生流水号与真实结算毫秒时间戳）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeFundingRecord {
+    pub raw_event_id: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub funding_usd: Decimal,
+    pub settled_at_ms: i64,
+}
+
+/// 交易所结算流水中按时间点记录的幂等金额分项（支持任意起点 `min_start_ms` 的精确窗口切片对账）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedSettlementEntry {
+    pub ts_ms: i64,
+    pub trading_usd: Decimal,
+    pub funding_usd: Decimal,
+    pub fees_usd: Decimal,
+}
+
 /// 历史段为左闭右开区间，活动段每次覆盖重算。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settlement {
@@ -46,9 +65,131 @@ pub struct Settlement {
     pub(super) through_ms: i64,
     history: Amounts,
     recent: Amounts,
+    /// 窗口内按交易所原生唯一流水号幂等留存的权威资金费记录，供 `CanonicalRoundTripLedger` 归因至开仓或已平仓闭环。
+    #[serde(default)]
+    funding_records: BTreeMap<String, ExchangeFundingRecord>,
+    /// 窗口内按流水键幂等留存的带时间戳结算分项，供 `account_realized_pnl_since(min_start_ms)` 对齐切分边界。
+    #[serde(default)]
+    timed_entries: BTreeMap<String, TimedSettlementEntry>,
     /// 本轮币安结算拉取期间缓存的 `BNBUSDT` 实时美元价，仅用于折算 `BNB` 抵扣手续费（不持久化）。
     #[serde(skip)]
     bnb_usd_price: Option<Decimal>,
+}
+
+impl Settlement {
+    /// 将当前账户的累计结算金额转换为指定交易所的 `RealizedLedgerPnl` 视图。
+    pub fn to_realized_pnl(&self, exchange: ExchangeId) -> RealizedLedgerPnl {
+        let mut total = self.history.clone();
+        total.add(&self.recent);
+        RealizedLedgerPnl {
+            start_ms: self.start_ms,
+            through_ms: self.through_ms,
+            trading_usd: total.trading,
+            funding_usd: total.funding,
+            fees_usd: total.fees,
+            net_usd: total.trading + total.funding - total.fees,
+            venues: vec![exchange],
+        }
+    }
+
+    /// 构造带确定性窗口金额与权威资金费明细的 `Settlement`（供集成测试与离线回放驱动真实对账链路）。
+    pub fn from_realized_pnl_and_funding(
+        identity: impl Into<String>,
+        pnl: &RealizedLedgerPnl,
+        records: Vec<ExchangeFundingRecord>,
+    ) -> Self {
+        let mut funding_records = BTreeMap::new();
+        for rec in records {
+            funding_records.insert(rec.raw_event_id.clone(), rec);
+        }
+        let mut timed_entries = BTreeMap::new();
+        timed_entries.insert(
+            format!("seed:{}", pnl.through_ms),
+            TimedSettlementEntry {
+                ts_ms: pnl.through_ms,
+                trading_usd: pnl.trading_usd,
+                funding_usd: pnl.funding_usd,
+                fees_usd: pnl.fees_usd,
+            },
+        );
+        Self {
+            start_ms: pnl.start_ms,
+            identity: identity.into(),
+            replay_ms: pnl.start_ms,
+            through_ms: pnl.through_ms,
+            history: Amounts::default(),
+            recent: Amounts {
+                trading: pnl.trading_usd,
+                funding: pnl.funding_usd,
+                fees: pnl.fees_usd,
+            },
+            funding_records,
+            timed_entries,
+            bnb_usd_price: None,
+        }
+    }
+
+    /// 按不早于 `min_start_ms` 的切分边界统计交易所权威结算金额，并叠加窗口内已配对现货成交的已实现价差损益。
+    pub fn to_realized_pnl_since(
+        &self,
+        exchange: ExchangeId,
+        min_start_ms: i64,
+        synced_trades: &[ExchangeSyncedTrade],
+    ) -> RealizedLedgerPnl {
+        let eff_start_ms = self.start_ms.max(min_start_ms);
+        let spot_pnl =
+            compute_spot_realized_trading_pnl_window(synced_trades, eff_start_ms, self.through_ms);
+        if eff_start_ms <= self.start_ms && self.timed_entries.is_empty() {
+            let mut base = self.to_realized_pnl(exchange);
+            base.trading_usd += spot_pnl;
+            base.net_usd = base.trading_usd + base.funding_usd - base.fees_usd;
+            return base;
+        }
+        let mut total = Amounts::default();
+        if self.timed_entries.is_empty() {
+            // 仅当持久化旧快照尚无逐笔时间戳分项且起点在窗口起点之后时，按 `funding_records` 聚合资金费
+            for rec in self.funding_records.values() {
+                if rec.settled_at_ms >= eff_start_ms && rec.settled_at_ms <= self.through_ms {
+                    total.funding += rec.funding_usd;
+                }
+            }
+        } else {
+            for entry in self.timed_entries.values() {
+                if entry.ts_ms >= eff_start_ms && entry.ts_ms <= self.through_ms {
+                    total.trading += entry.trading_usd;
+                    total.funding += entry.funding_usd;
+                    total.fees += entry.fees_usd;
+                }
+            }
+        }
+        total.trading += spot_pnl;
+        RealizedLedgerPnl {
+            start_ms: eff_start_ms,
+            through_ms: self.through_ms,
+            trading_usd: total.trading,
+            funding_usd: total.funding,
+            fees_usd: total.fees,
+            net_usd: total.trading + total.funding - total.fees,
+            venues: vec![exchange],
+        }
+    }
+
+    /// 返回窗口内按结算时间与流水号排序的权威资金费记录列表。
+    pub fn funding_records_sorted(&self) -> Vec<ExchangeFundingRecord> {
+        let mut out: Vec<ExchangeFundingRecord> = self.funding_records.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.settled_at_ms
+                .cmp(&b.settled_at_ms)
+                .then_with(|| a.raw_event_id.cmp(&b.raw_event_id))
+        });
+        out
+    }
+
+    fn record_funding_event(&mut self, rec: ExchangeFundingRecord) {
+        if !rec.raw_event_id.trim().is_empty() && !rec.funding_usd.is_zero() {
+            self.funding_records.insert(rec.raw_event_id.clone(), rec);
+        }
+    }
 }
 
 /// 同一快照的账户必须拥有相同的时间范围。
@@ -229,6 +370,117 @@ impl ExchangeLedgerStore {
             *current = (next.through_ms, summary);
         }
     }
+
+    /// 读取单个同步成功账户的权威结算汇总（供控制面自动执行单账户结算对账守卫）。
+    pub fn account_realized_pnl(&self, account_id: &str) -> Option<RealizedLedgerPnl> {
+        let guard = self.accounts.read();
+        let entry = guard.get(account_id)?;
+        if !entry.status.sync_ok {
+            return None;
+        }
+        entry
+            .settlement
+            .as_ref()
+            .map(|s| s.to_realized_pnl(entry.status.exchange))
+    }
+
+    /// 读取单个同步成功账户窗口内的全量交易所权威资金费结算明细。
+    pub fn account_funding_records(&self, account_id: &str) -> Vec<ExchangeFundingRecord> {
+        let guard = self.accounts.read();
+        let Some(entry) = guard.get(account_id) else {
+            return Vec::new();
+        };
+        if !entry.status.sync_ok {
+            return Vec::new();
+        }
+        entry
+            .settlement
+            .as_ref()
+            .map(Settlement::funding_records_sorted)
+            .unwrap_or_default()
+    }
+
+    /// 读取单个同步成功账户自 `min_start_ms` 起的权威结算汇总（包含窗口内现货已配对价差损益），
+    /// 供控制面按历史切分边界对齐单账户对账窗口。
+    pub fn account_realized_pnl_since(
+        &self,
+        account_id: &str,
+        min_start_ms: i64,
+    ) -> Option<RealizedLedgerPnl> {
+        let guard = self.accounts.read();
+        let entry = guard.get(account_id)?;
+        if !entry.status.sync_ok {
+            return None;
+        }
+        entry.settlement.as_ref().map(|s| {
+            s.to_realized_pnl_since(entry.status.exchange, min_start_ms, &entry.trades)
+        })
+    }
+
+    /// 读取单个同步成功账户自 `min_start_ms` 起的交易所权威资金费结算明细。
+    pub fn account_funding_records_since(
+        &self,
+        account_id: &str,
+        min_start_ms: i64,
+    ) -> Vec<ExchangeFundingRecord> {
+        self.account_funding_records(account_id)
+            .into_iter()
+            .filter(|r| r.settled_at_ms >= min_start_ms)
+            .collect()
+    }
+
+    /// 读取单个同步成功账户的已同步成交明细（供权威手续费回灌）。
+    pub fn account_synced_trades(&self, account_id: &str) -> Vec<ExchangeSyncedTrade> {
+        let guard = self.accounts.read();
+        let Some(entry) = guard.get(account_id) else {
+            return Vec::new();
+        };
+        if !entry.status.sync_ok {
+            return Vec::new();
+        }
+        entry.trades.clone()
+    }
+}
+
+/// 基于已同步的现货成交明细计算 `[start_ms, end_ms]` 窗口内已配对买卖量的现货已实现交易损益（USD）。
+pub fn compute_spot_realized_trading_pnl_window(
+    trades: &[ExchangeSyncedTrade],
+    start_ms: i64,
+    end_ms: i64,
+) -> Decimal {
+    let mut by_sym: BTreeMap<String, (Decimal, Decimal, Decimal, Decimal)> = BTreeMap::new();
+    for t in trades {
+        if t.instrument != InstrumentType::Spot
+            || t.timestamp_ms < start_ms
+            || t.timestamp_ms > end_ms
+            || t.qty <= Decimal::ZERO
+            || t.quote_qty_usd <= Decimal::ZERO
+        {
+            continue;
+        }
+        let sym = t.symbol.trim().to_ascii_uppercase();
+        let entry = by_sym.entry(sym).or_default();
+        match t.side {
+            Side::Buy => {
+                entry.0 += t.qty;
+                entry.1 += t.quote_qty_usd;
+            }
+            Side::Sell => {
+                entry.2 += t.qty;
+                entry.3 += t.quote_qty_usd;
+            }
+        }
+    }
+    let mut total = Decimal::ZERO;
+    for (buy_qty, buy_usd, sell_qty, sell_usd) in by_sym.into_values() {
+        let matched = buy_qty.min(sell_qty);
+        if matched > Decimal::ZERO && buy_qty > Decimal::ZERO && sell_qty > Decimal::ZERO {
+            let buy_vwap = buy_usd / buy_qty;
+            let sell_vwap = sell_usd / sell_qty;
+            total += (sell_vwap - buy_vwap) * matched;
+        }
+    }
+    total.round_dp(6)
 }
 
 impl Settlement {
@@ -237,13 +489,32 @@ impl Settlement {
         let old = previous.filter(|p| p.start_ms == scope.start_ms);
         let from = old.as_ref().map_or(scope.start_ms, |p| p.replay_ms);
         let yesterday = scope.through_ms.div_euclid(DAY_MS) * DAY_MS - DAY_MS;
+        let new_replay_ms = yesterday.max(scope.start_ms);
+        let (history, funding_records, timed_entries) = match old {
+            Some(prev) => {
+                let retained_funding = prev
+                    .funding_records
+                    .into_iter()
+                    .filter(|(_, r)| r.settled_at_ms < new_replay_ms)
+                    .collect();
+                let retained_timed = prev
+                    .timed_entries
+                    .into_iter()
+                    .filter(|(_, e)| e.ts_ms < new_replay_ms)
+                    .collect();
+                (prev.history, retained_funding, retained_timed)
+            }
+            None => (Amounts::default(), BTreeMap::new(), BTreeMap::new()),
+        };
         let value = Self {
             identity: String::new(),
             start_ms: scope.start_ms,
             through_ms: scope.through_ms,
-            replay_ms: yesterday.max(scope.start_ms),
-            history: old.map(|p| p.history).unwrap_or_default(),
+            replay_ms: new_replay_ms,
+            history,
             recent: Amounts::default(),
+            funding_records,
+            timed_entries,
             bnb_usd_price: None,
         };
         (value, from)
@@ -460,6 +731,16 @@ impl Settlement {
         } else {
             self.recent.add(amt);
         }
+        let seq = self.timed_entries.len();
+        self.timed_entries.insert(
+            format!("evt:{ts}:{seq}"),
+            TimedSettlementEntry {
+                ts_ms: ts,
+                trading_usd: amt.trading,
+                funding_usd: amt.funding,
+                fees_usd: amt.fees,
+            },
+        );
     }
 
     async fn pull_okx_bills_summary(
@@ -616,6 +897,23 @@ impl Settlement {
             let mut amt = Amounts::default();
             if bill_type == "8" {
                 amt.funding = pnl_usd;
+                if !pnl_usd.is_zero() {
+                    let inst_id = row
+                        .get("instId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let sym = normalize_exchange_symbol(inst_id, &ccy);
+                    if !sym.is_empty() {
+                        let bill_ref = last_bill_id.as_deref().unwrap_or_default();
+                        self.record_funding_event(ExchangeFundingRecord {
+                            raw_event_id: format!("okx:bill:{bill_ref}"),
+                            exchange: ExchangeId::Okx,
+                            symbol: sym,
+                            funding_usd: pnl_usd,
+                            settled_at_ms: ts,
+                        });
+                    }
+                }
             } else {
                 amt.trading = pnl_usd;
             }
@@ -728,7 +1026,7 @@ impl Settlement {
     ) -> Result<()> {
         for row in items {
             let id = parse_json_id_str(row.get("id"));
-            if id.is_empty() || !seen_tx_ids.insert(id) {
+            if id.is_empty() || !seen_tx_ids.insert(id.clone()) {
                 continue;
             }
             let ts = parse_json_i64(row.get("transactionTime"));
@@ -783,6 +1081,20 @@ impl Settlement {
             if tx_type.eq_ignore_ascii_case("SETTLEMENT") {
                 if !funding.is_zero() {
                     amt.funding = ensure_usd_pegged_settlement_asset(&ccy, funding)?;
+                    let raw_sym = row
+                        .get("symbol")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let sym = normalize_exchange_symbol(raw_sym, &ccy);
+                    if !sym.is_empty() {
+                        self.record_funding_event(ExchangeFundingRecord {
+                            raw_event_id: format!("bybit:txlog:{id}"),
+                            exchange: ExchangeId::Bybit,
+                            symbol: sym,
+                            funding_usd: amt.funding,
+                            settled_at_ms: ts,
+                        });
+                    }
                 }
             } else if tx_type.eq_ignore_ascii_case("TRADE")
                 || tx_type.eq_ignore_ascii_case("LIQUIDATION")
@@ -982,11 +1294,55 @@ impl Settlement {
         let Some((id, amount)) = stream.parse_with_bnb_price(row, self.bnb_usd_price)? else {
             return Ok(());
         };
-        if seen.insert(id) {
+        if seen.insert(id.clone()) {
             if time < self.replay_ms {
                 self.history.add(&amount);
             } else {
                 self.recent.add(&amount);
+            }
+            self.timed_entries.insert(
+                format!("{stream:?}:{id}"),
+                TimedSettlementEntry {
+                    ts_ms: time,
+                    trading_usd: amount.trading,
+                    funding_usd: amount.funding,
+                    fees_usd: amount.fees,
+                },
+            );
+            if !amount.funding.is_zero() {
+                match stream {
+                    Stream::Income => {
+                        let raw_sym = row
+                            .get("symbol")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let sym = normalize_exchange_symbol(raw_sym, "USDT");
+                        if !sym.is_empty() {
+                            self.record_funding_event(ExchangeFundingRecord {
+                                raw_event_id: format!("binance:{id}"),
+                                exchange: ExchangeId::Binance,
+                                symbol: sym,
+                                funding_usd: amount.funding,
+                                settled_at_ms: time,
+                            });
+                        }
+                    }
+                    Stream::Funding => {
+                        if let Some(coin) = row["delta"]["coin"].as_str() {
+                            let (sym, _) = classify_hyperliquid_coin(coin);
+                            if !sym.is_empty() {
+                                self.record_funding_event(ExchangeFundingRecord {
+                                    raw_event_id: format!("hyperliquid:{id}"),
+                                    exchange: ExchangeId::Hyperliquid,
+                                    symbol: sym,
+                                    funding_usd: amount.funding,
+                                    settled_at_ms: time,
+                                });
+                            }
+                        }
+                    }
+                    Stream::Fills => {}
+                }
             }
         }
         Ok(())
@@ -1069,6 +1425,7 @@ fn ensure_usd_pegged_settlement_asset(asset: &str, amount: Decimal) -> Result<De
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Stream {
     Income,
     Fills,

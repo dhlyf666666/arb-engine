@@ -287,7 +287,7 @@ pub(crate) fn evaluate_cointegrated_pair_mr(
         };
         if best_opp
             .as_ref()
-            .is_none_or(|cur| opp.net_edge_bps > cur.net_edge_bps)
+            .is_none_or(|cur| opp.effective_ranking_bps() > cur.effective_ranking_bps())
         {
             best_opp = Some(opp);
         }
@@ -423,7 +423,6 @@ fn build_pair_mr_opportunity(
     }
 
     let net_bps = net_dec.to_f32()?;
-    let profit_usd = (total_usd * (net_dec / dec!(10000))).round_dp(4);
     let ou_hl_ms = Some((stats.ou_half_life_hours * 3_600_000.0) as i64);
     let exit_plan = Some(ExitPlan::derive_slow_pair_with_half_life(
         net_dec,
@@ -431,9 +430,10 @@ fn build_pair_mr_opportunity(
         ou_hl_ms,
     ));
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantPairMeanReversion),
+        algorithm: AlgorithmId::QuantPairMeanReversion,
         route_key: format!(
             "quant_pair_mr:{}:{}:{}",
             long_snap.symbol,
@@ -451,11 +451,11 @@ fn build_pair_mr_opportunity(
             stats.ou_half_life_hours,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd: total_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![
             build_quant_leg(0, venue, &long_snap.symbol, Side::Buy, long_q.limit_px_dec, long_q.qty_dec),
@@ -465,6 +465,7 @@ fn build_pair_mr_opportunity(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -925,8 +926,6 @@ pub(crate) fn build_single_leg_passive_opportunity(
     quote: &PassiveMakerPerpQuote,
 ) -> ArbitrageOpportunity {
     let notional_usd = (quote.qty_dec * quote.limit_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd =
-        (notional_usd * f64_to_dec((spec.net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(spec.gross_bps as f64, 2);
     let net_dec = f64_to_dec(spec.net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -936,16 +935,17 @@ pub(crate) fn build_single_leg_passive_opportunity(
         spec.cost.explicit_fee_bps(),
     );
     ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: spec.algo.strategy_kind(),
-        algorithm: Some(spec.algo),
+        algorithm: spec.algo,
         route_key: spec.route_key,
         summary: spec.summary,
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: spec.cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: spec.cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -959,6 +959,7 @@ pub(crate) fn build_single_leg_passive_opportunity(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(spec.cost),
+        cost_estimate: None,
     }
 }
 
@@ -1107,7 +1108,7 @@ mod tests {
             opps[0].legs[0].expected_price < dec!(100.02),
             "Post-Only Buy must never cross best_ask"
         );
-        assert!(opps[0].net_edge_bps >= dec!(5.0));
+        assert!(opps[0].effective_ranking_bps() >= dec!(5.0));
 
         // 1. 趋势破位熔断：|zscore_5m| > 2.15 或 BTC 1m 闪崩或 BTC 特征缺失必须立即停止挂网格单
         let mut breakout = snap.clone();

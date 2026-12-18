@@ -156,6 +156,8 @@ pub struct DashboardStatePayload {
     pub pool_conflicts: Vec<crate::fleet::StrategyPoolConflict>,
     #[serde(default)]
     pub account_pool_usage: Vec<crate::fleet::AccountPoolUsageView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_cutover: Option<crate::types::HistoryCutoverManifest>,
 }
 
 struct TelemetryInner {
@@ -165,7 +167,7 @@ struct TelemetryInner {
     winning_trades: u64,
     gross_wins_usd: Decimal,
     gross_losses_usd: Decimal,
-    cumulative_expected_profit_usd: Decimal,
+    cumulative_calibrated_ev_usd: Decimal,
     cumulative_pnl_usd: Decimal,
     cumulative_fees_usd: Decimal,
     peak_pnl_usd: Decimal,
@@ -237,6 +239,8 @@ pub struct ArbitrageEngine {
     exec_gate: Arc<tokio::sync::Mutex<()>>,
     last_rcu_publish_ms: Arc<AtomicI64>,
     strategy_records_cache: Arc<RwLock<Option<StrategyRecordsCacheSlot>>>,
+    history_cutover: Arc<RwLock<Option<crate::types::HistoryCutoverManifest>>>,
+    reconciliation_break_active: Arc<dashmap::DashMap<String, Decimal>>,
 }
 
 impl ArbitrageEngine {
@@ -370,12 +374,32 @@ impl ArbitrageEngine {
         coordinator.attach_oms_accounting(oms.clone());
         coordinator.attach_catalog(catalog.clone());
 
-        let persisted_execs = db.query_executions(None, None, 2000).unwrap_or_default();
-        for e in persisted_execs.iter().rev() {
-            rule_engine.attribute_execution_to_instances(e, Some(&account_registry), None, false);
+        // P0-C / §2.2: 启动时无上限加载全部持久化成交与权威资金费，使用 O(N) 批量水合构建规范闭环与实例投影，
+        // 彻底消除 2000 条静默截断与 O(N²) 逐笔落盘停顿。
+        let persisted_rts = db.load_round_trips().unwrap_or_default();
+        let persisted_links = db.load_round_trip_execution_links().unwrap_or_default();
+        let persisted_execs = db.load_all_executions_unbounded().unwrap_or_default();
+        let persisted_funding = db.load_round_trip_funding_events().unwrap_or_default();
+        rule_engine.hydrate_canonical_ledger_batch(
+            &persisted_execs,
+            &persisted_funding,
+            Some(&account_registry),
+        );
+        let history_cutover_manifest: Option<crate::types::HistoryCutoverManifest> = db
+            .load_governance_state_json("history_cutover_manifest")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let hydrated_rts = rule_engine.round_trip_ledger().list_round_trips();
+        let hydrated_links = rule_engine.round_trip_ledger().list_execution_links();
+        if persisted_rts.len() != hydrated_rts.len()
+            || persisted_links.len() != hydrated_links.len()
+        {
+            let hydrated_evs = rule_engine.round_trip_ledger().list_funding_events();
+            let _ = db.replace_all_round_trips(&hydrated_rts, &hydrated_links, &hydrated_evs);
         }
         let mut recent_execs = VecDeque::with_capacity(80);
-        for e in persisted_execs.into_iter().take(60) {
+        for e in persisted_execs.into_iter().rev().take(60) {
             recent_execs.push_back(e);
         }
 
@@ -465,7 +489,7 @@ impl ArbitrageEngine {
                 winning_trades: 0,
                 gross_wins_usd: Decimal::ZERO,
                 gross_losses_usd: Decimal::ZERO,
-                cumulative_expected_profit_usd: Decimal::ZERO,
+                cumulative_calibrated_ev_usd: Decimal::ZERO,
                 cumulative_pnl_usd: Decimal::ZERO,
                 cumulative_fees_usd: Decimal::ZERO,
                 peak_pnl_usd: Decimal::ZERO,
@@ -483,6 +507,8 @@ impl ArbitrageEngine {
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
             last_rcu_publish_ms: Arc::new(AtomicI64::new(0)),
             strategy_records_cache: Arc::new(RwLock::new(None)),
+            history_cutover: Arc::new(RwLock::new(history_cutover_manifest)),
+            reconciliation_break_active: Arc::new(dashmap::DashMap::new()),
         };
 
         engine.restore_encrypted_alert_secrets();
@@ -810,7 +836,7 @@ impl ArbitrageEngine {
             }
             if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
                 let elapsed = now_ms.saturating_sub(prev_ms);
-                let delta = opp.net_edge_bps - prev_bps;
+                let delta = opp.effective_ranking_bps() - prev_bps;
                 if elapsed < win_ms && delta < jump_bps {
                     return false;
                 }
@@ -819,7 +845,7 @@ impl ArbitrageEngine {
                     return false;
                 }
             }
-            dedup.insert(opp.route_key.clone(), (now_ms, opp.net_edge_bps));
+            dedup.insert(opp.route_key.clone(), (now_ms, opp.effective_ranking_bps()));
         }
 
         let mut guard = self.telemetry.write();
@@ -857,8 +883,8 @@ impl ArbitrageEngine {
             tracing::info!(
                 strategy = ?opp.strategy,
                 route = %opp.route_key,
-                net_edge_bps = %opp.net_edge_bps,
-                expected_profit_usd = %opp.expected_profit_usd,
+                factor_score_bps = %opp.factor_score_bps,
+                calibrated_ev_usd = ?opp.calibrated_ev_usd(),
                 "捕获有效实时套利机会"
             );
         }
@@ -1103,7 +1129,7 @@ impl ArbitrageEngine {
         guard.winning_trades = 0;
         guard.gross_wins_usd = Decimal::ZERO;
         guard.gross_losses_usd = Decimal::ZERO;
-        guard.cumulative_expected_profit_usd = Decimal::ZERO;
+        guard.cumulative_calibrated_ev_usd = Decimal::ZERO;
         guard.cumulative_pnl_usd = Decimal::ZERO;
         guard.cumulative_fees_usd = Decimal::ZERO;
         guard.peak_pnl_usd = Decimal::ZERO;
@@ -1379,7 +1405,7 @@ impl ArbitrageEngine {
                     now_ms,
                 );
                 opportunities.extend(extra_opps);
-                opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+                opportunities.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
             }
         }
 
@@ -1445,9 +1471,9 @@ impl ArbitrageEngine {
                             opp.resolved_algorithm(),
                             opp.is_reduce_only_exit(),
                             prev.detected_at_ms,
-                            prev.net_edge_bps,
+                            prev.effective_ranking_bps(),
                             now_ms,
-                            opp.net_edge_bps,
+                            opp.effective_ranking_bps(),
                         )
                 });
                 if !recently_logged {
@@ -1535,9 +1561,94 @@ impl ArbitrageEngine {
                     {
                         let scale = target_usd / opp.notional_usd;
                         opp.notional_usd = target_usd.round_dp(2);
-                        opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
                         for leg in &mut opp.legs {
                             leg.quantity = (leg.quantity * scale).round_dp(6);
+                        }
+                    }
+                    if sys_cfg.execution_mode == ExecutionMode::Live && !opp.is_reduce_only_exit() {
+                        let synth_lease = crate::types::StrategyAssignmentLease {
+                            instance_id: inst.instance_id.clone(),
+                            strategy_name: inst.name.clone(),
+                            archetype_key: inst.archetype.as_key().to_string(),
+                            stage_key: match inst.stage {
+                                InstanceLifecycleStage::CanaryLive => "canary_live",
+                                InstanceLifecycleStage::ProductionLive => "production_live",
+                                InstanceLifecycleStage::ShadowPaper => "shadow_paper",
+                                InstanceLifecycleStage::Backtest => "backtest",
+                            }
+                            .to_string(),
+                            assigned_node_id: None,
+                            pinned_node_id: None,
+                            placement_policy: crate::types::PlacementPolicy::LatencyAffinity,
+                            primary_venue_affinity: ExchangeId::Binance,
+                            lease_epoch: 1,
+                            lease_expires_at_ms: now_ms + 30_000,
+                            lease_ttl_remaining_ms: 30_000,
+                            symbols: inst.symbols.clone(),
+                            account_ids: inst.account_ids.clone(),
+                            primary_exchange: None,
+                            target_exchanges: Vec::new(),
+                            allowed_exchanges: Vec::new(),
+                            depth_tier_key: "bbo".to_string(),
+                            min_net_spread_bps: inst.min_net_spread_bps,
+                            order_notional_usd: inst.order_notional_usd,
+                            allocated_capital_usd: inst.allocated_capital_usd,
+                            enabled: inst.enabled,
+                            max_loss_usd: inst.max_loss_usd,
+                            remaining_loss_budget_usd: None,
+                            target_leverage: inst.effective_target_leverage(),
+                            pause_new_orders: inst.pause_new_orders,
+                            approved_model_hash: inst.approved_model_hash.clone(),
+                            approved_cost_model_version: inst.approved_cost_model_version.clone(),
+                            claimed_accounts: std::collections::BTreeMap::new(),
+                            symbol_routing_rules: Vec::new(),
+                        };
+                        let mut hash_inputs = Vec::with_capacity(opp.legs.len());
+                        let mut all_books_fresh = !opp.legs.is_empty();
+                        for l in &opp.legs {
+                            if let Some(b) = self.store.get_book(l.exchange, &l.symbol, l.instrument) {
+                                if now_ms.saturating_sub(b.timestamp_ms)
+                                    > sys_cfg.risk.max_book_staleness_ms as i64
+                                {
+                                    all_books_fresh = false;
+                                }
+                                if let (Some(bid), Some(ask)) = (b.best_bid(), b.best_ask()) {
+                                    hash_inputs.push(crate::types::LegBookHashInput {
+                                        exchange: l.exchange,
+                                        symbol: l.symbol.clone(),
+                                        instrument: l.instrument,
+                                        best_bid: bid.price,
+                                        best_ask: ask.price,
+                                        sequence: b.sequence,
+                                        book_ts_ms: b.timestamp_ms,
+                                    });
+                                } else {
+                                    all_books_fresh = false;
+                                }
+                            } else {
+                                all_books_fresh = false;
+                            }
+                        }
+                        let expected_snapshot_hash = all_books_fresh
+                            .then(|| crate::types::compute_opportunity_snapshot_hash(&opp, &hash_inputs));
+                        let health = crate::types::DataHealth {
+                            all_books_fresh,
+                            max_observed_book_age_ms: 0,
+                            max_allowed_book_age_ms: sys_cfg.risk.max_book_staleness_ms as i64,
+                            latest_recv_ts_ms: now_ms,
+                            fx_rates_valid: opp.legs.iter().all(|l| {
+                                self.store
+                                    .try_venue_quote_to_usdt_rate_at(l.exchange, &l.symbol, now_ms)
+                                    .is_some()
+                            }),
+                            active_regime: crate::types::classify_live_book_regime(&hash_inputs),
+                            expected_snapshot_hash,
+                        };
+                        let vstore = self.rule_engine.validation_store_snapshot();
+                        if crate::types::entry_admission(&opp, now_ms, &synth_lease, &vstore, &health)
+                            .is_err()
+                        {
+                            continue;
                         }
                     }
                 } else {
@@ -1546,11 +1657,8 @@ impl ArbitrageEngine {
                         .iter()
                         .filter(|i| i.stage == InstanceLifecycleStage::ShadowPaper)
                     {
-                        self.rule_engine.record_instance_pnl(
-                            &s_inst.instance_id,
-                            Decimal::ZERO,
-                            true,
-                        );
+                        self.rule_engine
+                            .record_shadow_signal_observed(&s_inst.instance_id);
                     }
                     self.backtest_lab
                         .spawn_post_signal_decay_probe(opp, self.store.clone());
@@ -1703,7 +1811,7 @@ impl ArbitrageEngine {
                         let rt_fees_bps = opp
                             .cost_breakdown
                             .map(|c| c.explicit_fee_bps())
-                            .unwrap_or(opp.estimated_fees_bps);
+                            .unwrap_or(opp.estimated_cost_bps);
                         self.quant_engine.record_filled_execution_for_paper(
                             &opp,
                             filled_legs,
@@ -1735,6 +1843,18 @@ impl ArbitrageEngine {
         }
     }
 
+    /// 从持久化成交记录与权威资金费事件幂等重建规范闭环账本（`arb_v7_round_trips*`），并刷新全部策略实例投影卡片。
+    pub fn rebuild_round_trip_ledger(
+        &self,
+        from_ms: Option<i64>,
+    ) -> anyhow::Result<arb_ledger::LedgerRebuildReport> {
+        let execs = self.db.load_all_executions_unbounded()?;
+        let funding = self.db.load_round_trip_funding_events()?;
+        self.rule_engine
+            .rebuild_canonical_ledger_from_history(&execs, &funding, from_ms)
+            .map_err(|e| anyhow::anyhow!("round-trip ledger rebuild failed: {e}"))
+    }
+
     pub fn record_execution(&self, report: ExecutionReport) {
         self.audit_store.persist_execution(&report);
         self.oms.record_execution_attribution(&report);
@@ -1758,8 +1878,8 @@ impl ArbitrageEngine {
                 guard.gross_losses_usd += report.realized_pnl_usd.abs();
             }
 
-            if report.expected_profit_usd > Decimal::ZERO {
-                guard.cumulative_expected_profit_usd += report.expected_profit_usd;
+            if let Some(ev) = report.calibrated_ev_usd.filter(|v| *v > Decimal::ZERO) {
+                guard.cumulative_calibrated_ev_usd += ev;
             }
 
             guard.cumulative_pnl_usd =
@@ -1877,8 +1997,8 @@ impl ArbitrageEngine {
         } else {
             Decimal::ZERO
         };
-        let edge_capture_ratio_pct = if guard.cumulative_expected_profit_usd > Decimal::ZERO {
-            ((guard.cumulative_pnl_usd / guard.cumulative_expected_profit_usd) * dec!(100))
+        let edge_capture_ratio_pct = if guard.cumulative_calibrated_ev_usd > Decimal::ZERO {
+            ((guard.cumulative_pnl_usd / guard.cumulative_calibrated_ev_usd) * dec!(100))
                 .round_dp(1)
         } else {
             Decimal::ZERO
@@ -2040,7 +2160,38 @@ impl ArbitrageEngine {
             quant_feature_store: self.feature_store_status(),
             pool_conflicts,
             account_pool_usage,
+            history_cutover: self.history_cutover.read().clone(),
         }
+    }
+
+    /// 返回当前历史账本切分与归档清单（若系统已执行 Clean-Slate Cutover）。
+    pub fn history_cutover_manifest(&self) -> Option<crate::types::HistoryCutoverManifest> {
+        self.history_cutover.read().clone()
+    }
+
+    /// 返回历史切分边界时间戳（毫秒），供对账窗口与观测台使用。
+    pub fn history_cutover_ts_ms(&self) -> Option<i64> {
+        self.history_cutover
+            .read()
+            .as_ref()
+            .map(|m| m.history_cutover_ts_ms)
+    }
+
+    /// 更新内存及治理持久化表中的历史切分清单（供测试与离线迁移后重载）。
+    pub fn set_history_cutover_manifest(
+        &self,
+        manifest: Option<crate::types::HistoryCutoverManifest>,
+    ) {
+        if let Some(ref m) = manifest {
+            if let Ok(json) = serde_json::to_string(m) {
+                let _ = self.db.upsert_governance_state_json(
+                    "history_cutover_manifest",
+                    Utc::now().timestamp_millis(),
+                    &json,
+                );
+            }
+        }
+        *self.history_cutover.write() = manifest;
     }
 
     /// 缓存执行节点遥测上报的嵌入式列式特征库与规则量化策略验真状态。

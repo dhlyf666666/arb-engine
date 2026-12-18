@@ -187,7 +187,7 @@ pub struct AlphaDecaySample {
     pub opportunity_id: Uuid,
     pub symbol: String,
     pub route_key: String,
-    pub initial_net_edge_bps: Decimal,
+    pub initial_factor_score_bps: Decimal,
     pub edge_after_50ms_bps: Decimal,
     pub edge_after_150ms_bps: Decimal,
     pub survived_50ms: bool,
@@ -215,6 +215,26 @@ pub struct BacktestRequest {
     pub network_latency_ms: u64,
     pub fee_bps_per_leg: Decimal,
     pub ticks_count: usize,
+}
+
+/// 单笔已闭环回测交易样本（用于按单笔真实名义金额归一化 bps、自动推导观测白名单与嵌套样本外条件校准）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayTradeSample {
+    pub symbol: String,
+    pub venues: Vec<ExchangeId>,
+    pub regime_tag: String,
+    pub signal_abs_bps: Decimal,
+    pub notional_usd: Decimal,
+    /// 入场决策时的机会名义规模（`opp.notional_usd`，与 T0 `CalibratedEdgeProducer` 规模校验 1:1 同源）。
+    #[serde(default)]
+    pub requested_notional_usd: Decimal,
+    /// 入场决策时刻预先估算的全摩擦往返成本（bps，严格因果、零平仓未来信息，与 T0 `cost_est.p90_bps` 同源）。
+    #[serde(default)]
+    pub entry_estimated_cost_bps: Decimal,
+    pub gross_pnl_usd: Decimal,
+    pub net_pnl_usd: Decimal,
+    pub entry_ts_ms: i64,
+    pub exit_ts_ms: i64,
 }
 
 /// 事件驱动历史盘口回测结果报告。
@@ -245,6 +265,407 @@ pub struct BacktestReport {
     /// 样本外回测过拟合概率（Probability of Backtest Overfitting ∈ [0, 1]）。
     #[serde(default)]
     pub pbo_overfitting_prob: Decimal,
+    /// 回测数据保真度标签（`FeatureOnly` / `Synthetic` 永不可晋升实盘）。
+    pub data_fidelity: arb_types::DataFidelity,
+    /// 是否满足实盘晋升前提（必须为 `RawL2` 且净盈亏为正且有独立样本簇）。
+    pub is_promotable: bool,
+    /// 非重叠 15 分钟时间簇内的独立事件数。
+    pub independent_clusters: u32,
+    /// 逐笔净盈亏明细（USD，供多折 OOS 校验剔除 top-5 交易后的稳健性）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trade_net_pnls_usd: Vec<Decimal>,
+    /// 逐笔完整交易样本（含真实单笔名义金额、入场盘口状态、信号强度与币种/交易所集合）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trade_samples: Vec<ReplayTradeSample>,
+}
+
+/// 单折 Purged Expanding OOS 块验证摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalkForwardFoldOutcome {
+    pub fold_index: usize,
+    pub train_start_ms: i64,
+    pub train_end_ms: i64,
+    pub oos_start_ms: i64,
+    pub oos_end_ms: i64,
+    pub oos_trades: u64,
+    pub oos_net_pnl_usd: Decimal,
+    pub oos_sharpe: Decimal,
+}
+
+/// 完整 T3 固定规则多折 Purged OOS 块验证报告：
+/// 明确区分于带每折参数寻优的 Walk-Forward Model Selection（无折内参数拟合，采用固定规则扩展锚点 OOS 块验证），
+/// 含 `>= 4` 折 purged/embargoed OOS、精确 `2×` 成本压力、按单笔真实名义金额归一化 bps、多桶条件校准与未触碰 `final_holdout`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurgedOosBlockValidationReport {
+    pub algorithm: AlgorithmId,
+    pub data_fidelity: arb_types::DataFidelity,
+    pub evaluation_methodology: String,
+    pub folds: Vec<WalkForwardFoldOutcome>,
+    pub oos_start_ms: i64,
+    pub oos_end_ms: i64,
+    pub oos_total_trades: u64,
+    pub oos_independent_clusters: u32,
+    pub oos_net_pnl_usd: Decimal,
+    pub oos_net_2x_pnl_usd: Decimal,
+    pub oos_mean_gross_bps: Decimal,
+    pub oos_lower_gross_bps: Decimal,
+    pub oos_net_1x_bps: Decimal,
+    pub oos_lower_ci_net_1x_bps: Decimal,
+    pub oos_net_2x_bps: Decimal,
+    pub oos_p_win: Decimal,
+    pub oos_net_pnl_ex_top5_usd: Decimal,
+    pub oos_net_pnl_ex_top1_symbol_usd: Decimal,
+    pub oos_sharpe: Decimal,
+    pub deflated_sharpe_prob: Decimal,
+    /// 4 折 IS/OOS 排名退化比率（显式区分于多变体 CSCV PBO）。
+    pub fold_rank_instability_ratio: Decimal,
+    pub final_holdout_trades: u64,
+    pub final_holdout_net_pnl_usd: Decimal,
+    pub observed_symbols: Vec<String>,
+    pub observed_venues: Vec<ExchangeId>,
+    pub observed_regimes: Vec<String>,
+    /// 由实际 OOS 成交样本推导的最小/最大单笔名义金额与 P90 持有期（ms），杜绝外部请求任意指定校准边界。
+    pub observed_min_notional_usd: Decimal,
+    pub observed_max_notional_usd: Decimal,
+    pub observed_p90_hold_ms: i64,
+    pub calibration_bins: Vec<arb_types::SignalCalibrationBin>,
+    pub is_promotable: bool,
+    pub rejection_reasons: Vec<String>,
+}
+
+impl PurgedOosBlockValidationReport {
+    /// 转换为带服务端不可伪造溯源 `ValidationRunProvenance` 的 `VerifiableValidationReport`：
+    /// `allowed_symbols` / `allowed_venues` / `allowed_regimes` / `min_notional_usd` / `max_notional_usd` / `horizon_ms`
+    /// 全部严格由实际 OOS 样本观测集合推导（P0-6 + 校准边界绑定，杜绝调用方任意指定）。
+    pub fn to_verifiable_report(
+        &self,
+        report_id: impl Into<String>,
+        cost_model_version: impl Into<String>,
+        cost_table_origin: arb_types::CostTableOrigin,
+        provenance: arb_types::ValidationRunProvenance,
+    ) -> arb_types::VerifiableValidationReport {
+        let derived_horizon_ms = if self.algorithm.position_lifecycle() == PositionLifecycle::None {
+            self.observed_p90_hold_ms.clamp(1_000, 60_000)
+        } else {
+            self.observed_p90_hold_ms.max(1_000)
+        };
+        arb_types::VerifiableValidationReport {
+            report_id: report_id.into(),
+            report_sha256: String::new(),
+            algorithm: self.algorithm,
+            data_fidelity: self.data_fidelity,
+            cost_model_version: cost_model_version.into(),
+            cost_table_origin,
+            allowed_symbols: self.observed_symbols.clone(),
+            allowed_venues: self.observed_venues.clone(),
+            allowed_regimes: self.observed_regimes.clone(),
+            min_notional_usd: self.observed_min_notional_usd,
+            max_notional_usd: self.observed_max_notional_usd,
+            horizon_ms: derived_horizon_ms,
+            oos_start_ms: self.oos_start_ms,
+            oos_end_ms: self.oos_end_ms,
+            valid_folds: self.folds.len() as u32,
+            oos_total_trades: self.oos_total_trades,
+            oos_independent_clusters: self.oos_independent_clusters,
+            oos_mean_gross_bps: self.oos_mean_gross_bps,
+            oos_lower_gross_bps: self.oos_lower_gross_bps,
+            oos_p_win: self.oos_p_win,
+            oos_net_1x_bps: self.oos_net_1x_bps,
+            oos_lower_ci_net_1x_bps: self.oos_lower_ci_net_1x_bps,
+            oos_net_2x_bps: self.oos_net_2x_bps,
+            oos_net_pnl_ex_top5_usd: self.oos_net_pnl_ex_top5_usd,
+            oos_net_pnl_ex_top1_symbol_usd: self.oos_net_pnl_ex_top1_symbol_usd,
+            deflated_sharpe_prob: self.deflated_sharpe_prob,
+            fold_rank_instability_ratio: self.fold_rank_instability_ratio,
+            final_holdout_trades: self.final_holdout_trades,
+            final_holdout_net_pnl_usd: self.final_holdout_net_pnl_usd,
+            calibration_bins: self.calibration_bins.clone(),
+            provenance,
+            is_promotable: self.is_promotable,
+            rejection_reasons: self.rejection_reasons.clone(),
+        }
+        .with_canonical_sha256()
+    }
+}
+
+/// P0-5: 从真实 OOS 成交样本按 `(regime_tag, signal_abs_bps)` 分位数拟合多桶条件校准表：
+/// 仅保留满足 `sample_n >= 30` 且 `independent_clusters >= 15` 的分桶，严格按四舍五入后信号值切分并避开同值平局，
+/// 保证每桶 `[min_signal_abs_bps, max_signal_abs_bps]` 精确等于桶内观测极值且同 regime 相邻桶严格不重叠（桶外 Fail-Closed）。
+/// 仅基于因果训练样本拟合连续、互不重叠的条件分桶边界 `(regime_tag, min_signal_abs_bps, max_signal_abs_bps)`：
+/// 内部相邻分位桶连续衔接以防未见连续信号落入离散裂缝，外部严格封闭在训练观测支集 `[group_min, group_max]` 内（零外推）。
+fn fit_contiguous_bin_boundaries(
+    train_trades: &[ReplayTradeSample],
+) -> Vec<(String, Decimal, Decimal)> {
+    if train_trades.is_empty() {
+        return Vec::new();
+    }
+    let mut by_regime: std::collections::BTreeMap<String, Vec<(Decimal, i64)>> =
+        std::collections::BTreeMap::new();
+    for t in train_trades {
+        let regime = t.regime_tag.trim();
+        if matches!(regime, "tight_liquid" | "normal_liquid" | "wide_volatile")
+            && t.notional_usd > Decimal::ZERO
+        {
+            let sig = t.signal_abs_bps.abs().round_dp(4);
+            by_regime
+                .entry(regime.to_string())
+                .or_default()
+                .push((sig, t.entry_ts_ms));
+        }
+    }
+    let min_n = arb_types::MIN_CALIBRATION_BIN_SAMPLES as usize;
+    let mut boundaries = Vec::new();
+    for (regime_tag, mut group) in by_regime {
+        if group.len() < min_n {
+            continue;
+        }
+        group.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let target_bins = (group.len() / min_n).clamp(1, 4);
+        let target_chunk = group.len() / target_bins;
+
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(target_bins);
+        let mut cursor = 0usize;
+        while cursor < group.len() {
+            let remaining = group.len() - cursor;
+            if remaining < min_n * 2 || ranges.len() + 1 == target_bins {
+                ranges.push((cursor, group.len()));
+                break;
+            }
+            let mut split = (cursor + target_chunk).min(group.len());
+            let boundary_sig = group[split - 1].0;
+            while split < group.len() && group[split].0 == boundary_sig {
+                split += 1;
+            }
+            if group.len() - split < min_n {
+                ranges.push((cursor, group.len()));
+                break;
+            }
+            ranges.push((cursor, split));
+            cursor = split;
+        }
+
+        let mut prev_max: Option<Decimal> = None;
+        for (start, end) in ranges {
+            let slice = &group[start..end];
+            if slice.len() < min_n {
+                continue;
+            }
+            let raw_min = slice.first().map_or(Decimal::ZERO, |(s, _)| *s);
+            let max_sig = slice.last().map_or(Decimal::ZERO, |(s, _)| *s);
+            let min_sig = match prev_max {
+                Some(pm) => (pm + dec!(0.0001)).max(raw_min.min(pm + dec!(0.0001))),
+                None => raw_min,
+            };
+            if min_sig > max_sig {
+                continue;
+            }
+            boundaries.push((regime_tag.clone(), min_sig, max_sig));
+            prev_max = Some(max_sig);
+        }
+    }
+    boundaries
+}
+
+/// 在独立样本集 `eval_trades` 上评估给定分桶边界的簇稳健毛/净收益分布：
+/// 当 `require_positive_net_lower = true` 时，仅保留样本外 15m 簇稳健净收益 95% 下界 `> 0` 的分桶。
+fn evaluate_bins_on_samples(
+    boundaries: &[(String, Decimal, Decimal)],
+    eval_trades: &[ReplayTradeSample],
+    require_positive_net_lower: bool,
+) -> Vec<arb_types::SignalCalibrationBin> {
+    if boundaries.is_empty() || eval_trades.is_empty() {
+        return Vec::new();
+    }
+    let total_n = eval_trades.len() as f64;
+    let min_n = arb_types::MIN_CALIBRATION_BIN_SAMPLES as usize;
+    let min_c = arb_types::MIN_CALIBRATION_BIN_CLUSTERS;
+    let mut bins = Vec::new();
+
+    for (regime_tag, min_sig, max_sig) in boundaries {
+        let mut by_cluster_gross: std::collections::BTreeMap<i64, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut by_cluster_net: std::collections::BTreeMap<i64, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut matched_n = 0usize;
+        let mut wins = 0usize;
+        for t in eval_trades {
+            if t.regime_tag.trim() != regime_tag || t.notional_usd <= Decimal::ZERO {
+                continue;
+            }
+            let sig = t.signal_abs_bps.abs().round_dp(4);
+            if sig < *min_sig || sig > *max_sig {
+                continue;
+            }
+            matched_n += 1;
+            let denom = t.notional_usd.max(dec!(1));
+            let g_bps = ((t.gross_pnl_usd / denom) * dec!(10000))
+                .to_f64()
+                .unwrap_or(0.0);
+            let n_bps = ((t.net_pnl_usd / denom) * dec!(10000))
+                .to_f64()
+                .unwrap_or(0.0);
+            let bucket = t.exit_ts_ms.div_euclid(900_000);
+            by_cluster_gross.entry(bucket).or_default().push(g_bps);
+            by_cluster_net.entry(bucket).or_default().push(n_bps);
+            if t.net_pnl_usd > Decimal::ZERO {
+                wins += 1;
+            }
+        }
+        if matched_n < min_n {
+            continue;
+        }
+        let clusters = by_cluster_gross.len() as u32;
+        if clusters < min_c {
+            continue;
+        }
+        let cluster_mean_and_se = |map: &std::collections::BTreeMap<i64, Vec<f64>>| -> (f64, f64) {
+            let means: Vec<f64> = map
+                .values()
+                .map(|v| v.iter().sum::<f64>() / v.len() as f64)
+                .collect();
+            let mean = means.iter().sum::<f64>() / means.len() as f64;
+            if means.len() <= 1 {
+                return (mean, 0.0);
+            }
+            let var = means.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                / (means.len() - 1) as f64;
+            (mean, (var / means.len() as f64).sqrt())
+        };
+        let (mean_gross, se_gross) = cluster_mean_and_se(&by_cluster_gross);
+        let (mean_net, se_net) = cluster_mean_and_se(&by_cluster_net);
+        let lower_gross = mean_gross - 1.96 * se_gross;
+        let lower_net = mean_net - 1.96 * se_net;
+        if require_positive_net_lower && lower_net <= 0.0 {
+            continue;
+        }
+        let p_win = wins as f64 / matched_n as f64;
+        let coverage = matched_n as f64 / total_n;
+        bins.push(arb_types::SignalCalibrationBin {
+            regime_tag: regime_tag.clone(),
+            min_signal_abs_bps: *min_sig,
+            max_signal_abs_bps: *max_sig,
+            oos_coverage_ratio: Decimal::from_f64(coverage)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(4),
+            sample_n: matched_n as u32,
+            independent_clusters: clusters,
+            oos_mean_gross_bps: Decimal::from_f64(mean_gross)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(4),
+            oos_lower_gross_bps: Decimal::from_f64(lower_gross)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(4),
+            oos_p_win: Decimal::from_f64(p_win)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(4),
+        });
+    }
+    bins
+}
+
+/// 按 `(regime_tag, signal_abs_bps)` 在给定样本集上拟合互不重叠的多桶条件校准表（供单折训练先验与单测使用）。
+pub fn build_conditional_calibration_bins(
+    trades: &[ReplayTradeSample],
+) -> Vec<arb_types::SignalCalibrationBin> {
+    let boundaries = fit_contiguous_bin_boundaries(trades);
+    evaluate_bins_on_samples(&boundaries, trades, false)
+}
+
+/// 严格因果 T0 同源准入门禁（与实盘 `CalibratedEdgeProducer` + `entry_admission` 完全一致）：
+/// 仅依赖历史训练样本派生的白名单、名义区间与先验条件分桶，按入场预估成本核验 `mean_net > 0 && lower_net > 0`。
+struct CausalPriorGate {
+    allowed_symbols: std::collections::BTreeSet<String>,
+    allowed_venues: std::collections::BTreeSet<ExchangeId>,
+    allowed_regimes: std::collections::BTreeSet<String>,
+    min_notional_usd: Decimal,
+    max_notional_usd: Decimal,
+    bins: Vec<arb_types::SignalCalibrationBin>,
+}
+
+impl CausalPriorGate {
+    fn from_samples(
+        prior_samples: &[ReplayTradeSample],
+        bins: Vec<arb_types::SignalCalibrationBin>,
+    ) -> Self {
+        let mut allowed_symbols = std::collections::BTreeSet::new();
+        let mut allowed_venues = std::collections::BTreeSet::new();
+        let mut allowed_regimes = std::collections::BTreeSet::new();
+        let mut min_notional = Decimal::MAX;
+        let mut max_notional = Decimal::ZERO;
+        for s in prior_samples {
+            if !s.symbol.trim().is_empty() {
+                allowed_symbols.insert(s.symbol.trim().to_ascii_uppercase());
+            }
+            for v in &s.venues {
+                allowed_venues.insert(*v);
+            }
+            if matches!(
+                s.regime_tag.as_str(),
+                "tight_liquid" | "normal_liquid" | "wide_volatile"
+            ) {
+                allowed_regimes.insert(s.regime_tag.clone());
+            }
+            let req_n = if s.requested_notional_usd > Decimal::ZERO {
+                s.requested_notional_usd
+            } else {
+                s.notional_usd
+            };
+            if req_n > Decimal::ZERO {
+                min_notional = min_notional.min(req_n);
+                max_notional = max_notional.max(req_n);
+            }
+        }
+        if min_notional == Decimal::MAX {
+            min_notional = Decimal::ZERO;
+        }
+        Self {
+            allowed_symbols,
+            allowed_venues,
+            allowed_regimes,
+            min_notional_usd: min_notional.round_dp(2),
+            max_notional_usd: max_notional.round_dp(2),
+            bins,
+        }
+    }
+
+    fn admits_sample(&self, s: &ReplayTradeSample) -> bool {
+        if self.bins.is_empty()
+            || self.allowed_symbols.is_empty()
+            || self.allowed_venues.is_empty()
+            || self.allowed_regimes.is_empty()
+        {
+            return false;
+        }
+        let sym = s.symbol.trim().to_ascii_uppercase();
+        if !self.allowed_symbols.contains(&sym)
+            || !s.venues.iter().all(|v| self.allowed_venues.contains(v))
+            || !self.allowed_regimes.contains(s.regime_tag.trim())
+        {
+            return false;
+        }
+        let req_n = if s.requested_notional_usd > Decimal::ZERO {
+            s.requested_notional_usd
+        } else {
+            s.notional_usd
+        }
+        .round_dp(2);
+        if req_n < self.min_notional_usd || req_n > self.max_notional_usd {
+            return false;
+        }
+        let sig = s.signal_abs_bps.abs().round_dp(4);
+        let Some(bin) = self.bins.iter().find(|b| {
+            b.regime_tag == s.regime_tag.trim()
+                && sig >= b.min_signal_abs_bps
+                && sig <= b.max_signal_abs_bps
+                && b.sample_n >= arb_types::MIN_CALIBRATION_BIN_SAMPLES
+                && b.independent_clusters >= arb_types::MIN_CALIBRATION_BIN_CLUSTERS
+        }) else {
+            return false;
+        };
+        let mean_net = bin.oos_mean_gross_bps - s.entry_estimated_cost_bps;
+        let lower_net = bin.oos_lower_gross_bps - s.entry_estimated_cost_bps;
+        mean_net > Decimal::ZERO && lower_net > Decimal::ZERO
+    }
 }
 
 /// 模块级便捷函数：基于当前实时新鲜盘口、完整 L2 VWAP 深度与单周期资金费重算机会剩余净边际（bps）。
@@ -271,12 +692,18 @@ pub struct BacktestAndDecayLab {
     last_backtest: Arc<RwLock<Option<BacktestReport>>>,
     ml_trainer: Arc<RwLock<Option<QuantAutoTrainer>>>,
     spec_provider: Arc<RwLock<Option<Arc<dyn MarketSpecProvider>>>>,
+    cost_table: Arc<RwLock<Option<arb_types::EmpiricalCostTable>>>,
 }
 
 impl BacktestAndDecayLab {
     /// 创建空状态回测与信号衰减实验室。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 绑定 T2 经验成本表（绑定后回测优先采用分桶经验 P90 全成本而非统一常数费率）。
+    pub fn bind_cost_table(&self, table: arb_types::EmpiricalCostTable) {
+        *self.cost_table.write() = Some(table);
     }
 
     /// 绑定已训练或已热加载 GBDT 模型的自动训练器，供 `QuantMlGbdt` 回测推理使用。
@@ -363,7 +790,7 @@ impl BacktestAndDecayLab {
                 opportunity_id: opp.id,
                 symbol: primary_symbol,
                 route_key: opp.route_key.clone(),
-                initial_net_edge_bps: opp.net_edge_bps,
+                initial_factor_score_bps: opp.effective_ranking_bps(),
                 edge_after_50ms_bps: edge_50.round_dp(2),
                 edge_after_150ms_bps: edge_150.round_dp(2),
                 survived_50ms: edge_50 > Decimal::ZERO,
@@ -529,7 +956,7 @@ impl BacktestAndDecayLab {
             };
             sum_drift += drift_bps;
         }
-        Some(opp.net_edge_bps + (sum_drift / Decimal::from(opp.legs.len() as u64)))
+        Some(opp.effective_ranking_bps() + (sum_drift / Decimal::from(opp.legs.len() as u64)))
     }
 
     /// 评估单腿 `Post-Only` 被动挂单在当前盘口是否仍满足不穿价挂单条件并扣除同侧最优报价漂移损耗。
@@ -560,7 +987,7 @@ impl BacktestAndDecayLab {
                     * BPS_SCALE
             }
         };
-        Some(opp.net_edge_bps + drift_bps)
+        Some(opp.effective_ranking_bps() + drift_bps)
     }
 
     /// 基于单个基准结算周期（`min(long_hrs, short_hrs)`）评估跨所双永续净资金费差（扣除摊销双边四腿成本与额外恶化的贴水，严禁乘 48h 或把正价差当即时利润）。
@@ -609,7 +1036,7 @@ impl BacktestAndDecayLab {
             2 => dec!(12),
             h => (dec!(36) / Decimal::from(h)).max(Decimal::ONE),
         };
-        let amortized_fee_bps = opp.estimated_fees_bps / eff_cycles;
+        let amortized_fee_bps = opp.estimated_cost_bps / eff_cycles;
         let extra_adverse_spread_bps = Self::extra_adverse_spread_bps(
             long_leg.expected_price * long_fx,
             short_leg.expected_price * short_fx,
@@ -693,7 +1120,7 @@ impl BacktestAndDecayLab {
             2 => dec!(8),
             h => (dec!(24) / Decimal::from(h)).max(Decimal::ONE),
         };
-        let amortized_fee_bps = opp.estimated_fees_bps / eff_cycles_24h;
+        let amortized_fee_bps = opp.estimated_cost_bps / eff_cycles_24h;
         let extra_adverse_basis_bps = Self::extra_adverse_spread_bps(
             buy_leg.expected_price * buy_fx,
             sell_leg.expected_price * sell_fx,
@@ -753,7 +1180,7 @@ impl BacktestAndDecayLab {
                     return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
                 }
                 let gross_bps = ((anchor_sell_vwap - maker_bid) / maker_bid) * BPS_SCALE;
-                Some(gross_bps - opp.estimated_fees_bps)
+                Some(gross_bps - opp.estimated_cost_bps)
             }
             Side::Sell => {
                 let anchor_buy_vwap =
@@ -762,7 +1189,7 @@ impl BacktestAndDecayLab {
                     return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
                 }
                 let gross_bps = ((maker_ask - anchor_buy_vwap) / anchor_buy_vwap) * BPS_SCALE;
-                Some(gross_bps - opp.estimated_fees_bps)
+                Some(gross_bps - opp.estimated_cost_bps)
             }
         }
     }
@@ -782,7 +1209,7 @@ impl BacktestAndDecayLab {
             return None;
         }
         let init_exec_spread_bps = ((init_sell_px - init_buy_px) / init_buy_px) * BPS_SCALE;
-        let baseline_mean_bps = init_exec_spread_bps - opp.gross_edge_bps;
+        let baseline_mean_bps = init_exec_spread_bps - opp.raw_spread_bps;
 
         let is_maker_buy = opp.resolved_algorithm() == AlgorithmId::LeadLagMakerBasisMr
             && opp.legs[0].side == Side::Buy;
@@ -803,7 +1230,7 @@ impl BacktestAndDecayLab {
             return None;
         }
         let cur_spread_bps = ((cur_sell_px - cur_buy_px) / cur_buy_px) * BPS_SCALE;
-        Some((cur_spread_bps - baseline_mean_bps) - opp.estimated_fees_bps)
+        Some((cur_spread_bps - baseline_mean_bps) - opp.estimated_cost_bps)
     }
 
     fn measure_three_leg_cycle_net_bps(
@@ -846,7 +1273,7 @@ impl BacktestAndDecayLab {
                 }
             }
         }
-        Some((gross_mult - Decimal::ONE) * BPS_SCALE - opp.estimated_fees_bps)
+        Some((gross_mult - Decimal::ONE) * BPS_SCALE - opp.estimated_cost_bps)
     }
 
     fn measure_dual_taker_net_bps(
@@ -861,7 +1288,7 @@ impl BacktestAndDecayLab {
         if b_ask <= Decimal::ZERO {
             return None;
         }
-        Some(((s_bid - b_ask) / b_ask) * BPS_SCALE - opp.estimated_fees_bps)
+        Some(((s_bid - b_ask) / b_ask) * BPS_SCALE - opp.estimated_cost_bps)
     }
 
     /// 返回线上 `50ms` 信号存活率聚合摘要。
@@ -878,10 +1305,10 @@ impl BacktestAndDecayLab {
             };
         }
         let survived = guard.iter().filter(|s| s.survived_50ms).count();
-        let sum_init: Decimal = guard.iter().map(|s| s.initial_net_edge_bps).sum();
+        let sum_init: Decimal = guard.iter().map(|s| s.initial_factor_score_bps).sum();
         let sum_decay: Decimal = guard
             .iter()
-            .map(|s| (s.initial_net_edge_bps - s.edge_after_50ms_bps).max(Decimal::ZERO))
+            .map(|s| (s.initial_factor_score_bps - s.edge_after_50ms_bps).max(Decimal::ZERO))
             .sum();
         let n_dec = Decimal::from(n as u64);
 
@@ -926,18 +1353,55 @@ impl BacktestAndDecayLab {
                 *self.ml_trainer.write() = Some(disk_trainer);
             }
         }
-        self.run_historical_tick_replay(req, &pq_ticks)
+        self.run_historical_tick_replay_with_fidelity(
+            req,
+            &pq_ticks,
+            arb_types::DataFidelity::FeatureOnly,
+            Decimal::ONE,
+        )
     }
 
-    /// 在隔离 `MarketStore`、`AccountPortfolio` 与 `QuantAlphaEngine` 上逐时间帧回放 `HistoricalMarketTick` 序列：
-    /// 仅当 `StrategyPluginRegistry::evaluate_algorithm` 真实产出 `ArbitrageOpportunity` 时才在 `t + network_latency_ms` 延迟帧逐腿撮合。
+    /// 在隔离 `MarketStore`、`AccountPortfolio` 与 `QuantAlphaEngine` 上逐时间帧回放 `HistoricalMarketTick` 序列（默认标注为 `RawL2`）。
     pub fn run_historical_tick_replay(
         &self,
         req: BacktestRequest,
         ticks: &[HistoricalMarketTick],
     ) -> BacktestReport {
+        self.run_historical_tick_replay_with_fidelity(
+            req,
+            ticks,
+            arb_types::DataFidelity::RawL2,
+            Decimal::ONE,
+        )
+    }
+
+    /// 显式指定数据保真度（`DataFidelity`）与成本倍率（`1×/2×/3×`）的事件驱动历史回放入口：
+    /// 若已绑定 T2 `EmpiricalCostTable`，优先用该表覆盖统一常数 `fee_bps_per_leg`；
+    /// 任何 `FeatureOnly` 或 `Synthetic` 数据源回放的 `is_promotable` 恒为 `false`。
+    pub fn run_historical_tick_replay_with_fidelity(
+        &self,
+        mut req: BacktestRequest,
+        ticks: &[HistoricalMarketTick],
+        data_fidelity: arb_types::DataFidelity,
+        cost_multiplier: Decimal,
+    ) -> BacktestReport {
+        let eff_mult = if cost_multiplier > Decimal::ZERO {
+            cost_multiplier
+        } else {
+            Decimal::ONE
+        };
+        let bound_cost_table = self.cost_table.read().clone();
+        if bound_cost_table.is_none() {
+            // P0-3: 无经验成本表时统一在单点按 cost_multiplier 缩放一次
+            req.fee_bps_per_leg = (req.fee_bps_per_leg.max(Decimal::ZERO) * eff_mult).round_dp(4);
+        }
+        let cost_ctx = ReplayCostContext {
+            cost_table: bound_cost_table.as_ref(),
+            cost_multiplier: eff_mult,
+        };
         if ticks.is_empty() {
-            let empty = ReplayDecimalAccumulator::new(req.initial_capital_usd, 0).finalize(req, 0, 0);
+            let empty = ReplayDecimalAccumulator::new(req.initial_capital_usd, 0)
+                .finalize(req, 0, 0, data_fidelity);
             *self.last_backtest.write() = Some(empty.clone());
             return empty;
         }
@@ -945,8 +1409,8 @@ impl BacktestAndDecayLab {
         let store = MarketStore::new();
         let registry = StrategyPluginRegistry::with_builtin_25();
         let Some(algo) = AlgorithmId::from_archetype_key(&req.archetype) else {
-            let empty =
-                ReplayDecimalAccumulator::new(req.initial_capital_usd, 0).finalize(req, 0, 0);
+            let empty = ReplayDecimalAccumulator::new(req.initial_capital_usd, 0)
+                .finalize(req, 0, 0, data_fidelity);
             *self.last_backtest.write() = Some(empty.clone());
             return empty;
         };
@@ -971,6 +1435,7 @@ impl BacktestAndDecayLab {
         let last_frame_idx = frames.len().saturating_sub(1);
 
         for (frame_idx, (frame_ts, frame_ticks)) in frames.iter().enumerate() {
+            acc.current_frame_ts_ms = *frame_ts;
             let mut added_new_symbol = false;
             for (sub_i, tick) in frame_ticks.iter().enumerate() {
                 let seq = ((frame_idx as u64) << 16) + (sub_i as u64) + 1;
@@ -1004,6 +1469,7 @@ impl BacktestAndDecayLab {
                 &timeline_books[frame_idx],
                 &store,
                 &sys_cfg,
+                cost_ctx,
                 &portfolio,
                 *frame_ts,
                 is_last_frame,
@@ -1050,6 +1516,7 @@ impl BacktestAndDecayLab {
                                     req.network_latency_ms,
                                     &store,
                                     &sys_cfg,
+                                    cost_ctx,
                                     &portfolio,
                                     &frames,
                                     &timeline_books,
@@ -1071,6 +1538,7 @@ impl BacktestAndDecayLab {
                     &timeline_books[frame_idx],
                     &store,
                     &sys_cfg,
+                    cost_ctx,
                     &portfolio,
                     *frame_ts,
                     true,
@@ -1083,6 +1551,7 @@ impl BacktestAndDecayLab {
                 &active_positions,
                 &timeline_books[frame_idx],
                 &sys_cfg,
+                cost_ctx,
             );
             acc.observe_mtm_equity(unrealized_mtm_usd, frame_idx, frames.len());
         }
@@ -1090,13 +1559,13 @@ impl BacktestAndDecayLab {
         let first_ts = frames.first().map_or(0, |(ts, _)| *ts);
         let last_ts = frames.last().map_or(0, |(ts, _)| *ts);
         let elapsed_ms = last_ts.saturating_sub(first_ts);
-        let report = acc.finalize(req, ticks.len(), elapsed_ms);
+        let report = acc.finalize(req, ticks.len(), elapsed_ms, data_fidelity);
         *self.last_backtest.write() = Some(report.clone());
         report
     }
 
-    /// 按经济逻辑家族（`StrategyFamily`）执行统一 Walk-Forward 多重检验评估（P1 #11）：
-    /// 对同族全部变体施加家族规模多重检验 `t-stat` 门槛，淘汰过拟合变体并输出晋升/下架清单。
+    /// 按经济逻辑家族（`StrategyFamily`）执行统一 Anchored Rolling Walk-Forward 多重检验评估（T3 / P1 #11）：
+    /// 每个家族成员均走多折 Purged/Embargoed 滚动 WFO（绝不退化为单次对半切分），并叠加家族多重检验门禁。
     pub fn evaluate_family_walk_forward(
         &self,
         family: StrategyFamily,
@@ -1115,38 +1584,27 @@ impl BacktestAndDecayLab {
         let mut promoted = Vec::new();
         let mut decommissioned = Vec::new();
 
-        let mut is_oos_pairs = Vec::with_capacity(members.len());
-        let mid_split = ticks.len() / 2;
+        let mut max_pbo = 0.0f64;
         for algo in members {
-            let req = BacktestRequest {
-                archetype: algo.archetype_key().to_string(),
-                ..base_req.clone()
-            };
-            let rep = self.run_historical_tick_replay(req.clone(), ticks);
-            let is_sharpe = if mid_split >= 4 {
-                self.run_historical_tick_replay(req.clone(), &ticks[..mid_split])
-                    .sharpe_ratio
-                    .to_f64()
-                    .unwrap_or(0.0)
-            } else {
-                rep.sharpe_ratio.to_f64().unwrap_or(0.0)
-            };
-            let oos_sharpe = if mid_split >= 4 {
-                self.run_historical_tick_replay(req, &ticks[mid_split..])
-                    .sharpe_ratio
-                    .to_f64()
-                    .unwrap_or(0.0)
-            } else {
-                rep.sharpe_ratio.to_f64().unwrap_or(0.0)
-            };
-            is_oos_pairs.push((is_sharpe, oos_sharpe));
-
-            let sharpe_f = rep.sharpe_ratio.to_f64().unwrap_or(0.0);
-            let dsr_f = rep.deflated_sharpe_prob.to_f64().unwrap_or(0.0);
-            let passed = rep.executed_trades >= 6
-                && rep.net_pnl_usd > Decimal::ZERO
+            let wfo = self.evaluate_purged_oos_block_validation(
+                algo,
+                ticks,
+                base_req,
+                arb_types::DataFidelity::FeatureOnly,
+                4,
+                900_000,
+                0.20,
+            );
+            let sharpe_f = wfo.oos_sharpe.to_f64().unwrap_or(0.0);
+            let dsr_f = wfo.deflated_sharpe_prob.to_f64().unwrap_or(0.0);
+            let pbo_f = wfo.fold_rank_instability_ratio.to_f64().unwrap_or(1.0);
+            if pbo_f > max_pbo {
+                max_pbo = pbo_f;
+            }
+            let passed = wfo.is_promotable
                 && sharpe_f >= required_sharpe
-                && dsr_f >= 0.90;
+                && dsr_f >= 0.90
+                && pbo_f <= 0.45;
             if passed {
                 promoted.push(algo);
             } else {
@@ -1154,16 +1612,15 @@ impl BacktestAndDecayLab {
             }
             variants.push(FamilyVariantOutcome {
                 algorithm: algo,
-                executed_trades: rep.executed_trades,
-                net_pnl_usd: rep.net_pnl_usd,
-                max_drawdown_usd: rep.max_drawdown_usd,
-                sharpe_ratio: rep.sharpe_ratio,
-                deflated_sharpe_prob: rep.deflated_sharpe_prob,
+                executed_trades: wfo.oos_total_trades,
+                net_pnl_usd: wfo.oos_net_pnl_usd,
+                max_drawdown_usd: Decimal::ZERO,
+                sharpe_ratio: wfo.oos_sharpe,
+                deflated_sharpe_prob: wfo.deflated_sharpe_prob,
                 passed_family_gate: passed,
             });
         }
-        let family_pbo = compute_block_pbo_probability(&is_oos_pairs);
-        if family_pbo > 0.45 {
+        if max_pbo > 0.45 {
             for v in &mut variants {
                 v.passed_family_gate = false;
             }
@@ -1175,7 +1632,7 @@ impl BacktestAndDecayLab {
             required_sharpe: Decimal::from_f64(required_sharpe)
                 .unwrap_or(dec!(1.5))
                 .round_dp(2),
-            pbo_overfitting_prob: Decimal::from_f64(family_pbo)
+            pbo_overfitting_prob: Decimal::from_f64(max_pbo)
                 .unwrap_or(Decimal::ONE)
                 .round_dp(4),
             variants,
@@ -1184,22 +1641,559 @@ impl BacktestAndDecayLab {
         }
     }
 
-    /// 1× / 2× / 3× 手续费压力测试套件：在同一历史行情上分别以 1 倍、2 倍、3 倍费率重放，检验策略边际衰减单调性。
+    /// T3 嵌套多折 Purged Expanding OOS 块验证器（P0-2/P0-3/P0-5/P0-6/P1）：
+    /// 1. 保留末尾 `holdout_fraction`（默认 `0.20`，且与 `dev_ticks` 间隔 `>= purge_ms`）为绝不参与拟合的 `final_holdout`；
+    /// 2. 折 0 训练锚点冻结条件分桶边界（严格早于全部 OOS 折与 `final_holdout`）；每折仅用因果训练成交（`exit_ts_ms <= train_last_ts`）构建 T0 同源 `CausalPriorGate` 过滤后续 OOS 折交易；
+    /// 3. 导出 `calibration_bins` 的统计量全部在脱离边界拟合集的 OOS 折上计算并要求样本外 15m 簇净下界 `> 0`，最后在 `final_holdout` 上按 T0 同源门禁逐桶复核并剔除亏损/零成交分桶。
+    pub fn evaluate_purged_oos_block_validation(
+        &self,
+        algo: AlgorithmId,
+        ticks: &[HistoricalMarketTick],
+        base_req: &BacktestRequest,
+        data_fidelity: arb_types::DataFidelity,
+        folds: usize,
+        purge_ms: i64,
+        holdout_fraction: f64,
+    ) -> PurgedOosBlockValidationReport {
+        let methodology = "nested_purged_expanding_oos_t0_gated_v2".to_string();
+        let mut rejection_reasons = Vec::new();
+        if data_fidelity != arb_types::DataFidelity::RawL2 {
+            rejection_reasons.push(format!("non_promotable_data_fidelity:{:?}", data_fidelity));
+        }
+        let target_folds = folds.max(4);
+        let holdout_frac = holdout_fraction.clamp(0.10, 0.40);
+        let dev_len = ((ticks.len() as f64) * (1.0 - holdout_frac)).floor() as usize;
+        if ticks.len() < target_folds * 4 || dev_len < target_folds * 3 {
+            rejection_reasons.push("insufficient_samples_for_purged_oos_blocks".to_string());
+            return PurgedOosBlockValidationReport {
+                algorithm: algo,
+                data_fidelity,
+                evaluation_methodology: methodology,
+                folds: Vec::new(),
+                oos_start_ms: 0,
+                oos_end_ms: 0,
+                oos_total_trades: 0,
+                oos_independent_clusters: 0,
+                oos_net_pnl_usd: Decimal::ZERO,
+                oos_net_2x_pnl_usd: Decimal::ZERO,
+                oos_mean_gross_bps: Decimal::ZERO,
+                oos_lower_gross_bps: Decimal::ZERO,
+                oos_net_1x_bps: Decimal::ZERO,
+                oos_lower_ci_net_1x_bps: Decimal::ZERO,
+                oos_net_2x_bps: Decimal::ZERO,
+                oos_p_win: Decimal::ZERO,
+                oos_net_pnl_ex_top5_usd: Decimal::ZERO,
+                oos_net_pnl_ex_top1_symbol_usd: Decimal::ZERO,
+                oos_sharpe: Decimal::ZERO,
+                deflated_sharpe_prob: Decimal::ZERO,
+                fold_rank_instability_ratio: Decimal::ONE,
+                final_holdout_trades: 0,
+                final_holdout_net_pnl_usd: Decimal::ZERO,
+                observed_symbols: Vec::new(),
+                observed_venues: Vec::new(),
+                observed_regimes: Vec::new(),
+                observed_min_notional_usd: Decimal::ZERO,
+                observed_max_notional_usd: Decimal::ZERO,
+                observed_p90_hold_ms: 0,
+                calibration_bins: Vec::new(),
+                is_promotable: false,
+                rejection_reasons,
+            };
+        }
+
+        let dev_ticks = &ticks[..dev_len];
+        let dev_last_ts = dev_ticks.last().map_or(0, |t| t.timestamp_ms);
+        let holdout_min_ts = dev_last_ts.saturating_add(purge_ms.max(0));
+        let holdout_ticks: Vec<HistoricalMarketTick> = ticks[dev_len..]
+            .iter()
+            .filter(|t| t.timestamp_ms >= holdout_min_ts)
+            .cloned()
+            .collect();
+        let fold_step = (dev_ticks.len() / (target_folds + 1)).max(2);
+        let req = BacktestRequest {
+            archetype: algo.archetype_key().to_string(),
+            ..base_req.clone()
+        };
+
+        let mut fold_outcomes = Vec::with_capacity(target_folds);
+        let mut is_oos_pairs = Vec::with_capacity(target_folds);
+        let mut anchor_bin_boundaries: Vec<(String, Decimal, Decimal)> = Vec::new();
+        let mut all_oos_samples: Vec<ReplayTradeSample> = Vec::new();
+        let mut all_oos_samples_2x: Vec<ReplayTradeSample> = Vec::new();
+        let mut oos_pnl_by_symbol: std::collections::BTreeMap<String, Decimal> =
+            std::collections::BTreeMap::new();
+        let mut oos_clusters_set: std::collections::BTreeSet<i64> =
+            std::collections::BTreeSet::new();
+        let mut oos_total_trades = 0u64;
+        let mut oos_net_pnl = Decimal::ZERO;
+        let mut oos_net_2x_pnl = Decimal::ZERO;
+        let mut oos_sharpe_sum = 0.0f64;
+        let mut oos_start_ms = i64::MAX;
+        let mut oos_end_ms = i64::MIN;
+
+        for f in 0..target_folds {
+            let train_end_idx = ((f + 1) * fold_step).min(dev_ticks.len());
+            let train_slice = &dev_ticks[..train_end_idx];
+            let Some(train_last_ts) = train_slice.last().map(|t| t.timestamp_ms) else {
+                continue;
+            };
+            let oos_min_ts = train_last_ts.saturating_add(purge_ms.max(0));
+            let oos_end_idx = if f + 1 == target_folds {
+                dev_ticks.len()
+            } else {
+                ((f + 2) * fold_step).min(dev_ticks.len())
+            };
+            let oos_slice: Vec<HistoricalMarketTick> = dev_ticks[train_end_idx..oos_end_idx]
+                .iter()
+                .filter(|t| t.timestamp_ms >= oos_min_ts)
+                .cloned()
+                .collect();
+            if oos_slice.len() < 2 {
+                continue;
+            }
+            let f_start = oos_slice.first().map_or(0, |t| t.timestamp_ms);
+            let f_end = oos_slice.last().map_or(0, |t| t.timestamp_ms);
+            oos_start_ms = oos_start_ms.min(f_start);
+            oos_end_ms = oos_end_ms.max(f_end);
+
+            let is_rep = self.run_historical_tick_replay_with_fidelity(
+                req.clone(),
+                train_slice,
+                data_fidelity,
+                Decimal::ONE,
+            );
+            // 严格因果：仅使用在 `train_last_ts` 及之前已闭环的训练成交拟合先验分桶与 T0 门禁
+            let causal_train_samples: Vec<ReplayTradeSample> = is_rep
+                .trade_samples
+                .iter()
+                .filter(|s| s.exit_ts_ms <= train_last_ts)
+                .cloned()
+                .collect();
+            if f == 0 {
+                anchor_bin_boundaries = fit_contiguous_bin_boundaries(&causal_train_samples);
+            }
+            let fold_prior_bins = build_conditional_calibration_bins(&causal_train_samples);
+            let fold_prior_gate =
+                CausalPriorGate::from_samples(&causal_train_samples, fold_prior_bins);
+
+            let oos_rep_raw = self.run_historical_tick_replay_with_fidelity(
+                req.clone(),
+                &oos_slice,
+                data_fidelity,
+                Decimal::ONE,
+            );
+            // P0-3: 直接传 req.clone() 与 dec!(2)，严禁叠加 req_2x 导致无成本表时变成 4×
+            let oos_rep_2x_raw = self.run_historical_tick_replay_with_fidelity(
+                req.clone(),
+                &oos_slice,
+                data_fidelity,
+                dec!(2),
+            );
+
+            // Stage 1: 与实盘 T0 同源的因果样本外准入过滤（只统计先验门禁放行的 OOS 成交）
+            let mut admitted_keys: std::collections::HashSet<(i64, String)> =
+                std::collections::HashSet::new();
+            let mut gated_oos_1x: Vec<ReplayTradeSample> = Vec::new();
+            let mut fold_oos_net = Decimal::ZERO;
+            let mut fold_oos_rets: Vec<f64> = Vec::new();
+            let init_cap = req.initial_capital_usd.max(dec!(1));
+            for s in oos_rep_raw.trade_samples {
+                if fold_prior_gate.admits_sample(&s) {
+                    admitted_keys.insert((s.entry_ts_ms, s.symbol.clone()));
+                    fold_oos_net += s.net_pnl_usd;
+                    fold_oos_rets.push((s.net_pnl_usd / init_cap).to_f64().unwrap_or(0.0));
+                    gated_oos_1x.push(s);
+                }
+            }
+            let mut gated_oos_2x: Vec<ReplayTradeSample> = Vec::new();
+            let mut fold_oos_2x_net = Decimal::ZERO;
+            for s in oos_rep_2x_raw.trade_samples {
+                if admitted_keys.contains(&(s.entry_ts_ms, s.symbol.clone())) {
+                    fold_oos_2x_net += s.net_pnl_usd;
+                    gated_oos_2x.push(s);
+                }
+            }
+
+            let is_s = is_rep.sharpe_ratio.to_f64().unwrap_or(0.0);
+            let oos_s = compute_time_normalized_sharpe(&fold_oos_rets, f_end.saturating_sub(f_start));
+            let fold_oos_trades = gated_oos_1x.len() as u64;
+            is_oos_pairs.push((is_s, oos_s));
+            oos_total_trades += fold_oos_trades;
+            oos_net_pnl += fold_oos_net;
+            oos_net_2x_pnl += fold_oos_2x_net;
+            oos_sharpe_sum += oos_s;
+            for sample in &gated_oos_1x {
+                *oos_pnl_by_symbol
+                    .entry(sample.symbol.clone())
+                    .or_insert(Decimal::ZERO) += sample.net_pnl_usd;
+                if sample.exit_ts_ms > 0 {
+                    oos_clusters_set.insert(sample.exit_ts_ms.div_euclid(900_000));
+                }
+            }
+            all_oos_samples.extend(gated_oos_1x);
+            all_oos_samples_2x.extend(gated_oos_2x);
+            fold_outcomes.push(WalkForwardFoldOutcome {
+                fold_index: f,
+                train_start_ms: train_slice.first().map_or(0, |t| t.timestamp_ms),
+                train_end_ms: train_last_ts,
+                oos_start_ms: f_start,
+                oos_end_ms: f_end,
+                oos_trades: fold_oos_trades,
+                oos_net_pnl_usd: fold_oos_net.round_dp(2),
+                oos_sharpe: Decimal::from_f64(oos_s)
+                    .unwrap_or(Decimal::ZERO)
+                    .round_dp(2),
+            });
+        }
+        if oos_start_ms == i64::MAX {
+            oos_start_ms = 0;
+            oos_end_ms = 0;
+        }
+        let oos_clusters = oos_clusters_set.len() as u32;
+
+        // Stage 2: 脱离边界拟合集的真实样本外分桶评估（边界源自 Anchor Train 0，统计量源自 OOS Folds 0..K-1，且要求样本外净下界 > 0）
+        let dev_oos_bins = evaluate_bins_on_samples(&anchor_bin_boundaries, &all_oos_samples, true);
+
+        // Stage 3: 在独立 final_holdout 上按与实盘 T0 完全同源的门禁逐桶复核并剔除亏损/零成交分桶
+        let holdout_rep_raw = self.run_historical_tick_replay_with_fidelity(
+            req,
+            &holdout_ticks,
+            data_fidelity,
+            Decimal::ONE,
+        );
+        let holdout_gate = CausalPriorGate::from_samples(&all_oos_samples, dev_oos_bins.clone());
+        let admitted_holdout_all: Vec<ReplayTradeSample> = holdout_rep_raw
+            .trade_samples
+            .into_iter()
+            .filter(|s| holdout_gate.admits_sample(s))
+            .collect();
+        let calibration_bins: Vec<arb_types::SignalCalibrationBin> = dev_oos_bins
+            .into_iter()
+            .filter(|b| {
+                let mut bin_trades = 0usize;
+                let mut bin_net = Decimal::ZERO;
+                for s in &admitted_holdout_all {
+                    let sig = s.signal_abs_bps.abs().round_dp(4);
+                    if s.regime_tag.trim() == b.regime_tag
+                        && sig >= b.min_signal_abs_bps
+                        && sig <= b.max_signal_abs_bps
+                    {
+                        bin_trades += 1;
+                        bin_net += s.net_pnl_usd;
+                    }
+                }
+                bin_trades > 0 && bin_net > Decimal::ZERO
+            })
+            .collect();
+        let final_verified_gate =
+            CausalPriorGate::from_samples(&all_oos_samples, calibration_bins.clone());
+        let verified_holdout_samples: Vec<&ReplayTradeSample> = admitted_holdout_all
+            .iter()
+            .filter(|s| final_verified_gate.admits_sample(s))
+            .collect();
+        let final_holdout_trades = verified_holdout_samples.len() as u64;
+        let final_holdout_net_pnl_usd = verified_holdout_samples
+            .iter()
+            .map(|s| s.net_pnl_usd)
+            .fold(Decimal::ZERO, |a, b| a + b)
+            .round_dp(2);
+
+        let mut sorted_pnls: Vec<Decimal> = all_oos_samples.iter().map(|s| s.net_pnl_usd).collect();
+        sorted_pnls.sort_by(|a, b| b.cmp(a));
+        let top5_sum: Decimal = sorted_pnls.iter().take(5).copied().sum();
+        let oos_ex_top5 = (oos_net_pnl - top5_sum).round_dp(2);
+        let top1_sym_pnl = oos_pnl_by_symbol
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(Decimal::ZERO);
+        let oos_ex_top1_sym = if oos_pnl_by_symbol.len() > 1 {
+            (oos_net_pnl - top1_sym_pnl).round_dp(2)
+        } else {
+            oos_net_pnl.round_dp(2)
+        };
+
+        // P0-2: 所有 OOS bps 严格按单笔真实成交名义金额 sample.notional_usd 归一化，绝不使用 initial_capital_usd
+        let mut net_1x_bps_by_cluster: std::collections::BTreeMap<i64, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut gross_bps_by_cluster: std::collections::BTreeMap<i64, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut trade_net_1x_bps: Vec<f64> = Vec::with_capacity(all_oos_samples.len());
+        let mut trade_gross_bps: Vec<f64> = Vec::with_capacity(all_oos_samples.len());
+        let mut ret_ratios: Vec<f64> = Vec::with_capacity(all_oos_samples.len());
+        for s in &all_oos_samples {
+            let denom = s.notional_usd.max(dec!(1));
+            let net_bps = ((s.net_pnl_usd / denom) * dec!(10000))
+                .to_f64()
+                .unwrap_or(0.0);
+            let gross_bps = ((s.gross_pnl_usd / denom) * dec!(10000))
+                .to_f64()
+                .unwrap_or(0.0);
+            trade_net_1x_bps.push(net_bps);
+            trade_gross_bps.push(gross_bps);
+            ret_ratios.push((s.net_pnl_usd / denom).to_f64().unwrap_or(0.0));
+            let bucket = s.exit_ts_ms.div_euclid(900_000);
+            net_1x_bps_by_cluster
+                .entry(bucket)
+                .or_default()
+                .push(net_bps);
+            gross_bps_by_cluster
+                .entry(bucket)
+                .or_default()
+                .push(gross_bps);
+        }
+        let mut net_2x_bps_by_cluster: std::collections::BTreeMap<i64, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for s in &all_oos_samples_2x {
+            let denom = s.notional_usd.max(dec!(1));
+            let net_2x = ((s.net_pnl_usd / denom) * dec!(10000))
+                .to_f64()
+                .unwrap_or(0.0);
+            net_2x_bps_by_cluster
+                .entry(s.exit_ts_ms.div_euclid(900_000))
+                .or_default()
+                .push(net_2x);
+        }
+
+        // P0-2: 点估计与标准误严格使用同一个 15 分钟等权簇级估计量（杜绝逐笔均值配簇 SE 的估计量错配）
+        let compute_cluster_mean_and_se =
+            |by_cluster: &std::collections::BTreeMap<i64, Vec<f64>>| -> (f64, f64) {
+                let c_means: Vec<f64> = by_cluster
+                    .values()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.iter().sum::<f64>() / v.len() as f64)
+                    .collect();
+                if c_means.is_empty() {
+                    return (0.0, 0.0);
+                }
+                let c_mean = c_means.iter().sum::<f64>() / c_means.len() as f64;
+                if c_means.len() <= 1 {
+                    return (c_mean, 0.0);
+                }
+                let var = c_means
+                    .iter()
+                    .map(|x| (x - c_mean).powi(2))
+                    .sum::<f64>()
+                    / (c_means.len() - 1) as f64;
+                (c_mean, (var / c_means.len() as f64).sqrt())
+            };
+        let (mean_net_1x_bps_f, se_net_cluster_bps) =
+            compute_cluster_mean_and_se(&net_1x_bps_by_cluster);
+        let (mean_gross_bps_f, se_gross_cluster_bps) =
+            compute_cluster_mean_and_se(&gross_bps_by_cluster);
+        let (net_2x_bps_f, _) = compute_cluster_mean_and_se(&net_2x_bps_by_cluster);
+        let lower_ci_net_1x_bps_f = mean_net_1x_bps_f - 1.96 * se_net_cluster_bps;
+        let lower_gross_bps_f = mean_gross_bps_f - 1.96 * se_gross_cluster_bps;
+        let n_trades_f = trade_net_1x_bps.len().max(1) as f64;
+        let p_win_f = if trade_net_1x_bps.is_empty() {
+            0.0
+        } else {
+            trade_net_1x_bps.iter().filter(|x| **x > 0.0).count() as f64 / n_trades_f
+        };
+
+        let dsr_f = compute_deflated_sharpe_probability(&ret_ratios, target_folds);
+        let instability_f = compute_block_pbo_probability(&is_oos_pairs);
+        let mean_oos_sharpe = if fold_outcomes.is_empty() {
+            0.0
+        } else {
+            oos_sharpe_sum / fold_outcomes.len() as f64
+        };
+
+        let oos_mean_gross_bps = Decimal::from_f64(mean_gross_bps_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+        let oos_lower_gross_bps = Decimal::from_f64(lower_gross_bps_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+        let oos_net_1x_bps = Decimal::from_f64(mean_net_1x_bps_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+        let oos_lower_ci_net_1x_bps = Decimal::from_f64(lower_ci_net_1x_bps_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+        let oos_net_2x_bps = Decimal::from_f64(net_2x_bps_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+        let oos_p_win = Decimal::from_f64(p_win_f)
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4);
+
+        // P0-6: 自动推导非空观测白名单与与 T0 同量纲的下单名义区间
+        let mut sym_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut venue_set: std::collections::BTreeSet<ExchangeId> =
+            std::collections::BTreeSet::new();
+        let mut regime_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for s in &all_oos_samples {
+            if !s.symbol.trim().is_empty() {
+                sym_set.insert(s.symbol.trim().to_ascii_uppercase());
+            }
+            for v in &s.venues {
+                venue_set.insert(*v);
+            }
+            if matches!(
+                s.regime_tag.as_str(),
+                "tight_liquid" | "normal_liquid" | "wide_volatile"
+            ) {
+                regime_set.insert(s.regime_tag.clone());
+            }
+        }
+        let observed_symbols: Vec<String> = sym_set.into_iter().collect();
+        let observed_venues: Vec<ExchangeId> = venue_set.into_iter().collect();
+        let observed_regimes: Vec<String> = regime_set.into_iter().collect();
+        let observed_min_notional_usd = all_oos_samples
+            .iter()
+            .map(|s| {
+                if s.requested_notional_usd > Decimal::ZERO {
+                    s.requested_notional_usd
+                } else {
+                    s.notional_usd
+                }
+            })
+            .filter(|n| *n > Decimal::ZERO)
+            .min()
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(2);
+        let observed_max_notional_usd = all_oos_samples
+            .iter()
+            .map(|s| {
+                if s.requested_notional_usd > Decimal::ZERO {
+                    s.requested_notional_usd
+                } else {
+                    s.notional_usd
+                }
+            })
+            .filter(|n| *n > Decimal::ZERO)
+            .max()
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(2);
+        let mut hold_durations_ms: Vec<i64> = all_oos_samples
+            .iter()
+            .map(|s| s.exit_ts_ms.saturating_sub(s.entry_ts_ms).max(0))
+            .collect();
+        hold_durations_ms.sort_unstable();
+        let observed_p90_hold_ms = if hold_durations_ms.is_empty() {
+            0
+        } else {
+            let idx = ((hold_durations_ms.len() * 90).div_ceil(100))
+                .saturating_sub(1)
+                .min(hold_durations_ms.len() - 1);
+            hold_durations_ms[idx]
+        };
+
+        if fold_outcomes.len() < 4 {
+            rejection_reasons.push("fewer_than_4_valid_oos_folds".to_string());
+        }
+        if oos_total_trades < 300 {
+            rejection_reasons.push(format!("oos_trades_below_300:{}", oos_total_trades));
+        }
+        if oos_clusters < 100 {
+            rejection_reasons.push(format!("oos_clusters_below_100:{}", oos_clusters));
+        }
+        if oos_end_ms.saturating_sub(oos_start_ms) < arb_types::MIN_PROMOTABLE_OOS_SPAN_MS {
+            rejection_reasons.push("oos_span_below_28_days".to_string());
+        }
+        if oos_net_pnl <= Decimal::ZERO || oos_lower_ci_net_1x_bps <= Decimal::ZERO {
+            rejection_reasons.push("oos_lower_ci_net_1x_non_positive".to_string());
+        }
+        if oos_net_2x_pnl <= Decimal::ZERO || oos_net_2x_bps <= Decimal::ZERO {
+            rejection_reasons.push("oos_net_2x_cost_non_positive".to_string());
+        }
+        if oos_ex_top5 <= Decimal::ZERO {
+            rejection_reasons.push("oos_fails_top5_trade_removal".to_string());
+        }
+        if oos_pnl_by_symbol.len() > 1 && oos_ex_top1_sym <= Decimal::ZERO {
+            rejection_reasons.push("oos_fails_top1_symbol_removal".to_string());
+        }
+        if dsr_f < 0.90 {
+            rejection_reasons.push(format!("dsr_below_gate:{:.4}", dsr_f));
+        }
+        if instability_f > 0.45 {
+            rejection_reasons.push(format!(
+                "fold_rank_instability_above_gate:{:.4}",
+                instability_f
+            ));
+        }
+        if final_holdout_trades == 0 || final_holdout_net_pnl_usd <= Decimal::ZERO {
+            rejection_reasons.push("final_holdout_non_positive".to_string());
+        }
+        if calibration_bins.len() < 2 {
+            rejection_reasons.push(format!(
+                "insufficient_holdout_verified_calibration_bins:{}",
+                calibration_bins.len()
+            ));
+        }
+        if observed_symbols.is_empty() || observed_venues.is_empty() || observed_regimes.is_empty() {
+            rejection_reasons.push("empty_observed_whitelists".to_string());
+        }
+
+        let is_promotable = rejection_reasons.is_empty();
+        PurgedOosBlockValidationReport {
+            algorithm: algo,
+            data_fidelity,
+            evaluation_methodology: methodology,
+            folds: fold_outcomes,
+            oos_start_ms,
+            oos_end_ms,
+            oos_total_trades,
+            oos_independent_clusters: oos_clusters,
+            oos_net_pnl_usd: oos_net_pnl.round_dp(2),
+            oos_net_2x_pnl_usd: oos_net_2x_pnl.round_dp(2),
+            oos_mean_gross_bps,
+            oos_lower_gross_bps,
+            oos_net_1x_bps,
+            oos_lower_ci_net_1x_bps,
+            oos_net_2x_bps,
+            oos_p_win,
+            oos_net_pnl_ex_top5_usd: oos_ex_top5,
+            oos_net_pnl_ex_top1_symbol_usd: oos_ex_top1_sym,
+            oos_sharpe: Decimal::from_f64(mean_oos_sharpe)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(2),
+            deflated_sharpe_prob: Decimal::from_f64(dsr_f)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(4),
+            fold_rank_instability_ratio: Decimal::from_f64(instability_f)
+                .unwrap_or(Decimal::ONE)
+                .round_dp(4),
+            final_holdout_trades,
+            final_holdout_net_pnl_usd,
+            observed_symbols,
+            observed_venues,
+            observed_regimes,
+            observed_min_notional_usd,
+            observed_max_notional_usd,
+            observed_p90_hold_ms,
+            calibration_bins,
+            is_promotable,
+            rejection_reasons,
+        }
+    }
+
+    /// 1× / 2× / 3× 手续费压力测试套件：在同一历史行情上分别以 1 倍、2 倍、3 倍成本倍率重放（统一单点缩放），检验策略边际衰减单调性。
     pub fn run_fee_stress_suite(
         &self,
         base_req: BacktestRequest,
         ticks: &[HistoricalMarketTick],
     ) -> [BacktestReport; 3] {
-        let mut req_1x = base_req.clone();
-        req_1x.fee_bps_per_leg = base_req.fee_bps_per_leg.max(Decimal::ZERO);
-        let mut req_2x = base_req.clone();
-        req_2x.fee_bps_per_leg = req_1x.fee_bps_per_leg * dec!(2);
-        let mut req_3x = base_req;
-        req_3x.fee_bps_per_leg = req_1x.fee_bps_per_leg * dec!(3);
         [
-            self.run_historical_tick_replay(req_1x, ticks),
-            self.run_historical_tick_replay(req_2x, ticks),
-            self.run_historical_tick_replay(req_3x, ticks),
+            self.run_historical_tick_replay_with_fidelity(
+                base_req.clone(),
+                ticks,
+                arb_types::DataFidelity::RawL2,
+                Decimal::ONE,
+            ),
+            self.run_historical_tick_replay_with_fidelity(
+                base_req.clone(),
+                ticks,
+                arb_types::DataFidelity::RawL2,
+                dec!(2),
+            ),
+            self.run_historical_tick_replay_with_fidelity(
+                base_req,
+                ticks,
+                arb_types::DataFidelity::RawL2,
+                dec!(3),
+            ),
         ]
     }
 
@@ -1240,8 +2234,17 @@ struct ActiveReplayPosition {
     lifecycle: PositionLifecycle,
     route_key: String,
     symbol: String,
+    venues: Vec<ExchangeId>,
+    entry_regime_tag: String,
+    entry_signal_abs_bps: Decimal,
     opened_at_ms: i64,
     entry_notional_usd: Decimal,
+    /// 单笔经济名义金额（与 `opp.notional_usd` 及 `EmpiricalCostTable::estimate_round_trip` 同量纲，用于 P0-2 bps 归一化）。
+    trade_notional_usd: Decimal,
+    /// 入场预检时使用的原始机会名义金额（`opp.notional_usd`），确保入场预检与平仓成本查表严格落在同一规模桶，杜绝滑点跨桶静默回退。
+    calibrated_notional_usd: Decimal,
+    /// 入场决策时刻预先估算的全摩擦往返成本（bps，供 T0 同源样本外门禁校验）。
+    entry_estimated_cost_bps: Decimal,
     exit_plan: ExitPlan,
     legs: Vec<LegFillDetail>,
     peak_net_bps: Decimal,
@@ -1286,6 +2289,10 @@ struct ReplayDecimalAccumulator {
     peak_net_pnl_usd: Decimal,
     max_drawdown_usd: Decimal,
     trade_returns_pct: Vec<f64>,
+    trade_net_pnls_usd: Vec<Decimal>,
+    trade_samples: Vec<ReplayTradeSample>,
+    current_frame_ts_ms: i64,
+    cluster_buckets_15m: std::collections::BTreeSet<i64>,
     equity_curve: Vec<Decimal>,
 }
 
@@ -1307,12 +2314,20 @@ impl ReplayDecimalAccumulator {
             peak_net_pnl_usd: Decimal::ZERO,
             max_drawdown_usd: Decimal::ZERO,
             trade_returns_pct: Vec::new(),
+            trade_net_pnls_usd: Vec::new(),
+            trade_samples: Vec::new(),
+            current_frame_ts_ms: 0,
+            cluster_buckets_15m: std::collections::BTreeSet::new(),
             equity_curve: if total_frames == 0 {
                 vec![initial_capital_usd.round_dp(2)]
             } else {
                 Vec::with_capacity(64)
             },
         }
+    }
+
+    fn record_trade_sample(&mut self, sample: ReplayTradeSample) {
+        self.trade_samples.push(sample);
     }
 
     fn record_execution_outcome(&mut self, outcome: DelayedExecutionOutcome) {
@@ -1352,6 +2367,11 @@ impl ReplayDecimalAccumulator {
 
         let ret_ratio = (net_usd / self.init_cap_usd).to_f64().unwrap_or(0.0);
         self.trade_returns_pct.push(ret_ratio);
+        self.trade_net_pnls_usd.push(net_usd.round_dp(4));
+        if self.current_frame_ts_ms > 0 {
+            self.cluster_buckets_15m
+                .insert(self.current_frame_ts_ms.div_euclid(900_000));
+        }
 
         if self.cum_net_pnl_usd > self.peak_net_pnl_usd {
             self.peak_net_pnl_usd = self.cum_net_pnl_usd;
@@ -1383,7 +2403,13 @@ impl ReplayDecimalAccumulator {
         }
     }
 
-    fn finalize(self, req: BacktestRequest, ticks_replayed: usize, elapsed_ms: i64) -> BacktestReport {
+    fn finalize(
+        self,
+        req: BacktestRequest,
+        ticks_replayed: usize,
+        elapsed_ms: i64,
+        data_fidelity: arb_types::DataFidelity,
+    ) -> BacktestReport {
         let win_rate_pct = if self.executed_trades > 0 {
             ((Decimal::from(self.winning_trades) / Decimal::from(self.executed_trades))
                 * dec!(100))
@@ -1420,6 +2446,9 @@ impl ReplayDecimalAccumulator {
             Decimal::ZERO
         };
 
+        let independent_clusters = self.cluster_buckets_15m.len() as u32;
+        // T3 铁律：单次连续回放永远不可直接晋级实盘（仅多折 Purged/Embargoed Rolling WFO 审计报告具备晋级资格）。
+        let is_promotable = false;
         BacktestReport {
             run_id: Uuid::new_v4(),
             symbol: req.symbol,
@@ -1440,8 +2469,77 @@ impl ReplayDecimalAccumulator {
             pnl_attribution,
             deflated_sharpe_prob,
             pbo_overfitting_prob: Decimal::ZERO,
+            data_fidelity,
+            is_promotable,
+            independent_clusters,
+            trade_net_pnls_usd: self.trade_net_pnls_usd,
+            trade_samples: self.trade_samples,
         }
     }
+}
+
+/// T3 严格因果净收益标签计算器：
+/// 1. 信号在 `ticks[signal_idx]` 发出后，必须在首个 `ts >= signal_ts + decision_latency_ms` 的真实盘口帧按吃单价（买用 ask，卖用 bid）入场；
+///    若后续无延迟窗内可达帧，严格 Fail-Closed 返回 `None`（绝不回退到信号帧）。
+/// 2. 在 `[entry_ts, entry_ts + exit_plan.max_hold_ms]` 内按时间顺序检查扣费后净 MTM 是否触达止盈/止损，否则在到期帧按吃单价平仓。
+pub fn compute_causal_net_label_bps(
+    ticks: &[HistoricalMarketTick],
+    signal_idx: usize,
+    decision_latency_ms: u64,
+    side: Side,
+    exit_plan: &arb_types::ExitPlan,
+    round_trip_cost_bps: Decimal,
+) -> Option<Decimal> {
+    let sig_tick = ticks.get(signal_idx)?;
+    let min_entry_ts = sig_tick.timestamp_ms.saturating_add(decision_latency_ms as i64);
+    let entry_idx = ticks
+        .iter()
+        .enumerate()
+        .skip(signal_idx + 1)
+        .find(|(_, t)| t.timestamp_ms >= min_entry_ts && t.symbol == sig_tick.symbol)?
+        .0;
+    let entry_tick = &ticks[entry_idx];
+    let entry_px = match side {
+        Side::Buy => entry_tick.buy_ask,
+        Side::Sell => entry_tick.buy_bid,
+    };
+    if entry_px <= Decimal::ZERO {
+        return None;
+    }
+    let max_exit_ts = entry_tick.timestamp_ms.saturating_add(exit_plan.max_hold_ms);
+    let mut last_valid_net: Option<Decimal> = None;
+    for tick in ticks.iter().skip(entry_idx + 1) {
+        if tick.symbol != sig_tick.symbol {
+            continue;
+        }
+        let exit_px = match side {
+            Side::Buy => tick.buy_bid,
+            Side::Sell => tick.buy_ask,
+        };
+        if exit_px <= Decimal::ZERO {
+            continue;
+        }
+        let gross_bps = match side {
+            Side::Buy => ((exit_px - entry_px) / entry_px) * dec!(10000),
+            Side::Sell => ((entry_px - exit_px) / entry_px) * dec!(10000),
+        };
+        let net_bps = (gross_bps - round_trip_cost_bps).round_dp(4);
+        last_valid_net = Some(net_bps);
+        if let Some(tp) = exit_plan.net_take_profit_bps {
+            if net_bps >= tp {
+                return Some(net_bps);
+            }
+        }
+        if let Some(sl) = exit_plan.net_stop_loss_bps {
+            if net_bps <= sl {
+                return Some(net_bps);
+            }
+        }
+        if tick.timestamp_ms >= max_exit_ts {
+            return Some(net_bps);
+        }
+    }
+    last_valid_net
 }
 
 /// 标准正态分布累积分布函数（Abramowitz & Stegun 7.1.26 有理逼近，误差 < 1.5e-7）。
@@ -1509,7 +2607,12 @@ pub fn compute_block_pbo_probability(is_oos_pairs: &[(f64, f64)]) -> f64 {
     }
     let mut oos_sorted: Vec<f64> = is_oos_pairs.iter().map(|(_, o)| *o).collect();
     oos_sorted.sort_by(|a, b| a.total_cmp(b));
-    let median_oos = oos_sorted[oos_sorted.len() / 2];
+    let n = oos_sorted.len();
+    let median_oos = if n % 2 == 1 {
+        oos_sorted[n / 2]
+    } else {
+        0.5 * (oos_sorted[n / 2 - 1] + oos_sorted[n / 2])
+    };
 
     let mut ranked: Vec<(usize, f64, f64)> = is_oos_pairs
         .iter()
@@ -1522,7 +2625,7 @@ pub fn compute_block_pbo_probability(is_oos_pairs: &[(f64, f64)]) -> f64 {
     let underperformers = ranked
         .iter()
         .take(top_half)
-        .filter(|(_, _, oos_s)| *oos_s <= median_oos)
+        .filter(|(_, _, oos_s)| *oos_s < median_oos || *oos_s <= 0.0)
         .count();
     (underperformers as f64 / top_half as f64).clamp(0.0, 1.0)
 }
@@ -1615,6 +2718,148 @@ fn find_first_causal_exec_frame(
     latest_in_window
 }
 
+/// 按实盘同源 SSOT (`classify_live_book_regime`) 从入场帧盘口确定性分类市场流动性状态。
+fn classify_replay_entry_regime(
+    opp: &ArbitrageOpportunity,
+    books: &HashMap<MarketKey, OrderBookSnapshot>,
+) -> String {
+    let mut inputs = Vec::with_capacity(opp.legs.len());
+    for leg in &opp.legs {
+        let key = MarketKey::new(leg.exchange, leg.symbol.clone(), leg.instrument);
+        let Some(b) = books.get(&key) else {
+            return String::new();
+        };
+        let (Some(bid), Some(ask)) = (b.best_bid(), b.best_ask()) else {
+            return String::new();
+        };
+        inputs.push(arb_types::LegBookHashInput {
+            exchange: leg.exchange,
+            symbol: leg.symbol.clone(),
+            instrument: leg.instrument,
+            best_bid: bid.price,
+            best_ask: ask.price,
+            sequence: b.sequence,
+            book_ts_ms: b.timestamp_ms,
+        });
+    }
+    arb_types::classify_live_book_regime(&inputs).unwrap_or_default()
+}
+
+/// 按交易结构计算单笔经济名义金额（与 `opp.notional_usd` 及 `EmpiricalCostTable::estimate_round_trip` 保持 1:1 量纲一致）：
+/// - 单腿方向仓：取该腿名义金额；
+/// - 双腿对冲/跨所/配对：取双腿名义金额均值（即单边套利名义本金）；
+/// - 三角循环（3 腿）：取首腿投入名义金额 `committed_usd`。
+fn compute_economic_trade_notional_usd(
+    filled_legs: &[LegFillDetail],
+    fallback_notional_usd: Decimal,
+) -> Decimal {
+    if filled_legs.is_empty() {
+        return fallback_notional_usd.max(dec!(1));
+    }
+    match filled_legs.len() {
+        1 => (filled_legs[0].fill_price_native * filled_legs[0].leg.quantity * filled_legs[0].quote_fx)
+            .max(dec!(1)),
+        2 => {
+            let sum = filled_legs
+                .iter()
+                .map(|d| d.fill_price_native * d.leg.quantity * d.quote_fx)
+                .fold(Decimal::ZERO, |a, b| a + b);
+            (sum / dec!(2)).max(dec!(1))
+        }
+        _ => (filled_legs[0].fill_price_native * filled_legs[0].leg.quantity * filled_legs[0].quote_fx)
+            .max(dec!(1)),
+    }
+}
+
+/// T3 回放逐腿成本查询上下文（与 T4 `CalibratedEdgeProducer` 100% 同源）：
+/// 当绑定 `EmpiricalCostTable` 时，严格按每笔每腿的 `(exchange, symbol, instrument, side, order_type, NotionalBucket)`
+/// 查询 `estimate_round_trip` 并按 `cost_multiplier` 单点缩放；缺失对应桶一律 Fail-Closed 返回 `None`。
+#[derive(Clone, Copy)]
+struct ReplayCostContext<'a> {
+    cost_table: Option<&'a arb_types::EmpiricalCostTable>,
+    cost_multiplier: Decimal,
+}
+
+impl<'a> ReplayCostContext<'a> {
+    fn resolve_order_type(algo: AlgorithmId, leg_idx: usize, is_exit: bool) -> arb_types::OrderType {
+        if !is_exit
+            && (algo.is_single_leg_passive_maker()
+                || (algo.is_maker_first_hedge() && leg_idx == 0))
+        {
+            arb_types::OrderType::PostOnly
+        } else {
+            arb_types::OrderType::IocLimit
+        }
+    }
+
+    fn leg_friction_rate(
+        &self,
+        sys_cfg: &SystemConfig,
+        algo: AlgorithmId,
+        leg: &PlannedLeg,
+        leg_idx: usize,
+        is_exit: bool,
+        notional_usd: Decimal,
+    ) -> Option<Decimal> {
+        let order_type = Self::resolve_order_type(algo, leg_idx, is_exit);
+        if let Some(table) = self.cost_table {
+            let query_side = if is_exit { leg.side.opposite() } else { leg.side };
+            let query = arb_types::CostLegQuery {
+                exchange: leg.exchange,
+                symbol: leg.symbol.clone(),
+                instrument: leg.instrument,
+                entry_side: query_side,
+                entry_order_type: order_type,
+                exit_order_type: arb_types::OrderType::IocLimit,
+                round_trip: false,
+            };
+            let probe_ts = table.valid_until_ms.saturating_sub(1);
+            let est = table.estimate_round_trip(&[query], notional_usd.max(dec!(1)), probe_ts)?;
+            return Some((est.p90_bps * self.cost_multiplier / BPS_SCALE).max(Decimal::ZERO));
+        }
+        Some(match order_type {
+            arb_types::OrderType::PostOnly => sys_cfg
+                .exchanges
+                .maker_fee_rate(leg.exchange, leg.instrument),
+            arb_types::OrderType::IocLimit | arb_types::OrderType::Market => {
+                taker_fee_rate_for_leg(sys_cfg, leg)
+            }
+        })
+    }
+
+    /// 因果预估单次候选机会入场时刻的全摩擦往返成本（bps，与 T4 `CalibratedEdgeProducer` 的 `cost_est.p90_bps` 1:1 同源）。
+    fn estimate_opportunity_cost_bps(
+        &self,
+        sys_cfg: &SystemConfig,
+        algo: AlgorithmId,
+        opp: &ArbitrageOpportunity,
+    ) -> Decimal {
+        let is_round_trip = opp.effective_position_lifecycle() != PositionLifecycle::None;
+        let mut total_rate = Decimal::ZERO;
+        for (idx, leg) in opp.legs.iter().enumerate() {
+            if let Some(r) = self.leg_friction_rate(sys_cfg, algo, leg, idx, false, opp.notional_usd)
+            {
+                total_rate += r;
+            }
+            if is_round_trip {
+                if let Some(r) =
+                    self.leg_friction_rate(sys_cfg, algo, leg, idx, true, opp.notional_usd)
+                {
+                    total_rate += r;
+                }
+            }
+        }
+        let explicit_bps = (total_rate * BPS_SCALE).round_dp(4);
+        if self.cost_table.is_some() {
+            explicit_bps
+        } else {
+            explicit_bps
+                .max(opp.estimated_cost_bps * self.cost_multiplier)
+                .round_dp(4)
+        }
+    }
+}
+
 /// 在延迟帧执行建仓撮合：原子无持仓策略当帧结算，生命周期头寸策略打开 `ActiveReplayPosition` 并同步 `AccountPortfolio` 库存（P0 #5）。
 #[allow(clippy::too_many_arguments)]
 fn dispatch_replay_opportunity_entry(
@@ -1623,6 +2868,7 @@ fn dispatch_replay_opportunity_entry(
     network_latency_ms: u64,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
     portfolio: &AccountPortfolio,
     frames: &[(i64, &[HistoricalMarketTick])],
     timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
@@ -1631,8 +2877,20 @@ fn dispatch_replay_opportunity_entry(
     acc: &mut ReplayDecimalAccumulator,
     cooldown_until_ms: &mut i64,
 ) {
-    let _exec_ts = frames[exec_frame_idx].0;
+    let exec_ts = frames[exec_frame_idx].0;
     let lifecycle = opp.effective_position_lifecycle();
+    let entry_regime_tag = classify_replay_entry_regime(opp, &timeline_books[exec_frame_idx]);
+    let entry_signal_abs_bps = opp.raw_spread_bps.abs().round_dp(4);
+    let entry_estimated_cost_bps = cost_ctx.estimate_opportunity_cost_bps(sys_cfg, algo, opp);
+    let requested_notional_usd = opp.notional_usd.max(dec!(1)).round_dp(4);
+    let opp_symbol = opp
+        .legs
+        .first()
+        .map(|l| l.symbol.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let mut opp_venues: Vec<ExchangeId> = opp.legs.iter().map(|l| l.exchange).collect();
+    opp_venues.sort();
+    opp_venues.dedup();
 
     if lifecycle == PositionLifecycle::None {
         let (outcome, done_ts) = simulate_atomic_opportunity_entry(
@@ -1641,10 +2899,30 @@ fn dispatch_replay_opportunity_entry(
             network_latency_ms,
             store,
             sys_cfg,
+            cost_ctx,
             frames,
             timeline_books,
             exec_frame_idx,
         );
+        if let DelayedExecutionOutcome::Executed {
+            gross_pnl_usd,
+            fees_usd,
+        } = &outcome
+        {
+            acc.record_trade_sample(ReplayTradeSample {
+                symbol: opp_symbol,
+                venues: opp_venues,
+                regime_tag: entry_regime_tag,
+                signal_abs_bps: entry_signal_abs_bps,
+                notional_usd: requested_notional_usd,
+                requested_notional_usd,
+                entry_estimated_cost_bps,
+                gross_pnl_usd: gross_pnl_usd.round_dp(4),
+                net_pnl_usd: (*gross_pnl_usd - *fees_usd).round_dp(4),
+                entry_ts_ms: exec_ts,
+                exit_ts_ms: done_ts,
+            });
+        }
         acc.record_execution_outcome(outcome);
         *cooldown_until_ms = done_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
         return;
@@ -1656,6 +2934,7 @@ fn dispatch_replay_opportunity_entry(
         network_latency_ms,
         store,
         sys_cfg,
+        cost_ctx,
         frames,
         timeline_books,
         exec_frame_idx,
@@ -1665,6 +2944,25 @@ fn dispatch_replay_opportunity_entry(
             acc.record_execution_outcome(DelayedExecutionOutcome::AllLegsMissedByLatency);
         }
         LifecycleEntryResult::BrokenHedge(outcome, done_ts) => {
+            if let DelayedExecutionOutcome::Executed {
+                gross_pnl_usd,
+                fees_usd,
+            } = &outcome
+            {
+                acc.record_trade_sample(ReplayTradeSample {
+                    symbol: opp_symbol,
+                    venues: opp_venues,
+                    regime_tag: entry_regime_tag,
+                    signal_abs_bps: entry_signal_abs_bps,
+                    notional_usd: requested_notional_usd,
+                    requested_notional_usd,
+                    entry_estimated_cost_bps,
+                    gross_pnl_usd: gross_pnl_usd.round_dp(4),
+                    net_pnl_usd: (*gross_pnl_usd - *fees_usd).round_dp(4),
+                    entry_ts_ms: exec_ts,
+                    exit_ts_ms: done_ts,
+                });
+            }
             acc.record_execution_outcome(outcome);
             *cooldown_until_ms = done_ts.saturating_add(REPLAY_SIGNAL_COOLDOWN_MS);
         }
@@ -1678,18 +2976,29 @@ fn dispatch_replay_opportunity_entry(
                 .map(|d| d.fill_price_native * d.leg.quantity * d.quote_fx)
                 .fold(Decimal::ZERO, |a, b| a + b)
                 .max(dec!(1));
+            let trade_notional_usd =
+                compute_economic_trade_notional_usd(&filled_legs, opp.notional_usd);
+            let mut venues: Vec<ExchangeId> = filled_legs.iter().map(|d| d.leg.exchange).collect();
+            venues.sort();
+            venues.dedup();
+            let fill_regime_tag = classify_replay_entry_regime(opp, &timeline_books[fill_frame_idx]);
+            let eff_regime_tag = if !fill_regime_tag.is_empty() {
+                fill_regime_tag
+            } else {
+                entry_regime_tag
+            };
             let rt_fees_bps = opp
                 .cost_breakdown
                 .map(|c| c.explicit_fee_bps())
-                .unwrap_or_else(|| opp.estimated_fees_bps.max(dec!(4.0)));
+                .unwrap_or_else(|| opp.estimated_cost_bps.max(dec!(4.0)));
             let exit_plan = opp
                 .exit_plan
                 .clone()
                 .or_else(|| {
                     ExitPlan::derive_for_opportunity(
                         algo,
-                        opp.net_edge_bps,
-                        Some(opp.gross_edge_bps),
+                        opp.effective_ranking_bps(),
+                        Some(opp.raw_spread_bps),
                         rt_fees_bps,
                     )
                 })
@@ -1746,8 +3055,14 @@ fn dispatch_replay_opportunity_entry(
                 lifecycle,
                 route_key: opp.route_key.clone(),
                 symbol,
+                venues,
+                entry_regime_tag: eff_regime_tag,
+                entry_signal_abs_bps,
                 opened_at_ms: fill_ts,
                 entry_notional_usd,
+                trade_notional_usd,
+                calibrated_notional_usd: opp.notional_usd,
+                entry_estimated_cost_bps,
                 exit_plan,
                 legs: filled_legs,
                 peak_net_bps: Decimal::ZERO,
@@ -1799,15 +3114,16 @@ fn simulate_atomic_opportunity_entry(
     network_latency_ms: u64,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
     frames: &[(i64, &[HistoricalMarketTick])],
     timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
     exec_frame_idx: usize,
 ) -> (DelayedExecutionOutcome, i64) {
     let exec_ts = frames[exec_frame_idx].0;
     let exec_books = &timeline_books[exec_frame_idx];
-    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.net_edge_bps, network_latency_ms);
+    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.effective_ranking_bps(), network_latency_ms);
     let mut filled_legs = Vec::with_capacity(opp.legs.len());
-    for leg in &opp.legs {
+    for (leg_idx, leg) in opp.legs.iter().enumerate() {
         let key = MarketKey::new(leg.exchange, leg.symbol.clone(), leg.instrument);
         let Some(book) = exec_books.get(&key) else {
             continue;
@@ -1816,8 +3132,18 @@ fn simulate_atomic_opportunity_entry(
             let Some(fx) = resolve_quote_usd_rate(&leg.symbol, leg.exchange, exec_books, store) else {
                 return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
             };
-            let fee_rate = taker_fee_rate_for_leg(sys_cfg, leg);
-            let entry_fee_usd = fill_px * leg.quantity * fx * fee_rate;
+            let leg_notional = fill_px * leg.quantity * fx;
+            let Some(fee_rate) = cost_ctx.leg_friction_rate(
+                sys_cfg,
+                algo,
+                leg,
+                leg_idx,
+                false,
+                opp.notional_usd,
+            ) else {
+                return (DelayedExecutionOutcome::AllLegsMissedByLatency, exec_ts);
+            };
+            let entry_fee_usd = leg_notional * fee_rate;
             filled_legs.push(LegFillDetail {
                 leg: leg.clone(),
                 fill_price_native: fill_px,
@@ -1831,14 +3157,27 @@ fn simulate_atomic_opportunity_entry(
     }
     if filled_legs.len() < opp.legs.len() {
         return (
-            unwind_broken_hedge_immediately(&filled_legs, exec_books, sys_cfg),
+            unwind_broken_hedge_immediately(
+                &filled_legs,
+                exec_books,
+                sys_cfg,
+                cost_ctx,
+                algo,
+                opp.notional_usd,
+            ),
             exec_ts,
         );
     }
     let settled = match algo {
         AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
             if filled_legs.len() == 3 {
-                settle_three_leg_spot_cycle(&filled_legs, sys_cfg)
+                settle_three_leg_spot_cycle(
+                    &filled_legs,
+                    sys_cfg,
+                    cost_ctx,
+                    algo,
+                    opp.notional_usd,
+                )
             } else {
                 settle_one_way_spot_spatial(&filled_legs)
             }
@@ -1855,6 +3194,7 @@ fn simulate_lifecycle_opportunity_entry(
     network_latency_ms: u64,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
     frames: &[(i64, &[HistoricalMarketTick])],
     timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
     exec_frame_idx: usize,
@@ -1907,12 +3247,25 @@ fn simulate_lifecycle_opportunity_entry(
         let Some(fx0) = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store) else {
             return LifecycleEntryResult::Missed;
         };
-        let maker_fee = maker_leg.expected_price
-            * maker_leg.quantity
-            * fx0
-            * sys_cfg
-                .exchanges
-                .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
+        let maker_notional = maker_leg.expected_price * maker_leg.quantity * fx0;
+        let Some(maker_rate) = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            algo,
+            maker_leg,
+            0,
+            false,
+            opp.notional_usd,
+        ) else {
+            return LifecycleEntryResult::Missed;
+        };
+        // Fail-Closed：生命周期头寸建仓前必须确认离场成本桶同样完整覆盖，严禁先开仓再在平仓时静默退回估算费率
+        if cost_ctx
+            .leg_friction_rate(sys_cfg, algo, maker_leg, 0, true, opp.notional_usd)
+            .is_none()
+        {
+            return LifecycleEntryResult::Missed;
+        }
+        let maker_fee = maker_notional * maker_rate;
         let maker_detail = LegFillDetail {
             leg: maker_leg.clone(),
             fill_price_native: maker_leg.expected_price,
@@ -1924,14 +3277,37 @@ fn simulate_lifecycle_opportunity_entry(
             Side::Sell => ab.vwap_sell_base(anchor_leg.quantity).map(|f| f.avg_price),
         });
         let Some(anchor_px) = anchor_px_opt else {
-            let broken = unwind_broken_hedge_immediately(&[maker_detail], fill_books, sys_cfg);
+            let broken = unwind_broken_hedge_immediately(
+                &[maker_detail],
+                fill_books,
+                sys_cfg,
+                cost_ctx,
+                algo,
+                opp.notional_usd,
+            );
             return LifecycleEntryResult::BrokenHedge(broken, frames[fill_frame_idx].0);
         };
         let Some(fx1) = resolve_quote_usd_rate(&anchor_leg.symbol, anchor_leg.exchange, fill_books, store) else {
             return LifecycleEntryResult::Missed;
         };
-        let anchor_fee =
-            anchor_px * anchor_leg.quantity * fx1 * taker_fee_rate_for_leg(sys_cfg, anchor_leg);
+        let anchor_notional = anchor_px * anchor_leg.quantity * fx1;
+        let Some(anchor_rate) = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            algo,
+            anchor_leg,
+            1,
+            false,
+            opp.notional_usd,
+        ) else {
+            return LifecycleEntryResult::Missed;
+        };
+        if cost_ctx
+            .leg_friction_rate(sys_cfg, algo, anchor_leg, 1, true, opp.notional_usd)
+            .is_none()
+        {
+            return LifecycleEntryResult::Missed;
+        }
+        let anchor_fee = anchor_notional * anchor_rate;
         return LifecycleEntryResult::Opened {
             fill_frame_idx,
             filled_legs: vec![
@@ -1982,12 +3358,25 @@ fn simulate_lifecycle_opportunity_entry(
         let Some(fx) = resolve_quote_usd_rate(&maker_leg.symbol, maker_leg.exchange, fill_books, store) else {
             return LifecycleEntryResult::Missed;
         };
-        let maker_fee = maker_leg.expected_price
-            * maker_leg.quantity
-            * fx
-            * sys_cfg
-                .exchanges
-                .maker_fee_rate(maker_leg.exchange, maker_leg.instrument);
+        let maker_notional = maker_leg.expected_price * maker_leg.quantity * fx;
+        let Some(maker_rate) = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            algo,
+            maker_leg,
+            0,
+            false,
+            opp.notional_usd,
+        ) else {
+            return LifecycleEntryResult::Missed;
+        };
+        // Fail-Closed：生命周期头寸建仓前必须确认离场成本桶同样完整覆盖，严禁先开仓再在平仓时静默退回估算费率
+        if cost_ctx
+            .leg_friction_rate(sys_cfg, algo, maker_leg, 0, true, opp.notional_usd)
+            .is_none()
+        {
+            return LifecycleEntryResult::Missed;
+        }
+        let maker_fee = maker_notional * maker_rate;
         return LifecycleEntryResult::Opened {
             fill_frame_idx,
             filled_legs: vec![LegFillDetail {
@@ -2000,9 +3389,9 @@ fn simulate_lifecycle_opportunity_entry(
     }
 
     let exec_books = &timeline_books[exec_frame_idx];
-    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.net_edge_bps, network_latency_ms);
+    let collar_bps = compute_tight_entry_ioc_collar_bps(opp.effective_ranking_bps(), network_latency_ms);
     let mut filled_legs = Vec::with_capacity(opp.legs.len());
-    for leg in &opp.legs {
+    for (leg_idx, leg) in opp.legs.iter().enumerate() {
         let key = MarketKey::new(leg.exchange, leg.symbol.clone(), leg.instrument);
         let Some(book) = exec_books.get(&key) else {
             continue;
@@ -2011,8 +3400,25 @@ fn simulate_lifecycle_opportunity_entry(
             let Some(fx) = resolve_quote_usd_rate(&leg.symbol, leg.exchange, exec_books, store) else {
                 return LifecycleEntryResult::Missed;
             };
-            let fee_rate = taker_fee_rate_for_leg(sys_cfg, leg);
-            let entry_fee_usd = fill_px * leg.quantity * fx * fee_rate;
+            let leg_notional = fill_px * leg.quantity * fx;
+            let Some(fee_rate) = cost_ctx.leg_friction_rate(
+                sys_cfg,
+                algo,
+                leg,
+                leg_idx,
+                false,
+                opp.notional_usd,
+            ) else {
+                return LifecycleEntryResult::Missed;
+            };
+            // Fail-Closed：生命周期持仓建仓前同步验证平仓方向成本桶存在
+            if cost_ctx
+                .leg_friction_rate(sys_cfg, algo, leg, leg_idx, true, opp.notional_usd)
+                .is_none()
+            {
+                return LifecycleEntryResult::Missed;
+            }
+            let entry_fee_usd = leg_notional * fee_rate;
             filled_legs.push(LegFillDetail {
                 leg: leg.clone(),
                 fill_price_native: fill_px,
@@ -2025,7 +3431,14 @@ fn simulate_lifecycle_opportunity_entry(
         return LifecycleEntryResult::Missed;
     }
     if filled_legs.len() < opp.legs.len() {
-        let broken = unwind_broken_hedge_immediately(&filled_legs, exec_books, sys_cfg);
+        let broken = unwind_broken_hedge_immediately(
+            &filled_legs,
+            exec_books,
+            sys_cfg,
+            cost_ctx,
+            algo,
+            opp.notional_usd,
+        );
         return LifecycleEntryResult::BrokenHedge(broken, exec_ts);
     }
     LifecycleEntryResult::Opened {
@@ -2065,6 +3478,7 @@ fn advance_active_replay_positions(
     cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
     portfolio: &AccountPortfolio,
     now_ms: i64,
     is_last_frame: bool,
@@ -2115,9 +3529,14 @@ fn advance_active_replay_positions(
             }
         }
 
-        // 2. 按当前帧悲观市价扫盘评估净盈亏与退出屏障
-        let (price_pnl_usd, entry_fees_usd, est_exit_fees_usd) =
-            evaluate_position_markout_usd(&pos, cur_books, sys_cfg);
+        // 2. 按当前帧悲观市价扫盘评估净盈亏与退出屏障（绑定经验成本表时任意离场桶缺失一律 Fail-Closed 为 Missed，严禁退回配置费率）
+        let Some((price_pnl_usd, entry_fees_usd, est_exit_fees_usd)) =
+            evaluate_position_markout_usd(&pos, cur_books, sys_cfg, cost_ctx)
+        else {
+            update_replay_portfolio_perp_delta(portfolio, &pos.legs, false);
+            acc.record_execution_outcome(DelayedExecutionOutcome::AllLegsMissedByLatency);
+            continue;
+        };
         let gross_bps =
             ((price_pnl_usd + pos.accrued_funding_usd) / pos.entry_notional_usd.max(dec!(1)))
                 * BPS_SCALE;
@@ -2156,10 +3575,26 @@ fn advance_active_replay_positions(
 
         if should_exit {
             update_replay_portfolio_perp_delta(portfolio, &pos.legs, false);
+            let total_fees = entry_fees_usd + est_exit_fees_usd;
+            let gross_usd = price_pnl_usd + pos.accrued_funding_usd;
+            let net_usd = gross_usd - total_fees;
+            acc.record_trade_sample(ReplayTradeSample {
+                symbol: pos.symbol.trim().to_ascii_uppercase(),
+                venues: pos.venues.clone(),
+                regime_tag: pos.entry_regime_tag.clone(),
+                signal_abs_bps: pos.entry_signal_abs_bps,
+                notional_usd: pos.trade_notional_usd.max(dec!(1)).round_dp(4),
+                requested_notional_usd: pos.calibrated_notional_usd.max(dec!(1)).round_dp(4),
+                entry_estimated_cost_bps: pos.entry_estimated_cost_bps,
+                gross_pnl_usd: gross_usd.round_dp(4),
+                net_pnl_usd: net_usd.round_dp(4),
+                entry_ts_ms: pos.opened_at_ms,
+                exit_ts_ms: now_ms,
+            });
             acc.record_execution_outcome_attributed(
                 price_pnl_usd,
                 pos.accrued_funding_usd,
-                entry_fees_usd + est_exit_fees_usd,
+                total_fees,
             );
         } else {
             still_open.push(pos);
@@ -2172,11 +3607,12 @@ fn evaluate_position_markout_usd(
     pos: &ActiveReplayPosition,
     cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
     sys_cfg: &SystemConfig,
-) -> (Decimal, Decimal, Decimal) {
+    cost_ctx: ReplayCostContext<'_>,
+) -> Option<(Decimal, Decimal, Decimal)> {
     let mut price_pnl_usd = Decimal::ZERO;
     let mut entry_fees_usd = Decimal::ZERO;
     let mut exit_fees_usd = Decimal::ZERO;
-    for d in &pos.legs {
+    for (leg_idx, d) in pos.legs.iter().enumerate() {
         let key = MarketKey::new(d.leg.exchange, d.leg.symbol.clone(), d.leg.instrument);
         let exit_side = d.leg.side.opposite();
         let exit_px = cur_books
@@ -2187,25 +3623,37 @@ fn evaluate_position_markout_usd(
             Side::Buy => (exit_px - d.fill_price_native) * d.leg.quantity * d.quote_fx,
             Side::Sell => (d.fill_price_native - exit_px) * d.leg.quantity * d.quote_fx,
         };
-        let exit_fee =
-            exit_px * d.leg.quantity * d.quote_fx * taker_fee_rate_for_leg(sys_cfg, &d.leg);
+        let exit_notional = exit_px * d.leg.quantity * d.quote_fx;
+        // 统一使用建仓时绑定的 `calibrated_notional_usd` 查询经验成本表，且任意 None 立即 Fail-Closed，绝不退回配置费率
+        let exit_rate = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            pos.algo,
+            &d.leg,
+            leg_idx,
+            true,
+            pos.calibrated_notional_usd,
+        )?;
+        let exit_fee = exit_notional * exit_rate;
         price_pnl_usd += leg_pnl;
         entry_fees_usd += d.entry_fee_usd;
         exit_fees_usd += exit_fee;
     }
-    (price_pnl_usd, entry_fees_usd, exit_fees_usd)
+    Some((price_pnl_usd, entry_fees_usd, exit_fees_usd))
 }
 
 fn compute_active_positions_mtm_usd(
     active_positions: &[ActiveReplayPosition],
     cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
 ) -> Decimal {
     let mut total = Decimal::ZERO;
     for pos in active_positions {
-        let (price_pnl, entry_fees, exit_fees) =
-            evaluate_position_markout_usd(pos, cur_books, sys_cfg);
-        total += price_pnl + pos.accrued_funding_usd - entry_fees - exit_fees;
+        if let Some((price_pnl, entry_fees, exit_fees)) =
+            evaluate_position_markout_usd(pos, cur_books, sys_cfg, cost_ctx)
+        {
+            total += price_pnl + pos.accrued_funding_usd - entry_fees - exit_fees;
+        }
     }
     total
 }
@@ -2266,10 +3714,13 @@ fn unwind_broken_hedge_immediately(
     filled_legs: &[LegFillDetail],
     exec_books: &HashMap<MarketKey, OrderBookSnapshot>,
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
+    algo: AlgorithmId,
+    calibrated_notional_usd: Decimal,
 ) -> DelayedExecutionOutcome {
     let mut gross_pnl = Decimal::ZERO;
     let mut total_fees = Decimal::ZERO;
-    for detail in filled_legs {
+    for (leg_idx, detail) in filled_legs.iter().enumerate() {
         let key = MarketKey::new(
             detail.leg.exchange,
             detail.leg.symbol.clone(),
@@ -2292,10 +3743,19 @@ fn unwind_broken_hedge_immediately(
                 (detail.fill_price_native - exit_px) * detail.leg.quantity * detail.quote_fx
             }
         };
-        let exit_fee = exit_px
-            * detail.leg.quantity
-            * detail.quote_fx
-            * taker_fee_rate_for_leg(sys_cfg, &detail.leg);
+        let exit_notional = exit_px * detail.leg.quantity * detail.quote_fx;
+        // 绑定经验成本表时离场桶缺失一律 Fail-Closed 返回 Missed，严禁静默退回配置费率
+        let Some(exit_rate) = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            algo,
+            &detail.leg,
+            leg_idx,
+            true,
+            calibrated_notional_usd,
+        ) else {
+            return DelayedExecutionOutcome::AllLegsMissedByLatency;
+        };
+        let exit_fee = exit_notional * exit_rate;
         gross_pnl += leg_pnl;
         total_fees += detail.entry_fee_usd + exit_fee;
     }
@@ -2314,7 +3774,6 @@ fn scale_replay_opportunity_notional(opp: &mut ArbitrageOpportunity, target_usd:
     }
     let ratio = target_usd / opp.notional_usd;
     opp.notional_usd = target_usd.round_dp(2);
-    opp.expected_profit_usd = (opp.expected_profit_usd * ratio).round_dp(4);
     for leg in &mut opp.legs {
         leg.quantity = (leg.quantity * ratio).round_dp(8).normalize();
     }
@@ -2341,6 +3800,9 @@ fn settle_one_way_spot_spatial(filled_legs: &[LegFillDetail]) -> DelayedExecutio
 fn settle_three_leg_spot_cycle(
     filled_legs: &[LegFillDetail],
     sys_cfg: &SystemConfig,
+    cost_ctx: ReplayCostContext<'_>,
+    algo: AlgorithmId,
+    calibrated_notional_usd: Decimal,
 ) -> DelayedExecutionOutcome {
     let Some(first) = filled_legs.first() else {
         return DelayedExecutionOutcome::AllLegsMissedByLatency;
@@ -2352,7 +3814,7 @@ fn settle_three_leg_spot_cycle(
 
     let mut gross_mult = Decimal::ONE;
     let mut fee_retention = Decimal::ONE;
-    for fill in filled_legs {
+    for (leg_idx, fill) in filled_legs.iter().enumerate() {
         if fill.fill_price_native <= Decimal::ZERO {
             return DelayedExecutionOutcome::AllLegsMissedByLatency;
         }
@@ -2360,7 +3822,16 @@ fn settle_three_leg_spot_cycle(
             Side::Buy => gross_mult /= fill.fill_price_native,
             Side::Sell => gross_mult *= fill.fill_price_native,
         }
-        let fee_rate = taker_fee_rate_for_leg(sys_cfg, &fill.leg);
+        let Some(fee_rate) = cost_ctx.leg_friction_rate(
+            sys_cfg,
+            algo,
+            &fill.leg,
+            leg_idx,
+            false,
+            calibrated_notional_usd,
+        ) else {
+            return DelayedExecutionOutcome::AllLegsMissedByLatency;
+        };
         fee_retention *= (Decimal::ONE - fee_rate).max(Decimal::ZERO);
     }
 
@@ -2792,7 +4263,7 @@ pub fn parquet_row_to_historical_tick(
     if !r.mid_price_usd.is_finite() || r.mid_price_usd <= 0.0 {
         return None;
     }
-    // 跨所策略需要真实多所原始 L2 盘口，拒绝用单所 Parquet 特征列反推合成第二交易所盘口。
+    // 跨所策略及微结构/被动做市策略需要真实原始 L2 盘口与逐笔成交流，拒绝用 5s 单所 Parquet 特征列反推合成盘口。
     if matches!(
         algo,
         AlgorithmId::SpatialTakerTaker
@@ -2804,6 +4275,11 @@ pub fn parquet_row_to_historical_tick(
             | AlgorithmId::CrossPerpFundingArb
             | AlgorithmId::DislocationWickSniper
             | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantCvdAbsorptionDivergence
+            | AlgorithmId::QuantAsMarketMaker
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantBollingerLimitFade
     ) {
         return None;
     }
@@ -3031,5 +4507,744 @@ mod tests {
         );
         assert_eq!(coarse_rep.executed_trades, 0);
         assert!(coarse_rep.missed_by_latency_decay > 0);
+    }
+
+    #[test]
+    fn t3_feature_only_never_promotable_and_causal_label_future_poisoning_invariant() {
+        // 1. FeatureOnly Parquet 特征行拒绝反推合成微结构/做市/跨所算法盘口
+        let sample_row = LabeledFeatureRow {
+            timestamp_ms: 1_780_000_000_000,
+            symbol: "SOL/USDT".to_string(),
+            primary_exchange: "binance".to_string(),
+            mid_price_usd: 150.0,
+            spread_bps: 2.0,
+            obi_top5: 0.4,
+            depth_top5_usd_log: 12.0,
+            ..Default::default()
+        };
+        for blocked in [
+            AlgorithmId::QuantOfiLeadLag,
+            AlgorithmId::QuantObiReversal,
+            AlgorithmId::QuantCvdAbsorptionDivergence,
+            AlgorithmId::QuantAsMarketMaker,
+            AlgorithmId::QuantAdaptiveGrid,
+            AlgorithmId::QuantBollingerLimitFade,
+            AlgorithmId::SpatialTakerTaker,
+        ] {
+            assert!(
+                parquet_row_to_historical_tick(&sample_row, blocked).is_none(),
+                "parquet_row_to_historical_tick must reject {:?} without raw L2",
+                blocked
+            );
+        }
+
+        // 2. 未来毒化测试（Future-Poisoning）：在 k 帧之后篡改行情绝不能影响 <= k 的因果特征与入场点，
+        //    且缺少 t + latency 帧时必须返回 None（绝不回退到信号帧）。
+        let t0 = 1_780_000_000_000i64;
+        let ticks = vec![
+            HistoricalMarketTick {
+                timestamp_ms: t0,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Binance,
+                buy_instrument: InstrumentType::Perp,
+                buy_bid: dec!(100.00),
+                buy_ask: dec!(100.02),
+                ..Default::default()
+            },
+            HistoricalMarketTick {
+                timestamp_ms: t0 + 50,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Binance,
+                buy_instrument: InstrumentType::Perp,
+                buy_bid: dec!(100.10),
+                buy_ask: dec!(100.12),
+                ..Default::default()
+            },
+            HistoricalMarketTick {
+                timestamp_ms: t0 + 1_000,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Binance,
+                buy_instrument: InstrumentType::Perp,
+                buy_bid: dec!(100.50),
+                buy_ask: dec!(100.52),
+                ..Default::default()
+            },
+        ];
+        let plan = arb_types::ExitPlan {
+            lifecycle: PositionLifecycle::Directional,
+            max_hold_ms: 5_000,
+            net_take_profit_bps: Some(dec!(20)),
+            net_stop_loss_bps: Some(dec!(-25)),
+            target_exit_basis_bps: None,
+            max_adverse_basis_widening_bps: None,
+            trailing_activation_net_bps: None,
+            trailing_retrace_bps: None,
+            round_trip_fee_bps: dec!(10),
+            normal_exit_collar_bps: dec!(25),
+        };
+        // 延迟 50ms -> 必须在 ticks[1] (ask=100.12) 入场并在 ticks[2] (bid=100.50) 触达 TP
+        let lbl = compute_causal_net_label_bps(&ticks, 0, 50, Side::Buy, &plan, dec!(10))
+            .expect("causal label");
+        assert!(lbl > dec!(20));
+        // 在最后一帧触发信号无后续帧 -> 严格返回 None (NoMarketData)
+        assert!(compute_causal_net_label_bps(&ticks, 2, 50, Side::Buy, &plan, dec!(10)).is_none());
+
+        // 3. Purged OOS Block Validation 对 FeatureOnly 数据源永远返回 is_promotable = false
+        let lab = BacktestAndDecayLab::new();
+        let wfo = lab.evaluate_purged_oos_block_validation(
+            AlgorithmId::DerivativesFundingLifecycle,
+            &ticks,
+            &BacktestRequest {
+                symbol: "SOL/USDT".to_string(),
+                archetype: "derivatives_funding_lifecycle".to_string(),
+                initial_capital_usd: dec!(50000),
+                order_notional_usd: dec!(1000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 50,
+                fee_bps_per_leg: dec!(5),
+                ticks_count: 3,
+            },
+            arb_types::DataFidelity::FeatureOnly,
+            4,
+            60_000,
+            0.20,
+        );
+        assert!(!wfo.is_promotable);
+        assert_eq!(
+            wfo.evaluation_methodology,
+            "nested_purged_expanding_oos_t0_gated_v2"
+        );
+        assert!(wfo
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("non_promotable_data_fidelity")));
+    }
+
+    #[test]
+    fn p0_2_and_p0_3_bps_invariant_to_initial_capital_and_exact_2x_cost_stress() {
+        let lab = BacktestAndDecayLab::new();
+        let t0 = 1_780_000_000_000i64;
+        // 构造多折可触发 SpatialTakerTaker 且满足每折独立 15m 簇门槛的显式 5 档 L2 序列（跨 400 帧 × 15m）
+        let mut ticks = Vec::with_capacity(400);
+        for i in 0..400i64 {
+            let spread_offset = if i % 2 == 0 { dec!(0.30) } else { dec!(0.50) };
+            ticks.push(
+                HistoricalMarketTick {
+                    timestamp_ms: t0 + i * 900_000,
+                    symbol: "SOL/USDT".to_string(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Spot,
+                    buy_bid: dec!(99.98),
+                    buy_ask: dec!(100.00),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Spot,
+                    sell_bid: dec!(100.00) + spread_offset,
+                    sell_ask: dec!(100.02) + spread_offset,
+                    ..Default::default()
+                }
+                .with_explicit_five_level_l2(),
+            );
+        }
+        let req_10k = BacktestRequest {
+            symbol: "SOL/USDT".to_string(),
+            archetype: "spatial_taker_taker".to_string(),
+            initial_capital_usd: dec!(10_000),
+            order_notional_usd: dec!(1_000),
+            min_net_spread_bps: dec!(5),
+            network_latency_ms: 0,
+            fee_bps_per_leg: dec!(5),
+            ticks_count: ticks.len(),
+        };
+        let req_100k = BacktestRequest {
+            initial_capital_usd: dec!(100_000),
+            ..req_10k.clone()
+        };
+        let r_10k = lab.evaluate_purged_oos_block_validation(
+            AlgorithmId::SpatialTakerTaker,
+            &ticks,
+            &req_10k,
+            arb_types::DataFidelity::RawL2,
+            4,
+            0,
+            0.20,
+        );
+        let r_100k = lab.evaluate_purged_oos_block_validation(
+            AlgorithmId::SpatialTakerTaker,
+            &ticks,
+            &req_100k,
+            arb_types::DataFidelity::RawL2,
+            4,
+            0,
+            0.20,
+        );
+        assert!(r_10k.oos_total_trades > 0, "expected OOS trades");
+        // P0-2: bps 严格按单笔成交名义金额归一化，改变 initial_capital_usd 10× 时 bps 必须完全不变
+        assert_eq!(r_10k.oos_mean_gross_bps, r_100k.oos_mean_gross_bps);
+        assert_eq!(r_10k.oos_net_1x_bps, r_100k.oos_net_1x_bps);
+        assert_eq!(r_10k.oos_net_2x_bps, r_100k.oos_net_2x_bps);
+
+        // P0-3: 无成本表时 2× 成本压力只乘一次（绝非 req_2x + mult=2 叠加的 4×）
+        let stress = lab.run_fee_stress_suite(req_10k.clone(), &ticks);
+        let ratio_2x_1x = stress[1].total_fees_usd / stress[0].total_fees_usd.max(dec!(0.0001));
+        assert!(
+            ratio_2x_1x >= dec!(1.98) && ratio_2x_1x <= dec!(2.02),
+            "expected exact 2x total_fees_usd ratio, got {} (1x={} 2x={})",
+            ratio_2x_1x,
+            stress[0].total_fees_usd,
+            stress[1].total_fees_usd
+        );
+        let delta_bps = (r_10k.oos_net_1x_bps - r_10k.oos_net_2x_bps).abs();
+        assert!(
+            delta_bps >= dec!(8) && delta_bps <= dec!(18) && r_10k.oos_net_2x_bps > Decimal::ZERO,
+            "expected single 2x cost stress delta (never 4x), got delta={} (1x={} 2x={})",
+            delta_bps,
+            r_10k.oos_net_1x_bps,
+            r_10k.oos_net_2x_bps
+        );
+        // P0-6: 观测白名单自动推导非空
+        assert_eq!(r_10k.observed_symbols, vec!["SOL/USDT".to_string()]);
+        assert_eq!(
+            r_10k.observed_venues,
+            vec![ExchangeId::Binance, ExchangeId::Okx]
+        );
+        assert!(!r_10k.observed_regimes.is_empty());
+    }
+
+    #[test]
+    fn p0_5_conditional_calibration_bins_are_disjoint_and_cover_exact_observed_bounds() {
+        let t0 = 1_780_000_000_000i64;
+        let mut samples = Vec::new();
+        for i in 0..80i64 {
+            let sig = dec!(10) + Decimal::from(i); // 10..=89 bps，严格递增
+            samples.push(ReplayTradeSample {
+                symbol: "SOL/USDT".to_string(),
+                venues: vec![ExchangeId::Binance, ExchangeId::Okx],
+                regime_tag: "tight_liquid".to_string(),
+                signal_abs_bps: sig,
+                notional_usd: dec!(1000),
+                requested_notional_usd: dec!(1000),
+                entry_estimated_cost_bps: dec!(8),
+                gross_pnl_usd: (sig * dec!(0.10)).round_dp(4),
+                net_pnl_usd: ((sig - dec!(8)) * dec!(0.10)).round_dp(4),
+                entry_ts_ms: t0 + i * 900_000, // 每笔独立 15m 簇
+                exit_ts_ms: t0 + i * 900_000 + 60_000,
+            });
+        }
+        let bins = build_conditional_calibration_bins(&samples);
+        assert!(bins.len() >= 2, "expected >= 2 quantile bins, got {}", bins.len());
+        for w in bins.windows(2) {
+            assert_eq!(w[0].regime_tag, "tight_liquid");
+            assert!(
+                w[1].min_signal_abs_bps > w[0].max_signal_abs_bps,
+                "adjacent bins must be strictly disjoint: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+            assert!(w[0].sample_n >= arb_types::MIN_CALIBRATION_BIN_SAMPLES);
+            assert!(w[0].independent_clusters >= arb_types::MIN_CALIBRATION_BIN_CLUSTERS);
+        }
+        // 桶外高信号（如 250 bps）不会被任何桶覆盖
+        assert!(!bins
+            .iter()
+            .any(|b| dec!(250) >= b.min_signal_abs_bps && dec!(250) <= b.max_signal_abs_bps));
+    }
+
+    #[test]
+    fn t3_per_trade_cost_table_lookup_matches_t4_order_type_and_venue_isolation() {
+        let now_ms = 1_780_000_000_000i64;
+        let bucket = arb_types::NotionalBucket::classify(dec!(1000)).unwrap();
+        let mk_obs = |ex: ExchangeId, sym: &str, side: Side, ot: arb_types::OrderType, fee: Decimal| {
+            arb_types::CostObservation {
+                key: arb_types::CostBucketKey::new(ex, sym, InstrumentType::Spot, side, ot, bucket),
+                timestamp_ms: now_ms,
+                explicit_fee_bps: fee,
+                half_spread_bps: Decimal::ZERO,
+                vwap_impact_bps: Decimal::ZERO,
+                realization_slippage_bps: Decimal::ZERO,
+                fx_drag_bps: Decimal::ZERO,
+            }
+        };
+        // SOL/USDT 低成本 (2+3=5 bps)，ETH/USDT 高成本 (10+12=22 bps)，验证逐笔查表绝不混成均值
+        let mut obs = Vec::new();
+        for _ in 0..25 {
+            obs.push(mk_obs(ExchangeId::Okx, "SOL/USDT", Side::Buy, arb_types::OrderType::IocLimit, dec!(2)));
+            obs.push(mk_obs(ExchangeId::Binance, "SOL/USDT", Side::Sell, arb_types::OrderType::IocLimit, dec!(3)));
+            obs.push(mk_obs(ExchangeId::Okx, "ETH/USDT", Side::Buy, arb_types::OrderType::IocLimit, dec!(10)));
+            obs.push(mk_obs(ExchangeId::Binance, "ETH/USDT", Side::Sell, arb_types::OrderType::IocLimit, dec!(12)));
+        }
+        let table = arb_types::EmpiricalCostTable::from_observations(
+            "parity_v1",
+            now_ms + 86_400_000,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &obs,
+        );
+        let lab = BacktestAndDecayLab::new();
+        lab.bind_cost_table(table.clone());
+
+        let ticks = vec![
+            HistoricalMarketTick {
+                timestamp_ms: now_ms,
+                symbol: "SOL/USDT".into(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(99.98),
+                buy_ask: dec!(100.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(100.40),
+                sell_ask: dec!(100.42),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+        ];
+        let rep = lab.run_historical_tick_replay_with_fidelity(
+            BacktestRequest {
+                symbol: "SOL/USDT".into(),
+                archetype: "spatial_taker_taker".into(),
+                initial_capital_usd: dec!(50_000),
+                order_notional_usd: dec!(1_000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 0,
+                fee_bps_per_leg: Decimal::ZERO,
+                ticks_count: 1,
+            },
+            &ticks,
+            arb_types::DataFidelity::RawL2,
+            Decimal::ONE,
+        );
+        assert_eq!(rep.executed_trades, 1);
+        // SOL 两腿精确成本 = 2 + 3 = 5 bps（~$0.50），绝不会被 ETH 的 22 bps 拉高到 ~13.5 bps ($1.35)
+        let t4_est = table
+            .estimate_round_trip(
+                &[
+                    arb_types::CostLegQuery {
+                        exchange: ExchangeId::Okx,
+                        symbol: "SOL/USDT".into(),
+                        instrument: InstrumentType::Spot,
+                        entry_side: Side::Buy,
+                        entry_order_type: arb_types::OrderType::IocLimit,
+                        exit_order_type: arb_types::OrderType::IocLimit,
+                        round_trip: false,
+                    },
+                    arb_types::CostLegQuery {
+                        exchange: ExchangeId::Binance,
+                        symbol: "SOL/USDT".into(),
+                        instrument: InstrumentType::Spot,
+                        entry_side: Side::Sell,
+                        entry_order_type: arb_types::OrderType::IocLimit,
+                        exit_order_type: arb_types::OrderType::IocLimit,
+                        round_trip: false,
+                    },
+                ],
+                dec!(1000),
+                now_ms,
+            )
+            .expect("t4 estimate");
+        assert_eq!(t4_est.p90_bps, dec!(5));
+        let realized_fee_bps = (rep.total_fees_usd / rep.trade_samples[0].notional_usd) * dec!(10000);
+        assert!(
+            (realized_fee_bps - t4_est.p90_bps).abs() <= dec!(0.3),
+            "T3 per-trade fee bps ({}) must match T4 estimate_round_trip ({})",
+            realized_fee_bps,
+            t4_est.p90_bps
+        );
+    }
+
+    #[test]
+    fn t3_bound_cost_table_missing_exit_bucket_and_cross_bucket_slippage_fail_closed() {
+        let now_ms = 1_780_000_000_000i64;
+        let mk_obs = |ex: ExchangeId,
+                      inst: InstrumentType,
+                      side: Side,
+                      bucket: arb_types::NotionalBucket,
+                      fee: Decimal| {
+            arb_types::CostObservation {
+                key: arb_types::CostBucketKey::new(
+                    ex,
+                    "SOL/USDT",
+                    inst,
+                    side,
+                    arb_types::OrderType::IocLimit,
+                    bucket,
+                ),
+                timestamp_ms: now_ms,
+                explicit_fee_bps: fee,
+                half_spread_bps: Decimal::ZERO,
+                vwap_impact_bps: Decimal::ZERO,
+                realization_slippage_bps: Decimal::ZERO,
+                fx_drag_bps: Decimal::ZERO,
+            }
+        };
+
+        // 1. 生命周期策略：仅提供入场桶 (Okx Buy / Binance Sell)，缺失离场桶 (Okx Sell / Binance Buy) -> 必须 Fail-Closed 为 Missed，严禁退回配置费率
+        let mut entry_only_obs = Vec::new();
+        for _ in 0..25 {
+            entry_only_obs.push(mk_obs(
+                ExchangeId::Okx,
+                InstrumentType::Perp,
+                Side::Buy,
+                arb_types::NotionalBucket::Medium500,
+                dec!(3),
+            ));
+            entry_only_obs.push(mk_obs(
+                ExchangeId::Binance,
+                InstrumentType::Perp,
+                Side::Sell,
+                arb_types::NotionalBucket::Medium500,
+                dec!(3),
+            ));
+        }
+        let entry_only_table = arb_types::EmpiricalCostTable::from_observations(
+            "entry_only_v1",
+            now_ms + 86_400_000,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &entry_only_obs,
+        );
+        let lifecycle_ticks = vec![
+            HistoricalMarketTick {
+                timestamp_ms: now_ms,
+                symbol: "SOL/USDT".into(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Perp,
+                buy_bid: dec!(99.98),
+                buy_ask: dec!(100.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Perp,
+                sell_bid: dec!(100.50),
+                sell_ask: dec!(100.52),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+            HistoricalMarketTick {
+                timestamp_ms: now_ms + 1_000,
+                symbol: "SOL/USDT".into(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Perp,
+                buy_bid: dec!(100.40),
+                buy_ask: dec!(100.42),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Perp,
+                sell_bid: dec!(100.41),
+                sell_ask: dec!(100.43),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+        ];
+        let lab_missing = BacktestAndDecayLab::new();
+        lab_missing.bind_cost_table(entry_only_table);
+        let rep_missing = lab_missing.run_historical_tick_replay_with_fidelity(
+            BacktestRequest {
+                symbol: "SOL/USDT".into(),
+                archetype: "perp_spatial_taker".into(),
+                initial_capital_usd: dec!(50_000),
+                order_notional_usd: dec!(1_000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 0,
+                fee_bps_per_leg: Decimal::ZERO,
+                ticks_count: lifecycle_ticks.len(),
+            },
+            &lifecycle_ticks,
+            arb_types::DataFidelity::RawL2,
+            Decimal::ONE,
+        );
+        assert_eq!(
+            rep_missing.executed_trades, 0,
+            "Lifecycle trade with missing exit bucket MUST fail closed as Missed"
+        );
+        assert!(rep_missing.missed_by_latency_decay >= 1);
+        assert!(rep_missing.trade_samples.is_empty());
+
+        // 2. 生命周期跨桶边界滑点：仅存在 Medium500 (<= $1000) 桶（无 Standard2000），下单名义 $1000 且成交后腿名义因价差超过 $1000
+        //    -> 入场与退出统一查 pos.calibrated_notional_usd ($1000 -> Medium500)，不跨桶且不静默退回 sys_cfg
+        let mut full_med_obs = entry_only_obs;
+        for _ in 0..25 {
+            full_med_obs.push(mk_obs(
+                ExchangeId::Okx,
+                InstrumentType::Perp,
+                Side::Sell,
+                arb_types::NotionalBucket::Medium500,
+                dec!(15),
+            ));
+            full_med_obs.push(mk_obs(
+                ExchangeId::Binance,
+                InstrumentType::Perp,
+                Side::Buy,
+                arb_types::NotionalBucket::Medium500,
+                dec!(15),
+            ));
+        }
+        let full_med_table = arb_types::EmpiricalCostTable::from_observations(
+            "med_only_v1",
+            now_ms + 86_400_000,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &full_med_obs,
+        );
+        let lab_med = BacktestAndDecayLab::new();
+        lab_med.bind_cost_table(full_med_table);
+        let rep_med = lab_med.run_historical_tick_replay_with_fidelity(
+            BacktestRequest {
+                symbol: "SOL/USDT".into(),
+                archetype: "perp_spatial_taker".into(),
+                initial_capital_usd: dec!(50_000),
+                order_notional_usd: dec!(1_000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 0,
+                fee_bps_per_leg: Decimal::ZERO,
+                ticks_count: lifecycle_ticks.len(),
+            },
+            &lifecycle_ticks,
+            arb_types::DataFidelity::RawL2,
+            Decimal::ONE,
+        );
+        assert_eq!(rep_med.executed_trades, 1);
+        // 经验往返总费 = 3+3+15+15 = 36 bps（~$3.60），远高于 sys_cfg 默认费率（~16 bps），证明未发生配置回退
+        let realized_bps = (rep_med.total_fees_usd / dec!(1000)) * dec!(10000);
+        assert!(
+            realized_bps >= dec!(34.0),
+            "Exit must use Medium500 empirical P90 (36 bps), not sys_cfg fallback; got {} bps",
+            realized_bps
+        );
+
+        // 3. 原子策略部分成交踏空（BrokenHedge）：缺离场强平桶时 unwind_broken_hedge_immediately 必须 Fail-Closed 为 Missed
+        let mut atomic_entry_obs = Vec::new();
+        for _ in 0..25 {
+            atomic_entry_obs.push(mk_obs(
+                ExchangeId::Okx,
+                InstrumentType::Spot,
+                Side::Buy,
+                arb_types::NotionalBucket::Medium500,
+                dec!(4),
+            ));
+            atomic_entry_obs.push(mk_obs(
+                ExchangeId::Binance,
+                InstrumentType::Spot,
+                Side::Sell,
+                arb_types::NotionalBucket::Medium500,
+                dec!(4),
+            ));
+        }
+        let atomic_table = arb_types::EmpiricalCostTable::from_observations(
+            "atomic_no_exit_v1",
+            now_ms + 86_400_000,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+            &atomic_entry_obs,
+        );
+        // 信号帧有明显套利价差，50ms 延迟帧 Binance 卖价暴跌超过 IOC 护栏导致腿 1 踏空、仅腿 0 (Okx Buy) 成交触发 BrokenHedge
+        let broken_ticks = vec![
+            HistoricalMarketTick {
+                timestamp_ms: now_ms,
+                symbol: "SOL/USDT".into(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(99.98),
+                buy_ask: dec!(100.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(100.50),
+                sell_ask: dec!(100.52),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+            HistoricalMarketTick {
+                timestamp_ms: now_ms + 50,
+                symbol: "SOL/USDT".into(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(99.98),
+                buy_ask: dec!(100.00),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(95.00),
+                sell_ask: dec!(95.05),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2(),
+        ];
+        let lab_atomic = BacktestAndDecayLab::new();
+        lab_atomic.bind_cost_table(atomic_table);
+        let rep_atomic = lab_atomic.run_historical_tick_replay_with_fidelity(
+            BacktestRequest {
+                symbol: "SOL/USDT".into(),
+                archetype: "spatial_taker_taker".into(),
+                initial_capital_usd: dec!(50_000),
+                order_notional_usd: dec!(1_000),
+                min_net_spread_bps: dec!(5),
+                network_latency_ms: 50,
+                fee_bps_per_leg: Decimal::ZERO,
+                ticks_count: broken_ticks.len(),
+            },
+            &broken_ticks,
+            arb_types::DataFidelity::RawL2,
+            Decimal::ONE,
+        );
+        assert_eq!(
+            rep_atomic.executed_trades, 0,
+            "Atomic broken-hedge unwind with missing exit bucket MUST fail closed as Missed"
+        );
+        assert!(rep_atomic.missed_by_latency_decay >= 1);
+    }
+
+    #[test]
+    fn p0_2_nested_out_of_fold_calibration_and_holdout_bin_gating_reject_in_sample_overfit_bins() {
+        let lab = BacktestAndDecayLab::new();
+        let t0 = 1_780_000_000_000i64;
+        let step_ms = 50 * 86_400_000i64 / 600; // 2h/frame, 600 frames = 50 days
+
+        // Case A: Anchor Train 0 (i < 96) 样本内暴利，但 OOS 折 (i >= 96) 在 50ms 延迟后反转亏损
+        // -> 嵌套样本外分桶评估必须拒绝自证（is_promotable == false，calibration_bins 为空）
+        let mut overfit_ticks = Vec::with_capacity(1200);
+        for i in 0..600i64 {
+            let ts = t0 + i * step_ms;
+            let sig_sell = if i % 2 == 0 { dec!(101.40) } else { dec!(101.80) };
+            let exec_sell = if i < 96 {
+                sig_sell
+            } else {
+                // OOS 阶段信号发出后 50ms 价格回落至买价以下（仍处于宽 IOC 护栏内可成交但净亏损）
+                dec!(99.96)
+            };
+            overfit_ticks.push(
+                HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".into(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Spot,
+                    buy_bid: dec!(99.98),
+                    buy_ask: dec!(100.00),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Spot,
+                    sell_bid: sig_sell,
+                    sell_ask: sig_sell + dec!(0.02),
+                    ..Default::default()
+                }
+                .with_explicit_five_level_l2(),
+            );
+            overfit_ticks.push(
+                HistoricalMarketTick {
+                    timestamp_ms: ts + 50,
+                    symbol: "SOL/USDT".into(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Spot,
+                    buy_bid: dec!(99.98),
+                    buy_ask: dec!(100.00),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Spot,
+                    sell_bid: exec_sell,
+                    sell_ask: exec_sell + dec!(0.02),
+                    ..Default::default()
+                }
+                .with_explicit_five_level_l2(),
+            );
+        }
+        let req_a = BacktestRequest {
+            symbol: "SOL/USDT".into(),
+            archetype: "spatial_taker_taker".into(),
+            initial_capital_usd: dec!(50_000),
+            order_notional_usd: dec!(1_000),
+            min_net_spread_bps: dec!(5),
+            network_latency_ms: 50,
+            fee_bps_per_leg: dec!(5),
+            ticks_count: overfit_ticks.len(),
+        };
+        let wfo_a = lab.evaluate_purged_oos_block_validation(
+            AlgorithmId::SpatialTakerTaker,
+            &overfit_ticks,
+            &req_a,
+            arb_types::DataFidelity::RawL2,
+            4,
+            0,
+            0.20,
+        );
+        assert!(
+            !wfo_a.is_promotable,
+            "Anchor-overfit strategy losing in OOS folds MUST NOT be promotable"
+        );
+        assert!(
+            wfo_a.calibration_bins.is_empty(),
+            "Unprofitable OOS bins must be pruned (got {:?})",
+            wfo_a.calibration_bins
+        );
+
+        // Case B: Dev + OOS 折两个分桶均稳健盈利，但 Final Holdout 中 Bin 0 大赚而 Bin 1 反转亏损（总 Holdout 净利仍 > 0）
+        // -> Stage 3 逐桶 Holdout 复核必须剔除亏损的 Bin 1 并因剩余分桶 < 2 拒绝晋级
+        let mut holdout_bin_fail_ticks = Vec::with_capacity(1200);
+        for i in 0..600i64 {
+            let ts = t0 + i * step_ms;
+            let is_bin1 = i % 2 == 1;
+            let sig_sell = if is_bin1 { dec!(101.60) } else { dec!(100.80) };
+            // Final Holdout (i >= 480) 中：Bin 0 (100.80 -> +80bps) 继续大赚，Bin 1 (101.60 -> 延迟帧跌到 100.05 < 扣费成本) 亏损
+            let exec_sell = if i >= 480 && is_bin1 {
+                dec!(100.04)
+            } else {
+                sig_sell
+            };
+            holdout_bin_fail_ticks.push(
+                HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "SOL/USDT".into(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Spot,
+                    buy_bid: dec!(99.98),
+                    buy_ask: dec!(100.00),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Spot,
+                    sell_bid: sig_sell,
+                    sell_ask: sig_sell + dec!(0.02),
+                    ..Default::default()
+                }
+                .with_explicit_five_level_l2(),
+            );
+            holdout_bin_fail_ticks.push(
+                HistoricalMarketTick {
+                    timestamp_ms: ts + 50,
+                    symbol: "SOL/USDT".into(),
+                    buy_exchange: ExchangeId::Okx,
+                    buy_instrument: InstrumentType::Spot,
+                    buy_bid: dec!(99.98),
+                    buy_ask: dec!(100.00),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Spot,
+                    sell_bid: exec_sell,
+                    sell_ask: exec_sell + dec!(0.02),
+                    ..Default::default()
+                }
+                .with_explicit_five_level_l2(),
+            );
+        }
+        let req_b = BacktestRequest {
+            symbol: "SOL/USDT".into(),
+            archetype: "spatial_taker_taker".into(),
+            initial_capital_usd: dec!(50_000),
+            order_notional_usd: dec!(1_000),
+            min_net_spread_bps: dec!(5),
+            network_latency_ms: 50,
+            fee_bps_per_leg: dec!(5),
+            ticks_count: holdout_bin_fail_ticks.len(),
+        };
+        let wfo_b = lab.evaluate_purged_oos_block_validation(
+            AlgorithmId::SpatialTakerTaker,
+            &holdout_bin_fail_ticks,
+            &req_b,
+            arb_types::DataFidelity::RawL2,
+            4,
+            0,
+            0.20,
+        );
+        assert!(
+            !wfo_b.is_promotable,
+            "Strategy with a losing bin on final_holdout MUST fail promotion even when aggregate holdout PnL is positive"
+        );
+        assert!(
+            wfo_b.calibration_bins.len() < 2,
+            "Failing Bin 1 must be pruned on final_holdout, leaving < 2 bins (got {:?})",
+            wfo_b.calibration_bins
+        );
+        assert!(
+            wfo_b
+                .rejection_reasons
+                .iter()
+                .any(|r| r.starts_with("insufficient_holdout_verified_calibration_bins")),
+            "Expected insufficient_holdout_verified_calibration_bins in {:?}",
+            wfo_b.rejection_reasons
+        );
     }
 }

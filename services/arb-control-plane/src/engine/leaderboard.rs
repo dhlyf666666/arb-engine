@@ -15,9 +15,9 @@ pub struct AlgorithmOpportunityStat {
     pub archetype_key: String,
     pub opportunities_count: u64,
     pub share_pct: Decimal,
-    pub avg_net_edge_bps: Decimal,
-    pub max_net_edge_bps: Decimal,
-    pub cumulative_expected_profit_usd: Decimal,
+    pub avg_factor_score_bps: Decimal,
+    pub max_factor_score_bps: Decimal,
+    pub cumulative_calibrated_ev_usd: Decimal,
     pub unique_symbols_count: usize,
     pub top_symbol: Option<String>,
     pub last_route_key: Option<String>,
@@ -186,9 +186,9 @@ pub fn classify_opportunity_algorithm_key(opp: &ArbitrageOpportunity) -> &'stati
 #[derive(Default)]
 pub(super) struct AlgorithmStatAccumulator {
     pub(super) count: u64,
-    sum_net_edge_bps: Decimal,
-    max_net_edge_bps: Decimal,
-    sum_expected_profit_usd: Decimal,
+    sum_factor_score_bps: Decimal,
+    max_factor_score_bps: Decimal,
+    sum_calibrated_ev_usd: Decimal,
     symbol_hits: std::collections::HashMap<String, u64>,
     last_route_key: Option<String>,
     last_detected_at_ms: Option<i64>,
@@ -197,11 +197,14 @@ pub(super) struct AlgorithmStatAccumulator {
 impl AlgorithmStatAccumulator {
     pub(super) fn observe(&mut self, opp: &ArbitrageOpportunity) {
         self.count += 1;
-        self.sum_net_edge_bps += opp.net_edge_bps;
-        if self.count == 1 || opp.net_edge_bps > self.max_net_edge_bps {
-            self.max_net_edge_bps = opp.net_edge_bps;
+        let score = opp.effective_ranking_bps();
+        self.sum_factor_score_bps += score;
+        if self.count == 1 || score > self.max_factor_score_bps {
+            self.max_factor_score_bps = score;
         }
-        self.sum_expected_profit_usd += opp.expected_profit_usd;
+        if let Some(ev) = opp.calibrated_ev_usd() {
+            self.sum_calibrated_ev_usd += ev;
+        }
         if let Some(sym) = opp.legs.first().map(|l| l.symbol.as_str()) {
             *self.symbol_hits.entry(sym.to_string()).or_insert(0) += 1;
         }
@@ -230,9 +233,9 @@ pub(super) fn build_algorithm_leaderboard(
                     archetype_key: desc.archetype_key.to_string(),
                     opportunities_count: 0,
                     share_pct: Decimal::ZERO,
-                    avg_net_edge_bps: Decimal::ZERO,
-                    max_net_edge_bps: Decimal::ZERO,
-                    cumulative_expected_profit_usd: Decimal::ZERO,
+                    avg_factor_score_bps: Decimal::ZERO,
+                    max_factor_score_bps: Decimal::ZERO,
+                    cumulative_calibrated_ev_usd: Decimal::ZERO,
                     unique_symbols_count: 0,
                     top_symbol: None,
                     last_route_key: None,
@@ -240,7 +243,7 @@ pub(super) fn build_algorithm_leaderboard(
                 };
             };
             let avg_bps = if acc.count > 0 {
-                (acc.sum_net_edge_bps / Decimal::from(acc.count)).round_dp(2)
+                (acc.sum_factor_score_bps / Decimal::from(acc.count)).round_dp(2)
             } else {
                 Decimal::ZERO
             };
@@ -261,9 +264,9 @@ pub(super) fn build_algorithm_leaderboard(
                 archetype_key: desc.archetype_key.to_string(),
                 opportunities_count: acc.count,
                 share_pct,
-                avg_net_edge_bps: avg_bps,
-                max_net_edge_bps: acc.max_net_edge_bps.round_dp(2),
-                cumulative_expected_profit_usd: acc.sum_expected_profit_usd.round_dp(4),
+                avg_factor_score_bps: avg_bps,
+                max_factor_score_bps: acc.max_factor_score_bps.round_dp(2),
+                cumulative_calibrated_ev_usd: acc.sum_calibrated_ev_usd.round_dp(4),
                 unique_symbols_count: acc.symbol_hits.len(),
                 top_symbol,
                 last_route_key: acc.last_route_key.clone(),
@@ -276,8 +279,8 @@ pub(super) fn build_algorithm_leaderboard(
         b.opportunities_count
             .cmp(&a.opportunities_count)
             .then_with(|| {
-                b.cumulative_expected_profit_usd
-                    .cmp(&a.cumulative_expected_profit_usd)
+                b.cumulative_calibrated_ev_usd
+                    .cmp(&a.cumulative_calibrated_ev_usd)
             })
     });
     rows

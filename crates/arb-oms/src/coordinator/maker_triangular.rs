@@ -222,6 +222,18 @@ impl ExecutionCoordinator {
                 }
             }
         }
+        if res0.filled_qty > Decimal::ZERO {
+            if let Some(ref mut micro) = res0.execution_microstructure {
+                if let Some(book) = self.store.get_book(
+                    maker_req.exchange,
+                    &maker_req.symbol,
+                    maker_req.instrument,
+                ) {
+                    micro.fill_best_bid = book.best_bid().map(|l| l.price);
+                    micro.fill_best_ask = book.best_ask().map(|l| l.price);
+                }
+            }
+        }
         res0
     }
 
@@ -656,7 +668,7 @@ impl ExecutionCoordinator {
         if opp.resolved_algorithm() == AlgorithmId::LeadLagMakerBasisMr {
             return Self::check_lead_lag_anchor_drift(opp, anchor_leg, &anchor_book, floor_bps);
         }
-        (gross_bps - opp.estimated_fees_bps) >= floor_bps
+        (gross_bps - opp.estimated_cost_bps) >= floor_bps
     }
 
     pub(super) fn compute_maker_anchor_gross_bps(
@@ -736,7 +748,7 @@ impl ExecutionCoordinator {
                 .best_ask()
                 .map(|a| ((anchor_exp - a.price) / anchor_exp) * dec!(10000)),
         };
-        drift_opt.is_some_and(|drift| (opp.net_edge_bps + drift) >= floor_bps)
+        drift_opt.is_some_and(|drift| (opp.effective_ranking_bps() + drift) >= floor_bps)
     }
 
     async fn settle_filled_maker_with_incremental_hedges(
@@ -878,9 +890,25 @@ impl ExecutionCoordinator {
         } else {
             Decimal::ZERO
         };
+        let quote_to_usd_fx = if total_qty > Decimal::ZERO
+            && hedges
+                .iter()
+                .filter(|h| h.filled_qty > Decimal::ZERO)
+                .all(|h| h.quote_to_usd_fx.is_some_and(|r| r > Decimal::ZERO))
+        {
+            hedges.iter().find_map(|h| {
+                (h.filled_qty > Decimal::ZERO)
+                    .then_some(h.quote_to_usd_fx)
+                    .flatten()
+                    .filter(|r| *r > Decimal::ZERO)
+            })
+        } else {
+            None
+        };
         LegExecutionResult {
             leg_index: 1,
             exchange: anchor_leg.exchange,
+            account_id: hedges.iter().find_map(|h| h.account_id.clone()),
             symbol: anchor_leg.symbol.clone(),
             instrument: anchor_leg.instrument,
             side: anchor_leg.side,
@@ -888,7 +916,9 @@ impl ExecutionCoordinator {
             filled_qty: total_qty.normalize(),
             avg_fill_price: avg_px,
             fee_usd: total_fee,
+            authoritative_fee_usd: None,
             fee_in_base_qty: total_base_fee,
+            quote_to_usd_fx,
             success: total_qty > Decimal::ZERO,
             is_rollback: false,
             certainty: if total_qty > Decimal::ZERO {
@@ -899,6 +929,7 @@ impl ExecutionCoordinator {
             exchange_order_id: last_oid,
             error: (total_qty <= Decimal::ZERO).then_some(last_err).flatten(),
             latency_us: max_latency,
+            execution_microstructure: hedges.iter().find_map(|h| h.execution_microstructure.clone()),
         }
     }
 
@@ -1056,6 +1087,7 @@ impl ExecutionCoordinator {
             order_type: OrderType::IocLimit,
             quantity: hedge_qty,
             limit_price: Some(limit_px),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: anchor_leg.instrument == InstrumentType::Perp && anchor_leg.reduce_only,
         })

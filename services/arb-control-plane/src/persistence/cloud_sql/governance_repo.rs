@@ -76,11 +76,28 @@ impl CloudSqlPool {
                 .fetch_all(&self.pool),
             sqlx::query("SELECT state_key, payload::TEXT FROM arb_v7_governance_state ORDER BY state_key ASC")
                 .fetch_all(&self.pool),
-            sqlx::query("SELECT payload::TEXT FROM arb_v7_executions ORDER BY timestamp_ms DESC LIMIT 2000")
+            sqlx::query("SELECT payload::TEXT FROM arb_v7_executions ORDER BY timestamp_ms ASC")
                 .fetch_all(&self.pool),
             sqlx::query("SELECT payload::TEXT FROM arb_v7_opportunities ORDER BY detected_at_ms DESC LIMIT 200")
                 .fetch_all(&self.pool),
         )?;
+        let (rt_rows, rt_link_rows, rt_fund_rows, val_model_rows, cost_model_rows, val_report_rows) =
+            tokio::try_join!(
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_round_trips")
+                    .fetch_all(&self.pool),
+                sqlx::query(
+                    "SELECT round_trip_id, execution_id, role, created_at_ms FROM arb_v7_round_trip_executions"
+                )
+                .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_round_trip_funding_events")
+                    .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_validation_models")
+                    .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_cost_models")
+                    .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_validation_reports")
+                    .fetch_all(&self.pool),
+            )?;
 
         let counts = self.table_counts_async().await.unwrap_or_default();
         let mut next = HydratedGovernanceCache {
@@ -170,10 +187,76 @@ impl CloudSqlPool {
                 next.governance_state.insert(k, v);
             }
         }
+        let mut all_exec_vec = Vec::with_capacity(exec_rows.len());
         for r in exec_rows {
             if let Ok(raw) = r.try_get::<String, _>(0) {
                 if let Ok(ex) = serde_json::from_str::<ExecutionReport>(&raw) {
-                    next.recent_executions.push(ex);
+                    next.all_executions.insert(ex.execution_id, ex.clone());
+                    all_exec_vec.push(ex);
+                }
+            }
+        }
+        for ex in all_exec_vec.into_iter().rev().take(2000) {
+            next.recent_executions.push(ex);
+        }
+        for r in rt_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(rt) = serde_json::from_str::<arb_ledger::CanonicalRoundTrip>(&raw) {
+                    next.round_trips.insert(rt.round_trip_id, rt);
+                }
+            }
+        }
+        for r in rt_link_rows {
+            if let (Ok(rt_id), Ok(exec_id), Ok(role_s), Ok(created_at_ms)) = (
+                r.try_get::<uuid::Uuid, _>(0),
+                r.try_get::<uuid::Uuid, _>(1),
+                r.try_get::<String, _>(2),
+                r.try_get::<i64, _>(3),
+            ) {
+                let role = match role_s.as_str() {
+                    "exit" => arb_types::ExecutionRole::Exit,
+                    "rollback" => arb_types::ExecutionRole::Rollback,
+                    "atomic" => arb_types::ExecutionRole::Atomic,
+                    _ => arb_types::ExecutionRole::Entry,
+                };
+                next.round_trip_links.insert(
+                    exec_id,
+                    arb_ledger::RoundTripExecutionLink {
+                        round_trip_id: rt_id,
+                        execution_id: exec_id,
+                        role,
+                        created_at_ms,
+                    },
+                );
+            }
+        }
+        for r in rt_fund_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(ev) = serde_json::from_str::<arb_ledger::AuthoritativeFundingEvent>(&raw) {
+                    next.round_trip_funding_events
+                        .insert(ev.exchange_event_id.clone(), ev);
+                }
+            }
+        }
+        for r in val_model_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(rec) = serde_json::from_str::<arb_types::ApprovedModelRecord>(&raw) {
+                    next.validation_models.insert(rec.model_hash.clone(), rec);
+                }
+            }
+        }
+        for r in cost_model_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(tbl) = serde_json::from_str::<arb_types::EmpiricalCostTable>(&raw) {
+                    next.cost_models.insert(tbl.version.clone(), tbl);
+                }
+            }
+        }
+        for r in val_report_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(rep) = serde_json::from_str::<arb_types::VerifiableValidationReport>(&raw)
+                {
+                    next.validation_reports.insert(rep.report_id.clone(), rep);
                 }
             }
         }
@@ -510,6 +593,87 @@ impl CloudSqlPool {
             AsyncPgMutation::InsertExecution { report } => {
                 self.insert_execution_pg_async(&report).await?;
             }
+            AsyncPgMutation::UpsertRoundTrip { rt, link } => {
+                self.upsert_round_trip_pg_async(&rt, link.as_ref()).await?;
+            }
+            AsyncPgMutation::UpsertRoundTripFundingEvent { rt, ev } => {
+                self.upsert_round_trip_funding_event_pg_async(&rt, &ev)
+                    .await?;
+            }
+            AsyncPgMutation::ReplaceAllRoundTrips { rts, links, events } => {
+                self.replace_all_round_trips_pg_async(&rts, &links, &events)
+                    .await?;
+            }
+            AsyncPgMutation::InsertValidationModel { rec } => {
+                let payload = serde_json::to_string(&*rec)?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                sqlx::query(
+                    "INSERT INTO arb_v7_validation_models (
+                        model_hash, model_id, algorithm, cost_model_version, data_fidelity,
+                        valid_until_ms, revoked, updated_at_ms, payload
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+                    ON CONFLICT (model_hash) DO NOTHING",
+                )
+                .bind(&rec.model_hash)
+                .bind(&rec.model_id)
+                .bind(rec.algorithm.archetype_key())
+                .bind(&rec.cost_model_version)
+                .bind(format!("{:?}", rec.data_fidelity))
+                .bind(rec.valid_until_ms)
+                .bind(rec.revoked)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
+            AsyncPgMutation::RevokeValidationModel { rec } => {
+                let payload = serde_json::to_string(&*rec)?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                sqlx::query(
+                    "UPDATE arb_v7_validation_models
+                     SET revoked = TRUE, updated_at_ms = $2, payload = $3::jsonb
+                     WHERE model_hash = $1",
+                )
+                .bind(&rec.model_hash)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
+            AsyncPgMutation::InsertCostModel { table } => {
+                let payload = serde_json::to_string(&*table)?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                sqlx::query(
+                    "INSERT INTO arb_v7_cost_models (version, valid_until_ms, updated_at_ms, payload)
+                    VALUES ($1, $2, $3, $4::jsonb)
+                    ON CONFLICT (version) DO NOTHING",
+                )
+                .bind(&table.version)
+                .bind(table.valid_until_ms)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
+            AsyncPgMutation::InsertValidationReport { report } => {
+                let payload = serde_json::to_string(&*report)?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                sqlx::query(
+                    "INSERT INTO arb_v7_validation_reports (
+                        report_id, report_sha256, algorithm, data_fidelity, is_promotable, created_at_ms, payload
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                    ON CONFLICT (report_id) DO NOTHING",
+                )
+                .bind(&report.report_id)
+                .bind(&report.report_sha256)
+                .bind(report.algorithm.archetype_key())
+                .bind(format!("{:?}", report.data_fidelity))
+                .bind(report.is_promotable)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
             AsyncPgMutation::InsertOpportunity { opp } => {
                 self.insert_opportunity_pg_async(&opp).await?;
             }
@@ -526,7 +690,10 @@ impl CloudSqlPool {
                      TRUNCATE TABLE arb_v7_exchange_ledgers;
                      TRUNCATE TABLE arb_v7_system_alerts;
                      TRUNCATE TABLE arb_v7_audit_logs;
-                     TRUNCATE TABLE arb_v7_config_versions;",
+                     TRUNCATE TABLE arb_v7_config_versions;
+                     TRUNCATE TABLE arb_v7_round_trip_executions;
+                     TRUNCATE TABLE arb_v7_round_trips CASCADE;
+                     TRUNCATE TABLE arb_v7_round_trip_funding_events;",
                 )
                 .execute(&self.pool)
                 .await?;

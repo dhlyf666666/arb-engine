@@ -118,8 +118,8 @@ impl PositionManager {
             store: None,
             apr_pct: Decimal::ZERO,
             funding_interval_hours: default_funding_hours(),
-            position_archetype: String::new(),
-            algorithm: None,
+            position_archetype: "cross_perp_funding".to_string(),
+            algorithm: AlgorithmId::CrossPerpFundingArb,
             exit_plan: None,
             target_exit_basis_bps: None,
             target_leverage: long.leverage.max(short.leverage),
@@ -204,9 +204,10 @@ mod tests {
             ("binance", "buy", "LONG", "39.88000"),
         ] {
             legs.push(json!({
-                "leg_index":legs.len(), "exchange":ex, "symbol":"LTC/USDT", "instrument":"perp",
+                "leg_index":legs.len(), "exchange":ex, "account_id":ex, "symbol":"LTC/USDT", "instrument":"perp",
                 "side":side, "requested_qty":"0.620","filled_qty":"0.620","avg_fill_price":price,
-                "fee_usd":"0.01","success":true,"is_rollback":false,"latency_us":1
+                "fee_usd":"0.01","authoritative_fee_usd":null,"fee_in_base_qty":"0","quote_to_usd_fx":"1",
+                "success":true,"is_rollback":false,"certainty":"confirmed","exchange_order_id":null,"error":null,"latency_us":1
             }));
             ledger.positions.push(serde_json::from_value(json!({
                 "uid":ex,"account_id":ex,"exchange":ex,"symbol":"LTC/USDT","instrument":"perp",
@@ -219,9 +220,14 @@ mod tests {
                 "open_orders_count":0,"synced_orders_count":0,"synced_trades_count":0,"open_positions_count":1
             })).unwrap());
         }
+        let eid = Uuid::new_v4();
         let report: ExecutionReport = serde_json::from_value(json!({
-            "execution_id":Uuid::new_v4(),"opportunity_id":Uuid::new_v4(),"execution_instance_id":"maker",
-            "strategy":"spatial","summary":"","status":"filled","notional_usd":"25","expected_profit_usd":"0",
+            "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
+            "execution_id": eid, "opportunity_id": eid, "round_trip_id": eid,
+            "execution_role": "entry", "cost_model_version": null,
+            "execution_instance_id":"maker",
+            "strategy":"spatial","summary":"","status":"filled","notional_usd":"25",
+            "calibrated_ev_usd": null,
             "realized_pnl_usd":"0","total_fees_usd":"0.02","leg_results":legs,"rollback_results":[],
             "total_latency_us":1,"timestamp_ms":100,"notes":""
         })).unwrap();
@@ -332,13 +338,17 @@ mod tests {
             filled_qty: dec!(0.30),
             avg_fill_price: dec!(39.88),
             fee_usd: dec!(0.01),
+            authoritative_fee_usd: None,
             fee_in_base_qty: Decimal::ZERO,
+            account_id: None,
+            quote_to_usd_fx: Some(Decimal::ONE),
             success: true,
             is_rollback: true,
             certainty: crate::types::OrderDeliveryCertainty::Confirmed,
             exchange_order_id: Some("trim-ltc-1".into()),
             error: None,
             latency_us: 40,
+            execution_microstructure: None,
         });
 
         let mgr = PositionManager::new_in_memory();

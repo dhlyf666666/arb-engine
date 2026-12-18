@@ -259,12 +259,12 @@ impl DislocationWickSniperStrategy {
         }
 
         let notional_usd = buy_notional_usd.round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_bps) / BPS_SCALE).round_dp(4);
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(AlgorithmId::DislocationWickSniper),
+            algorithm: AlgorithmId::DislocationWickSniper,
             route_key: format!(
                 "dislocation:{}:buy-{}->hedge-{}",
                 ctx.symbol,
@@ -283,11 +283,11 @@ impl DislocationWickSniperStrategy {
                 ctx.primary_anchor,
                 hedge_fill.avg_price.normalize()
             ),
-            gross_edge_bps: gross_bps,
-            estimated_fees_bps: total_friction_bps,
-            net_edge_bps: net_bps,
+            raw_spread_bps: gross_bps,
+            estimated_cost_bps: total_friction_bps,
+            factor_score_bps: net_bps,
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_wick_leg(
@@ -324,6 +324,7 @@ impl DislocationWickSniperStrategy {
                 None
             },
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -436,12 +437,12 @@ impl DislocationWickSniperStrategy {
         }
 
         let notional_usd = buy_notional_usd.round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_bps) / BPS_SCALE).round_dp(4);
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(AlgorithmId::DislocationWickSniper),
+            algorithm: AlgorithmId::DislocationWickSniper,
             route_key: format!(
                 "dislocation:{}:sell-{}->hedge-{}",
                 ctx.symbol,
@@ -460,11 +461,11 @@ impl DislocationWickSniperStrategy {
                 ctx.primary_anchor,
                 buy_back.avg_price.normalize()
             ),
-            gross_edge_bps: gross_bps,
-            estimated_fees_bps: total_friction_bps,
-            net_edge_bps: net_bps,
+            raw_spread_bps: gross_bps,
+            estimated_cost_bps: total_friction_bps,
+            factor_score_bps: net_bps,
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_wick_leg(
@@ -501,6 +502,7 @@ impl DislocationWickSniperStrategy {
                 None
             },
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -647,7 +649,7 @@ impl DislocationWickSniperStrategy {
         opportunities.sort_by_key(|o| {
             (
                 anchor_liquidity_rank(opportunity_anchor_exchange(o)),
-                std::cmp::Reverse(o.net_edge_bps),
+                std::cmp::Reverse(o.effective_ranking_bps()),
             )
         });
         opportunities

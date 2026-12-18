@@ -92,7 +92,7 @@ pub(super) struct HedgedEntryParams<'a> {
     apr_pct: Decimal,
     funding_interval_hours: u32,
     position_archetype: String,
-    algorithm: Option<AlgorithmId>,
+    algorithm: AlgorithmId,
     exit_plan: Option<ExitPlan>,
     target_exit_basis_bps: Option<Decimal>,
     target_leverage: Decimal,
@@ -206,8 +206,7 @@ pub struct HedgedPosition {
     pub long_instrument: InstrumentType,
     #[serde(default = "default_position_archetype")]
     pub position_archetype: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub algorithm: Option<AlgorithmId>,
+    pub algorithm: AlgorithmId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_plan: Option<ExitPlan>,
     #[serde(default)]
@@ -299,8 +298,7 @@ pub struct DirectionalLivePosition {
     #[serde(default)]
     pub scoped_accounts: BTreeMap<ExchangeId, String>,
     pub strategy: StrategyKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub algorithm: Option<AlgorithmId>,
+    pub algorithm: AlgorithmId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_plan: Option<ExitPlan>,
     pub route_key: String,
@@ -640,9 +638,14 @@ impl PositionManager {
         let fee_bps = opp
             .cost_breakdown
             .map(|c| c.explicit_fee_bps())
-            .unwrap_or(opp.estimated_fees_bps);
+            .unwrap_or(opp.estimated_cost_bps);
         let exit_plan = opp.exit_plan.clone().or_else(|| {
-            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, Some(entry_basis), fee_bps)
+            ExitPlan::derive_for_opportunity(
+                algo,
+                opp.effective_ranking_bps(),
+                Some(entry_basis),
+                fee_bps,
+            )
         });
         let target_basis = exit_plan.as_ref().and_then(|p| p.target_exit_basis_bps);
         self.upsert_hedged_entry(HedgedEntryParams {
@@ -653,7 +656,7 @@ impl PositionManager {
             apr_pct,
             funding_interval_hours: eff_interval,
             position_archetype: algo.hedged_archetype_tag().to_string(),
-            algorithm: Some(algo),
+            algorithm: algo,
             exit_plan,
             target_exit_basis_bps: target_basis,
             target_leverage: ctx.target_leverage,
@@ -699,11 +702,11 @@ impl PositionManager {
             apr_pct,
             funding_interval_hours,
             position_archetype: archetype.clone(),
-            algorithm: Some(if archetype == "cross_perp_funding" {
+            algorithm: if archetype == "cross_perp_funding" {
                 AlgorithmId::CrossPerpFundingArb
             } else {
                 AlgorithmId::DerivativesFundingLifecycle
-            }),
+            },
             exit_plan: ExitPlan::derive_for_opportunity(
                 if archetype == "cross_perp_funding" {
                     AlgorithmId::CrossPerpFundingArb
@@ -789,7 +792,7 @@ impl PositionManager {
         let mut pos = HedgedPosition {
             opening_strategy_ids: report.execution_instance_id.iter().cloned().collect(),
             scoped_accounts,
-            id: Uuid::new_v4(),
+            id: report.round_trip_id,
             exchange: long_leg.exchange,
             short_exchange: short_ex_opt,
             long_instrument: long_leg.instrument,
@@ -911,9 +914,9 @@ impl PositionManager {
         let fee_bps = opp
             .cost_breakdown
             .map(|c| c.explicit_fee_bps())
-            .unwrap_or(opp.estimated_fees_bps);
+            .unwrap_or(opp.estimated_cost_bps);
         let Some(plan) = opp.exit_plan.clone().or_else(|| {
-            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, None, fee_bps)
+            ExitPlan::derive_for_opportunity(algo, opp.effective_ranking_bps(), None, fee_bps)
         }) else {
             return;
         };
@@ -930,7 +933,7 @@ impl PositionManager {
             opening_strategy_id: report.execution_instance_id.clone(),
             scoped_accounts,
             strategy: report.strategy,
-            algorithm: Some(algo),
+            algorithm: algo,
             exit_plan: Some(plan),
             route_key: opp.route_key.clone(),
             exchange: leg.exchange,
@@ -989,9 +992,9 @@ impl PositionManager {
         let fee_bps = opp
             .cost_breakdown
             .map(|c| c.explicit_fee_bps())
-            .unwrap_or(opp.estimated_fees_bps);
+            .unwrap_or(opp.estimated_cost_bps);
         let Some(plan) = opp.exit_plan.clone().or_else(|| {
-            ExitPlan::derive_for_opportunity(algo, opp.net_edge_bps, None, fee_bps)
+            ExitPlan::derive_for_opportunity(algo, opp.effective_ranking_bps(), None, fee_bps)
         }) else {
             return;
         };
@@ -1016,7 +1019,7 @@ impl PositionManager {
                 opening_strategy_id: report.execution_instance_id.clone(),
                 scoped_accounts: scoped_accounts.clone(),
                 strategy: report.strategy,
-                algorithm: Some(algo),
+                algorithm: algo,
                 exit_plan: Some(plan.clone()),
                 route_key: opp.route_key.clone(),
                 exchange: leg.exchange,
@@ -1106,9 +1109,7 @@ impl PositionManager {
         } else {
             now_ms
         };
-        let algo = rep
-            .algorithm
-            .unwrap_or_else(|| AlgorithmId::infer_from_legacy_route(rep.strategy, &rep.route_key));
+        let algo = rep.algorithm;
         let lifecycle = if algo == AlgorithmId::DislocationWickSniper
             && rep.expected_legs_count == 1
         {
@@ -1154,7 +1155,7 @@ impl PositionManager {
                 opening_strategy_id: rep.instance_id.clone(),
                 scoped_accounts: rep.scoped_accounts.clone(),
                 strategy: rep.strategy,
-                algorithm: Some(algo),
+                algorithm: algo,
                 exit_plan: Some(plan),
                 route_key: rep.route_key.clone(),
                 exchange: leg.request.exchange,
@@ -1224,7 +1225,7 @@ impl PositionManager {
                     opening_strategy_id: rep.instance_id.clone(),
                     scoped_accounts: rep.scoped_accounts.clone(),
                     strategy: rep.strategy,
-                    algorithm: Some(algo),
+                    algorithm: algo,
                     exit_plan: Some(plan.clone()),
                     route_key: rep.route_key.clone(),
                     exchange: leg.request.exchange,
@@ -1331,7 +1332,7 @@ impl PositionManager {
                 .then_some(short_rec.request.exchange),
             long_instrument: long_rec.request.instrument,
             position_archetype: archetype.to_string(),
-            algorithm: Some(algo),
+            algorithm: algo,
             exit_plan,
             target_exit_basis_bps: target_basis,
             symbol: long_rec.request.symbol.clone(),
@@ -1461,6 +1462,14 @@ impl PositionManager {
                 let res = LegExecutionResult {
                     leg_index: 0,
                     exchange: pos.exchange,
+                    account_id: pos
+                        .scoped_accounts
+                        .get(&pos.exchange)
+                        .filter(|id| {
+                            !id.trim().is_empty()
+                                && !CredentialVault::is_default_account_sentinel(pos.exchange, id)
+                        })
+                        .cloned(),
                     symbol: pos.symbol.clone(),
                     instrument: pos.instrument,
                     side: req.side,
@@ -1468,13 +1477,18 @@ impl PositionManager {
                     filled_qty: filled,
                     avg_fill_price: px,
                     fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    quote_to_usd_fx: store
+                        .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms)
+                        .filter(|r| *r > Decimal::ZERO),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some(prog.exchange_order_id),
                     error: None,
                     latency_us: 0,
+                    execution_microstructure: None,
                 };
                 reports.push(Self::build_directional_close_report(
                     &closed_slice,
@@ -1538,6 +1552,7 @@ impl PositionManager {
             order_type: OrderType::IocLimit,
             quantity: pos.base_qty,
             limit_price: Some(collar_px),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: pos.instrument == InstrumentType::Perp,
         };
@@ -1567,6 +1582,7 @@ impl PositionManager {
 
         let exit_res = Self::execute_scoped_exit_leg(
             executor,
+            Some(store),
             vault,
             &pos.scoped_accounts,
             0,
@@ -1663,7 +1679,7 @@ impl PositionManager {
         pos_id: Uuid,
         instance_id: Option<String>,
         strategy: StrategyKind,
-        algorithm: Option<AlgorithmId>,
+        algorithm: AlgorithmId,
         route_key: &str,
         scoped_accounts: BTreeMap<ExchangeId, String>,
         legs: Vec<OrderRequest>,
@@ -1855,6 +1871,7 @@ impl PositionManager {
                 order_type: OrderType::IocLimit,
                 quantity: pos.base_qty,
                 limit_price: Some(collar_px),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: pos.instrument == InstrumentType::Perp,
             };
@@ -1865,6 +1882,7 @@ impl PositionManager {
             };
             let exit_res = Self::execute_scoped_exit_leg(
                 &executor,
+                Some(store),
                 vault,
                 chosen_accounts,
                 0,
@@ -1941,22 +1959,35 @@ impl PositionManager {
         closed_slice
     }
 
-    /// 在可选 `CredentialVault` 子账户上下文中执行退场单，并在命中 `AmbiguousTimeout` 时自动执行退避权威反查。
+    /// 在可选 `CredentialVault` 子账户上下文中执行退场单，统一复用 OMS 微观结构采集（P0-1）并在命中 `AmbiguousTimeout` 时自动退避权威反查。
     pub(super) async fn execute_scoped_exit_leg(
         executor: &Arc<dyn ExchangeExecutor>,
+        store: Option<&MarketStore>,
         vault: Option<&CredentialVault>,
         scoped_accounts: &BTreeMap<ExchangeId, String>,
         leg_index: usize,
         req: OrderRequest,
     ) -> LegExecutionResult {
+        let pre_micro = store.and_then(|s| {
+            crate::coordinator::capture_pre_dispatch_microstructure_from_store(s, &req)
+        });
         let exec = Arc::clone(executor);
         let sent_at_ms = Utc::now().timestamp_millis();
+        let req_exchange = req.exchange;
+        let req_for_final = req.clone();
         let fut = async move {
             let mut res = exec.execute_order(leg_index, req.clone()).await;
             Self::reconcile_exit_leg_if_ambiguous(&exec, &req, sent_at_ms, &mut res).await;
             res
         };
-        if let Some(v) = vault.filter(|_| !scoped_accounts.is_empty()) {
+        let fallback_acct = scoped_accounts
+            .get(&req_exchange)
+            .filter(|id| {
+                !id.trim().is_empty()
+                    && !CredentialVault::is_default_account_sentinel(req_exchange, id)
+            })
+            .cloned();
+        let mut res = if let Some(v) = vault.filter(|_| !scoped_accounts.is_empty()) {
             let map: HashMap<ExchangeId, String> = scoped_accounts
                 .iter()
                 .map(|(&ex, acct)| (ex, acct.clone()))
@@ -1964,7 +1995,21 @@ impl PositionManager {
             v.with_scoped_accounts(map, fut).await
         } else {
             fut.await
+        };
+        if res.execution_microstructure.is_none() {
+            res.execution_microstructure = store.and_then(|s| {
+                crate::coordinator::finalize_leg_microstructure_from_store(
+                    s,
+                    pre_micro,
+                    &req_for_final,
+                    &res,
+                )
+            });
         }
+        if res.account_id.is_none() {
+            res.account_id = fallback_acct;
+        }
+        res
     }
 
     pub(super) async fn reconcile_exit_leg_if_ambiguous(
@@ -2241,9 +2286,13 @@ impl PositionManager {
         let exit_fee = exit_res.fee_usd.round_dp(4);
         let close_realized_pnl = (gross_pnl_usd - exit_fee).round_dp(4);
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: pos.opening_strategy_id.clone(),
             opportunity_id: pos.pair_group_id.unwrap_or(pos.id),
+            round_trip_id: pos.pair_group_id.unwrap_or(pos.id),
+            execution_role: crate::types::ExecutionRole::Exit,
+            cost_model_version: None,
             strategy: pos.strategy,
             summary: format!(
                 "{} Directional Unwind [{}] {:?} {} @ {} (PnL {:+.4} USD)",
@@ -2256,7 +2305,7 @@ impl PositionManager {
             ),
             status: ExecutionStatus::Filled,
             notional_usd: pos.notional_usd,
-            expected_profit_usd: Decimal::ZERO,
+            calibrated_ev_usd: None,
             realized_pnl_usd: close_realized_pnl,
             total_fees_usd: exit_fee,
             leg_results: vec![exit_res.clone()],
@@ -2403,7 +2452,10 @@ mod tests {
                 filled_qty: if ok { req.quantity } else { Decimal::ZERO },
                 avg_fill_price: dec!(2000),
                 fee_usd: if ok { dec!(0.4) } else { Decimal::ZERO },
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: ok,
                 is_rollback: req.is_rollback,
                 certainty: if ok {
@@ -2414,20 +2466,25 @@ mod tests {
                 exchange_order_id: ok.then(|| format!("unwind-{}", leg_index)),
                 error: (!ok).then(|| "Filter failure: LOT_SIZE".to_string()),
                 latency_us: 80,
+                execution_microstructure: None,
             }
         }
     }
 
     fn seed_spot_perp_funding_report(qty: Decimal) -> ExecutionReport {
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: Some("inst-fund-eth".into()),
             opportunity_id: Uuid::new_v4(),
+            round_trip_id: Uuid::new_v4(),
+            execution_role: crate::types::ExecutionRole::Entry,
+            cost_model_version: None,
             strategy: StrategyKind::FundingRate,
             summary: "ETH Spot-Perp Funding".into(),
             status: ExecutionStatus::Filled,
             notional_usd: qty * dec!(2000),
-            expected_profit_usd: dec!(5),
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(-1.2),
             total_fees_usd: dec!(1.2),
             leg_results: vec![
@@ -2441,13 +2498,17 @@ mod tests {
                     filled_qty: qty,
                     avg_fill_price: dec!(2000),
                     fee_usd: dec!(0.6),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: dec!(0.001),
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: crate::types::OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("spot-1".into()),
                     error: None,
                     latency_us: 90,
+                    execution_microstructure: None,
                 },
                 LegExecutionResult {
                     leg_index: 1,
@@ -2459,13 +2520,17 @@ mod tests {
                     filled_qty: qty,
                     avg_fill_price: dec!(2002),
                     fee_usd: dec!(0.6),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: crate::types::OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("perp-1".into()),
                     error: None,
                     latency_us: 95,
+                    execution_microstructure: None,
                 },
             ],
             rollback_results: Vec::new(),
@@ -2554,15 +2619,16 @@ mod tests {
         rep.leg_results[0].filled_qty = dec!(0.6);
         rep.leg_results[1].filled_qty = dec!(0.6);
         let opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: rep.opportunity_id,
             strategy: StrategyKind::Spatial,
-            algorithm: Some(crate::types::AlgorithmId::PerpBasisMeanReversion),
+            algorithm: crate::types::AlgorithmId::PerpBasisMeanReversion,
             route_key: "basis_mr:ETH/USDT:binance->okx".into(),
             summary: "Basis MR".into(),
-            gross_edge_bps: dec!(20),
-            estimated_fees_bps: dec!(8),
-            net_edge_bps: dec!(12),
-            expected_profit_usd: dec!(2.4),
+            raw_spread_bps: dec!(20),
+            estimated_cost_bps: dec!(8),
+            factor_score_bps: dec!(12),
+            edge_estimate: None,
             notional_usd: dec!(1200),
             annualized_yield_pct: None,
             legs: Vec::new(),
@@ -2570,6 +2636,7 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         mgr.record_hedged_opportunity_entry_with_leverage(&opp, &rep, &store, dec!(5.0));
         assert_eq!(mgr.open_count(), 1);
@@ -2646,13 +2713,17 @@ mod tests {
                     filled_qty: fill_qty,
                     avg_fill_price: dec!(2050),
                     fee_usd: dec!(0.25),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: req.is_rollback,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some(format!("dir-exit-{idx}")),
                     error: None,
                     latency_us: 50,
+                    execution_microstructure: None,
                 }
             }
         }
@@ -2667,15 +2738,16 @@ mod tests {
             mgr.attach_persist_hook(wal.position_persist_hook().unwrap());
 
             let opp = ArbitrageOpportunity {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                 id: Uuid::new_v4(),
                 strategy: StrategyKind::Spatial,
-                algorithm: Some(crate::types::AlgorithmId::QuantOfiLeadLag),
+                algorithm: crate::types::AlgorithmId::QuantOfiLeadLag,
                 route_key: "quant_ofi:ETH/USDT:binance:long".into(),
                 summary: "Quant OFI Long".into(),
-                gross_edge_bps: dec!(20),
-                estimated_fees_bps: dec!(8),
-                net_edge_bps: dec!(12),
-                expected_profit_usd: dec!(4.8),
+                raw_spread_bps: dec!(20),
+                estimated_cost_bps: dec!(8),
+                factor_score_bps: dec!(12),
+                edge_estimate: None,
                 notional_usd: dec!(4000),
                 annualized_yield_pct: None,
                 legs: vec![crate::types::PlannedLeg {
@@ -2693,16 +2765,21 @@ mod tests {
                 intent_kind: crate::types::OpportunityIntentKind::Entry,
                 exit_plan: None,
                 cost_breakdown: None,
+                cost_estimate: None,
             };
             let rep = ExecutionReport {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                 execution_id: Uuid::new_v4(),
                 execution_instance_id: Some("inst-quant-sub9".into()),
                 opportunity_id: opp.id,
+                round_trip_id: Uuid::new_v4(),
+                execution_role: crate::types::ExecutionRole::Entry,
+                cost_model_version: None,
                 strategy: StrategyKind::Spatial,
                 summary: "Quant OFI".into(),
                 status: ExecutionStatus::Filled,
                 notional_usd: dec!(4000),
-                expected_profit_usd: dec!(4.8),
+                calibrated_ev_usd: None,
                 realized_pnl_usd: dec!(-0.8),
                 total_fees_usd: dec!(0.8),
                 leg_results: vec![LegExecutionResult {
@@ -2715,13 +2792,17 @@ mod tests {
                     filled_qty: dec!(2.0),
                     avg_fill_price: dec!(2000),
                     fee_usd: dec!(0.8),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("entry-1".into()),
                     error: None,
                     latency_us: 40,
+                    execution_microstructure: None,
                 }],
                 rollback_results: Vec::new(),
                 total_latency_us: 40,
@@ -2833,13 +2914,17 @@ mod tests {
                         filled_qty: Decimal::ZERO,
                         avg_fill_price: Decimal::ZERO,
                         fee_usd: Decimal::ZERO,
+                        authoritative_fee_usd: None,
                         fee_in_base_qty: Decimal::ZERO,
+                        account_id: None,
+                        quote_to_usd_fx: Some(Decimal::ONE),
                         success: false,
                         is_rollback: false,
                         certainty: OrderDeliveryCertainty::AmbiguousTimeout,
                         exchange_order_id: None,
                         error: Some("gateway 504 timeout".into()),
                         latency_us: 1200,
+                        execution_microstructure: None,
                     };
                 }
                 let fill_qty = if !req.is_rollback && leg_index == 0 {
@@ -2859,13 +2944,17 @@ mod tests {
                     filled_qty: fill_qty,
                     avg_fill_price: dec!(2005),
                     fee_usd: dec!(0.3),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: req.is_rollback,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some(format!("oid-{leg_index}")),
                     error: None,
                     latency_us: 60,
+                    execution_microstructure: None,
                 }
             }
 
@@ -2967,15 +3056,16 @@ mod tests {
         let mgr = PositionManager::new_in_memory();
         let now_ms = Utc::now().timestamp_millis();
         let opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(crate::types::AlgorithmId::QuantOfiLeadLag),
+            algorithm: crate::types::AlgorithmId::QuantOfiLeadLag,
             route_key: "quant_ofi:AAVE/USDT:hyperliquid:short".to_string(),
             summary: "Quant OFI Short AAVE/USDT".to_string(),
-            gross_edge_bps: dec!(18.6),
-            estimated_fees_bps: dec!(9.0),
-            net_edge_bps: dec!(9.6),
-            expected_profit_usd: dec!(0.24),
+            raw_spread_bps: dec!(18.6),
+            estimated_cost_bps: dec!(9.0),
+            factor_score_bps: dec!(9.6),
+            edge_estimate: None,
             notional_usd: dec!(25.16),
             annualized_yield_pct: None,
             legs: vec![crate::types::PlannedLeg {
@@ -2993,16 +3083,21 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         let rep = ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: Some("live-tyo-hl-bn-quant-ofi".to_string()),
             opportunity_id: opp.id,
+            round_trip_id: Uuid::new_v4(),
+            execution_role: crate::types::ExecutionRole::Entry,
+            cost_model_version: None,
             strategy: StrategyKind::Spatial,
             summary: "AAVE/USDT short entry".to_string(),
             status: ExecutionStatus::Filled,
             notional_usd: dec!(25.16),
-            expected_profit_usd: dec!(0.24),
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(-0.0113),
             total_fees_usd: dec!(0.0113),
             total_latency_us: 15_000,
@@ -3016,13 +3111,17 @@ mod tests {
                 filled_qty: dec!(0.28),
                 avg_fill_price: dec!(89.866),
                 fee_usd: dec!(0.0113),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("634255895465".to_string()),
                 error: None,
                 latency_us: 15_000,
+                execution_microstructure: None,
             }],
             rollback_results: Vec::new(),
             notes: String::new(),
@@ -3079,13 +3178,17 @@ mod tests {
                     filled_qty: req.quantity,
                     avg_fill_price: fill_px,
                     fee_usd: dec!(0.01),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some(format!("exit-{}", req.client_order_id)),
                     error: None,
                     latency_us: 500,
+                    execution_microstructure: None,
                 }
             }
         }
@@ -3109,16 +3212,17 @@ mod tests {
         ));
 
         let opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(crate::types::AlgorithmId::QuantPairMeanReversion),
+            algorithm: crate::types::AlgorithmId::QuantPairMeanReversion,
             route_key: "quant_pair_mr:OP/USDT:ARB/USDT:binance".to_string(),
             summary: "Pair MR Long OP / Short ARB".to_string(),
-            gross_edge_bps: dec!(18.0),
-            estimated_fees_bps: dec!(8.0),
-            net_edge_bps: dec!(10.0),
+            raw_spread_bps: dec!(18.0),
+            estimated_cost_bps: dec!(8.0),
+            factor_score_bps: dec!(10.0),
+            edge_estimate: None,
             notional_usd: dec!(50.0),
-            expected_profit_usd: dec!(0.05),
             annualized_yield_pct: None,
             legs: vec![
                 crate::types::PlannedLeg {
@@ -3148,17 +3252,22 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         let exec_id = Uuid::new_v4();
         let rep = ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: exec_id,
             opportunity_id: opp.id,
+            round_trip_id: Uuid::new_v4(),
+            execution_role: crate::types::ExecutionRole::Entry,
+            cost_model_version: None,
             execution_instance_id: Some("live-pair-mr".to_string()),
             strategy: StrategyKind::Spatial,
             status: ExecutionStatus::Filled,
             summary: "Filled 2-leg pair".to_string(),
             notional_usd: dec!(50.0),
-            expected_profit_usd: dec!(0.05),
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(-0.02),
             total_fees_usd: dec!(0.02),
             total_latency_us: 1200,
@@ -3173,13 +3282,17 @@ mod tests {
                     filled_qty: dec!(12.5),
                     avg_fill_price: dec!(2.00),
                     fee_usd: dec!(0.01),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("op-1".to_string()),
                     error: None,
                     latency_us: 1000,
+                    execution_microstructure: None,
                 },
                 LegExecutionResult {
                     leg_index: 1,
@@ -3191,13 +3304,17 @@ mod tests {
                     filled_qty: dec!(25.0),
                     avg_fill_price: dec!(1.00),
                     fee_usd: dec!(0.01),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("arb-1".to_string()),
                     error: None,
                     latency_us: 1100,
+                    execution_microstructure: None,
                 },
             ],
             rollback_results: Vec::new(),
@@ -3268,13 +3385,17 @@ mod tests {
                     filled_qty: req.quantity,
                     avg_fill_price: dec!(100.45),
                     fee_usd: dec!(0.045),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some("exit-trail".to_string()),
                     error: None,
                     latency_us: 400,
+                    execution_microstructure: None,
                 }
             }
         }
@@ -3300,32 +3421,38 @@ mod tests {
         ));
         let mgr = PositionManager::new_in_memory();
         let opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(crate::types::AlgorithmId::QuantMtfTrendTrailing),
+            algorithm: crate::types::AlgorithmId::QuantMtfTrendTrailing,
             route_key: "quant_mtf_cta:SOL/USDT:hyperliquid:long".to_string(),
             summary: "MTF CTA Long".to_string(),
-            gross_edge_bps: dec!(60.0),
-            estimated_fees_bps: dec!(9.0),
-            net_edge_bps: dec!(51.0),
+            raw_spread_bps: dec!(60.0),
+            estimated_cost_bps: dec!(9.0),
+            factor_score_bps: dec!(51.0),
+            edge_estimate: None,
             notional_usd: dec!(100),
-            expected_profit_usd: dec!(0.51),
             annualized_yield_pct: None,
             legs: vec![],
             detected_at_ms: now_ms,
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         let open_rep = ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: Some("live-tyo-hl-swing-signal".to_string()),
             opportunity_id: opp.id,
+            round_trip_id: Uuid::new_v4(),
+            execution_role: crate::types::ExecutionRole::Entry,
+            cost_model_version: None,
             strategy: StrategyKind::Dislocation,
             summary: "open".to_string(),
             status: ExecutionStatus::Filled,
             notional_usd: dec!(100),
-            expected_profit_usd: dec!(0.51),
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(-0.045),
             total_fees_usd: dec!(0.045),
             total_latency_us: 10_000,
@@ -3339,13 +3466,17 @@ mod tests {
                 filled_qty: dec!(1.0),
                 avg_fill_price: dec!(100.00),
                 fee_usd: dec!(0.045),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("e1".to_string()),
                 error: None,
                 latency_us: 10_000,
+                execution_microstructure: None,
             }],
             rollback_results: vec![],
             notes: String::new(),
@@ -3413,13 +3544,17 @@ mod tests {
                     filled_qty: req.quantity,
                     avg_fill_price: dec!(80.00),
                     fee_usd: dec!(0.01),
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     exchange_order_id: Some("force-exit-1".to_string()),
                     success: true,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     is_rollback: false,
                     error: None,
                     latency_us: 1000,
+                    execution_microstructure: None,
                 }
             }
         }
@@ -3441,7 +3576,7 @@ mod tests {
             opening_strategy_id: Some("live-tyo-hl-quant-bb-fade".to_string()),
             scoped_accounts: BTreeMap::new(),
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(AlgorithmId::QuantBollingerLimitFade),
+            algorithm: AlgorithmId::QuantBollingerLimitFade,
             exit_plan: None,
             route_key: "quant_bb_fade:hyperliquid:LTC/USDT:LONG".to_string(),
             exchange: ExchangeId::Hyperliquid,
@@ -3568,16 +3703,17 @@ mod tests {
             rep.leg_results[0].avg_fill_price = dec!(2000);
             rep.leg_results[1].avg_fill_price = dec!(2005);
             let opp = ArbitrageOpportunity {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                 id: rep.opportunity_id,
                 strategy: strat,
-                algorithm: Some(algo),
+                algorithm: algo,
                 route_key: rk.to_string(),
                 summary: format!("{algo:?}"),
-                gross_edge_bps: dec!(25),
-                estimated_fees_bps: dec!(8),
-                net_edge_bps: dec!(17),
+                raw_spread_bps: dec!(25),
+                estimated_cost_bps: dec!(8),
+                factor_score_bps: dec!(17),
+                edge_estimate: None,
                 notional_usd: dec!(2000),
-                expected_profit_usd: dec!(3.4),
                 annualized_yield_pct: None,
                 legs: vec![
                     crate::types::PlannedLeg {
@@ -3607,6 +3743,7 @@ mod tests {
                 intent_kind: crate::types::OpportunityIntentKind::Entry,
                 exit_plan: ExitPlan::derive_for_opportunity(algo, dec!(17), Some(dec!(25)), dec!(8)),
                 cost_breakdown: None,
+                cost_estimate: None,
             };
             mgr.record_hedged_opportunity_entry(&opp, &rep, &store);
             assert_eq!(mgr.open_count(), 1, "{algo:?} must register in PositionManager");
@@ -3709,13 +3846,17 @@ mod tests {
                     filled_qty: Decimal::ZERO,
                     avg_fill_price: Decimal::ZERO,
                     fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
                     success: false,
                     is_rollback: false,
                     certainty: OrderDeliveryCertainty::AmbiguousTimeout,
                     exchange_order_id: None,
                     error: Some("504 timeout".into()),
                     latency_us: 1000,
+                    execution_microstructure: None,
                 }
             }
 
@@ -3754,7 +3895,7 @@ mod tests {
             opening_strategy_id: Some("inst-ambig".into()),
             scoped_accounts: BTreeMap::new(),
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(AlgorithmId::QuantObiReversal),
+            algorithm: AlgorithmId::QuantObiReversal,
             exit_plan: ExitPlan::derive_for_opportunity(
                 AlgorithmId::QuantObiReversal,
                 dec!(10.0),

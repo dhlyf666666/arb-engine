@@ -104,7 +104,10 @@ fn execution_record(execution: &ExecutionReport) -> Value {
         "strategy": execution.strategy,
         "summary": execution.summary,
         "notional_usd": execution.notional_usd,
-        "expected_profit_usd": execution.expected_profit_usd,
+        "round_trip_id": execution.round_trip_id,
+        "execution_role": execution.execution_role,
+        "cost_model_version": execution.cost_model_version,
+        "calibrated_ev_usd": execution.calibrated_ev_usd,
         "legs": legs,
         "status": execution.status,
         "total_latency_us": execution.total_latency_us,
@@ -133,11 +136,12 @@ fn strategy_activity(view: InstanceLiveMonitorView) -> Value {
                 "summary": candidate.summary,
                 "legs": candidate.legs,
                 "detected_at_ms": candidate.detected_at_ms,
-                "gross_edge_bps": candidate.gross_edge_bps,
-                "estimated_fees_bps": candidate.estimated_fees_bps,
-                "net_edge_bps": candidate.net_edge_bps,
+                "raw_spread_bps": candidate.raw_spread_bps,
+                "estimated_cost_bps": candidate.estimated_cost_bps,
+                "factor_score_bps": candidate.factor_score_bps,
+                "edge_estimate": candidate.edge_estimate,
                 "notional_usd": candidate.notional_usd,
-                "expected_profit_usd": candidate.expected_profit_usd,
+                "calibrated_ev_usd": candidate.calibrated_ev_usd(),
             })
         })
         .collect();
@@ -488,17 +492,46 @@ mod tests {
     /// 回滚单也按真实执行实例关联。不同账户使用相同订单号时保留未归属。
     #[test]
     fn rollback_order_requires_unique_account_and_owner() {
+        let exec_id = uuid::Uuid::new_v4();
         let mut report: ExecutionReport = serde_json::from_value(json!({
-            "execution_id": uuid::Uuid::new_v4(), "opportunity_id": uuid::Uuid::new_v4(),
-            "strategy": "funding_rate", "summary": "", "status": "rolled_back", "notional_usd": "1",
-            "expected_profit_usd": "0", "realized_pnl_usd": "0", "total_fees_usd": "0",
-            "leg_results": [], "total_latency_us": 1, "timestamp_ms": 1, "notes": "",
+            "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
+            "execution_id": exec_id,
+            "opportunity_id": uuid::Uuid::new_v4(),
+            "round_trip_id": exec_id,
+            "execution_role": "rollback",
+            "strategy": "funding_rate",
+            "summary": "",
+            "status": "rolled_back",
+            "notional_usd": "1",
+            "realized_pnl_usd": "0",
+            "total_fees_usd": "0",
+            "leg_results": [],
+            "total_latency_us": 1,
+            "timestamp_ms": 1,
+            "notes": "",
             "rollback_results": [{
-                "leg_index": 0, "exchange": "binance", "symbol": "OP/USDT", "instrument": "perp",
-                "side": "sell", "requested_qty": "1", "filled_qty": "1", "avg_fill_price": "1",
-                "fee_usd": "0", "success": true, "is_rollback": true, "exchange_order_id": "42", "latency_us": 1
+                "leg_index": 0,
+                "exchange": "binance",
+                "symbol": "OP/USDT",
+                "instrument": "perp",
+                "side": "sell",
+                "requested_qty": "1",
+                "filled_qty": "1",
+                "avg_fill_price": "1",
+                "fee_usd": "0",
+                "fee_in_base_qty": "0",
+                "authoritative_fee_usd": null,
+                "quote_to_usd_fx": "1",
+                "success": true,
+                "is_rollback": true,
+                "exchange_order_id": "42",
+                "account_id": null,
+                "certainty": "confirmed",
+                "error": null,
+                "latency_us": 1
             }]
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(report.execution_instance_id.is_none());
         report.execution_instance_id = Some("carry".into());
         let trade = |account: &str| {
@@ -527,22 +560,41 @@ mod tests {
     /// 核验单腿永续实仓与历史平仓按同账户已核验成交归属，不串用其他账户，且执行/候选摘要字段完整保留。
     #[test]
     fn single_leg_position_attribution_and_rich_records_preserve_fields() {
+        let exec_id = uuid::Uuid::new_v4();
         let report: ExecutionReport = serde_json::from_value(json!({
-            "execution_id": uuid::Uuid::new_v4(),
+            "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
+            "execution_id": exec_id,
             "execution_instance_id": "live-bb-fade",
             "opportunity_id": uuid::Uuid::new_v4(),
+            "round_trip_id": exec_id,
+            "execution_role": "entry",
             "strategy": "dislocation",
             "summary": "[通道极值接针] ARB/USDT Buy Hyperliquid",
             "status": "filled",
             "notional_usd": "25.00",
-            "expected_profit_usd": "0.05",
+            "calibrated_ev_usd": "0.05",
             "realized_pnl_usd": "-0.01",
             "total_fees_usd": "0.01",
             "leg_results": [{
-                "leg_index": 0, "exchange": "hyperliquid", "symbol": "ARB/USDT", "instrument": "perp",
-                "side": "buy", "requested_qty": "80", "filled_qty": "80", "avg_fill_price": "0.3125",
-                "fee_usd": "0.01", "success": true, "is_rollback": false,
-                "exchange_order_id": "hl-99", "latency_us": 420
+                "leg_index": 0,
+                "exchange": "hyperliquid",
+                "symbol": "ARB/USDT",
+                "instrument": "perp",
+                "side": "buy",
+                "requested_qty": "80",
+                "filled_qty": "80",
+                "avg_fill_price": "0.3125",
+                "fee_usd": "0.01",
+                "fee_in_base_qty": "0",
+                "authoritative_fee_usd": null,
+                "quote_to_usd_fx": "1",
+                "success": true,
+                "is_rollback": false,
+                "exchange_order_id": "hl-99",
+                "account_id": null,
+                "certainty": "confirmed",
+                "error": null,
+                "latency_us": 420
             }],
             "rollback_results": [],
             "total_latency_us": 420,

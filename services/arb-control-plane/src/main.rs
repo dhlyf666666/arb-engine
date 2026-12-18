@@ -57,6 +57,14 @@ struct CliArgs {
     /// Delegate 6-venue periodic REST balance/ledger/catalog polling to standalone `arb-reconciler` (:9092)
     #[arg(long, default_value_t = false)]
     external_reconciler: bool,
+
+    /// One-shot idempotent rebuild of canonical round-trip ledger (`arb_v7_round_trips*`) from historical executions & funding events
+    #[arg(long, default_value_t = false)]
+    rebuild_round_trip_ledger: bool,
+
+    /// Optional UTC millisecond lower bound for `--rebuild-round-trip-ledger`
+    #[arg(long)]
+    from: Option<i64>,
 }
 
 /// 启动控制面异步网关，固定分配 6 个 Tokio 工作线程以保障 2 核云主机上高并发内部遥测与外部管理请求互不饥饿。
@@ -86,6 +94,13 @@ async fn main() -> Result<()> {
         ArbitrageEngine::try_new_with_persistence_async(config_mgr.clone(), Some(&data_dir))
             .await?;
     engine.observability.install_global_panic_hook();
+
+    if args.rebuild_round_trip_ledger {
+        let report = engine.rebuild_round_trip_ledger(args.from)?;
+        engine.db.flush_pending_writes_async().await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
 
     let keep_demo_users = std::env::var("ARB_SEED_DEMO_USERS")
         .ok()

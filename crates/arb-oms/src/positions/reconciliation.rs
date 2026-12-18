@@ -488,9 +488,13 @@ impl PositionManager {
             });
         let Some(ref_px) = ref_px_opt else {
             return ExecutionReport {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                 execution_id: Uuid::new_v4(),
                 execution_instance_id: alert.opening_strategy_ids.first().cloned(),
                 opportunity_id: alert.position_id,
+                round_trip_id: alert.position_id,
+                execution_role: crate::types::ExecutionRole::Rollback,
+                cost_model_version: None,
                 strategy: StrategyKind::FundingRate,
                 summary: format!(
                     "{} Asymmetric ADL Unwind Aborted (missing valid market/entry price on {})",
@@ -498,7 +502,7 @@ impl PositionManager {
                 ),
                 status: ExecutionStatus::RollbackFailed,
                 notional_usd: Decimal::ZERO,
-                expected_profit_usd: Decimal::ZERO,
+                calibrated_ev_usd: None,
                 realized_pnl_usd: Decimal::ZERO,
                 total_fees_usd: Decimal::ZERO,
                 leg_results: Vec::new(),
@@ -539,11 +543,13 @@ impl PositionManager {
             order_type: OrderType::IocLimit,
             quantity: target_qty,
             limit_price: Some(collar_px),
+            decision_expected_price: None,
             is_rollback: true,
             reduce_only: alert.surviving_instrument == InstrumentType::Perp,
         };
         let res = Self::execute_scoped_exit_leg(
             &executor,
+            Some(store),
             vault,
             &alert.scoped_accounts,
             0,
@@ -582,9 +588,13 @@ impl PositionManager {
             .map(|rate| (res.filled_qty.max(target_qty) * ref_px * rate).round_dp(2))
             .unwrap_or(Decimal::ZERO);
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: alert.opening_strategy_ids.first().cloned(),
             opportunity_id: alert.position_id,
+            round_trip_id: alert.position_id,
+            execution_role: crate::types::ExecutionRole::Exit,
+            cost_model_version: None,
             strategy: StrategyKind::FundingRate,
             summary: format!(
                 "{} Asymmetric ADL Surviving-Leg Unwind ({:?} {} qty={}, ok={})",
@@ -600,7 +610,7 @@ impl PositionManager {
                 ExecutionStatus::RollbackFailed
             },
             notional_usd: notional,
-            expected_profit_usd: Decimal::ZERO,
+            calibrated_ev_usd: None,
             realized_pnl_usd: (-res.fee_usd).round_dp(4),
             total_fees_usd: res.fee_usd.round_dp(4),
             leg_results: vec![res],
@@ -669,7 +679,7 @@ impl PositionManager {
             short_exchange: Some(short_ex),
             long_instrument: InstrumentType::Perp,
             position_archetype: "cross_perp_funding".to_string(),
-            algorithm: Some(AlgorithmId::CrossPerpFundingArb),
+            algorithm: AlgorithmId::CrossPerpFundingArb,
             exit_plan: None,
             target_exit_basis_bps: None,
             symbol: sym.to_string(),

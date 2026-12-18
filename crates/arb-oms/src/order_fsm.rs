@@ -116,6 +116,7 @@ impl OrderFsmRecord {
             order_type: self.order_type,
             quantity: self.requested_qty,
             limit_price: self.limit_price,
+            decision_expected_price: None,
             is_rollback: self.is_rollback,
             reduce_only: self.reduce_only,
         }
@@ -414,6 +415,7 @@ mod tests {
             order_type: OrderType::IocLimit,
             quantity: dec!(0.10),
             limit_price: Some(dec!(95000)),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };

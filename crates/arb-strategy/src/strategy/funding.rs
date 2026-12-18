@@ -532,9 +532,10 @@ impl FundingRateStrategy {
         let saved_loss_24h_bps = (-effective_adverse_hourly_bps * dec!(24)).round_dp(2);
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::FundingRate,
-            algorithm: Some(algo),
+            algorithm: algo,
             route_key,
             summary: format!(
                 "{} Negative Funding Flip Exit: Close Long {:?} {} + Close Short {:?} {} (Net carry {:+.2} bps/h, {:+.1}% APR)",
@@ -546,11 +547,11 @@ impl FundingRateStrategy {
                 net_hourly_bps,
                 flipped_apr_pct
             ),
-            gross_edge_bps: saved_loss_24h_bps,
-            estimated_fees_bps: Decimal::ZERO,
-            net_edge_bps: saved_loss_24h_bps,
+            raw_spread_bps: saved_loss_24h_bps,
+            estimated_cost_bps: Decimal::ZERO,
+            factor_score_bps: saved_loss_24h_bps,
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd: Decimal::ZERO,
             annualized_yield_pct: Some(flipped_apr_pct),
             legs: vec![
                 build_funding_leg(
@@ -578,6 +579,7 @@ impl FundingRateStrategy {
             intent_kind: OpportunityIntentKind::ReduceOnlyExit,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -632,7 +634,7 @@ impl FundingRateStrategy {
             }
         }
 
-        opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        opportunities.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         opportunities
     }
 
@@ -770,13 +772,13 @@ impl FundingRateStrategy {
             interval_hours,
             hold_hrs,
         ) + favorable_basis_bps;
-        let net_edge_bps = expected_carry_bps - total_friction_bps;
-        if !cost.passes_conservative_net_edge_gate(net_edge_bps) {
+        let factor_score_bps = expected_carry_bps - total_friction_bps;
+        if !cost.passes_conservative_net_edge_gate(factor_score_bps) {
             return None;
         }
 
         // 严格基于多日衰减后净收益扣除全口径 VIP0/BBO/资金占用成本后的净年化收益率
-        let net_apr_pct = ((net_edge_bps / hold_hrs) / dec!(100)) * dec!(24) * dec!(365);
+        let net_apr_pct = ((factor_score_bps / hold_hrs) / dec!(100)) * dec!(24) * dec!(365);
         let min_apr = ctx
             .cfg
             .min_annualized_yield_pct
@@ -786,11 +788,11 @@ impl FundingRateStrategy {
         }
 
         let actual_notional = spot_notional_usd.round_dp(2);
-        let expected_profit_usd = (actual_notional * (net_edge_bps / BPS_SCALE)).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::FundingRate,
-            algorithm: Some(AlgorithmId::DerivativesFundingLifecycle),
+            algorithm: AlgorithmId::DerivativesFundingLifecycle,
             route_key: format!("funding:{}:{}", ex.as_str(), symbol),
             summary: format!(
                 "{} {} Cash & Carry ({}h): Long Spot @ {} / Short Perp @ {} (Pred {:.2} bps/{}h, {:.1}% Net APR, +{:.2} bps net vs {:.2} bps cost)",
@@ -802,14 +804,14 @@ impl FundingRateStrategy {
                 funding_bps,
                 interval_hours,
                 net_apr_pct,
-                net_edge_bps,
+                factor_score_bps,
                 total_friction_bps
             ),
-            gross_edge_bps: expected_carry_bps.round_dp(2),
-            estimated_fees_bps: total_friction_bps.round_dp(2),
-            net_edge_bps: net_edge_bps.round_dp(2),
+            raw_spread_bps: expected_carry_bps.round_dp(2),
+            estimated_cost_bps: total_friction_bps.round_dp(2),
+            factor_score_bps: factor_score_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd: actual_notional,
-            expected_profit_usd,
             annualized_yield_pct: Some(net_apr_pct.round_dp(2)),
             legs: vec![
                 build_funding_leg(
@@ -837,11 +839,12 @@ impl FundingRateStrategy {
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: ExitPlan::derive_for_opportunity(
                 AlgorithmId::DerivativesFundingLifecycle,
-                net_edge_bps,
+                factor_score_bps,
                 Some(basis_bps),
                 cost.explicit_fee_bps(),
             ),
             cost_breakdown: Some(cost),
+            cost_estimate: None,
         })
     }
 
@@ -1033,13 +1036,13 @@ impl FundingRateStrategy {
             adverse_selection_bps: Decimal::ZERO,
         };
         let round_trip_friction_bps = cost.total_bps();
-        let net_edge_bps = expected_carry_bps - round_trip_friction_bps;
-        if !cost.passes_conservative_net_edge_gate(net_edge_bps) {
+        let factor_score_bps = expected_carry_bps - round_trip_friction_bps;
+        if !cost.passes_conservative_net_edge_gate(factor_score_bps) {
             return None;
         }
 
         // 严格基于双腿净资金费率差扣除全周期手续费与冲击摊销后的净年化收益率
-        let net_hourly_after_fees_bps = net_edge_bps / hold_hrs;
+        let net_hourly_after_fees_bps = factor_score_bps / hold_hrs;
         let net_apr_pct = (net_hourly_after_fees_bps / dec!(100)) * dec!(24) * dec!(365);
         let min_diff_apr = (ctx.cfg.min_annualized_yield_pct * CROSS_PERP_THRESHOLD_RATIO)
             .max(MIN_NET_FUNDING_APR_FLOOR_PCT);
@@ -1054,11 +1057,11 @@ impl FundingRateStrategy {
                 ""
             };
         let actual_notional = long_notional_usd.round_dp(2);
-        let expected_profit_usd = (actual_notional * (net_edge_bps / BPS_SCALE)).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::FundingRate,
-            algorithm: Some(AlgorithmId::CrossPerpFundingArb),
+            algorithm: AlgorithmId::CrossPerpFundingArb,
             route_key: format!(
                 "cross_funding:{}:{}:{}",
                 symbol,
@@ -1078,11 +1081,11 @@ impl FundingRateStrategy {
                 diff_8h_bps,
                 net_apr_pct
             ),
-            gross_edge_bps: expected_carry_bps.round_dp(2),
-            estimated_fees_bps: round_trip_friction_bps.round_dp(2),
-            net_edge_bps: net_edge_bps.round_dp(2),
+            raw_spread_bps: expected_carry_bps.round_dp(2),
+            estimated_cost_bps: round_trip_friction_bps.round_dp(2),
+            factor_score_bps: factor_score_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd: actual_notional,
-            expected_profit_usd,
             annualized_yield_pct: Some(net_apr_pct.round_dp(2)),
             legs: vec![
                 build_funding_leg(
@@ -1110,11 +1113,12 @@ impl FundingRateStrategy {
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: ExitPlan::derive_for_opportunity(
                 AlgorithmId::CrossPerpFundingArb,
-                net_edge_bps,
+                factor_score_bps,
                 Some(entry_spread_bps),
                 cost.explicit_fee_bps(),
             ),
             cost_breakdown: Some(cost),
+            cost_estimate: None,
         })
     }
 

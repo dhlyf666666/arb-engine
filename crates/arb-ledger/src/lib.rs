@@ -2,13 +2,23 @@
 
 pub mod realized;
 pub mod reconciler_rpc;
+pub mod round_trip;
 pub mod venue_hyperliquid;
 pub mod venues_cex;
 
-pub use realized::{Scope, Settlement};
+pub use realized::{
+    compute_spot_realized_trading_pnl_window, ExchangeFundingRecord, Scope, Settlement,
+    TimedSettlementEntry,
+};
 pub use reconciler_rpc::{
     ReconcilerAccountPullPayload, ReconcilerReportAck, ReconcilerReportRequest,
     ReconcilerSyncTarget, ReconcilerTargetsResponse,
+};
+pub use round_trip::{
+    compute_canonical_round_trip, AccountReconciliationReport, AuthoritativeFundingEvent,
+    CanonicalRoundTrip, CanonicalRoundTripLedger, HistoricalRebuildInput,
+    InstanceCanonicalProjection, LedgerIngestError, LedgerRebuildReport, RoundTripExecutionLink,
+    RoundTripStatus,
 };
 pub use venue_hyperliquid::{
     parse_hyperliquid_historical_orders, parse_hyperliquid_open_orders,

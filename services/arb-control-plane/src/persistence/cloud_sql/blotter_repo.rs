@@ -28,8 +28,8 @@ pub(super) struct PreparedOppRow {
     pub ts: i64,
     pub strat: String,
     pub route: String,
-    pub edge: Decimal,
-    pub profit: Decimal,
+    pub factor_score: Decimal,
+    pub calibrated_ev: Option<Decimal>,
     pub payload: Value,
 }
 
@@ -91,8 +91,8 @@ fn partition_and_dedup_wal_rows(
                             ts: o.detected_at_ms,
                             strat: format!("{:?}", o.strategy).to_lowercase(),
                             route: o.route_key.clone(),
-                            edge: o.net_edge_bps,
-                            profit: o.expected_profit_usd,
+                            factor_score: o.factor_score_bps,
+                            calibrated_ev: o.calibrated_ev_usd(),
                             payload,
                         });
                     }
@@ -164,7 +164,7 @@ impl CloudSqlPool {
         self.ensure_pg_partition_for_ts(opp.detected_at_ms).await;
         let payload = serde_json::to_value(opp)?;
         sqlx::query(
-            "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, expected_profit_usd, payload)
+            "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, factor_score_bps, calibrated_ev_usd, payload)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (detected_at_ms, opportunity_id) DO NOTHING",
         )
@@ -172,8 +172,8 @@ impl CloudSqlPool {
         .bind(opp.detected_at_ms)
         .bind(format!("{:?}", opp.strategy).to_lowercase())
         .bind(&opp.route_key)
-        .bind(opp.net_edge_bps)
-        .bind(opp.expected_profit_usd)
+        .bind(opp.factor_score_bps)
+        .bind(opp.calibrated_ev_usd())
         .bind(&payload)
         .execute(&self.pool)
         .await?;
@@ -182,6 +182,9 @@ impl CloudSqlPool {
 
     pub fn insert_execution(&self, report: &ExecutionReport) -> Result<()> {
         let mut guard = self.cache.write();
+        guard
+            .all_executions
+            .insert(report.execution_id, report.clone());
         guard.recent_executions.insert(0, report.clone());
         guard.recent_executions.truncate(2000);
         drop(guard);
@@ -195,6 +198,23 @@ impl CloudSqlPool {
     pub async fn insert_wal_batch_async(&self, batch: &[WalPersistenceOp]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
+        }
+        {
+            let mut guard = self.cache.write();
+            for op in batch {
+                if let WalPersistenceOp::Execution(r) = op {
+                    let rep = (**r).clone();
+                    guard.all_executions.insert(rep.execution_id, rep.clone());
+                    if !guard
+                        .recent_executions
+                        .iter()
+                        .any(|e| e.execution_id == rep.execution_id)
+                    {
+                        guard.recent_executions.insert(0, rep);
+                    }
+                }
+            }
+            guard.recent_executions.truncate(2000);
         }
         let (execs, audits, opps) = partition_and_dedup_wal_rows(batch);
         if execs.is_empty() && audits.is_empty() && opps.is_empty() {
@@ -243,15 +263,15 @@ impl CloudSqlPool {
                 }
                 for chunk in opps.chunks(MAX_WAL_MULTI_ROW_CHUNK) {
                     let mut qb = QueryBuilder::new(
-                        "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, expected_profit_usd, payload) ",
+                        "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, factor_score_bps, calibrated_ev_usd, payload) ",
                     );
                     qb.push_values(chunk, |mut b, r| {
                         b.push_bind(&r.id)
                             .push_bind(r.ts)
                             .push_bind(&r.strat)
                             .push_bind(&r.route)
-                            .push_bind(r.edge)
-                            .push_bind(r.profit)
+                            .push_bind(r.factor_score)
+                            .push_bind(r.calibrated_ev)
                             .push_bind(&r.payload);
                     });
                     qb.push(" ON CONFLICT (detected_at_ms, opportunity_id) DO NOTHING");
@@ -389,7 +409,7 @@ impl CloudSqlPool {
         let evacuated = sqlx::query(
             "DELETE FROM ONLY arb_v7_opportunities_default
              WHERE detected_at_ms >= $1 AND detected_at_ms < $2
-             RETURNING opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, expected_profit_usd, payload",
+             RETURNING opportunity_id, detected_at_ms, strategy, route_key, factor_score_bps, calibrated_ev_usd, payload",
         )
         .bind(start_ms)
         .bind(end_ms)
@@ -410,7 +430,7 @@ impl CloudSqlPool {
             let profit = row.try_get::<Decimal, _>(5).unwrap_or(Decimal::ZERO);
             let payload = row.try_get::<Value, _>(6).unwrap_or(Value::Null);
             sqlx::query(
-                "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, net_edge_bps, expected_profit_usd, payload)
+                "INSERT INTO arb_v7_opportunities (opportunity_id, detected_at_ms, strategy, route_key, factor_score_bps, calibrated_ev_usd, payload)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (detected_at_ms, opportunity_id) DO NOTHING",
             )
@@ -549,8 +569,386 @@ impl CloudSqlPool {
             guard.alerts.clear();
             guard.audits.clear();
             guard.config_versions.clear();
+            guard.round_trips.clear();
+            guard.round_trip_funding_events.clear();
         }
         self.enqueue_mutation(AsyncPgMutation::ClearRuntimeHistory);
         Ok(())
+    }
+
+    pub(super) async fn upsert_round_trip_pg_async(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        link: Option<&arb_ledger::RoundTripExecutionLink>,
+    ) -> Result<()> {
+        let payload = serde_json::to_value(rt)?;
+        sqlx::query(
+            "INSERT INTO arb_v7_round_trips (
+                round_trip_id, instance_id, algorithm, symbol, side, status,
+                opened_at_ms, closed_at_ms, entry_notional_usd, exit_notional_usd,
+                price_pnl_usd, fee_usd, funding_usd, fx_pnl_usd, net_pnl_usd,
+                funding_settlements_count, close_reason, cost_model_version,
+                ambiguity_reason, payload, created_at_ms, updated_at_ms
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10,
+                $11, $12, $13, $14, $15,
+                $16, $17, $18,
+                $19, $20, $21, $22
+             )
+             ON CONFLICT (round_trip_id) DO UPDATE SET
+                instance_id = EXCLUDED.instance_id,
+                algorithm = EXCLUDED.algorithm,
+                symbol = EXCLUDED.symbol,
+                side = EXCLUDED.side,
+                status = EXCLUDED.status,
+                opened_at_ms = EXCLUDED.opened_at_ms,
+                closed_at_ms = EXCLUDED.closed_at_ms,
+                entry_notional_usd = EXCLUDED.entry_notional_usd,
+                exit_notional_usd = EXCLUDED.exit_notional_usd,
+                price_pnl_usd = EXCLUDED.price_pnl_usd,
+                fee_usd = EXCLUDED.fee_usd,
+                funding_usd = EXCLUDED.funding_usd,
+                fx_pnl_usd = EXCLUDED.fx_pnl_usd,
+                net_pnl_usd = EXCLUDED.net_pnl_usd,
+                funding_settlements_count = EXCLUDED.funding_settlements_count,
+                close_reason = EXCLUDED.close_reason,
+                cost_model_version = EXCLUDED.cost_model_version,
+                ambiguity_reason = EXCLUDED.ambiguity_reason,
+                payload = EXCLUDED.payload,
+                updated_at_ms = EXCLUDED.updated_at_ms",
+        )
+        .bind(rt.round_trip_id)
+        .bind(&rt.instance_id)
+        .bind(&rt.algorithm)
+        .bind(&rt.symbol)
+        .bind(rt.side.as_deref())
+        .bind(rt.status.as_str())
+        .bind(rt.opened_at_ms)
+        .bind(rt.closed_at_ms)
+        .bind(rt.entry_notional_usd)
+        .bind(rt.exit_notional_usd)
+        .bind(rt.price_pnl_usd)
+        .bind(rt.fee_usd)
+        .bind(rt.funding_usd)
+        .bind(rt.fx_pnl_usd)
+        .bind(rt.net_pnl_usd)
+        .bind(rt.funding_settlements_count as i64)
+        .bind(rt.close_reason.as_deref())
+        .bind(rt.cost_model_version.as_deref())
+        .bind(rt.ambiguity_reason.as_deref())
+        .bind(&payload)
+        .bind(rt.created_at_ms)
+        .bind(rt.updated_at_ms)
+        .execute(&self.pool)
+        .await?;
+
+        if let Some(lk) = link {
+            sqlx::query(
+                "INSERT INTO arb_v7_round_trip_executions (execution_id, round_trip_id, role, created_at_ms)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (execution_id) DO NOTHING",
+            )
+            .bind(lk.execution_id)
+            .bind(lk.round_trip_id)
+            .bind(lk.role.as_str())
+            .bind(lk.created_at_ms)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn upsert_round_trip_funding_event_pg_async(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        ev: &arb_ledger::AuthoritativeFundingEvent,
+    ) -> Result<()> {
+        self.upsert_round_trip_pg_async(rt, None).await?;
+        let payload = serde_json::to_value(ev)?;
+        sqlx::query(
+            "INSERT INTO arb_v7_round_trip_funding_events (
+                exchange_event_id, round_trip_id, instance_id, account_id,
+                exchange, symbol, funding_usd, settled_at_ms, payload
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (exchange_event_id) DO NOTHING",
+        )
+        .bind(&ev.exchange_event_id)
+        .bind(ev.round_trip_id)
+        .bind(&ev.instance_id)
+        .bind(ev.account_id.as_deref())
+        .bind(ev.exchange.as_str())
+        .bind(&ev.symbol)
+        .bind(ev.funding_usd)
+        .bind(ev.settled_at_ms)
+        .bind(&payload)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn replace_all_round_trips_pg_async(
+        &self,
+        rts: &[arb_ledger::CanonicalRoundTrip],
+        links: &[arb_ledger::RoundTripExecutionLink],
+        events: &[arb_ledger::AuthoritativeFundingEvent],
+    ) -> Result<()> {
+        sqlx::raw_sql(
+            "TRUNCATE TABLE arb_v7_round_trip_executions;
+             TRUNCATE TABLE arb_v7_round_trips CASCADE;",
+        )
+        .execute(&self.pool)
+        .await?;
+        for rt in rts {
+            self.upsert_round_trip_pg_async(rt, None).await?;
+        }
+        for lk in links {
+            sqlx::query(
+                "INSERT INTO arb_v7_round_trip_executions (execution_id, round_trip_id, role, created_at_ms)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (execution_id) DO NOTHING",
+            )
+            .bind(lk.execution_id)
+            .bind(lk.round_trip_id)
+            .bind(lk.role.as_str())
+            .bind(lk.created_at_ms)
+            .execute(&self.pool)
+            .await?;
+        }
+        for ev in events {
+            let payload = serde_json::to_value(ev)?;
+            sqlx::query(
+                "INSERT INTO arb_v7_round_trip_funding_events (
+                    exchange_event_id, round_trip_id, instance_id, account_id,
+                    exchange, symbol, funding_usd, settled_at_ms, payload
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (exchange_event_id) DO NOTHING",
+            )
+            .bind(&ev.exchange_event_id)
+            .bind(ev.round_trip_id)
+            .bind(&ev.instance_id)
+            .bind(ev.account_id.as_deref())
+            .bind(ev.exchange.as_str())
+            .bind(&ev.symbol)
+            .bind(ev.funding_usd)
+            .bind(ev.settled_at_ms)
+            .bind(&payload)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_round_trip(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        link: Option<&arb_ledger::RoundTripExecutionLink>,
+    ) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            guard.round_trips.insert(rt.round_trip_id, rt.clone());
+            if let Some(lk) = link {
+                guard.round_trip_links.insert(lk.execution_id, lk.clone());
+            }
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::UpsertRoundTrip {
+            rt: Box::new(rt.clone()),
+            link: link.cloned(),
+        });
+        Ok(())
+    }
+
+    pub fn upsert_round_trip_funding_event(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        ev: &arb_ledger::AuthoritativeFundingEvent,
+    ) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            guard.round_trips.insert(rt.round_trip_id, rt.clone());
+            guard
+                .round_trip_funding_events
+                .insert(ev.exchange_event_id.clone(), ev.clone());
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::UpsertRoundTripFundingEvent {
+            rt: Box::new(rt.clone()),
+            ev: Box::new(ev.clone()),
+        });
+        Ok(())
+    }
+
+    pub fn load_round_trips(&self) -> Result<Vec<arb_ledger::CanonicalRoundTrip>> {
+        let mut list: Vec<arb_ledger::CanonicalRoundTrip> =
+            self.cache.read().round_trips.values().cloned().collect();
+        list.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        Ok(list)
+    }
+
+    pub fn load_round_trip_execution_links(
+        &self,
+    ) -> Result<Vec<arb_ledger::RoundTripExecutionLink>> {
+        let mut list: Vec<arb_ledger::RoundTripExecutionLink> = self
+            .cache
+            .read()
+            .round_trip_links
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by_key(|l| (l.created_at_ms, l.execution_id));
+        Ok(list)
+    }
+
+    pub fn load_round_trip_funding_events(
+        &self,
+    ) -> Result<Vec<arb_ledger::AuthoritativeFundingEvent>> {
+        let mut list: Vec<arb_ledger::AuthoritativeFundingEvent> = self
+            .cache
+            .read()
+            .round_trip_funding_events
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by_key(|e| (e.settled_at_ms, e.exchange_event_id.clone()));
+        Ok(list)
+    }
+
+    pub fn load_all_executions_unbounded(&self) -> Result<Vec<ExecutionReport>> {
+        let mut list: Vec<ExecutionReport> = self
+            .cache
+            .read()
+            .all_executions
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by_key(|e| (e.timestamp_ms, e.execution_id));
+        Ok(list)
+    }
+
+    pub fn replace_all_round_trips(
+        &self,
+        rts: &[arb_ledger::CanonicalRoundTrip],
+        links: &[arb_ledger::RoundTripExecutionLink],
+        events: &[arb_ledger::AuthoritativeFundingEvent],
+    ) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            guard.round_trips.clear();
+            guard.round_trip_links.clear();
+            for rt in rts {
+                guard.round_trips.insert(rt.round_trip_id, rt.clone());
+            }
+            for lk in links {
+                guard.round_trip_links.insert(lk.execution_id, lk.clone());
+            }
+            for ev in events {
+                guard
+                    .round_trip_funding_events
+                    .insert(ev.exchange_event_id.clone(), ev.clone());
+            }
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::ReplaceAllRoundTrips {
+            rts: rts.to_vec(),
+            links: links.to_vec(),
+            events: events.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// 仅追加登记模型记录（严禁覆盖既有 `model_hash`）。
+    pub fn insert_validation_model(&self, rec: &arb_types::ApprovedModelRecord) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            if guard.validation_models.contains_key(&rec.model_hash) {
+                anyhow::bail!(
+                    "append-only violation: validation model '{}' already exists",
+                    rec.model_hash
+                );
+            }
+            guard
+                .validation_models
+                .insert(rec.model_hash.clone(), rec.clone());
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::InsertValidationModel {
+            rec: Box::new(rec.clone()),
+        });
+        Ok(())
+    }
+
+    /// 唯一允许的状态单向变更：永久撤销指定模型记录。
+    pub fn revoke_validation_model_status(&self, model_hash: &str) -> Result<()> {
+        let updated = {
+            let mut guard = self.cache.write();
+            let rec = guard
+                .validation_models
+                .get_mut(model_hash)
+                .ok_or_else(|| anyhow::anyhow!("validation model '{}' not found", model_hash))?;
+            rec.revoked = true;
+            rec.clone()
+        };
+        self.enqueue_governance_mutation(AsyncPgMutation::RevokeValidationModel {
+            rec: Box::new(updated),
+        });
+        Ok(())
+    }
+
+    pub fn load_validation_models(&self) -> Result<Vec<arb_types::ApprovedModelRecord>> {
+        Ok(self.cache.read().validation_models.values().cloned().collect())
+    }
+
+    /// 仅追加登记经验成本表（严禁覆盖既有 `version`）。
+    pub fn insert_cost_model(&self, table: &arb_types::EmpiricalCostTable) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            if guard.cost_models.contains_key(&table.version) {
+                anyhow::bail!(
+                    "append-only violation: cost model '{}' already exists",
+                    table.version
+                );
+            }
+            guard
+                .cost_models
+                .insert(table.version.clone(), table.clone());
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::InsertCostModel {
+            table: Box::new(table.clone()),
+        });
+        Ok(())
+    }
+
+    pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
+        Ok(self.cache.read().cost_models.values().cloned().collect())
+    }
+
+    /// 仅追加登记服务端签封验证报告（严禁覆盖既有 `report_id`）。
+    pub fn insert_validation_report(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> Result<()> {
+        {
+            let mut guard = self.cache.write();
+            if guard.validation_reports.contains_key(&report.report_id) {
+                anyhow::bail!(
+                    "append-only violation: validation report '{}' already exists",
+                    report.report_id
+                );
+            }
+            guard
+                .validation_reports
+                .insert(report.report_id.clone(), report.clone());
+        }
+        self.enqueue_governance_mutation(AsyncPgMutation::InsertValidationReport {
+            report: Box::new(report.clone()),
+        });
+        Ok(())
+    }
+
+    pub fn load_validation_reports(&self) -> Result<Vec<arb_types::VerifiableValidationReport>> {
+        Ok(self
+            .cache
+            .read()
+            .validation_reports
+            .values()
+            .cloned()
+            .collect())
     }
 }

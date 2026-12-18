@@ -298,6 +298,8 @@ impl ClusterFleetCoordinator {
                     remaining_loss_budget_usd: rem_loss_budget,
                     target_leverage: inst.effective_target_leverage(),
                     pause_new_orders: inst.pause_new_orders,
+                    approved_model_hash: inst.approved_model_hash.clone(),
+                    approved_cost_model_version: inst.approved_cost_model_version.clone(),
                     claimed_accounts: std::collections::BTreeMap::new(),
                     symbol_routing_rules: Vec::new(),
                 });
@@ -305,6 +307,8 @@ impl ClusterFleetCoordinator {
             let was_enabled = entry.enabled;
             let was_paused_new = entry.pause_new_orders;
             entry.strategy_name = inst.name.clone();
+            entry.approved_model_hash = inst.approved_model_hash.clone();
+            entry.approved_cost_model_version = inst.approved_cost_model_version.clone();
             entry.archetype_key = arch_str;
             entry.stage_key = stage_str;
             entry.primary_venue_affinity = affinity;
@@ -1021,6 +1025,7 @@ impl ClusterFleetCoordinator {
             hydrated_accounts,
             exchange_spot_balances,
             account_fee_overrides,
+            validation_store: engine.rule_engine.validation_store_snapshot(),
         };
 
         let lease_ttl_remaining_ms = (node.lease_expires_at_ms - now_ms).max(0) as u64;

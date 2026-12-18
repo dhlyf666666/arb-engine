@@ -173,6 +173,7 @@ impl OmsAccountingEngine {
                 order_type: OrderType::Market,
                 quantity: sell_qty,
                 limit_price: None,
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             };
@@ -222,9 +223,10 @@ impl OmsAccountingEngine {
                 } else {
                     w.taker_fees_usd = (w.taker_fees_usd + report.total_fees_usd).round_dp(4);
                 }
-                let slip = (report.expected_profit_usd - report.realized_pnl_usd)
-                    .max(Decimal::ZERO)
-                    .round_dp(4);
+                let slip = report
+                    .calibrated_ev_usd
+                    .map(|ev| (ev - report.realized_pnl_usd).max(Decimal::ZERO).round_dp(4))
+                    .unwrap_or(Decimal::ZERO);
                 w.slippage_cost_usd = (w.slippage_cost_usd + slip).round_dp(4);
             }
             ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed => {

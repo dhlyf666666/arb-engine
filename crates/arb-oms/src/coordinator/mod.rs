@@ -84,15 +84,37 @@ impl<'a> ExecCycleContext<'a> {
         rollback_results: Vec<LegExecutionResult>,
         notes: impl Into<String>,
     ) -> ExecutionReport {
+        let execution_role = if self.opp.is_reduce_only_exit() {
+            crate::types::ExecutionRole::Exit
+        } else if matches!(
+            status,
+            ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed
+        ) {
+            crate::types::ExecutionRole::Rollback
+        } else if self.opp.resolved_algorithm().position_lifecycle()
+            == crate::types::PositionLifecycle::None
+        {
+            crate::types::ExecutionRole::Atomic
+        } else {
+            crate::types::ExecutionRole::Entry
+        };
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: self.exec_id,
             execution_instance_id: self.instance_id.map(str::to_string),
             opportunity_id: self.opp.id,
+            round_trip_id: self.exec_id,
+            execution_role,
+            cost_model_version: self
+                .opp
+                .edge_estimate
+                .as_ref()
+                .map(|e| e.cost_model_version.clone()),
             strategy: self.opp.strategy,
             summary: self.opp.summary.clone(),
             status,
             notional_usd,
-            expected_profit_usd: self.opp.expected_profit_usd,
+            calibrated_ev_usd: self.opp.calibrated_ev_usd(),
             realized_pnl_usd: realized_pnl_usd.round_dp(4),
             total_fees_usd: total_fees_usd.round_dp(4),
             leg_results,
@@ -102,6 +124,57 @@ impl<'a> ExecCycleContext<'a> {
             notes: notes.into(),
         }
     }
+}
+
+/// 全 OMS 唯一微观结构采集入口（入场与平仓同源 SSOT）：在发单前采集实时 BBO 与多档 L2 深度 VWAP。
+pub(crate) fn capture_pre_dispatch_microstructure_from_store(
+    store: &MarketStore,
+    req: &OrderRequest,
+) -> Option<arb_types::LegExecutionMicrostructure> {
+    let book = store.get_book(req.exchange, &req.symbol, req.instrument)?;
+    let decision_best_bid = book.best_bid()?.price;
+    let decision_best_ask = book.best_ask()?.price;
+    if decision_best_bid <= Decimal::ZERO || decision_best_ask < decision_best_bid {
+        return None;
+    }
+    let book_vwap_price = match req.order_type {
+        OrderType::PostOnly => req.limit_price.filter(|p| *p > Decimal::ZERO)?,
+        OrderType::IocLimit | OrderType::Market => match req.side {
+            Side::Buy => book.vwap_buy_base(req.quantity)?.avg_price,
+            Side::Sell => book.vwap_sell_base(req.quantity)?.avg_price,
+        },
+    };
+    let decision_expected_price = req
+        .decision_expected_price
+        .or(req.limit_price)
+        .filter(|p| *p > Decimal::ZERO)
+        .unwrap_or(book_vwap_price);
+    Some(arb_types::LegExecutionMicrostructure {
+        order_type: req.order_type,
+        decision_expected_price,
+        decision_best_bid,
+        decision_best_ask,
+        book_vwap_price,
+        fill_best_bid: None,
+        fill_best_ask: None,
+    })
+}
+
+/// 全 OMS 唯一成交后微观结构补全入口（入场与平仓同源 SSOT）：成交确认后刷新成交时刻实时 BBO。
+pub(crate) fn finalize_leg_microstructure_from_store(
+    store: &MarketStore,
+    pre: Option<arb_types::LegExecutionMicrostructure>,
+    req: &OrderRequest,
+    res: &LegExecutionResult,
+) -> Option<arb_types::LegExecutionMicrostructure> {
+    let mut micro = pre?;
+    if res.filled_qty > Decimal::ZERO {
+        if let Some(book) = store.get_book(req.exchange, &req.symbol, req.instrument) {
+            micro.fill_best_bid = book.best_bid().map(|l| l.price);
+            micro.fill_best_ask = book.best_ask().map(|l| l.price);
+        }
+    }
+    Some(micro)
 }
 
 /// 多腿套利原子执行协调器。
@@ -264,7 +337,7 @@ impl ExecutionCoordinator {
             intent_id: ctx.opp.id,
             instance_id: ctx.instance_id.map(str::to_string),
             strategy: ctx.opp.strategy,
-            algorithm: Some(ctx.opp.resolved_algorithm()),
+            algorithm: ctx.opp.resolved_algorithm(),
             exit_plan: ctx.opp.exit_plan.clone(),
             is_exit_intent: ctx.opp.is_reduce_only_exit(),
             target_position_id: None,
@@ -331,6 +404,24 @@ impl ExecutionCoordinator {
         }
     }
 
+    /// 在发单前采集实时 BBO 与多档 L2 深度 VWAP（缺失深度或无有效盘口时返回 `None`，Fail-Closed 不填 0）。
+    pub(super) fn capture_pre_dispatch_microstructure(
+        &self,
+        req: &OrderRequest,
+    ) -> Option<arb_types::LegExecutionMicrostructure> {
+        capture_pre_dispatch_microstructure_from_store(&self.store, req)
+    }
+
+    /// 成交确认后补充成交时刻实时 BBO，供 T2 经验成本表计算被动 Maker 逆向选择与 Taker 真实实现滑点。
+    pub(super) fn finalize_leg_microstructure(
+        &self,
+        pre: Option<arb_types::LegExecutionMicrostructure>,
+        req: &OrderRequest,
+        res: &LegExecutionResult,
+    ) -> Option<arb_types::LegExecutionMicrostructure> {
+        finalize_leg_microstructure_from_store(&self.store, pre, req, res)
+    }
+
     /// 统一订单下发网关：自动推进 `OrderFsmRegistry`（`PendingNew -> Open/PartiallyFilled/Filled/Canceled/Rejected/Ambiguous`），并为回滚/只减仓单扣减独立逃生配额。
     pub(super) async fn dispatch_tracked_order(
         &self,
@@ -356,6 +447,11 @@ impl ExecutionCoordinator {
                 return LegExecutionResult {
                     leg_index,
                     exchange: req.exchange,
+                    account_id: self
+                        .credential_vault
+                        .read()
+                        .as_ref()
+                        .and_then(|v| v.active_scoped_account_id(req.exchange)),
                     symbol: req.symbol,
                     instrument: req.instrument,
                     side: req.side,
@@ -363,23 +459,38 @@ impl ExecutionCoordinator {
                     filled_qty: Decimal::ZERO,
                     avg_fill_price: Decimal::ZERO,
                     fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    quote_to_usd_fx: None,
                     success: false,
                     is_rollback: req.is_rollback,
                     certainty: OrderDeliveryCertainty::RejectedZeroExposure,
                     exchange_order_id: None,
                     error: Some(reason.to_string()),
                     latency_us: 0,
+                    execution_microstructure: None,
                 };
             }
         }
+        let pre_micro = self.capture_pre_dispatch_microstructure(&req);
         self.order_fsm.register_pending_order_for_instance(
             &acc_scope,
             instance_id,
             &req,
             sent_ms,
         );
-        let res = self.executor.execute_order(leg_index, req.clone()).await;
+        let mut res = self.executor.execute_order(leg_index, req.clone()).await;
+        if res.execution_microstructure.is_none() {
+            res.execution_microstructure =
+                self.finalize_leg_microstructure(pre_micro, &req, &res);
+        }
+        if res.account_id.is_none() {
+            res.account_id = self
+                .credential_vault
+                .read()
+                .as_ref()
+                .and_then(|v| v.active_scoped_account_id(res.exchange));
+        }
         let done_ms = Utc::now().timestamp_millis();
         if res.is_ambiguous() {
             let _ = self.order_fsm.mark_ambiguous(&req.client_order_id, done_ms);
@@ -672,7 +783,12 @@ impl ExecutionCoordinator {
     ) -> ExecutionReport {
         let ctx = ExecCycleContext::new(opp, instance_id);
         let leg0 = &opp.legs[0];
-        let req0 = self.build_edge_bounded_taker_request(leg0, leg0.quantity, opp.net_edge_bps, false);
+        let req0 = self.build_edge_bounded_taker_request(
+            leg0,
+            leg0.quantity,
+            opp.effective_ranking_bps(),
+            false,
+        );
         if let Err(err) = self.persist_wal_intent(&ctx, vec![req0.clone()]) {
             return self.fail_closed_on_wal_error(&ctx, err);
         }
@@ -758,6 +874,7 @@ impl ExecutionCoordinator {
             order_type: OrderType::IocLimit,
             quantity: qty,
             limit_price: Some(limit_px),
+            decision_expected_price: Some(ref_px),
             is_rollback: true,
             reduce_only: leg.instrument == InstrumentType::Perp,
         })
@@ -817,12 +934,12 @@ impl ExecutionCoordinator {
         req
     }
 
-    /// 按策略净边际与链路 RTT 构建紧约束开仓 IOC 限价委托（严禁开仓滑点领口大于策略自身净边际）。
+    /// 按策略边际与链路 RTT 构建紧约束开仓 IOC 限价委托（严禁开仓滑点领口大于策略自身边际）。
     pub(super) fn build_edge_bounded_taker_request(
         &self,
         leg: &PlannedLeg,
         qty: Decimal,
-        net_edge_bps: Decimal,
+        ranking_edge_bps: Decimal,
         refresh_live_bbo: bool,
     ) -> OrderRequest {
         let mut adjusted = leg.clone();
@@ -841,7 +958,7 @@ impl ExecutionCoordinator {
             }
         }
         let rtt_ms = self.venue_rtt_ms(leg.exchange);
-        let slip_bps = crate::types::compute_tight_entry_ioc_collar_bps(net_edge_bps, rtt_ms);
+        let slip_bps = crate::types::compute_tight_entry_ioc_collar_bps(ranking_edge_bps, rtt_ms);
         let mut req = Self::build_request_with_slip_bps(&adjusted, qty, false, slip_bps);
         if let Some(raw_lim) = req.limit_price {
             req.limit_price = Some(self.quantize_limit_price_for_venue(
@@ -899,6 +1016,8 @@ impl ExecutionCoordinator {
             order_type: OrderType::IocLimit,
             quantity: qty,
             limit_price,
+            decision_expected_price: (leg.expected_price > Decimal::ZERO)
+                .then_some(leg.expected_price),
             is_rollback,
             reduce_only,
         }
@@ -919,6 +1038,8 @@ impl ExecutionCoordinator {
             order_type: OrderType::PostOnly,
             quantity: leg.quantity,
             limit_price: Some(leg.expected_price),
+            decision_expected_price: (leg.expected_price > Decimal::ZERO)
+                .then_some(leg.expected_price),
             is_rollback: false,
             reduce_only: leg.instrument == InstrumentType::Perp && leg.reduce_only,
         }

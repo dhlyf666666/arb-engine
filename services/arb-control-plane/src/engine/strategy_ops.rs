@@ -985,6 +985,7 @@ impl ArbitrageEngine {
             order_type: OrderType::Market,
             quantity: qty,
             limit_price: (est_px > Decimal::ZERO).then_some(est_px),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };

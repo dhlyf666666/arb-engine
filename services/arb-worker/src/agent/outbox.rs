@@ -36,7 +36,7 @@ pub struct AlphaDecaySample {
     pub opportunity_id: Uuid,
     pub symbol: String,
     pub route_key: String,
-    pub initial_net_edge_bps: Decimal,
+    pub initial_factor_score_bps: Decimal,
     pub edge_after_50ms_bps: Decimal,
     pub edge_after_150ms_bps: Decimal,
     pub survived_50ms: bool,
@@ -110,11 +110,12 @@ impl DecayProbeScheduler {
                 .first()
                 .map(|l| l.symbol.clone())
                 .unwrap_or_default();
+            let initial_score = opp.effective_ranking_bps();
             ready_out.push(AlphaDecaySample {
                 opportunity_id: opp.id,
                 symbol: primary_symbol,
                 route_key: opp.route_key,
-                initial_net_edge_bps: opp.net_edge_bps,
+                initial_factor_score_bps: initial_score,
                 edge_after_50ms_bps: edge_50.round_dp(2),
                 edge_after_150ms_bps: edge_150.round_dp(2),
                 survived_50ms: edge_50 > Decimal::ZERO,
@@ -247,8 +248,8 @@ impl ResilientOutbox {
             info!(
                 strategy = ?opp.strategy,
                 route = %opp.route_key,
-                net_edge_bps = %opp.net_edge_bps,
-                expected_profit_usd = %opp.expected_profit_usd,
+                factor_score_bps = %opp.factor_score_bps,
+                calibrated_ev_usd = ?opp.calibrated_ev_usd(),
                 "arb-worker 捕获到符合租约条件的实时套利/量化信号"
             );
         }
@@ -551,7 +552,7 @@ pub fn spawn_worker_decay_probe(
             opportunity_id: opp.id,
             symbol: primary_symbol,
             route_key: opp.route_key.clone(),
-            initial_net_edge_bps: opp.net_edge_bps,
+            initial_factor_score_bps: opp.effective_ranking_bps(),
             edge_after_50ms_bps: edge_50.round_dp(2),
             edge_after_150ms_bps: edge_150.round_dp(2),
             survived_50ms: edge_50 > Decimal::ZERO,
@@ -610,7 +611,7 @@ fn measure_quant_entry_survival_net_bps(
         sum_drift += drift_bps;
     }
     let avg_drift = sum_drift / Decimal::from(opp.legs.len() as u64);
-    Some(opp.net_edge_bps + avg_drift)
+    Some(opp.effective_ranking_bps() + avg_drift)
 }
 
 fn measure_cross_funding_net_bps(
@@ -638,7 +639,7 @@ fn measure_cross_funding_net_bps(
         short_tick.funding_rate_bps() * (Decimal::from(48) / Decimal::from(short_hrs));
     let long_48h_bps = long_tick.funding_rate_bps() * (Decimal::from(48) / Decimal::from(long_hrs));
     let entry_spread_bps = ((short_bid - long_ask) / long_ask) * BPS_SCALE;
-    Some((short_48h_bps - long_48h_bps) + entry_spread_bps - opp.estimated_fees_bps)
+    Some((short_48h_bps - long_48h_bps) + entry_spread_bps - opp.estimated_cost_bps)
 }
 
 fn measure_single_funding_net_bps(
@@ -662,7 +663,7 @@ fn measure_single_funding_net_bps(
     let hours = store.funding_interval_hours(sell_leg.exchange, &sell_leg.symbol);
     let cycles_24h = Decimal::from(24) / Decimal::from(hours);
     let basis_bps = ((sell_bid - buy_ask) / buy_ask) * BPS_SCALE;
-    Some(tick.funding_rate_bps() * cycles_24h + basis_bps - opp.estimated_fees_bps)
+    Some(tick.funding_rate_bps() * cycles_24h + basis_bps - opp.estimated_cost_bps)
 }
 
 pub fn measure_maker_taker_net_bps(
@@ -692,7 +693,7 @@ pub fn measure_maker_taker_net_bps(
                 return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
             }
             let gross_bps = ((anchor_bid - maker_bid) / maker_bid) * BPS_SCALE;
-            Some(gross_bps - opp.estimated_fees_bps)
+            Some(gross_bps - opp.estimated_cost_bps)
         }
         Side::Sell => {
             let anchor_ask = anchor_book.best_ask()?.price;
@@ -704,7 +705,7 @@ pub fn measure_maker_taker_net_bps(
                 return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
             }
             let gross_bps = ((maker_ask - anchor_ask) / anchor_ask) * BPS_SCALE;
-            Some(gross_bps - opp.estimated_fees_bps)
+            Some(gross_bps - opp.estimated_cost_bps)
         }
     }
 }
@@ -717,7 +718,7 @@ fn measure_basis_mr_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -> 
     }
     let init_exec_spread_bps =
         ((sell_leg.expected_price - buy_leg.expected_price) / buy_leg.expected_price) * BPS_SCALE;
-    let baseline_mean_bps = init_exec_spread_bps - opp.gross_edge_bps;
+    let baseline_mean_bps = init_exec_spread_bps - opp.raw_spread_bps;
     let buy_ask = store
         .get_book(buy_leg.exchange, &buy_leg.symbol, buy_leg.instrument)?
         .best_ask()?
@@ -730,7 +731,7 @@ fn measure_basis_mr_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -> 
         return None;
     }
     let cur_spread_bps = ((sell_bid - buy_ask) / buy_ask) * BPS_SCALE;
-    Some((cur_spread_bps - baseline_mean_bps) - opp.estimated_fees_bps)
+    Some((cur_spread_bps - baseline_mean_bps) - opp.estimated_cost_bps)
 }
 
 fn measure_three_leg_cycle_net_bps(
@@ -758,7 +759,7 @@ fn measure_three_leg_cycle_net_bps(
         }
     }
     let gross_bps = (gross_mult - Decimal::ONE) * BPS_SCALE;
-    Some(gross_bps - opp.estimated_fees_bps)
+    Some(gross_bps - opp.estimated_cost_bps)
 }
 
 fn measure_dual_taker_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -> Option<Decimal> {
@@ -776,7 +777,7 @@ fn measure_dual_taker_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -
         return None;
     }
     let gross_bps = ((s_bid - b_ask) / b_ask) * BPS_SCALE;
-    Some(gross_bps - opp.estimated_fees_bps)
+    Some(gross_bps - opp.estimated_cost_bps)
 }
 
 #[cfg(test)]
@@ -789,11 +790,24 @@ mod attribution_tests {
     fn retry_retains_original_execution_owner() {
         let id = Uuid::new_v4();
         let report: ExecutionReport = serde_json::from_value(json!({
-            "execution_id": id, "opportunity_id": Uuid::new_v4(), "strategy": "funding_rate",
-            "summary": "", "status": "filled", "notional_usd": "1", "expected_profit_usd": "0",
-            "realized_pnl_usd": "0", "total_fees_usd": "0", "leg_results": [], "rollback_results": [],
-            "total_latency_us": 1, "timestamp_ms": 1, "notes": ""
-        })).unwrap();
+            "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
+            "execution_id": id,
+            "opportunity_id": Uuid::new_v4(),
+            "round_trip_id": id,
+            "execution_role": "entry",
+            "strategy": "funding_rate",
+            "summary": "",
+            "status": "filled",
+            "notional_usd": "1",
+            "realized_pnl_usd": "0",
+            "total_fees_usd": "0",
+            "leg_results": [],
+            "rollback_results": [],
+            "total_latency_us": 1,
+            "timestamp_ms": 1,
+            "notes": ""
+        }))
+        .unwrap();
         let outbox = ResilientOutbox::new(32);
         outbox.enqueue_execution(report.clone(), Some("first"));
         outbox.enqueue_execution(report, Some("other"));
@@ -810,18 +824,24 @@ mod attribution_tests {
         let store = MarketStore::new();
         for idx in 0..(HOT_OPP_INGRESS_CAPACITY + 40) {
             let opp: ArbitrageOpportunity = serde_json::from_value(json!({
+                "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
                 "id": Uuid::new_v4(),
                 "strategy": "spatial",
+                "algorithm": "perp_spatial_taker",
                 "route_key": format!("spatial:ETH/USDT:binance:okx:{idx}"),
                 "summary": "t",
                 "legs": [],
                 "notional_usd": "25",
-                "gross_edge_bps": "10",
-                "estimated_fees_bps": "4",
-                "net_edge_bps": "6",
-                "expected_profit_usd": "0.015",
+                "raw_spread_bps": "10",
+                "estimated_cost_bps": "4",
+                "factor_score_bps": "6",
+                "edge_estimate": null,
                 "annualized_yield_pct": null,
-                "detected_at_ms": 1
+                "detected_at_ms": 1,
+                "intent_kind": "entry",
+                "exit_plan": null,
+                "cost_breakdown": null,
+                "cost_estimate": null
             }))
             .unwrap();
             let _ = outbox.try_enqueue_opportunity_with_probe(opp, store.clone());
@@ -830,10 +850,22 @@ mod attribution_tests {
 
         let exec_id = Uuid::new_v4();
         let report: ExecutionReport = serde_json::from_value(json!({
-            "execution_id": exec_id, "opportunity_id": Uuid::new_v4(), "strategy": "spatial",
-            "summary": "", "status": "filled", "notional_usd": "25", "expected_profit_usd": "0.02",
-            "realized_pnl_usd": "0.02", "total_fees_usd": "0.005", "leg_results": [], "rollback_results": [],
-            "total_latency_us": 100, "timestamp_ms": 2, "notes": ""
+            "schema_version": arb_types::CURRENT_SCHEMA_VERSION,
+            "execution_id": exec_id,
+            "opportunity_id": Uuid::new_v4(),
+            "round_trip_id": exec_id,
+            "execution_role": "entry",
+            "strategy": "spatial",
+            "summary": "",
+            "status": "filled",
+            "notional_usd": "25",
+            "realized_pnl_usd": "0.02",
+            "total_fees_usd": "0.005",
+            "leg_results": [],
+            "rollback_results": [],
+            "total_latency_us": 100,
+            "timestamp_ms": 2,
+            "notes": ""
         }))
         .unwrap();
         outbox.enqueue_execution(report, Some("live-inst"));

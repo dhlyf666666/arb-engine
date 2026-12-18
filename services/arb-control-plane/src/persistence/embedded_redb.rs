@@ -35,6 +35,9 @@ const ALL_NAMESPACES: &[&str] = &[
     "config_versions",
     "governance_state",
     "opportunities",
+    "round_trips",
+    "round_trip_executions",
+    "round_trip_funding_events",
 ];
 
 #[derive(Default)]
@@ -105,6 +108,28 @@ impl EmbeddedRedbBackend {
             .write()
             .v7
             .insert((ns.to_string(), key.to_string()), val.to_string());
+        if let Some(ref db) = self.db {
+            let composite = format!("{}::{}", ns, key);
+            let write_txn = db.begin_write()?;
+            {
+                let mut tbl = write_txn.open_table(V7_KV_TABLE)?;
+                tbl.insert(composite.as_str(), val)?;
+            }
+            write_txn.commit()?;
+        }
+        Ok(())
+    }
+
+    /// 仅追加写入（append-only）：若同命名空间键已存在则直接报错拒绝覆盖。
+    fn put_kv_append_only(&self, ns: &str, key: &str, val: &str) -> Result<()> {
+        {
+            let mut guard = self.mem.write();
+            let k = (ns.to_string(), key.to_string());
+            if guard.v7.contains_key(&k) {
+                anyhow::bail!("append-only violation: key '{}::{}' already exists", ns, key);
+            }
+            guard.v7.insert(k, val.to_string());
+        }
         if let Some(ref db) = self.db {
             let composite = format!("{}::{}", ns, key);
             let write_txn = db.begin_write()?;
@@ -559,6 +584,189 @@ impl EmbeddedRedbBackend {
             "system_alerts",
             "audit_logs",
             "config_versions",
+            "round_trips",
+            "round_trip_executions",
+            "round_trip_funding_events",
         ])
+    }
+
+    pub fn upsert_round_trip(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        link: Option<&arb_ledger::RoundTripExecutionLink>,
+    ) -> Result<()> {
+        self.put_kv(
+            "round_trips",
+            &rt.round_trip_id.to_string(),
+            &serde_json::to_string(rt)?,
+        )?;
+        if let Some(lk) = link {
+            self.put_kv(
+                "round_trip_executions",
+                &lk.execution_id.to_string(),
+                &serde_json::to_string(lk)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_round_trip_funding_event(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        ev: &arb_ledger::AuthoritativeFundingEvent,
+    ) -> Result<()> {
+        self.put_kv(
+            "round_trips",
+            &rt.round_trip_id.to_string(),
+            &serde_json::to_string(rt)?,
+        )?;
+        self.put_kv(
+            "round_trip_funding_events",
+            &ev.exchange_event_id,
+            &serde_json::to_string(ev)?,
+        )
+    }
+
+    pub fn load_round_trips(&self) -> Result<Vec<arb_ledger::CanonicalRoundTrip>> {
+        let mut out: Vec<arb_ledger::CanonicalRoundTrip> = self
+            .list_ns_values("round_trips")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        Ok(out)
+    }
+
+    pub fn load_round_trip_execution_links(
+        &self,
+    ) -> Result<Vec<arb_ledger::RoundTripExecutionLink>> {
+        let mut out: Vec<arb_ledger::RoundTripExecutionLink> = self
+            .list_ns_values("round_trip_executions")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        out.sort_by_key(|l| (l.created_at_ms, l.execution_id));
+        Ok(out)
+    }
+
+    pub fn load_round_trip_funding_events(
+        &self,
+    ) -> Result<Vec<arb_ledger::AuthoritativeFundingEvent>> {
+        let mut out: Vec<arb_ledger::AuthoritativeFundingEvent> = self
+            .list_ns_values("round_trip_funding_events")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        out.sort_by_key(|e| (e.settled_at_ms, e.exchange_event_id.clone()));
+        Ok(out)
+    }
+
+    pub fn load_all_executions_unbounded(&self) -> Result<Vec<ExecutionReport>> {
+        let mut out: Vec<ExecutionReport> = self
+            .list_ns_values("executions")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        out.sort_by_key(|e| (e.timestamp_ms, e.execution_id));
+        Ok(out)
+    }
+
+    pub fn replace_all_round_trips(
+        &self,
+        rts: &[arb_ledger::CanonicalRoundTrip],
+        links: &[arb_ledger::RoundTripExecutionLink],
+        events: &[arb_ledger::AuthoritativeFundingEvent],
+    ) -> Result<()> {
+        self.clear_ns(&["round_trips", "round_trip_executions"])?;
+        for rt in rts {
+            self.put_kv(
+                "round_trips",
+                &rt.round_trip_id.to_string(),
+                &serde_json::to_string(rt)?,
+            )?;
+        }
+        for lk in links {
+            self.put_kv(
+                "round_trip_executions",
+                &lk.execution_id.to_string(),
+                &serde_json::to_string(lk)?,
+            )?;
+        }
+        for ev in events {
+            self.put_kv(
+                "round_trip_funding_events",
+                &ev.exchange_event_id,
+                &serde_json::to_string(ev)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 仅追加写入已核准模型记录（严禁覆盖既有 `model_hash`）。
+    pub fn insert_validation_model(&self, rec: &arb_types::ApprovedModelRecord) -> Result<()> {
+        self.put_kv_append_only(
+            "validation_models",
+            &rec.model_hash,
+            &serde_json::to_string(rec)?,
+        )
+    }
+
+    /// 唯一允许的状态单向变更：将已登记模型的 `revoked` 永久置为 `true`。
+    pub fn revoke_validation_model_status(&self, model_hash: &str) -> Result<()> {
+        let mut rec: arb_types::ApprovedModelRecord = {
+            let guard = self.mem.read();
+            let raw = guard
+                .v7
+                .get(&("validation_models".to_string(), model_hash.to_string()))
+                .ok_or_else(|| anyhow::anyhow!("validation model '{}' not found", model_hash))?;
+            serde_json::from_str(raw)?
+        };
+        rec.revoked = true;
+        self.put_kv(
+            "validation_models",
+            model_hash,
+            &serde_json::to_string(&rec)?,
+        )
+    }
+
+    pub fn load_validation_models(&self) -> Result<Vec<arb_types::ApprovedModelRecord>> {
+        Ok(self
+            .list_ns_values("validation_models")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    /// 仅追加写入经验成本表（严禁覆盖既有 `version`）。
+    pub fn insert_cost_model(&self, table: &arb_types::EmpiricalCostTable) -> Result<()> {
+        self.put_kv_append_only("cost_models", &table.version, &serde_json::to_string(table)?)
+    }
+
+    pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
+        Ok(self
+            .list_ns_values("cost_models")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    /// 仅追加写入服务端签封验证报告（严禁覆盖既有 `report_id`）。
+    pub fn insert_validation_report(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> Result<()> {
+        self.put_kv_append_only(
+            "validation_reports",
+            &report.report_id,
+            &serde_json::to_string(report)?,
+        )
+    }
+
+    pub fn load_validation_reports(&self) -> Result<Vec<arb_types::VerifiableValidationReport>> {
+        Ok(self
+            .list_ns_values("validation_reports")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect())
     }
 }

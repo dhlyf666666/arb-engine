@@ -199,7 +199,14 @@ pub(super) struct HydratedGovernanceCache {
     pub(super) config_versions: Vec<ConfigVersionRecord>,
     pub(super) governance_state: BTreeMap<String, String>,
     pub(super) recent_executions: Vec<ExecutionReport>,
+    pub(super) all_executions: BTreeMap<uuid::Uuid, ExecutionReport>,
     pub(super) recent_opportunities: Vec<ArbitrageOpportunity>,
+    pub(super) round_trips: BTreeMap<uuid::Uuid, arb_ledger::CanonicalRoundTrip>,
+    pub(super) round_trip_links: BTreeMap<uuid::Uuid, arb_ledger::RoundTripExecutionLink>,
+    pub(super) round_trip_funding_events: BTreeMap<String, arb_ledger::AuthoritativeFundingEvent>,
+    pub(super) validation_models: BTreeMap<String, arb_types::ApprovedModelRecord>,
+    pub(super) cost_models: BTreeMap<String, arb_types::EmpiricalCostTable>,
+    pub(super) validation_reports: BTreeMap<String, arb_types::VerifiableValidationReport>,
     pub(super) last_counts: DatabaseTableCounts,
 }
 
@@ -288,6 +295,31 @@ pub(super) enum AsyncPgMutation {
     },
     InsertExecution {
         report: Box<ExecutionReport>,
+    },
+    UpsertRoundTrip {
+        rt: Box<arb_ledger::CanonicalRoundTrip>,
+        link: Option<arb_ledger::RoundTripExecutionLink>,
+    },
+    UpsertRoundTripFundingEvent {
+        rt: Box<arb_ledger::CanonicalRoundTrip>,
+        ev: Box<arb_ledger::AuthoritativeFundingEvent>,
+    },
+    ReplaceAllRoundTrips {
+        rts: Vec<arb_ledger::CanonicalRoundTrip>,
+        links: Vec<arb_ledger::RoundTripExecutionLink>,
+        events: Vec<arb_ledger::AuthoritativeFundingEvent>,
+    },
+    InsertValidationModel {
+        rec: Box<arb_types::ApprovedModelRecord>,
+    },
+    RevokeValidationModel {
+        rec: Box<arb_types::ApprovedModelRecord>,
+    },
+    InsertCostModel {
+        table: Box<arb_types::EmpiricalCostTable>,
+    },
+    InsertValidationReport {
+        report: Box<arb_types::VerifiableValidationReport>,
     },
     InsertOpportunity {
         opp: Box<ArbitrageOpportunity>,

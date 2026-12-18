@@ -1059,3 +1059,285 @@ pub async fn download_quant_parquet_file(
         .into_response()
 }
 
+/// T4: 查询已持久化核准模型清单与 T2 经验成本表注册表快照（只读）。
+pub async fn get_validation_store_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let vs = engine.rule_engine.validation_store_snapshot();
+    Json(json!({
+        "ok": true,
+        "models": vs.list_models(),
+        "cost_tables": vs.list_cost_tables(),
+        "reports": vs.list_reports(),
+    }))
+    .into_response()
+}
+
+/// P0-4/T3/T4: RBAC 审计触发服务端在受控原始 L2 数据集上执行多折 Purged OOS 验证并签封不可伪造报告
+/// （已彻底删除外部提交自填数字 JSON 报告接口）。
+pub async fn execute_validation_run_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::rules::ExecuteValidationRunRequest>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rule_engine = engine.rule_engine.clone();
+    let run_res = tokio::task::spawn_blocking(move || {
+        rule_engine.execute_and_seal_validation_run(req, now_ms)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("validation run task failed: {}", e))
+    .and_then(|r| r);
+    match run_res {
+        Ok(saved) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "execute_validation_run",
+                format!(
+                    "Executed & sealed RawL2 validation run {} (run_id={}, sha={}, algo={:?}, trades={}, bins={})",
+                    saved.report_id,
+                    saved.provenance.server_run_id,
+                    saved.report_sha256,
+                    saved.algorithm,
+                    saved.oos_total_trades,
+                    saved.calibration_bins.len()
+                ),
+                engine.config_mgr.version(),
+            );
+            Json(json!({ "ok": true, "report": saved })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HarvestCostModelPayload {
+    pub version: String,
+    pub valid_until_ms: i64,
+}
+
+/// T2/T4: 从控制面已持久化真实成交记录采集并登记经验成本表。
+pub async fn harvest_cost_model_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<HarvestCostModelPayload>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let executions = engine
+        .db
+        .load_all_executions_unbounded()
+        .unwrap_or_else(|_| engine.dashboard_snapshot().recent_executions);
+    match engine.rule_engine.harvest_cost_table_from_executions(
+        req.version,
+        req.valid_until_ms,
+        &executions,
+        now_ms,
+    ) {
+        Ok(saved) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "harvest_cost_model",
+                format!(
+                    "Harvested EmpiricalCostTable version={} from {} executions (buckets={})",
+                    saved.version,
+                    executions.len(),
+                    saved.buckets.len()
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.fleet.notify_control_change();
+            Json(json!({ "ok": true, "cost_table": saved })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 方案 A：RBAC 审计触发服务端从受控原始多档 L2 数据集 + VIP0 公开费率下限自动计算并签封冷启动保守先验成本表（仅限小额 CanaryLive）。
+pub async fn bootstrap_public_prior_cost_model_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<crate::rules::BootstrapPublicPriorCostRequest>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rule_engine = engine.rule_engine.clone();
+    let sys_cfg = engine.config_mgr.get();
+    let res = tokio::task::spawn_blocking(move || {
+        rule_engine.bootstrap_public_prior_cost_table(req, &sys_cfg, now_ms)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("bootstrap public prior task failed: {}", e))
+    .and_then(|r| r);
+    match res {
+        Ok(saved) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "bootstrap_public_prior_cost_model",
+                format!(
+                    "Bootstrapped ConservativePublicPrior EmpiricalCostTable version={} (buckets={}, valid_until_ms={})",
+                    saved.version,
+                    saved.buckets.len(),
+                    saved.valid_until_ms
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.fleet.notify_control_change();
+            Json(json!({ "ok": true, "cost_table": saved })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// T4: RBAC 审计登记已通过样本外滚动 WFO 审计的 `RawL2` 模型记录。
+pub async fn register_validation_model_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(rec): Json<arb_types::ApprovedModelRecord>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match engine.rule_engine.register_validation_model(rec, now_ms) {
+        Ok(saved) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "register_validation_model",
+                format!(
+                    "Registered model {} (hash={}, algo={:?}, cost={})",
+                    saved.model_id, saved.model_hash, saved.algorithm, saved.cost_model_version
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.fleet.notify_control_change();
+            Json(json!({ "ok": true, "model": saved })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// T4: RBAC 审计撤销指定模型哈希，并立即冻结所有绑定该模型的实盘/灰度实例新开仓。
+pub async fn revoke_validation_model_api(
+    headers: HeaderMap,
+    Path(model_hash): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    match engine.rule_engine.revoke_validation_model(&model_hash) {
+        Ok(frozen_instances) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "revoke_validation_model",
+                format!(
+                    "Revoked model_hash={} and froze {} bound instance(s): {:?}",
+                    model_hash,
+                    frozen_instances.len(),
+                    frozen_instances
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.fleet.notify_control_change();
+            Json(json!({
+                "ok": true,
+                "model_hash": model_hash,
+                "frozen_instances": frozen_instances,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BindCalibrationPayload {
+    pub model_hash: String,
+    pub cost_model_version: String,
+}
+
+/// T4: RBAC 审计将已核准 `RawL2` 模型与经验成本表绑定到策略实例。
+pub async fn bind_instance_calibration_api(
+    headers: HeaderMap,
+    Path(instance_id): Path<String>,
+    State(engine): State<ArbitrageEngine>,
+    Json(payload): Json<BindCalibrationPayload>,
+) -> impl IntoResponse {
+    let operator = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match engine.rule_engine.bind_instance_calibration(
+        &instance_id,
+        &payload.model_hash,
+        &payload.cost_model_version,
+        now_ms,
+    ) {
+        Ok(inst) => {
+            engine.audit_store.record(
+                operator.username,
+                "validation_store",
+                "bind_instance_calibration",
+                format!(
+                    "Bound instance {} -> model_hash={}, cost_version={}, report={:?}",
+                    inst.instance_id,
+                    payload.model_hash,
+                    payload.cost_model_version,
+                    inst.validation_report_id
+                ),
+                engine.config_mgr.version(),
+            );
+            engine.fleet.notify_control_change();
+            Json(json!({ "ok": true, "instance": inst })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+

@@ -457,7 +457,7 @@ impl SpatialArbitrageStrategy {
             }
         }
 
-        opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        opportunities.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         opportunities
     }
 
@@ -628,9 +628,10 @@ impl SpatialArbitrageStrategy {
             String::new()
         };
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::SpatialTakerTaker),
+            algorithm: AlgorithmId::SpatialTakerTaker,
             route_key: format!("spatial:{}:{}:{}", symbol, buy_ex.as_str(), sell_ex.as_str()),
             summary: format!(
                 "{} Buy {} @ {} -> Sell {} @ {} (+{:.2} bps net){}",
@@ -642,11 +643,11 @@ impl SpatialArbitrageStrategy {
                 net_bps,
                 skew_note
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: fees_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: fees_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd: spent_buy_usdt.round_dp(2),
-            expected_profit_usd: net_usd.round_dp(4),
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -672,6 +673,7 @@ impl SpatialArbitrageStrategy {
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -750,9 +752,10 @@ impl SpatialArbitrageStrategy {
         }
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::VipVolumeRebalanceAssist),
+            algorithm: AlgorithmId::VipVolumeRebalanceAssist,
             route_key: format!(
                 "vip_rebalance:{}:{}:{}",
                 symbol,
@@ -769,11 +772,11 @@ impl SpatialArbitrageStrategy {
                 skew_score * dec!(100),
                 net_bps
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: fees_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: fees_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd: spent_buy_usdt.round_dp(2),
-            expected_profit_usd: net_usd.round_dp(4),
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -799,6 +802,7 @@ impl SpatialArbitrageStrategy {
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -888,9 +892,10 @@ impl SpatialArbitrageStrategy {
         }
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            algorithm: AlgorithmId::PerpSpatialTaker,
             route_key: format!(
                 "perp_spatial:{}:{}:{}",
                 symbol,
@@ -906,11 +911,11 @@ impl SpatialArbitrageStrategy {
                 sell_fill.avg_price.normalize(),
                 net_bps
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: round_trip_friction_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: round_trip_friction_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd: actual_quote.round_dp(2),
-            expected_profit_usd: net_usd.round_dp(4),
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -941,6 +946,7 @@ impl SpatialArbitrageStrategy {
                 open_and_close_fees_bps,
             ),
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -1024,11 +1030,11 @@ impl SpatialArbitrageStrategy {
             return None;
         }
         let notional_usd = maker_notional_usd.round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_bps) / BPS_SCALE).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::SpatialMakerTaker),
+            algorithm: AlgorithmId::SpatialMakerTaker,
             route_key: format!(
                 "maker_taker:{}:{}:{}",
                 symbol,
@@ -1045,11 +1051,11 @@ impl SpatialArbitrageStrategy {
                 anchor_sell.avg_price.normalize(),
                 net_bps
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: total_cost_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: total_cost_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -1080,6 +1086,7 @@ impl SpatialArbitrageStrategy {
                 total_cost_bps,
             ),
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -1170,11 +1177,11 @@ impl SpatialArbitrageStrategy {
             return None;
         }
         let notional_usd = maker_notional_usd.round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_bps) / BPS_SCALE).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::SpatialMakerTaker),
+            algorithm: AlgorithmId::SpatialMakerTaker,
             route_key: format!(
                 "maker_taker:{}:sell-{}:buy-{}",
                 symbol,
@@ -1191,11 +1198,11 @@ impl SpatialArbitrageStrategy {
                 anchor_buy.avg_price.normalize(),
                 net_bps
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: total_cost_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: total_cost_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -1226,6 +1233,7 @@ impl SpatialArbitrageStrategy {
                 total_cost_bps,
             ),
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -1371,11 +1379,11 @@ impl SpatialArbitrageStrategy {
         }
 
         let notional_usd = (base_qty * buy_exec_usdt).round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_reversion_bps) / BPS_SCALE).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpBasisMeanReversion),
+            algorithm: AlgorithmId::PerpBasisMeanReversion,
             route_key: format!(
                 "basis_mr:{}:{}:{}",
                 symbol,
@@ -1394,11 +1402,11 @@ impl SpatialArbitrageStrategy {
                 mean_bps,
                 net_reversion_bps
             ),
-            gross_edge_bps: reversion_bps.round_dp(2),
-            estimated_fees_bps: round_trip_friction_bps.round_dp(2),
-            net_edge_bps: net_reversion_bps.round_dp(2),
+            raw_spread_bps: reversion_bps.round_dp(2),
+            estimated_cost_bps: round_trip_friction_bps.round_dp(2),
+            factor_score_bps: net_reversion_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -1429,6 +1437,7 @@ impl SpatialArbitrageStrategy {
                 open_close_fees_bps,
             ),
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -1642,11 +1651,11 @@ impl SpatialArbitrageStrategy {
 
         let maker_fx = ctx.quote_fx(maker_ex, symbol)?;
         let notional_usd = (quote.maker_qty * quote.maker_limit_px * maker_fx).round_dp(2);
-        let expected_profit_usd = ((notional_usd * net_bps) / BPS_SCALE).round_dp(4);
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::LeadLagMakerBasisMr),
+            algorithm: AlgorithmId::LeadLagMakerBasisMr,
             route_key: format!(
                 "lead_basis_mr:{}:{}:{}:{}",
                 symbol,
@@ -1666,11 +1675,11 @@ impl SpatialArbitrageStrategy {
                 true_reversion_bps,
                 net_bps
             ),
-            gross_edge_bps: capturable_gross_bps.round_dp(2),
-            estimated_fees_bps: lifecycle_fees_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: capturable_gross_bps.round_dp(2),
+            estimated_cost_bps: lifecycle_fees_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 build_planned_leg(
@@ -1701,6 +1710,7 @@ impl SpatialArbitrageStrategy {
                 lifecycle_fees_bps,
             ),
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 

@@ -1,5 +1,7 @@
+pub mod admission;
 pub mod cluster;
 pub mod cluster_auth;
+pub mod cost_model;
 pub mod desk_model;
 pub mod fleet;
 pub mod lifecycle;
@@ -8,8 +10,10 @@ pub mod order;
 pub mod strategy;
 pub mod wire_v3;
 
+pub use admission::*;
 pub use cluster::*;
 pub use cluster_auth::*;
+pub use cost_model::*;
 pub use desk_model::*;
 pub use fleet::*;
 pub use lifecycle::*;

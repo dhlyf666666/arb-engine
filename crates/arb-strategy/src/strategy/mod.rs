@@ -189,7 +189,7 @@ impl StrategyEngine {
             }
             all.extend(self.registry.evaluate_algorithm(algo, &ctx));
         }
-        all.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        all.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         all
     }
 
@@ -323,7 +323,7 @@ impl StrategyEngine {
             }
         }
 
-        all_opps.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        all_opps.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         (all_opps, caught_panics)
     }
 

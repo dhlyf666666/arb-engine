@@ -143,6 +143,7 @@ impl PaperExecutor {
         LegExecutionResult {
             leg_index,
             exchange: req.exchange,
+            account_id: None,
             symbol: req.symbol,
             instrument: req.instrument,
             side: req.side,
@@ -150,13 +151,16 @@ impl PaperExecutor {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             fee_usd: Decimal::ZERO,
+            authoritative_fee_usd: None,
             fee_in_base_qty: Decimal::ZERO,
+            quote_to_usd_fx: None,
             success: false,
             is_rollback: req.is_rollback,
             certainty: OrderDeliveryCertainty::RejectedZeroExposure,
             exchange_order_id: None,
             error: Some(reason.to_string()),
             latency_us,
+            execution_microstructure: None,
         }
     }
 
@@ -338,9 +342,14 @@ impl ExchangeExecutor for PaperExecutor {
                     is_terminal: false,
                 },
             );
+            let quote_to_usd_fx = self
+                .store
+                .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, book.timestamp_ms)
+                .filter(|r| *r > Decimal::ZERO);
             return LegExecutionResult {
                 leg_index,
                 exchange: req.exchange,
+                account_id: None,
                 symbol: req.symbol,
                 instrument: req.instrument,
                 side: req.side,
@@ -348,13 +357,16 @@ impl ExchangeExecutor for PaperExecutor {
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: limit_px.normalize(),
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                quote_to_usd_fx,
                 success: true,
                 is_rollback: req.is_rollback,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some(order_id),
                 error: None,
                 latency_us: start.elapsed().as_micros() as u64 + 120,
+                execution_microstructure: None,
             };
         }
 
@@ -370,10 +382,23 @@ impl ExchangeExecutor for PaperExecutor {
             }
         };
         let (fee_usd, fee_in_base_qty) = self.settle_paper_fill(&req, fill.base_qty, fill.avg_price);
+        let quote_to_usd_fx = self
+            .store
+            .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, book.timestamp_ms)
+            .filter(|r| *r > Decimal::ZERO);
+        if fill.base_qty > Decimal::ZERO && quote_to_usd_fx.is_none() {
+            tracing::error!(
+                exchange = %req.exchange,
+                symbol = %req.symbol,
+                filled_qty = %fill.base_qty,
+                "Fail-closed: paper filled leg missing verified quote_to_usd_fx; canonical round-trip will be quarantined as Ambiguous"
+            );
+        }
         let sim_network_us = if req.is_rollback { 240 } else { 145 };
         LegExecutionResult {
             leg_index,
             exchange: req.exchange,
+            account_id: None,
             symbol: req.symbol,
             instrument: req.instrument,
             side: req.side,
@@ -381,13 +406,16 @@ impl ExchangeExecutor for PaperExecutor {
             filled_qty: fill.base_qty.normalize(),
             avg_fill_price: fill.avg_price.normalize(),
             fee_usd,
+            authoritative_fee_usd: None,
             fee_in_base_qty,
+            quote_to_usd_fx,
             success: true,
             is_rollback: req.is_rollback,
             certainty: OrderDeliveryCertainty::Confirmed,
             exchange_order_id: Some(format!("paper-{}", &Uuid::new_v4().to_string()[..8])),
             error: None,
             latency_us: start.elapsed().as_micros() as u64 + sim_network_us,
+            execution_microstructure: None,
         }
     }
 
@@ -471,7 +499,8 @@ mod tests {
             side: Side::Buy,
             order_type: OrderType::IocLimit,
             quantity: dec!(2),
-            limit_price: Some(dec!(2006)), // avg 2005 <= 2006, but worst 2010 > 2006!
+            limit_price: Some(dec!(2006)), // avg 2005 <= 2006, but worst 2010 > 2006!,
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };
@@ -507,6 +536,7 @@ mod tests {
             order_type: OrderType::PostOnly,
             quantity: dec!(0.1),
             limit_price: Some(dec!(95010)),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };
@@ -522,6 +552,7 @@ mod tests {
             order_type: OrderType::PostOnly,
             quantity: dec!(0.1),
             limit_price: Some(dec!(95002)),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };

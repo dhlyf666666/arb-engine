@@ -218,6 +218,12 @@ pub struct StrategyAssignmentLease {
     /// 账户池抢占后分配给该策略各交易所及币对的实际执行账户映射（`"exchange:symbol" -> "account_id"`）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub claimed_accounts: BTreeMap<String, String>,
+    /// 该租约已核准绑定的样本外校准模型哈希（`None` 时实盘新开仓总闸一律拒绝）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_model_hash: Option<String>,
+    /// 该租约已核准绑定的真实成本模型版本标识（`None` 时实盘新开仓总闸一律拒绝）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_cost_model_version: Option<String>,
 }
 
 /// 控制面向执行节点下发的单个实盘子账户执行凭据包（按 `account_id` 独立路由签名）。
@@ -336,7 +342,7 @@ impl StrategyAssignmentLease {
     pub fn matches_opportunity(&self, opp: &ArbitrageOpportunity) -> bool {
         use crate::strategy::{AlgorithmId, StrategyKind};
 
-        if !self.enabled || self.pause_new_orders {
+        if !self.enabled || (self.pause_new_orders && !opp.is_reduce_only_exit()) {
             return false;
         }
         let Some(lease_algo) = AlgorithmId::from_archetype_key(&self.archetype_key) else {
@@ -418,7 +424,10 @@ impl StrategyAssignmentLease {
             }
         }
 
-        opp.net_edge_bps >= self.min_net_spread_bps
+        if opp.is_reduce_only_exit() {
+            return true;
+        }
+        opp.effective_ranking_bps() >= self.min_net_spread_bps
     }
 }
 
@@ -570,6 +579,9 @@ pub struct WorkerRuntimeConfigSync {
     /// 子账户专属 VIP 手续费率覆盖列表。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_fee_overrides: Vec<AccountFeeOverride>,
+    /// 经样本外审计核准的模型与成本版本注册表快照（下发至工作节点供 T0 `entry_admission` 零网络核验）。
+    #[serde(default)]
+    pub validation_store: crate::admission::ValidationStore,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -440,60 +440,6 @@ impl AlgorithmId {
         }
     }
 
-    /// 仅为未携带 `algorithm` 字段的历史持久化记录提供唯一集中的向后兼容推断入口。
-    pub fn infer_from_legacy_route(strategy: StrategyKind, route_key: &str) -> Self {
-        let rk = route_key.trim();
-        if rk.starts_with("quant_xs:") {
-            AlgorithmId::QuantXsMomentum
-        } else if rk.starts_with("quant_obi:") {
-            AlgorithmId::QuantObiReversal
-        } else if rk.starts_with("quant_breakout:") {
-            AlgorithmId::QuantVolBreakout
-        } else if rk.starts_with("quant_ml:") {
-            AlgorithmId::QuantMlGbdt
-        } else if rk.starts_with("quant_hl_cascade:") {
-            AlgorithmId::QuantHlCascade
-        } else if rk.starts_with("quant_snapback:") {
-            AlgorithmId::QuantFundingSnapback
-        } else if rk.starts_with("quant_ofi:") {
-            AlgorithmId::QuantOfiLeadLag
-        } else if rk.starts_with("quant_grid:") {
-            AlgorithmId::QuantAdaptiveGrid
-        } else if rk.starts_with("quant_pair_mr:") {
-            AlgorithmId::QuantPairMeanReversion
-        } else if rk.starts_with("quant_bb_fade:") {
-            AlgorithmId::QuantBollingerLimitFade
-        } else if rk.starts_with("quant_as_mm:") {
-            AlgorithmId::QuantAsMarketMaker
-        } else if rk.starts_with("quant_mtf_cta:") {
-            AlgorithmId::QuantMtfTrendTrailing
-        } else if rk.starts_with("quant_oi_squeeze:") {
-            AlgorithmId::QuantOiFundingSqueeze
-        } else if rk.starts_with("quant_cvd_div:") {
-            AlgorithmId::QuantCvdAbsorptionDivergence
-        } else if rk.starts_with("lead_basis_mr:") {
-            AlgorithmId::LeadLagMakerBasisMr
-        } else if rk.starts_with("maker_taker:") {
-            AlgorithmId::SpatialMakerTaker
-        } else if rk.starts_with("perp_spatial:") {
-            AlgorithmId::PerpSpatialTaker
-        } else if rk.starts_with("basis_mr:") {
-            AlgorithmId::PerpBasisMeanReversion
-        } else if rk.starts_with("cross_funding:") {
-            AlgorithmId::CrossPerpFundingArb
-        } else if rk.starts_with("stable_bridge:") {
-            AlgorithmId::StablecoinBridgeFx
-        } else if rk.starts_with("dislocation:") || strategy == StrategyKind::Dislocation {
-            AlgorithmId::DislocationWickSniper
-        } else if rk.starts_with("tri:") || strategy == StrategyKind::Triangular {
-            AlgorithmId::AutoGraphTriangular
-        } else if rk.starts_with("funding:") || strategy == StrategyKind::FundingRate {
-            AlgorithmId::DerivativesFundingLifecycle
-        } else {
-            AlgorithmId::SpatialTakerTaker
-        }
-    }
-
     /// 判断策略租约绑定的算法原型是否允许消费某候选信号（`VipVolumeRebalanceAssist` 租约允许消费双边吃单平衡信号）。
     pub fn lease_accepts_opportunity(lease_algo: Self, opp_algo: Self) -> bool {
         if lease_algo == opp_algo {
@@ -514,6 +460,7 @@ impl fmt::Display for AlgorithmId {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlannedLeg {
     pub leg_index: usize,
     pub exchange: ExchangeId,
@@ -522,52 +469,78 @@ pub struct PlannedLeg {
     pub side: Side,
     pub expected_price: Decimal,
     pub quantity: Decimal,
-    /// 发单前预分配并与本地崩溃恢复 WAL 严格一致的幂等客户端订单号（`None` 时由协调器在写 WAL 前统一分配）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 发单前预分配并与本地崩溃恢复 WAL 严格一致的幂等客户端订单号。
     pub client_order_id: Option<String>,
     /// 是否强制只减仓委托。
-    #[serde(default)]
     pub reduce_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArbitrageOpportunity {
+    /// 严格 Schema 版本号（恒等于 `CURRENT_SCHEMA_VERSION = 2`）。
+    #[serde(deserialize_with = "crate::order::deserialize_strict_schema_v2")]
+    pub schema_version: u32,
     pub id: Uuid,
     pub strategy: StrategyKind,
-    /// 强类型子算法标识；旧版持久化数据缺失时反序列化为 `None` 并由 `resolved_algorithm()` 兼容解析。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub algorithm: Option<AlgorithmId>,
+    /// 强类型子算法标识（必填，零旧路由推断兜底）。
+    pub algorithm: AlgorithmId,
     pub route_key: String,
     pub summary: String,
-    pub gross_edge_bps: Decimal,
-    pub estimated_fees_bps: Decimal,
-    pub net_edge_bps: Decimal,
+    /// 观测到的原始盘口价差/偏离度（bps，仅用于异常价差陷阱守卫与研究诊断，绝不作为预期收益）。
+    pub raw_spread_bps: Decimal,
+    /// 估算往返摩擦成本（bps，来自统一成本模型）。
+    pub estimated_cost_bps: Decimal,
+    /// 有符号研究/排序因子打分（bps，可正可负；仅用于排序与研究，严禁参与实盘金额估算或绕过准入门禁）。
+    pub factor_score_bps: Decimal,
     pub notional_usd: Decimal,
-    pub expected_profit_usd: Decimal,
+    /// 唯一合法的可审计样本外校准期望值（T0/T4）；为 `null` 时实盘新开仓一律 Fail-Closed 拒绝。
+    pub edge_estimate: Option<crate::admission::EdgeEstimate>,
     pub annualized_yield_pct: Option<Decimal>,
     pub legs: Vec<PlannedLeg>,
     pub detected_at_ms: i64,
-    /// 开仓 vs 只减仓退场意图分类（默认 `Entry`，负费率 flip exit 等退场意图显式设为 `ReduceOnlyExit`）。
-    #[serde(default)]
+    /// 开仓 vs 只减仓退场意图分类。
     pub intent_kind: OpportunityIntentKind,
     /// 扣费感知的统一退出计划（实盘 OMS、崩溃 WAL、Paper 与回测共享）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_plan: Option<ExitPlan>,
     /// 全口径往返成本拆分明细（含入/出场 L2 冲击、双边费、点差、步长与资金占用）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_breakdown: Option<RoundTripCost>,
+    /// T2 经验 P50/P90/P99 成本模型估值（可追溯版本与有效期）。
+    pub cost_estimate: Option<crate::cost_model::CostEstimate>,
 }
 
 impl ArbitrageOpportunity {
-    /// 返回强类型子策略算法标识，优先读取显式字段，历史数据回退至集中解析器。
-    pub fn resolved_algorithm(&self) -> AlgorithmId {
+    /// 返回经样本外校准的条件期望净边际（bps）；未校准时返回 `None`。
+    pub fn calibrated_mean_net_bps(&self) -> Option<Decimal> {
+        self.edge_estimate.as_ref().map(|e| e.mean_net_bps)
+    }
+
+    /// 返回经样本外校准的保守下置信界净边际（bps）；未校准时返回 `None`。
+    pub fn calibrated_lower_net_bps(&self) -> Option<Decimal> {
+        self.edge_estimate.as_ref().map(|e| e.lower_net_bps)
+    }
+
+    /// 从唯一权威 `edge_estimate.mean_net_usd` 只读派生校准后期望净利（USD）；未校准时返回 `None`。
+    pub fn calibrated_ev_usd(&self) -> Option<Decimal> {
+        self.edge_estimate
+            .as_ref()
+            .map(|e| e.mean_net_usd(self.notional_usd))
+    }
+
+    /// 返回用于去重与候选排序的基点分值（已校准机会优先使用保守下界，研究候选使用 `factor_score_bps`）。
+    pub fn effective_ranking_bps(&self) -> Decimal {
+        self.calibrated_lower_net_bps()
+            .unwrap_or(self.factor_score_bps)
+    }
+
+    /// 返回强类型子策略算法标识（v2 强制非空，零旧路由推断）。
+    pub const fn resolved_algorithm(&self) -> AlgorithmId {
         self.algorithm
-            .unwrap_or_else(|| AlgorithmId::infer_from_legacy_route(self.strategy, &self.route_key))
     }
 
     /// 显式绑定强类型子策略算法标识并返回自身。
     pub fn with_algorithm(mut self, algorithm: AlgorithmId) -> Self {
-        self.algorithm = Some(algorithm);
+        self.algorithm = algorithm;
         self
     }
 

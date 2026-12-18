@@ -598,19 +598,14 @@ impl TriangularArbitrageStrategy {
         );
         let total_final_quote = step3.net_out_amount + cushion1_quote + cushion2_quote;
         let gross_mult = step1.gross_rate_mult * step2.gross_rate_mult * step3.gross_rate_mult;
-        let gross_edge_bps = (gross_mult - Decimal::ONE) * BPS_SCALE;
+        let raw_spread_bps = (gross_mult - Decimal::ONE) * BPS_SCALE;
         let net_profit_quote = total_final_quote - actual_start_quote;
-        let net_edge_bps = (net_profit_quote / actual_start_quote) * BPS_SCALE;
+        let factor_score_bps = (net_profit_quote / actual_start_quote) * BPS_SCALE;
         let lot_drag_bps = (step2.lot_drag_ratio + step3.lot_drag_ratio) * BPS_SCALE;
-        let total_fees_bps = (f1_bps + f2_bps + f3_bps + lot_drag_bps).max(gross_edge_bps - net_edge_bps);
-        if net_edge_bps < ctx.effective_min_profit_bps(is_bridge)
+        let total_fees_bps = (f1_bps + f2_bps + f3_bps + lot_drag_bps).max(raw_spread_bps - factor_score_bps);
+        if factor_score_bps < ctx.effective_min_profit_bps(is_bridge)
             || net_profit_quote <= Decimal::ZERO
         {
-            return None;
-        }
-
-        let expected_profit_usd = (net_profit_quote * quote_usd_px).round_dp(4);
-        if expected_profit_usd <= Decimal::ZERO {
             return None;
         }
 
@@ -620,32 +615,33 @@ impl TriangularArbitrageStrategy {
             ("tri", AlgorithmId::AutoGraphTriangular, "")
         };
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Triangular,
-            algorithm: Some(algo),
+            algorithm: algo,
             route_key: format!("{}:{}:{}:{}", prefix, ex.as_str(), cycle.name, dir_tag),
             summary: format!(
-                "{}{} [{} -> {} -> {} -> {}] +{:.2} bps net (${:.2})",
+                "{}{} [{} -> {} -> {} -> {}] +{:.2} bps factor",
                 tag,
                 ex,
                 cycle.quote_asset,
                 first_mid,
                 second_mid,
                 cycle.quote_asset,
-                net_edge_bps,
-                expected_profit_usd
+                factor_score_bps
             ),
-            gross_edge_bps: gross_edge_bps.round_dp(2),
-            estimated_fees_bps: total_fees_bps.round_dp(2),
-            net_edge_bps: net_edge_bps.round_dp(2),
+            raw_spread_bps: raw_spread_bps.round_dp(2),
+            estimated_cost_bps: total_fees_bps.round_dp(2),
+            factor_score_bps: factor_score_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![step1.planned_leg, step2.planned_leg, step3.planned_leg],
             detected_at_ms: ctx.now_ms,
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -759,7 +755,7 @@ impl TriangularArbitrageStrategy {
                 }
             }
         }
-        out.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        out.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         out
     }
 
@@ -840,15 +836,12 @@ impl TriangularArbitrageStrategy {
         if net_bps < min_profit_bps || net_quote_profit <= Decimal::ZERO {
             return None;
         }
-        let expected_profit_usd = (net_quote_profit * quote_usd_px).round_dp(4);
-        if expected_profit_usd <= Decimal::ZERO {
-            return None;
-        }
 
         Some(ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Triangular,
-            algorithm: Some(AlgorithmId::StablecoinBridgeFx),
+            algorithm: AlgorithmId::StablecoinBridgeFx,
             route_key: format!(
                 "stable_bridge:fx:{}:{}:{}",
                 pair,
@@ -864,11 +857,11 @@ impl TriangularArbitrageStrategy {
                 sell_fill.avg_price.normalize(),
                 net_bps
             ),
-            gross_edge_bps: gross_bps.round_dp(2),
-            estimated_fees_bps: total_fees_bps.round_dp(2),
-            net_edge_bps: net_bps.round_dp(2),
+            raw_spread_bps: gross_bps.round_dp(2),
+            estimated_cost_bps: total_fees_bps.round_dp(2),
+            factor_score_bps: net_bps.round_dp(2),
+            edge_estimate: None,
             notional_usd,
-            expected_profit_usd,
             annualized_yield_pct: None,
             legs: vec![
                 PlannedLeg {
@@ -898,6 +891,7 @@ impl TriangularArbitrageStrategy {
             intent_kind: OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         })
     }
 
@@ -917,7 +911,7 @@ impl TriangularArbitrageStrategy {
             exchanges,
             now_ms,
         ));
-        opps.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        opps.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         opps
     }
 
@@ -977,7 +971,7 @@ impl TriangularArbitrageStrategy {
                 spec_provider,
                 now_ms,
             ));
-            opps.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+            opps.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         }
         opps
     }
@@ -1025,7 +1019,7 @@ impl TriangularArbitrageStrategy {
             }
         }
 
-        opportunities.sort_by_key(|a| std::cmp::Reverse(a.net_edge_bps));
+        opportunities.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
         opportunities
     }
 

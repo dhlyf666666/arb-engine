@@ -560,6 +560,7 @@ fn hydrate_worker_portfolio_from_runtime_sync(
     rt: &crate::types::WorkerRuntimeConfigSync,
     is_live_rt: bool,
 ) {
+    node.sync_validation_store(rt.validation_store.clone());
     for (&exchange, bal_tree) in &rt.exchange_spot_balances {
         let map: HashMap<String, rust_decimal::Decimal> =
             bal_tree.iter().map(|(a, &q)| (a.clone(), q)).collect();

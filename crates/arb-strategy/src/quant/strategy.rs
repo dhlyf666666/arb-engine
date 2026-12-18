@@ -578,7 +578,7 @@ impl QuantAlphaEngine {
         let exit_plan = opp.exit_plan.clone().or_else(|| {
             ExitPlan::derive_for_opportunity(
                 opp.resolved_algorithm(),
-                opp.net_edge_bps,
+                opp.effective_ranking_bps(),
                 None,
                 f64_to_dec(actual_round_trip_fees_bps, 2),
             )
@@ -619,11 +619,11 @@ impl QuantAlphaEngine {
             .map(|c| {
                 decimal_to_f64(c.explicit_fee_bps() + c.fx_cushion_bps + c.tick_lot_drag_bps)
             })
-            .unwrap_or_else(|| decimal_to_f64(opp.estimated_fees_bps));
+            .unwrap_or_else(|| decimal_to_f64(opp.estimated_cost_bps));
         let exit_plan = opp.exit_plan.clone().or_else(|| {
             ExitPlan::derive_for_opportunity(
                 opp.resolved_algorithm(),
-                opp.net_edge_bps,
+                opp.effective_ranking_bps(),
                 None,
                 f64_to_dec(fee_only_bps, 2),
             )
@@ -1206,7 +1206,6 @@ fn evaluate_cross_sectional_momentum(
         + (short_q.qty_dec * short_q.avg_px_dec * short_q.quote_fx_dec))
         .round_dp(2);
     let net_bps = net_dec.to_f32()?;
-    let profit_usd = (total_notional * (net_dec / dec!(10000))).round_dp(4);
     let ou_hl_ms = Some((avg_half_life_hrs * 3_600_000.0) as i64);
     let exit_plan = Some(ExitPlan::derive_slow_pair_with_half_life(
         net_dec,
@@ -1215,9 +1214,10 @@ fn evaluate_cross_sectional_momentum(
     ));
 
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantXsMomentum),
+        algorithm: AlgorithmId::QuantXsMomentum,
         route_key: format!(
             "quant_xs:{}:{}:{}",
             long_s.symbol,
@@ -1233,11 +1233,11 @@ fn evaluate_cross_sectional_momentum(
             avg_half_life_hrs,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd: total_notional,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![
             build_quant_leg(
@@ -1261,6 +1261,7 @@ fn evaluate_cross_sectional_momentum(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1310,7 +1311,6 @@ fn evaluate_micro_obi_reversal(
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -1320,9 +1320,10 @@ fn evaluate_micro_obi_reversal(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
-        algorithm: Some(AlgorithmId::QuantObiReversal),
+        algorithm: AlgorithmId::QuantObiReversal,
         route_key: format!(
             "quant_obi:{}:{}:{}",
             s.symbol,
@@ -1339,11 +1340,11 @@ fn evaluate_micro_obi_reversal(
             s.obi_top10,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -1357,6 +1358,7 @@ fn evaluate_micro_obi_reversal(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1407,7 +1409,6 @@ fn evaluate_volatility_breakout(
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -1417,9 +1418,10 @@ fn evaluate_volatility_breakout(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
-        algorithm: Some(AlgorithmId::QuantVolBreakout),
+        algorithm: AlgorithmId::QuantVolBreakout,
         route_key: format!(
             "quant_breakout:{}:{}:{}",
             s.symbol,
@@ -1436,11 +1438,11 @@ fn evaluate_volatility_breakout(
             s.consensus_venues.max(1),
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -1454,6 +1456,7 @@ fn evaluate_volatility_breakout(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1513,7 +1516,6 @@ pub fn evaluate_onchain_liquidation_cascade(
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -1523,9 +1525,10 @@ pub fn evaluate_onchain_liquidation_cascade(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
-        algorithm: Some(AlgorithmId::QuantHlCascade),
+        algorithm: AlgorithmId::QuantHlCascade,
         route_key: format!(
             "quant_hl_cascade:{}:{}:{}",
             s.symbol,
@@ -1543,11 +1546,11 @@ pub fn evaluate_onchain_liquidation_cascade(
             s.hl_oracle_premium_bps,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -1561,6 +1564,7 @@ pub fn evaluate_onchain_liquidation_cascade(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1748,7 +1752,6 @@ pub fn evaluate_post_funding_snapback(
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -1758,9 +1761,10 @@ pub fn evaluate_post_funding_snapback(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Dislocation,
-        algorithm: Some(AlgorithmId::QuantFundingSnapback),
+        algorithm: AlgorithmId::QuantFundingSnapback,
         route_key: format!(
             "quant_snapback:{}:{}:{}",
             s.symbol,
@@ -1778,11 +1782,11 @@ pub fn evaluate_post_funding_snapback(
             s.ofi_top5_norm,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -1796,6 +1800,7 @@ pub fn evaluate_post_funding_snapback(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1873,7 +1878,6 @@ pub fn evaluate_ofi_lead_lag_alpha(
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -1883,9 +1887,10 @@ pub fn evaluate_ofi_lead_lag_alpha(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantOfiLeadLag),
+        algorithm: AlgorithmId::QuantOfiLeadLag,
         route_key: format!(
             "quant_ofi:{}:{}:{}",
             s.symbol,
@@ -1903,11 +1908,11 @@ pub fn evaluate_ofi_lead_lag_alpha(
             s.hl_vs_binance_basis_bps,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -1921,6 +1926,7 @@ pub fn evaluate_ofi_lead_lag_alpha(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -1993,7 +1999,6 @@ fn build_ml_opportunity(
     let net_bps = raw_net_bps.min(160.0);
     let gross_bps = net_bps + cost_bps;
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -2003,9 +2008,10 @@ fn build_ml_opportunity(
         cost.explicit_fee_bps(),
     );
     Some(ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantMlGbdt),
+        algorithm: AlgorithmId::QuantMlGbdt,
         route_key: format!(
             "quant_ml:{}:{}:{}",
             s.symbol,
@@ -2022,11 +2028,11 @@ fn build_ml_opportunity(
             model.oos_win_rate_pct,
             net_bps
         ),
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -2040,6 +2046,7 @@ fn build_ml_opportunity(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     })
 }
 
@@ -2311,7 +2318,7 @@ mod tests {
         {
             assert_eq!(bn_opp.legs[0].exchange, ExchangeId::Binance);
             // composite_ofi = 0.8275 -> 0.8275*14 + 1.5*2 = 14.585 bps (无 10.6*0.75 = 7.95 bps 虚增)
-            assert!(bn_opp.gross_edge_bps <= dec!(15.0));
+            assert!(bn_opp.raw_spread_bps <= dec!(15.0));
         }
     }
 }

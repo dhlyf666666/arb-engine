@@ -451,10 +451,10 @@ impl RoundTripCost {
         (self.entry_fee_bps.max(Decimal::ZERO) + self.exit_fee_bps.max(Decimal::ZERO)).round_dp(4)
     }
 
-    /// 校验预计净边际是否严格通过 `net_edge_bps > 2 × 保守往返总成本` 的硬入场门禁（成本为 0 或净边际不足时一律 Fail-Closed）。
-    pub fn passes_conservative_net_edge_gate(&self, net_edge_bps: Decimal) -> bool {
+    /// 校验预计净边际是否严格通过 `edge_bps > 2 × 保守往返总成本` 的硬入场门禁（成本为 0 或净边际不足时一律 Fail-Closed）。
+    pub fn passes_conservative_net_edge_gate(&self, edge_bps: Decimal) -> bool {
         let total = self.total_bps();
-        total > Decimal::ZERO && net_edge_bps > total * MIN_NET_EDGE_TO_COST_MULTIPLE
+        total > Decimal::ZERO && edge_bps > total * MIN_NET_EDGE_TO_COST_MULTIPLE
     }
 }
 
@@ -589,13 +589,13 @@ impl ExitPlan {
     /// 按强类型算法、预期净边际、入场基差与往返显式费率推导全局唯一的扣费感知 `ExitPlan`。
     pub fn derive_for_opportunity(
         algo: AlgorithmId,
-        net_edge_bps: Decimal,
+        edge_bps: Decimal,
         entry_basis_bps: Option<Decimal>,
         round_trip_fee_bps: Decimal,
     ) -> Option<Self> {
         let lifecycle = algo.position_lifecycle();
         let fee = round_trip_fee_bps.max(Decimal::ZERO).round_dp(2);
-        let eff_net = net_edge_bps.max(Decimal::ZERO);
+        let eff_net = edge_bps.max(Decimal::ZERO);
         match lifecycle {
             PositionLifecycle::None => None,
             PositionLifecycle::Hedged => Some(Self::derive_hedged(algo, eff_net, entry_basis_bps, fee)),
@@ -838,18 +838,18 @@ impl ExitPlan {
 }
 
 /// 根据策略净边际与链路 RTT 计算紧约束入场 IOC 滑点领口（严禁入场滑点领口大于策略自身净边际）。
-pub fn compute_tight_entry_ioc_collar_bps(net_edge_bps: Decimal, rtt_ms: u64) -> Decimal {
+pub fn compute_tight_entry_ioc_collar_bps(edge_bps: Decimal, rtt_ms: u64) -> Decimal {
     let rtt_extra = if rtt_ms > 120 {
         Decimal::from(((rtt_ms - 120) / 80).min(4))
     } else {
         Decimal::ZERO
     };
-    if net_edge_bps <= Decimal::ZERO {
+    if edge_bps <= Decimal::ZERO {
         return MIN_TIGHT_ENTRY_IOC_COLLAR_BPS;
     }
-    let edge_budget = (net_edge_bps * dec!(0.80)).max(MIN_TIGHT_ENTRY_IOC_COLLAR_BPS);
+    let edge_budget = (edge_bps * dec!(0.80)).max(MIN_TIGHT_ENTRY_IOC_COLLAR_BPS);
     (edge_budget + rtt_extra)
-        .min(net_edge_bps.max(MIN_TIGHT_ENTRY_IOC_COLLAR_BPS))
+        .min(edge_bps.max(MIN_TIGHT_ENTRY_IOC_COLLAR_BPS))
         .clamp(MIN_TIGHT_ENTRY_IOC_COLLAR_BPS, MAX_TIGHT_ENTRY_IOC_COLLAR_BPS)
         .round_dp(2)
 }

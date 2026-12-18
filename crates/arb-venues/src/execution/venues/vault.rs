@@ -195,7 +195,8 @@ impl CredentialVault {
     }
 
     /// 判断绑定的账户标识是否显式指向交易所默认主账户哨兵。
-    fn is_default_account_sentinel(ex: ExchangeId, account_id: &str) -> bool {
+    /// 判断给定的账户标识是否为指定交易所的默认主账户哨兵名（如 `binance-default`）。
+    pub fn is_default_account_sentinel(ex: ExchangeId, account_id: &str) -> bool {
         let trimmed = account_id.trim();
         trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("venue-default")

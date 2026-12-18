@@ -438,6 +438,34 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::sell_instance_spot),
         )
         .route(
+            "/api/admin/instances/:id/bind-calibration",
+            post(enterprise::bind_instance_calibration_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store",
+            get(enterprise::get_validation_store_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store/runs/execute",
+            post(enterprise::execute_validation_run_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store/models",
+            post(enterprise::register_validation_model_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store/models/:model_hash/revoke",
+            post(enterprise::revoke_validation_model_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store/cost-models/harvest",
+            post(enterprise::harvest_cost_model_api),
+        )
+        .route(
+            "/api/admin/quant/validation-store/cost-models/bootstrap-public-prior",
+            post(enterprise::bootstrap_public_prior_cost_model_api),
+        )
+        .route(
             "/api/admin/presets/:template_id/instantiate",
             post(enterprise::instantiate_preset),
         )

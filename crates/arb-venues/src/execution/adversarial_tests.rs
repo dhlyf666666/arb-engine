@@ -138,6 +138,7 @@ async fn okx_doge_perp_converts_2500_to_2_contracts_and_rejects_sub_lot_btc_zero
         order_type: OrderType::IocLimit,
         quantity: dec!(0.002),
         limit_price: Some(dec!(95000)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -159,6 +160,7 @@ async fn okx_doge_perp_converts_2500_to_2_contracts_and_rejects_sub_lot_btc_zero
         order_type: OrderType::IocLimit,
         quantity: dec!(2500),
         limit_price: Some(dec!(0.185)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: true,
     };
@@ -203,6 +205,7 @@ async fn async_okx_ioc_zero_fill_returns_rejected_zero_exposure_not_phantom_fill
         order_type: OrderType::IocLimit,
         quantity: dec!(1.0),
         limit_price: Some(dec!(2000)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -248,6 +251,7 @@ async fn micro_decimal_pepe_precision_and_monotonic_ws_rest_fill_dedup() {
         order_type: OrderType::IocLimit,
         quantity: dec!(1000000),
         limit_price: Some(dec!(0.00000985)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -307,6 +311,7 @@ async fn bybit_cancel_falls_back_to_history_and_hotcoin_perp_requires_explicit_c
         order_type: OrderType::PostOnly,
         quantity: dec!(1.5),
         limit_price: Some(dec!(2010.25)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -328,6 +333,7 @@ async fn bybit_cancel_falls_back_to_history_and_hotcoin_perp_requires_explicit_c
         order_type: OrderType::IocLimit,
         quantity: dec!(1.0),
         limit_price: Some(dec!(2000)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -354,6 +360,7 @@ async fn astralx_close_side_no_hardcoded_leverage_uta_transfer_guard_and_hl_nonc
         order_type: OrderType::IocLimit,
         quantity: dec!(1.0),
         limit_price: Some(dec!(2005)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: true,
     };
@@ -431,6 +438,7 @@ async fn adversarial_ambiguous_codes_and_non_json_waf_classify_as_ambiguous_time
             order_type: OrderType::IocLimit,
             quantity: dec!(0.05),
             limit_price: Some(dec!(95000)),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };
@@ -473,6 +481,7 @@ async fn adversarial_ambiguous_codes_and_non_json_waf_classify_as_ambiguous_time
                 order_type: OrderType::IocLimit,
                 quantity: dec!(0.01),
                 limit_price: Some(dec!(95000)),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             },
@@ -508,6 +517,7 @@ async fn reconcile_execution_list_archive_lag_hotcoin_history_hl_reject_and_uta_
         order_type: OrderType::PostOnly,
         quantity: dec!(0.1),
         limit_price: Some(dec!(95000)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };
@@ -602,6 +612,7 @@ async fn reconcile_execution_list_archive_lag_hotcoin_history_hl_reject_and_uta_
                 order_type: OrderType::IocLimit,
                 quantity: dec!(0.75),
                 limit_price: Some(dec!(3105)),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             },
@@ -624,6 +635,7 @@ async fn reconcile_execution_list_archive_lag_hotcoin_history_hl_reject_and_uta_
                 order_type: OrderType::IocLimit,
                 quantity: dec!(0.5),
                 limit_price: Some(dec!(3105)),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             },
@@ -646,6 +658,7 @@ async fn reconcile_execution_list_archive_lag_hotcoin_history_hl_reject_and_uta_
                 order_type: OrderType::IocLimit,
                 quantity: dec!(2.5),
                 limit_price: Some(dec!(3055)),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             },
@@ -701,6 +714,7 @@ async fn binance_perp_ioc_zero_sync_avg_price_never_uses_collar_and_resolves_use
         quantity: dec!(0.05),
         // +25 bps 激进吃单保护领口价，严禁被当作真实成交均价！
         limit_price: Some(dec!(447.29)),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
     };

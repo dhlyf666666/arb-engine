@@ -127,6 +127,12 @@ impl WorkerExecutionNode {
             else {
                 continue;
             };
+            if self
+                .prepare_and_admit_live_entry(&mut opp, active_leases_arc.as_deref(), now_ms)
+                .is_err()
+            {
+                continue;
+            }
             let risk_started = Instant::now();
             let live_tag = matched_lease
                 .as_ref()
@@ -164,7 +170,7 @@ impl WorkerExecutionNode {
                 (None, None)
             };
             let dedup_route_key = opp.route_key.clone();
-            let dedup_net_bps = opp.net_edge_bps;
+            let dedup_score_bps = opp.effective_ranking_bps();
             let dedup_is_exit = opp.is_reduce_only_exit();
             let plan = PreparedExecutionPlan {
                 opp,
@@ -179,7 +185,7 @@ impl WorkerExecutionNode {
                 Ok(()) => {
                     // 仅在原子事前风控预扣、互斥锁与 64 槽队列全部接纳后提交去重表，防止风控拒单反向污染去重窗口（P0 #9）
                     if !dedup_is_exit {
-                        self.commit_signal_dedup_key(&dedup_route_key, dedup_net_bps, now_ms);
+                        self.commit_signal_dedup_key(&dedup_route_key, dedup_score_bps, now_ms);
                     }
                     dispatched += 1;
                     if let Some(rx) = done_rx {
@@ -271,7 +277,7 @@ impl WorkerExecutionNode {
         info!(
             instance = live_tag,
             route = %opp.route_key,
-            net_edge_bps = %opp.net_edge_bps,
+            factor_score_bps = %opp.effective_ranking_bps(),
             notional_usd = %opp.notional_usd,
             "实盘信号通过全部原子预扣门禁，常驻执行 Actor 开始下发订单"
         );
@@ -424,6 +430,27 @@ impl WorkerExecutionNode {
             opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
             opps.retain(|o| !self.is_suppressed_by_signal_dedup(o, now_ms));
         }
+        // 若 ValidationStore 已登记有效经验成本表，为候选机会原地绑定 T2 `cost_estimate` 并重算净排序边际。
+        let vs = self.validation_store.load();
+        let active_cost_tables = vs.list_cost_tables();
+        if !active_cost_tables.is_empty() {
+            let latest_table = active_cost_tables
+                .iter()
+                .filter(|t| t.valid_until_ms > now_ms)
+                .max_by_key(|t| t.valid_until_ms);
+            for opp in &mut opps {
+                let lease_table = active_leases_opt.and_then(|leases| {
+                    leases
+                        .iter()
+                        .find(|l| lease_matches_opportunity(l, opp))
+                        .and_then(|l| l.approved_cost_model_version.as_deref())
+                        .and_then(|v| vs.get_cost_table(v))
+                });
+                if let Some(tbl) = lease_table.or(latest_table) {
+                    let _ = tbl.apply_to_opportunity(opp, now_ms);
+                }
+            }
+        }
         opps
     }
 
@@ -467,15 +494,183 @@ impl WorkerExecutionNode {
             prev_ms,
             prev_bps,
             now_ms,
-            opp.net_edge_bps,
+            opp.effective_ranking_bps(),
         )
+    }
+
+    /// 采样机会关联盘口与计价币种汇率健康度快照及 SHA-256 盘口输入（供 T0 `entry_admission` 与 `CalibratedEdgeProducer` 共用）。
+    pub(super) fn build_entry_data_health(
+        &self,
+        opp: &ArbitrageOpportunity,
+        now_ms: i64,
+        max_allowed_book_age_ms: i64,
+    ) -> (arb_types::DataHealth, Vec<arb_types::LegBookHashInput>) {
+        let mut all_books_fresh = !opp.legs.is_empty();
+        let mut max_observed_book_age_ms = 0i64;
+        let mut latest_recv_ts_ms = 0i64;
+        let mut fx_rates_valid = !opp.legs.is_empty();
+        let mut hash_inputs = Vec::with_capacity(opp.legs.len());
+
+        for leg in &opp.legs {
+            match self.store.get_book(leg.exchange, &leg.symbol, leg.instrument) {
+                Some(book) => {
+                    let age = now_ms.saturating_sub(book.timestamp_ms);
+                    if age > max_observed_book_age_ms {
+                        max_observed_book_age_ms = age;
+                    }
+                    if age < 0 || age > max_allowed_book_age_ms {
+                        all_books_fresh = false;
+                    }
+                    if book.timestamp_ms > latest_recv_ts_ms {
+                        latest_recv_ts_ms = book.timestamp_ms;
+                    }
+                    if let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) {
+                        hash_inputs.push(arb_types::LegBookHashInput {
+                            exchange: leg.exchange,
+                            symbol: leg.symbol.clone(),
+                            instrument: leg.instrument,
+                            best_bid: bid.price,
+                            best_ask: ask.price,
+                            sequence: book.sequence,
+                            book_ts_ms: book.timestamp_ms,
+                        });
+                    } else {
+                        all_books_fresh = false;
+                    }
+                }
+                None => {
+                    all_books_fresh = false;
+                    max_observed_book_age_ms = max_allowed_book_age_ms.saturating_add(1);
+                }
+            }
+            if self
+                .store
+                .try_venue_quote_to_usdt_rate_at(leg.exchange, &leg.symbol, now_ms)
+                .is_none()
+            {
+                fx_rates_valid = false;
+            }
+        }
+        let active_regime = arb_types::classify_live_book_regime(&hash_inputs);
+        let expected_snapshot_hash = all_books_fresh
+            .then(|| arb_types::compute_opportunity_snapshot_hash(opp, &hash_inputs));
+        let health = arb_types::DataHealth {
+            all_books_fresh,
+            max_observed_book_age_ms,
+            max_allowed_book_age_ms,
+            latest_recv_ts_ms,
+            fx_rates_valid,
+            active_regime,
+            expected_snapshot_hash,
+        };
+        (health, hash_inputs)
+    }
+
+    /// 实盘新开仓唯一准入总闸（位于租约缩放之后、风控预扣之前）：
+    /// 按缩放后的真实名义金额原地回写 `opp.cost_estimate` 与 `opp.edge_estimate`，随后执行 `entry_admission`；
+    /// `ReduceOnlyExit` 独立绕过开仓准入。
+    pub fn prepare_and_admit_live_entry(
+        &self,
+        opp: &mut ArbitrageOpportunity,
+        active_leases_opt: Option<&Vec<StrategyAssignmentLease>>,
+        now_ms: i64,
+    ) -> Result<Option<arb_types::EntryTicket>, arb_types::DenyReason> {
+        if opp.is_reduce_only_exit() {
+            return Ok(None);
+        }
+        let cfg = self.config_mgr.get_arc();
+        let is_live = cfg.execution_mode == ExecutionMode::Live;
+        let matching_live_lease = active_leases_opt.and_then(|leases| {
+            leases.iter().find(|l| {
+                lease_matches_opportunity(l, opp)
+                    && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+            })
+        });
+        let requires_gate = is_live
+            || matching_live_lease.is_some_and(|l| l.approved_model_hash.is_some());
+        if !requires_gate {
+            return Ok(None);
+        }
+        let Some(lease) = matching_live_lease else {
+            let reason = arb_types::DenyReason::NoCalibration;
+            if self
+                .admission_rejections
+                .lock()
+                .record("unleased", reason, &opp.route_key, now_ms)
+            {
+                warn!(
+                    instance = "unleased",
+                    route = %opp.route_key,
+                    reason = %reason,
+                    "T0 实盘准入总闸拦截未绑定有效实盘租约的新开仓请求"
+                );
+            }
+            return Err(reason);
+        };
+        let mut eff_lease = lease.clone();
+        if self.is_lease_new_orders_paused(&lease.instance_id) {
+            eff_lease.pause_new_orders = true;
+        }
+        let max_age_ms = cfg.risk.max_book_staleness_ms.max(1_000) as i64;
+        let (data_health, book_hash_inputs) =
+            self.build_entry_data_health(opp, now_ms, max_age_ms);
+        let validation_store = self.validation_store.load();
+        if opp.edge_estimate.is_none() && data_health.all_books_fresh {
+            if let Some((edge_est, cost_est)) = arb_types::CalibratedEdgeProducer::produce_edge_and_cost(
+                opp,
+                &eff_lease,
+                &book_hash_inputs,
+                &validation_store,
+                now_ms,
+            ) {
+                opp.estimated_cost_bps = cost_est.p90_bps;
+                opp.factor_score_bps = (opp.raw_spread_bps - cost_est.p90_bps).round_dp(4);
+                opp.cost_estimate = Some(cost_est);
+                opp.edge_estimate = Some(edge_est);
+            }
+        }
+        match arb_types::entry_admission(opp, now_ms, &eff_lease, &validation_store, &data_health) {
+            Ok(ticket) => Ok(Some(ticket)),
+            Err(reason) => {
+                if self
+                    .admission_rejections
+                    .lock()
+                    .record(&lease.instance_id, reason, &opp.route_key, now_ms)
+                {
+                    warn!(
+                        instance = %lease.instance_id,
+                        route = %opp.route_key,
+                        reason = %reason,
+                        "T0 实盘准入总闸拒绝新开仓（同类原因 60 秒内已聚合）"
+                    );
+                }
+                self.record_instance_gate_notice(
+                    &lease.instance_id,
+                    reason.code(),
+                    format!("{} T0 实盘准入拒绝: {}", opp.route_key, reason.code()),
+                    now_ms,
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// 只读准入核验便捷封装（供单测与诊断路径复用同一 `prepare_and_admit_live_entry` 逻辑）。
+    pub fn check_live_entry_admission(
+        &self,
+        opp: &ArbitrageOpportunity,
+        active_leases_opt: Option<&Vec<StrategyAssignmentLease>>,
+        now_ms: i64,
+    ) -> Result<Option<arb_types::EntryTicket>, arb_types::DenyReason> {
+        let mut cloned = opp.clone();
+        self.prepare_and_admit_live_entry(&mut cloned, active_leases_opt, now_ms)
     }
 
     /// 仅在风控与执行队列接纳（或纯影子观测入队）后提交去重记录，避免被风控拒绝的信号污染去重表（P0 #9）。
     pub(super) fn commit_signal_dedup_key(
         &self,
         route_key: &str,
-        net_edge_bps: Decimal,
+        ranking_score_bps: Decimal,
         now_ms: i64,
     ) {
         if self.signal_dedup.len() >= SIGNAL_DEDUP_PRUNE_WATERMARK {
@@ -483,7 +678,7 @@ impl WorkerExecutionNode {
                 .retain(|_, (ts, _)| now_ms.saturating_sub(*ts) <= SIGNAL_DEDUP_RETENTION_MS);
         }
         self.signal_dedup
-            .insert(route_key.to_string(), (now_ms, net_edge_bps));
+            .insert(route_key.to_string(), (now_ms, ranking_score_bps));
     }
 
     /// 记录捕获到的候选机会计数并非阻塞移交遥测发件箱；实盘模式下对纯观测（`shadow_paper`）机会做 2s 节流以防拥堵跨洋 Snappy 流（严禁在风控/暂停前预记 Paper 信号，P0 #6）。
@@ -517,7 +712,11 @@ impl WorkerExecutionNode {
                 self.last_shadow_outbox_ms.store(now_ms, Ordering::Relaxed);
                 logged_shadow_this_batch = true;
                 if !opp.is_reduce_only_exit() {
-                    self.commit_signal_dedup_key(&opp.route_key, opp.net_edge_bps, now_ms);
+                    self.commit_signal_dedup_key(
+                        &opp.route_key,
+                        opp.effective_ranking_bps(),
+                        now_ms,
+                    );
                 }
             }
             let _ = self
@@ -527,6 +726,16 @@ impl WorkerExecutionNode {
     }
 
     /// 匹配全量 18 策略实盘租约、强制校验 `allocated_capital_usd` 配额与亏损预算，按租约名义金额缩放并执行全策略 L2 VWAP 净边际复核！
+    /// 在已通过 T0 准入校验后按租约资金上限缩放名义金额并复核 L2 深度与 `EdgeEstimate` 规模桶上限（供集成测试直调）。
+    pub fn resolve_live_lease_and_scale_checked(
+        &self,
+        opp: &mut ArbitrageOpportunity,
+        active_leases_opt: Option<&Vec<StrategyAssignmentLease>>,
+    ) -> Result<bool, ()> {
+        self.resolve_live_lease_and_scale(opp, active_leases_opt)
+            .map(|opt| opt.is_some())
+    }
+
     pub(super) fn resolve_live_lease_and_scale(
         &self,
         opp: &mut ArbitrageOpportunity,
@@ -642,6 +851,29 @@ impl WorkerExecutionNode {
             for leg in &mut opp.legs {
                 leg.quantity = (leg.quantity * scale).round_dp(8);
             }
+            if let Some(ref est) = opp.edge_estimate {
+                if !est.matches_opportunity_target(opp) || !est.supports_notional(opp.notional_usd)
+                {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let reason = arb_types::DenyReason::NotionalOutOfCalibration;
+                    let _ = self.admission_rejections.lock().record(
+                        &lease.instance_id,
+                        reason,
+                        &opp.route_key,
+                        now_ms,
+                    );
+                    self.record_instance_gate_notice(
+                        &lease.instance_id,
+                        reason.code(),
+                        format!(
+                            "{} 租约缩放后名义金额 ${} 超出 EdgeEstimate 校准规模上限 ${}",
+                            opp.route_key, opp.notional_usd, est.max_notional_usd
+                        ),
+                        opp.detected_at_ms,
+                    );
+                    return Err(());
+                }
+            }
             if !self.verify_scaled_l2_vwap_depth_with_baseline(opp, lease, Some(&pre_scale_legs)) {
                 self.record_instance_gate_notice(
                     &lease.instance_id,
@@ -654,8 +886,6 @@ impl WorkerExecutionNode {
                 );
                 return Err(());
             }
-            opp.expected_profit_usd =
-                ((opp.notional_usd * opp.net_edge_bps) / dec!(10000)).round_dp(4);
         }
 
         Ok(Some(MatchedLeaseExecContext {
@@ -983,18 +1213,19 @@ impl WorkerExecutionNode {
                 (gross, gross - fresh_total_cost)
             }
             StrategyKind::FundingRate => {
-                let gross = opp.gross_edge_bps - total_incremental_drag_bps;
+                let gross = opp.raw_spread_bps - total_incremental_drag_bps;
                 let net = gross - fresh_total_cost;
                 if let Some(prev_apr) = opp.annualized_yield_pct {
-                    if opp.net_edge_bps > Decimal::ZERO {
+                    let prev_score = opp.effective_ranking_bps();
+                    if prev_score > Decimal::ZERO {
                         opp.annualized_yield_pct =
-                            Some((prev_apr * (net / opp.net_edge_bps)).round_dp(2));
+                            Some((prev_apr * (net / prev_score)).round_dp(2));
                     }
                 }
                 (gross, net)
             }
             _ => {
-                let gross = opp.gross_edge_bps - total_incremental_drag_bps;
+                let gross = opp.raw_spread_bps - total_incremental_drag_bps;
                 let net = gross - fresh_total_cost;
                 (gross, net)
             }
@@ -1014,10 +1245,9 @@ impl WorkerExecutionNode {
             return false;
         }
         opp.cost_breakdown = Some(fresh_cost);
-        opp.estimated_fees_bps = fresh_total_cost.round_dp(2);
-        opp.gross_edge_bps = scaled_gross_bps.round_dp(2);
-        opp.net_edge_bps = scaled_net_bps.round_dp(2);
-        opp.expected_profit_usd = (opp.notional_usd * (scaled_net_bps / dec!(10000))).round_dp(4);
+        opp.estimated_cost_bps = fresh_total_cost.round_dp(2);
+        opp.raw_spread_bps = scaled_gross_bps.round_dp(2);
+        opp.factor_score_bps = scaled_net_bps.round_dp(2);
         true
     }
 
@@ -1307,7 +1537,7 @@ impl WorkerExecutionNode {
                                 (report.total_fees_usd / report.notional_usd) * dec!(20000)
                             })
                         })
-                        .unwrap_or(opp.estimated_fees_bps);
+                        .unwrap_or(opp.estimated_cost_bps);
                     self.quant_engine.record_filled_execution_for_paper(
                         opp,
                         filled_legs,
@@ -1342,8 +1572,8 @@ impl WorkerExecutionNode {
                 "route_key": opp.route_key,
                 "status": report.status,
                 "notional_usd": report.notional_usd,
-                "expected_net_bps": opp.net_edge_bps,
-                "expected_profit_usd": report.expected_profit_usd,
+                "factor_score_bps": opp.factor_score_bps,
+                "calibrated_ev_usd": report.calibrated_ev_usd,
                 "realized_pnl_usd": report.realized_pnl_usd,
                 "total_fees_usd": report.total_fees_usd,
                 "total_latency_us": report.total_latency_us,
@@ -1541,13 +1771,17 @@ mod stop_loss_cooldown_tests {
         ));
         let close_ts = 1_760_000_000_000i64;
         let stop_report = ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             opportunity_id: Uuid::new_v4(),
+            round_trip_id: Uuid::new_v4(),
+            execution_role: arb_types::ExecutionRole::Exit,
+            cost_model_version: None,
             strategy: StrategyKind::Dislocation,
             status: ExecutionStatus::Filled,
             summary: "ARB/USDT Directional Unwind [STOP_LOSS] Sell Binance".to_string(),
             notional_usd: dec!(25),
-            expected_profit_usd: Decimal::ZERO,
+            calibrated_ev_usd: None,
             realized_pnl_usd: dec!(-0.05),
             total_fees_usd: dec!(0.01),
             leg_results: vec![LegExecutionResult {
@@ -1560,13 +1794,17 @@ mod stop_loss_cooldown_tests {
                 filled_qty: dec!(250),
                 avg_fill_price: dec!(0.1),
                 fee_usd: dec!(0.01),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: false,
                 certainty: crate::types::OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("ord-sl".to_string()),
                 error: None,
                 latency_us: 1000,
+                execution_microstructure: None,
             }],
             rollback_results: vec![],
             total_latency_us: 1000,
@@ -1577,17 +1815,18 @@ mod stop_loss_cooldown_tests {
         node.record_closed_directional_outcome(stop_report);
 
         let mk_opp = |sym: &str| ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             detected_at_ms: close_ts + 30_000,
             strategy: StrategyKind::Dislocation,
-            algorithm: Some(crate::types::AlgorithmId::QuantBollingerLimitFade),
+            algorithm: crate::types::AlgorithmId::QuantBollingerLimitFade,
             route_key: format!("quant_bb_fade:{sym}:long:binance"),
             summary: String::new(),
-            gross_edge_bps: dec!(12),
-            estimated_fees_bps: dec!(4),
-            net_edge_bps: dec!(8),
+            raw_spread_bps: dec!(12),
+            estimated_cost_bps: dec!(4),
+            factor_score_bps: dec!(8),
+            edge_estimate: None,
             notional_usd: dec!(25),
-            expected_profit_usd: dec!(0.02),
             annualized_yield_pct: None,
             legs: vec![PlannedLeg {
                 leg_index: 0,
@@ -1603,6 +1842,7 @@ mod stop_loss_cooldown_tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
 
         let arb_opp = mk_opp("ARB/USDT");

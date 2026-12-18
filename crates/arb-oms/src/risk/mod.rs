@@ -993,7 +993,7 @@ impl RiskEngine {
     ) -> Result<(), RiskRejectionReason> {
         match opp.strategy {
             StrategyKind::Spatial => {
-                if opp.gross_edge_bps > max_rational_spread_bps {
+                if opp.raw_spread_bps > max_rational_spread_bps {
                     let sym = opp
                         .legs
                         .first()
@@ -1001,10 +1001,10 @@ impl RiskEngine {
                         .unwrap_or_default();
                     return Err(RiskRejectionReason::SuspiciousSpreadTrap {
                         symbol: sym,
-                        spread_bps: opp.gross_edge_bps,
+                        spread_bps: opp.raw_spread_bps,
                         reason: format!(
-                            "Gross spread {} bps exceeds rational CEX cap {} bps (likely frozen wallet or isolated ticker)",
-                            opp.gross_edge_bps, max_rational_spread_bps
+                            "Raw spread {} bps exceeds rational CEX cap {} bps (likely frozen wallet or isolated ticker)",
+                            opp.raw_spread_bps, max_rational_spread_bps
                         ),
                     });
                 }
@@ -1012,7 +1012,7 @@ impl RiskEngine {
             }
             StrategyKind::Dislocation => {
                 let max_disloc = sys_cfg.strategies.dislocation.max_dislocation_bps;
-                if opp.gross_edge_bps > max_disloc {
+                if opp.raw_spread_bps > max_disloc {
                     let sym = opp
                         .legs
                         .first()
@@ -1020,10 +1020,10 @@ impl RiskEngine {
                         .unwrap_or_default();
                     return Err(RiskRejectionReason::SuspiciousSpreadTrap {
                         symbol: sym,
-                        spread_bps: opp.gross_edge_bps,
+                        spread_bps: opp.raw_spread_bps,
                         reason: format!(
                             "Dislocation {} bps exceeds exploit safety cap {} bps (possible smart-contract exploit or insolvency)",
-                            opp.gross_edge_bps, max_disloc
+                            opp.raw_spread_bps, max_disloc
                         ),
                     });
                 }
@@ -1053,7 +1053,7 @@ impl RiskEngine {
             {
                 return Err(RiskRejectionReason::SuspiciousSpreadTrap {
                     symbol: leg.symbol.clone(),
-                    spread_bps: opp.gross_edge_bps,
+                    spread_bps: opp.raw_spread_bps,
                     reason: format!("{} on {} for {} ({})", prefix, leg.exchange, leg.symbol, diag),
                 });
             }
@@ -1140,9 +1140,28 @@ impl RiskEngine {
         )?;
         self.validate_strategy_spread_and_wallets(sys_cfg, opp, ceiling.max_rational_spread_bps)?;
 
-        if opp.expected_profit_usd <= Decimal::ZERO || opp.net_edge_bps <= Decimal::ZERO {
+        let ranking_bps = opp.effective_ranking_bps();
+        if sys_cfg.execution_mode == crate::config::ExecutionMode::Live && !opp.is_reduce_only_exit()
+        {
+            // T0 纵深防御：实盘新开仓必须携带下置信界严格 > 0 且目标/规模桶完全匹配的样本外校准 EdgeEstimate
+            let valid_live_est = opp.edge_estimate.as_ref().is_some_and(|est| {
+                est.lower_net_bps > Decimal::ZERO
+                    && est.matches_opportunity_target(opp)
+                    && est.supports_notional(opp.notional_usd)
+            });
+            if !valid_live_est {
+                return Err(RiskRejectionReason::NonPositiveProfit(
+                    opp.calibrated_ev_usd().unwrap_or(Decimal::ZERO),
+                ));
+            }
+        }
+        if ranking_bps <= Decimal::ZERO
+            || opp
+                .calibrated_ev_usd()
+                .is_some_and(|ev| ev <= Decimal::ZERO)
+        {
             return Err(RiskRejectionReason::NonPositiveProfit(
-                opp.expected_profit_usd,
+                opp.calibrated_ev_usd().unwrap_or(Decimal::ZERO),
             ));
         }
 
@@ -1157,9 +1176,9 @@ impl RiskEngine {
         );
         if enforces_two_x_gate {
             if let Some(ref cost) = opp.cost_breakdown {
-                if !cost.passes_conservative_net_edge_gate(opp.net_edge_bps) {
+                if !cost.passes_conservative_net_edge_gate(ranking_bps) {
                     return Err(RiskRejectionReason::NonPositiveProfit(
-                        opp.expected_profit_usd,
+                        opp.calibrated_ev_usd().unwrap_or(Decimal::ZERO),
                     ));
                 }
             }
@@ -1832,17 +1851,58 @@ mod tests {
         }
     }
 
+    fn attach_test_live_calibrated_edge(
+        opp: &mut ArbitrageOpportunity,
+        now_ms: i64,
+        mean_bps: Decimal,
+    ) {
+        let mut venues: Vec<ExchangeId> = opp.legs.iter().map(|l| l.exchange).collect();
+        venues.sort();
+        venues.dedup();
+        let sym = opp
+            .legs
+            .first()
+            .map(|l| l.symbol.clone())
+            .unwrap_or_else(|| "BTC/USDT".into());
+        opp.edge_estimate = Some(crate::types::EdgeEstimate {
+            opportunity_id: opp.id,
+            algorithm: opp.resolved_algorithm(),
+            symbol: sym,
+            venues,
+            min_notional_usd: dec!(10),
+            calibrated_notional_usd: opp.notional_usd.max(dec!(100)),
+            max_notional_usd: opp.notional_usd.max(dec!(100)) * dec!(2),
+            feature_snapshot_hash: "snap:risk_test_v1".into(),
+            model_id: "risk_test_v1".into(),
+            model_hash: "sha256:risk_test_v1".into(),
+            cost_model_version: "vip0_bbo_v1".into(),
+            data_fidelity: crate::types::DataFidelity::RawL2,
+            created_at_ms: now_ms - 1_000,
+            decision_ts_ms: now_ms,
+            recv_ts_ms: now_ms,
+            valid_until_ms: now_ms + 60_000,
+            horizon_ms: 60_000,
+            mean_net_bps: mean_bps,
+            lower_net_bps: (mean_bps * dec!(0.5)).max(dec!(1.0)),
+            p_win: dec!(0.65),
+            sample_n: 300,
+            independent_clusters: 40,
+            regime_tag: Some("normal".into()),
+        });
+    }
+
     fn make_usdc_spatial_opp(now_ms: i64) -> ArbitrageOpportunity {
-        ArbitrageOpportunity {
+        let mut opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::SpatialTakerTaker),
+            algorithm: AlgorithmId::SpatialTakerTaker,
             route_key: "spatial:ETH/USDC->ETH/USDT".into(),
             summary: "ETH USDC/USDT Spatial".into(),
-            gross_edge_bps: dec!(28),
-            estimated_fees_bps: dec!(10),
-            net_edge_bps: dec!(18),
-            expected_profit_usd: dec!(3.6),
+            raw_spread_bps: dec!(28),
+            estimated_cost_bps: dec!(10),
+            factor_score_bps: dec!(18),
+            edge_estimate: None,
             notional_usd: dec!(2000),
             annualized_yield_pct: None,
             legs: vec![
@@ -1873,7 +1933,10 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
-        }
+            cost_estimate: None,
+        };
+        attach_test_live_calibrated_edge(&mut opp, now_ms, dec!(18));
+        opp
     }
 
     #[test]
@@ -2010,16 +2073,17 @@ mod tests {
             ExchangeId::Binance,
             HashMap::from([("USDT".to_string(), dec!(50000))]),
         );
-        let hl_opp = ArbitrageOpportunity {
+        let mut hl_opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            algorithm: AlgorithmId::PerpSpatialTaker,
             route_key: "perp_spatial:ETH/USDT:binance:hyperliquid".into(),
             summary: "ETH Perp".into(),
-            gross_edge_bps: dec!(25),
-            estimated_fees_bps: dec!(10),
-            net_edge_bps: dec!(15),
-            expected_profit_usd: dec!(3.0),
+            raw_spread_bps: dec!(25),
+            estimated_cost_bps: dec!(10),
+            factor_score_bps: dec!(15),
+            edge_estimate: None,
             notional_usd: dec!(2000),
             annualized_yield_pct: None,
             legs: vec![
@@ -2050,7 +2114,9 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
+        attach_test_live_calibrated_edge(&mut hl_opp, now_ms, dec!(15));
         let scoped1 = HashMap::from([
             (ExchangeId::Binance, "bn-sub-1".to_string()),
             (ExchangeId::Hyperliquid, "hl-sub-1".to_string()),
@@ -2172,17 +2238,18 @@ mod tests {
             now_ms,
         ));
 
-        let non_fdusd_opp = ArbitrageOpportunity {
+        let mut non_fdusd_opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            algorithm: AlgorithmId::PerpSpatialTaker,
             route_key: "perp_spatial:SOL/USDT:binance:okx".into(),
             summary: "SOL Dual Perp".into(),
-            gross_edge_bps: dec!(23.3),
-            estimated_fees_bps: dec!(10.0),
-            net_edge_bps: dec!(13.3),
+            raw_spread_bps: dec!(23.3),
+            estimated_cost_bps: dec!(10.0),
+            factor_score_bps: dec!(13.3),
+            edge_estimate: None,
             notional_usd: dec!(150.05),
-            expected_profit_usd: dec!(0.20),
             annualized_yield_pct: None,
             legs: vec![
                 PlannedLeg {
@@ -2212,7 +2279,9 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
+        attach_test_live_calibrated_edge(&mut non_fdusd_opp, now_ms, dec!(13.3));
         assert!(
             risk.validate_opportunity(&non_fdusd_opp, &store, &pf, now_ms)
                 .is_ok(),

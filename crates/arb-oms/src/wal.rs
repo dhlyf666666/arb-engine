@@ -60,8 +60,7 @@ pub struct InFlightDualLegWalRecord {
     pub instance_id: Option<String>,
     pub strategy: StrategyKind,
     /// 强类型子策略算法枚举（用于重启后严格按 `PositionLifecycle` 还原持仓，绝不靠字符串前缀猜）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub algorithm: Option<AlgorithmId>,
+    pub algorithm: AlgorithmId,
     /// 建仓时锁定的扣费感知 `ExitPlan`（重启恢复原样重建，绝不硬编码 18 bps）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_plan: Option<ExitPlan>,
@@ -120,8 +119,7 @@ pub struct OrphanRecoveryReport {
     pub intent_id: Uuid,
     pub instance_id: Option<String>,
     pub strategy: StrategyKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub algorithm: Option<AlgorithmId>,
+    pub algorithm: AlgorithmId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_plan: Option<ExitPlan>,
     #[serde(default)]
@@ -708,6 +706,7 @@ impl ExecutionCrashWal {
             order_type,
             quantity: target_qty,
             limit_price,
+            decision_expected_price: ref_px,
             is_rollback: true,
             reduce_only: entry_req.instrument == InstrumentType::Perp,
         }
@@ -1042,13 +1041,17 @@ mod tests {
                 filled_qty: qty,
                 avg_fill_price: dec!(95010),
                 fee_usd: dec!(0.95),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: req.is_rollback,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("unwind-ord-1".into()),
                 error: None,
                 latency_us: 150,
+                execution_microstructure: None,
             }
         }
 
@@ -1084,7 +1087,7 @@ mod tests {
                 intent_id,
                 instance_id: Some("inst-spatial-btc-live".into()),
                 strategy: StrategyKind::Spatial,
-                algorithm: Some(AlgorithmId::PerpSpatialTaker),
+                algorithm: AlgorithmId::PerpSpatialTaker,
                 exit_plan: None,
                 is_exit_intent: false,
                 target_position_id: None,
@@ -1101,6 +1104,7 @@ mod tests {
                         order_type: OrderType::IocLimit,
                         quantity: dec!(0.25),
                         limit_price: Some(dec!(95000)),
+                        decision_expected_price: None,
                         is_rollback: false,
                         reduce_only: false,
                     },
@@ -1113,6 +1117,7 @@ mod tests {
                         order_type: OrderType::IocLimit,
                         quantity: dec!(0.25),
                         limit_price: Some(dec!(95050)),
+                        decision_expected_price: None,
                         is_rollback: false,
                         reduce_only: false,
                     },
@@ -1191,7 +1196,7 @@ mod tests {
             intent_id: Uuid::new_v4(),
             instance_id: Some("inst-maker-okx".into()),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::SpatialMakerTaker),
+            algorithm: AlgorithmId::SpatialMakerTaker,
             exit_plan: None,
             is_exit_intent: false,
             target_position_id: None,
@@ -1207,6 +1212,7 @@ mod tests {
                 order_type: OrderType::PostOnly,
                 quantity: dec!(1.0),
                 limit_price: Some(dec!(2000)),
+                decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
             }],
@@ -1248,7 +1254,7 @@ mod tests {
             intent_id,
             instance_id: Some("inst-rb-safe".into()),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            algorithm: AlgorithmId::PerpSpatialTaker,
             exit_plan: None,
             is_exit_intent: false,
             target_position_id: None,
@@ -1265,6 +1271,7 @@ mod tests {
                     order_type: OrderType::IocLimit,
                     quantity: dec!(0.50),
                     limit_price: Some(dec!(95000)),
+                    decision_expected_price: None,
                     is_rollback: false,
                     reduce_only: false,
                 },
@@ -1277,6 +1284,7 @@ mod tests {
                     order_type: OrderType::IocLimit,
                     quantity: dec!(0.50),
                     limit_price: Some(dec!(95050)),
+                    decision_expected_price: None,
                     is_rollback: false,
                     reduce_only: false,
                 },
@@ -1297,6 +1305,7 @@ mod tests {
             order_type: OrderType::IocLimit,
             quantity: dec!(0.50),
             limit_price: Some(dec!(93575)),
+            decision_expected_price: None,
             is_rollback: true,
             reduce_only: true,
         };
@@ -1340,13 +1349,17 @@ mod tests {
                 filled_qty: req.quantity,
                 avg_fill_price: dec!(2000),
                 fee_usd: dec!(0.5),
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                account_id: None,
+                quote_to_usd_fx: Some(Decimal::ONE),
                 success: true,
                 is_rollback: req.is_rollback,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: Some("flat-1".into()),
                 error: None,
                 latency_us: 100,
+                execution_microstructure: None,
             }
         }
 
@@ -1371,7 +1384,7 @@ mod tests {
             intent_id: Uuid::new_v4(),
             instance_id: Some("inst-fail-closed".into()),
             strategy: StrategyKind::Spatial,
-            algorithm: Some(AlgorithmId::PerpSpatialTaker),
+            algorithm: AlgorithmId::PerpSpatialTaker,
             exit_plan: None,
             is_exit_intent: false,
             target_position_id: None,
@@ -1388,6 +1401,7 @@ mod tests {
                     order_type: OrderType::IocLimit,
                     quantity: dec!(1.0),
                     limit_price: Some(dec!(2000)),
+                    decision_expected_price: None,
                     is_rollback: false,
                     reduce_only: false,
                 },
@@ -1400,6 +1414,7 @@ mod tests {
                     order_type: OrderType::IocLimit,
                     quantity: dec!(1.0),
                     limit_price: Some(dec!(2005)),
+                    decision_expected_price: None,
                     is_rollback: false,
                     reduce_only: false,
                 },

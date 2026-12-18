@@ -13,7 +13,7 @@ use crate::quant::ranging::{
 };
 use crate::quant::strategy::{
     build_quant_leg, build_taker_round_trip_cost, compute_risk_budget_notional_usd, f64_to_dec,
-    quote_venue_perp_leg_strict, QuantExecVenueQuote, BPS_SCALE_F64,
+    quote_venue_perp_leg_strict, QuantExecVenueQuote,
 };
 use crate::quant::{RollingFeatureTracker, SwingHorizonSnapshot, SymbolFeatureSnapshot};
 use crate::types::{
@@ -434,7 +434,6 @@ fn build_swing_taker_opportunity(
     now_ms: i64,
 ) -> ArbitrageOpportunity {
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let profit_usd = (notional_usd * f64_to_dec((net_bps as f64) / BPS_SCALE_F64, 8)).round_dp(4);
     let gross_dec = f64_to_dec(gross_bps as f64, 2);
     let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
@@ -444,16 +443,17 @@ fn build_swing_taker_opportunity(
         cost.explicit_fee_bps(),
     );
     ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: algo.strategy_kind(),
-        algorithm: Some(algo),
+        algorithm: algo,
         route_key,
         summary,
-        gross_edge_bps: gross_dec,
-        estimated_fees_bps: cost.total_bps().round_dp(2),
-        net_edge_bps: net_dec,
+        raw_spread_bps: gross_dec,
+        estimated_cost_bps: cost.total_bps().round_dp(2),
+        factor_score_bps: net_dec,
+        edge_estimate: None,
         notional_usd,
-        expected_profit_usd: profit_usd,
         annualized_yield_pct: None,
         legs: vec![build_quant_leg(
             0,
@@ -467,6 +467,7 @@ fn build_swing_taker_opportunity(
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
+        cost_estimate: None,
     }
 }
 

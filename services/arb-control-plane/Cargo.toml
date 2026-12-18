@@ -13,6 +13,14 @@ path = "src/lib.rs"
 name = "arb-control-plane"
 path = "src/main.rs"
 
+[[bin]]
+name = "arb-legacy-migrator"
+path = "src/bin/arb_legacy_migrator.rs"
+
+[[bin]]
+name = "arb-alpha-research"
+path = "src/bin/arb_alpha_research.rs"
+
 [dependencies]
 arb-types = { workspace = true }
 arb-runtime = { workspace = true }

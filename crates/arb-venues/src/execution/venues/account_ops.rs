@@ -1048,6 +1048,7 @@ async fn dispatch_scoped_perp_close(
         order_type: OrderType::Market,
         quantity: qty,
         limit_price: ref_px.filter(|p| *p > Decimal::ZERO),
+        decision_expected_price: None,
         is_rollback: false,
         reduce_only: true,
     };
@@ -1888,6 +1889,7 @@ async fn flatten_hyperliquid_perps(
                 order_type: OrderType::Market,
                 quantity: qty,
                 limit_price: (slip_px > Decimal::ZERO).then_some(slip_px),
+                decision_expected_price: None,
                 is_rollback: true,
                 reduce_only: true,
             };

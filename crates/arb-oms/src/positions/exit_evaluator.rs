@@ -593,6 +593,7 @@ impl PositionManager {
         let (spot_res, perp_res) = tokio::join!(
             Self::execute_scoped_exit_leg(
                 &executor,
+                store,
                 vault,
                 &pos.scoped_accounts,
                 0,
@@ -600,6 +601,7 @@ impl PositionManager {
             ),
             Self::execute_scoped_exit_leg(
                 &executor,
+                store,
                 vault,
                 &pos.scoped_accounts,
                 1,
@@ -752,6 +754,7 @@ impl PositionManager {
             order_type: OrderType::IocLimit,
             quantity: long_unwind_qty,
             limit_price: Some(sell_collar),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: pos.long_instrument == InstrumentType::Perp,
         };
@@ -764,6 +767,7 @@ impl PositionManager {
             order_type: OrderType::IocLimit,
             quantity: pos.base_qty,
             limit_price: Some(buy_collar),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: true,
         };
@@ -851,12 +855,14 @@ impl PositionManager {
             order_type: OrderType::IocLimit,
             quantity: qty,
             limit_price: Some(collar_px),
+            decision_expected_price: None,
             is_rollback: true,
             reduce_only: false,
         };
         Some(
             Self::execute_scoped_exit_leg(
                 executor,
+                store,
                 vault,
                 &pos.scoped_accounts,
                 2,
@@ -1020,9 +1026,13 @@ impl PositionManager {
         };
         let latency_us = long_exit.latency_us.max(short_exit.latency_us);
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: pos.opening_strategy_ids.first().cloned(),
             opportunity_id: pos.id,
+            round_trip_id: pos.id,
+            execution_role: crate::types::ExecutionRole::Exit,
+            cost_model_version: None,
             strategy,
             summary: format!(
                 "{} Dual-Leg Unwind: Sell {} @ {} / Buy {} @ {} (Basis PnL {:+.4} USD)",
@@ -1035,7 +1045,7 @@ impl PositionManager {
             ),
             status: ExecutionStatus::Filled,
             notional_usd: pos.notional_usd,
-            expected_profit_usd: Decimal::ZERO,
+            calibrated_ev_usd: None,
             realized_pnl_usd: close_realized_pnl,
             total_fees_usd: exit_fees.round_dp(4),
             leg_results: vec![long_exit, short_exit],

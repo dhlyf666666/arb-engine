@@ -758,6 +758,7 @@ impl ExchangeExecutor for LiveRestExecutor {
         let start = Instant::now();
         let sys_cfg = self.config_mgr.get_arc();
         let pre_now_ms = Utc::now().timestamp_millis();
+        let executed_account_id = self.vault.active_scoped_account_id(req.exchange);
         if req.exchange == ExchangeId::Hyperliquid && !req.client_order_id.trim().is_empty() {
             self.register_hyperliquid_cloid(&req.client_order_id, pre_now_ms);
         }
@@ -773,6 +774,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                     return LegExecutionResult {
                         leg_index,
                         exchange: req.exchange,
+                        account_id: executed_account_id,
                         symbol: req.symbol,
                         instrument: req.instrument,
                         side: req.side,
@@ -780,7 +782,9 @@ impl ExchangeExecutor for LiveRestExecutor {
                         filled_qty: Decimal::ZERO,
                         avg_fill_price: Decimal::ZERO,
                         fee_usd: Decimal::ZERO,
+                        authoritative_fee_usd: None,
                         fee_in_base_qty: Decimal::ZERO,
+                        quote_to_usd_fx: None,
                         success: false,
                         is_rollback: req.is_rollback,
                         certainty: OrderDeliveryCertainty::RejectedZeroExposure,
@@ -789,6 +793,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                             "Taker/IOC order expired or canceled with zero fill".to_string(),
                         ),
                         latency_us,
+                        execution_microstructure: None,
                     };
                 }
 
@@ -796,6 +801,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                     return LegExecutionResult {
                         leg_index,
                         exchange: req.exchange,
+                        account_id: executed_account_id,
                         symbol: req.symbol,
                         instrument: req.instrument,
                         side: req.side,
@@ -803,7 +809,9 @@ impl ExchangeExecutor for LiveRestExecutor {
                         filled_qty: filled_qty.normalize(),
                         avg_fill_price: Decimal::ZERO,
                         fee_usd: Decimal::ZERO,
+                        authoritative_fee_usd: None,
                         fee_in_base_qty: Decimal::ZERO,
+                        quote_to_usd_fx: None,
                         success: false,
                         is_rollback: req.is_rollback,
                         certainty: OrderDeliveryCertainty::AmbiguousTimeout,
@@ -812,14 +820,33 @@ impl ExchangeExecutor for LiveRestExecutor {
                             "Exchange reported fill without valid fill price or fresh book; escalated to Ambiguous reconciliation".to_string(),
                         ),
                         latency_us,
+                        execution_microstructure: None,
                     };
                 };
                 let (fee_usd, fee_in_base_qty) =
                     self.settle_monotonic_order_fill(&req, &order_id, filled_qty, fill_px);
 
+                let quote_to_usd_fx = self
+                    .store
+                    .try_venue_quote_to_usdt_rate_at(
+                        req.exchange,
+                        &req.symbol,
+                        Utc::now().timestamp_millis(),
+                    )
+                    .filter(|r| *r > Decimal::ZERO);
+                if filled_qty > Decimal::ZERO && quote_to_usd_fx.is_none() {
+                    tracing::error!(
+                        exchange = %req.exchange,
+                        symbol = %req.symbol,
+                        filled_qty = %filled_qty,
+                        "Fail-closed: live filled leg missing verified quote_to_usd_fx; canonical round-trip will be quarantined as Ambiguous"
+                    );
+                }
+
                 LegExecutionResult {
                     leg_index,
                     exchange: req.exchange,
+                    account_id: executed_account_id,
                     symbol: req.symbol,
                     instrument: req.instrument,
                     side: req.side,
@@ -827,13 +854,16 @@ impl ExchangeExecutor for LiveRestExecutor {
                     filled_qty: filled_qty.normalize(),
                     avg_fill_price: fill_px.normalize(),
                     fee_usd,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty,
+                    quote_to_usd_fx,
                     success: true,
                     is_rollback: req.is_rollback,
                     certainty: OrderDeliveryCertainty::Confirmed,
                     exchange_order_id: Some(order_id),
                     error: None,
                     latency_us,
+                    execution_microstructure: None,
                 }
             }
             Err(place_err) => {
@@ -849,6 +879,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                 LegExecutionResult {
                     leg_index,
                     exchange: req.exchange,
+                    account_id: executed_account_id,
                     symbol: req.symbol,
                     instrument: req.instrument,
                     side: req.side,
@@ -856,13 +887,16 @@ impl ExchangeExecutor for LiveRestExecutor {
                     filled_qty: Decimal::ZERO,
                     avg_fill_price: Decimal::ZERO,
                     fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
+                    quote_to_usd_fx: None,
                     success: false,
                     is_rollback: req.is_rollback,
                     certainty,
                     exchange_order_id: None,
                     error: Some(place_err.to_string()),
                     latency_us,
+                    execution_microstructure: None,
                 }
             }
         }
@@ -978,6 +1012,7 @@ mod tests {
             order_type: OrderType::IocLimit,
             quantity: dec!(1.5),
             limit_price: Some(dec!(95_000)),
+            decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
         };
@@ -1018,15 +1053,16 @@ mod tests {
     async fn single_leg_quant_align_live_lots_rejects_sub_minimum_dust_orders() {
         let (exec, _) = build_test_live_executor();
         let mut dust_bn = ArbitrageOpportunity {
+            schema_version: crate::types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: crate::types::StrategyKind::Spatial,
-            algorithm: Some(crate::types::AlgorithmId::QuantOfiLeadLag),
+            algorithm: crate::types::AlgorithmId::QuantOfiLeadLag,
             route_key: "quant_ofi:ARB/USDT:binance:short".to_string(),
             summary: "dust order".to_string(),
-            gross_edge_bps: dec!(18),
-            estimated_fees_bps: dec!(9),
-            net_edge_bps: dec!(9),
-            expected_profit_usd: dec!(0.01),
+            raw_spread_bps: dec!(18),
+            estimated_cost_bps: dec!(9),
+            factor_score_bps: dec!(9),
+            edge_estimate: None,
             notional_usd: dec!(0.65),
             annualized_yield_pct: None,
             legs: vec![crate::types::PlannedLeg {
@@ -1044,6 +1080,7 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         assert!(
             !exec.align_live_opportunity_lots(&mut dust_bn).await,
@@ -1101,15 +1138,16 @@ mod tests {
         let exec = LiveRestExecutor::new(cfg_mgr, CredentialVault::default(), store, pf)
             .with_catalog(cat);
         let mut opp = ArbitrageOpportunity {
+            schema_version: crate::types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: crate::types::StrategyKind::FundingRate,
-            algorithm: Some(crate::types::AlgorithmId::DerivativesFundingLifecycle),
+            algorithm: crate::types::AlgorithmId::DerivativesFundingLifecycle,
             route_key: "funding:SOL/USDT:binance".to_string(),
             summary: "spot-perp gross-up test".to_string(),
-            gross_edge_bps: dec!(25),
-            estimated_fees_bps: dec!(15),
-            net_edge_bps: dec!(10),
-            expected_profit_usd: dec!(2.0),
+            raw_spread_bps: dec!(25),
+            estimated_cost_bps: dec!(15),
+            factor_score_bps: dec!(10),
+            edge_estimate: None,
             notional_usd: dec!(2000),
             annualized_yield_pct: Some(dec!(30)),
             legs: vec![
@@ -1140,6 +1178,7 @@ mod tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         assert!(exec.align_live_opportunity_lots(&mut opp).await);
         let buy_qty = opp.legs[0].quantity;

@@ -40,7 +40,7 @@ impl ArbitrageEngine {
     pub fn export_executions_csv(&self) -> String {
         let reports = self.telemetry.read().recent_executions.clone();
         let mut out = String::from(concat!(
-            "execution_id,timestamp_ms,strategy,status,notional_usd,expected_profit_usd,",
+            "execution_id,timestamp_ms,strategy,status,notional_usd,calibrated_ev_usd,",
             "realized_pnl_usd,total_fees_usd,latency_us,summary,execution_instance_id,leg_results,rollback_results\n"
         ));
         for ex in reports.iter().rev() {
@@ -50,7 +50,9 @@ impl ArbitrageEngine {
                 format!("{:?}", ex.strategy),
                 format!("{:?}", ex.status),
                 ex.notional_usd.to_string(),
-                ex.expected_profit_usd.to_string(),
+                ex.calibrated_ev_usd
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
                 ex.realized_pnl_usd.to_string(),
                 ex.total_fees_usd.to_string(),
                 ex.total_latency_us.to_string(),

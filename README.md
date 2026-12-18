@@ -2,76 +2,106 @@
 
 # ArbitrageOS · `arb-engine`
 
-**Pure-Rust Multi-Venue Quantitative Execution, Fail-Closed Risk & Cluster Control Engine**  
-*纯 Rust 多交易所量化执行、事前硬风控与物理权限隔离集群引擎*
+**Pure-Rust Multi-Venue Quantitative Execution, Fail-Closed Risk & Cluster Control Engine**
 
 [![arb-engine-ci](https://github.com/dhlyf666666/arb-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/dhlyf666666/arb-engine/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-1.0.0-1d4ed8)
 ![Rust](https://img.shields.io/badge/rust-2021_edition-ea580c)
-![Isolation](https://img.shields.io/badge/isolation-compile--time_enforced-0f766e)
-![Accounting](https://img.shields.io/badge/accounting-double--entry_decimal-4f46e5)
+![TLS](https://img.shields.io/badge/TLS-pure--Rust_rustls-0f766e)
+![Storage](https://img.shields.io/badge/storage-PostgreSQL_%2B_redb_%2B_Arrow%2FParquet-4f46e5)
 ![License](https://img.shields.io/badge/license-MIT-15803d)
 
-**[English](#-english-documentation)** · **[简体中文](#-中文文档)** · **[Architecture](#architecture--physical-isolation)** · **[Verification](#reproducible-verification-gates)** · **[Frontend (`arb-console`)](https://github.com/dhlyf666666/arb-console)**
+**English** · **[简体中文](./README.zh-CN.md)** · **[Frontend Console (`arb-console`)](https://github.com/dhlyf666666/arb-console)**
 
 </div>
 
 ---
 
-## 🌐 English Documentation
+## Table of Contents
 
-### Why `arb-engine`? — Engineering Honesty as Edge
-
-Most crypto trading engines fail in live production not for lack of signals, but because their simulation and execution layers lie to the operator: they assume VIP9 maker rebates, phantom L2 depth, zero-latency fills, silent `0.0` / `1.0` fallbacks on stale feeds or depegged stablecoins, and blind retries after ambiguous network timeouts.
-
-**`arb-engine`** is built from first principles around **structural execution honesty and compile-time isolation**:
-
-| Pillar | What It Guarantees in Production |
-| --- | --- |
-| **Compile-Time Privilege Isolation** | Enforced by Cargo's dependency DAG (`cargo tree --locked` CI gates), not runtime `if` checks. `arb-desk-api` links **only** `arb-types`; `arb-strategy` links **zero** HTTP/WS/SQL/credential crates (100% Sim-Live parity); `arb-worker` links **zero** SQL and **zero** `arb-security`. |
-| **BBO + VIP0 Native Realism** | Calibrated out-of-the-box for real-world **top-of-book (`DepthTier::Bbo`) feeds and raw VIP0 fee schedules** across **6 venues (Binance, OKX, Bybit, AstralX, Hotcoin, Hyperliquid)** — zero hidden token discounts, zero assumed maker rebates. |
-| **Single-Source Cost & `> 2×` Gate** | Unified 9-component `RoundTripCost` SSOT (entry/exit fees, L2 VWAP or BBO unobserved impact + 50% top-of-book participation cap, spread crossing, funding & capital-occupancy drag, cross-stablecoin FX cushion, tick/lot rounding drag, adverse selection). Enforces **`Net Edge > 2× Conservative Cost`** at both strategy and execution dispatch. |
-| **Hostile-Network OMS & Crash WAL** | Monotonic `OrderFsm`, embedded pure-Rust `redb` `ExecutionCrashWal` (automatic post-crash orphan-leg reconciliation & delta flattening), `AmbiguousTimeout` quarantine (never double-fires or blindly reverses an unconfirmed leg), worst-case in-flight exposure reservation, and reserved high-priority `Cancel / Reduce-Only` escape quotas. |
-| **Fail-Closed Data & Risk Hygiene** | Missing/stale books, un-warmed rolling windows, or missing/depegged `USDC/USDT` FX strictly return `None` / `f32::NAN` — **never** silent `0` or `1.0`. Enforces portfolio concentration caps (per-symbol, per-venue, net directional), risk-budget sizing (`notional = risk_budget / stop_distance`), and automatic strategy demotion (`ProductionLive -> ShadowPaper`) on drawdown or losing streaks. |
-| **Anti-Overfitting Research & Double-Entry PnL** | Default live posture focuses on high-capacity structural edges (**Funding/Basis Carry** + **Multi-Day BTC-Neutral / Cointegrated Stat Arb** over `72h–1080h` hourly bars with AR(1)/OU half-life bounds), while all 18 L2-dependent algorithms Fail-Closed when `< 5` book levels exist. Includes conserved 6-bucket `PnlAttributionBreakdown`, **`1× / 2× / 3×` Fee Stress Suite**, **Deflated Sharpe Ratio (DSR)**, **Block-Bootstrap PBO**, and `15m` Purged-Embargo GBDT gates. |
+1. [Overview & First-Principles Design](#1-overview--first-principles-design)
+2. [Supported Venues & VIP0 Fee Matrix](#2-supported-venues--vip0-fee-matrix)
+3. [System Architecture & Compile-Time Isolation](#3-system-architecture--compile-time-isolation)
+4. [`AW3\x01` Wire v3 Binary Protocol & Cryptography](#4-aw3x01-wire-v3-binary-protocol--cryptography)
+5. [Quantitative Strategy Taxonomy, Cost Math & Anti-Overfitting Gates](#5-quantitative-strategy-taxonomy-cost-math--anti-overfitting-gates)
+6. [Hostile-Network OMS, `OrderFsm` & Crash Recovery](#6-hostile-network-oms-orderfsm--crash-recovery)
+7. [Repository Directory Structure](#7-repository-directory-structure)
+8. [Getting Started, CLI Reference & Deployment Topologies](#8-getting-started-cli-reference--deployment-topologies)
+9. [Reproducible Verification & CI Quality Gates](#9-reproducible-verification--ci-quality-gates)
+10. [Security Model & Operational Red Lines](#10-security-model--operational-red-lines)
+11. [Contributing & License](#11-contributing--license)
 
 ---
 
-### Architecture & Physical Isolation
+## 1. Overview & First-Principles Design
 
-#### Acyclic 9-Crate Domain Workspace (`L0 -> L4`) & 4 Fault-Isolated Binaries
+**`arb-engine`** is an institutional-grade, pure-Rust quantitative trading, order management (OMS), and distributed fleet control workspace. It is designed to run multi-exchange spot and perpetual-futures strategies with deterministic accounting, hostile-network fault tolerance, and compile-time privilege boundaries.
+
+Most open-source trading bots diverge catastrophically between backtest and live production because they bake optimistic illusions into their defaults: assumed VIP9 maker rebates, infinite L2 orderbook liquidity, zero-latency fills, silent `0.0` or `1.0` fallbacks when a feed stalls or a stablecoin depegs, and blind order retries after ambiguous network timeouts.
+
+`arb-engine` eliminates these failure modes structurally through **six non-negotiable invariants**:
+
+- **Compile-Time Physical Privilege Isolation**: Enforced by Cargo's acyclic dependency DAG (`cargo tree --locked` CI gates), never by runtime `if` checks. The read-only observer gateway (`arb-desk-api`) links **only** `arb-types`; the alpha kernel (`arb-strategy`) has **zero** HTTP, WebSocket, SQL, or credential crates in its transitive closure (guaranteeing bit-identical Sim-Live parity); the hot-path execution node (`arb-worker`) links **zero** SQL drivers and **zero** `arb-security`.
+- **Real-World BBO + VIP0 Defaults**: Calibrated out-of-the-box for **top-of-book feeds (`DepthTier::Bbo`) and raw VIP0 fee tiers** across all 6 venues — zero hidden platform-token discounts, zero assumed maker rebates, and zero phantom multi-level liquidity.
+- **T0 `EntryAdmission` Gate & `CanonicalRoundTripLedger` PnL SSOT**: Strategy formulas emit only research/ranking `factor_score_bps` alongside the 9-component `RoundTripCost` (`estimated_cost_bps`), never tradable expected profit. Live new entries are gated exclusively by `entry_admission` (`arb-types`), which requires an auditable, opportunity/symbol/venue/size/snapshot-bound `EdgeEstimate` (`lower_net_bps > 0`, `RawL2`, valid `ValidationStore` model & cost version; otherwise Fail-Closed `0` entry while `ReduceOnlyExit` remains active). Realized PnL is recomputed solely by `CanonicalRoundTripLedger` (`price_pnl_usd + funding_usd + fx_pnl_usd - fee_usd`) and reconciled per account against exchange `Settlement`.
+- **96-Bit Decimal Double-Entry Accounting & Fail-Closed Data Hygiene**: All prices, quantities, fees, and balances use `rust_decimal` (96-bit fixed-point). Missing/stale orderbooks, un-warmed rolling windows, or missing/depegged `USDC/USDT` FX rates strictly return `None` or `f32::NAN` — **never** silent `0` or `1.0`.
+- **Hostile-Network Execution & Crash-Safe `redb` WAL**: Monotonic `OrderFsm` state lattice, `AmbiguousTimeout` quarantine (never double-fires or blindly reverses an unconfirmed leg), embedded pure-Rust `redb` `ExecutionCrashWal` for post-crash orphan-leg reconciliation and delta flattening, and reserved high-priority `Cancel / Reduce-Only` escape rate-limit quotas.
+- **Zero C/OpenSSL Runtime Bloat**: Uses pure-Rust `rustls` (`ring` + `webpki-roots`), pure-Rust `redb`, official Apache `arrow-array` / `parquet` (`Snappy`), and `panic = "unwind"` for per-strategy `std::panic::catch_unwind` fault sandboxes.
+
+---
+
+## 2. Supported Venues & VIP0 Fee Matrix
+
+All 6 venue drivers live under `crates/arb-venues` behind the open-closed `VenueDriver` / `VenueRegistry` traits. Default fee schedules in [`crates/arb-config/config/default.toml`](crates/arb-config/config/default.toml) reflect **raw VIP0 tiers with zero hidden discounts**:
+
+| Venue | Spot & Linear Perp | Public WS Default (`DepthTier::Bbo`) | Private Order/Fill WS | Auth / Signing | Native Settlement Quote | Funding Cadence | Default VIP0 Fees (bps)<br>Spot M/T · Perp M/T |
+| --- | :---: | --- | :---: | --- | --- | :---: | :---: |
+| **Binance** | Spot + Perp | `@bookTicker` (optional L2) | Supported | `HMAC-SHA256` | `USDT` | `8h` | `10.0 / 10.0` · `2.0 / 5.0` |
+| **OKX** | Spot + Perp | `bbo-tbt` (optional L2) | Supported | `HMAC-SHA256` + Passphrase | `USDT` | `8h` | `8.0 / 10.0` · `2.0 / 5.0` |
+| **Bybit** | Spot + Perp | `orderbook.1` (optional L2) | Supported | `HMAC-SHA256` | `USDT` | `8h` | `10.0 / 10.0` · `2.0 / 5.5` |
+| **AstralX** | Spot + Perp | V10 WS (`depth_full` / `feeRate`) | Supported | `HMAC-SHA256` (V10) | `USDT` | `8h` | `10.0 / 10.0` · `2.0 / 5.0` |
+| **Hotcoin** | Spot + Perp | Gzip WS Market Streams | Supported | `HMAC-SHA256` (V2) | `USDT` | `8h` | `10.0 / 20.0` · `2.0 / 6.0` |
+| **Hyperliquid** | Spot + Perp | On-Chain L2 / `metaAndAssetCtxs` | Supported | `secp256k1` EIP-712 Phantom Agent | `USDC` (live `[0.97, 1.03]` `USDC/USDT` FX guard) | `1h` | `4.0 / 7.0` · `1.5 / 4.5` |
+
+> **Fail-Closed Cross-Stablecoin FX**: Any Hyperliquid `USDC`-settled leg requires a fresh `USDC/USDT` anchor orderbook (`age <= 120s`) within `[0.97, 1.03]`. If the anchor feed is missing, stale, or depegged, FX resolution returns `None` and halts entry/revaluation rather than assuming `1.0` or zeroing PnL.
+
+---
+
+## 3. System Architecture & Compile-Time Isolation
+
+### 3.1 Acyclic 9-Crate Workspace (`L0 -> L4`) & 4 Fault-Isolated Binaries
 
 ```mermaid
 flowchart TD
-    subgraph Binaries["4 Privilege- and Fault-Isolated Binaries (services/*)"]
-        CP["arb-control-plane (:8080)\nVault · RBAC · Fleet Lease · sqlx/redb"]
+    subgraph Binaries["4 Privilege- and Fault-Isolated Service Binaries (services/*)"]
+        CP["arb-control-plane (:8080)\nVault · RBAC · Fleet Lease · sqlx / redb"]
         REC["arb-reconciler (:9092)\n6-Venue REST Ledger and Settlement Sync"]
         WK["arb-worker (:9091)\n4 Sharded Actors · redb Crash WAL\n(Zero SQL · Zero arb-security)"]
         DESK["arb-desk-api (:8081)\nRead-Only Observer Gateway\n(Links ONLY arb-types)"]
     end
 
-    subgraph L4["L4 — Execution and Authoritative Ledger"]
-        OMS["arb-oms\nSharded RiskEngine · OrderFsm · Crash WAL"]
-        LEDGER["arb-ledger\n6-Venue Cash/Perp Ledger and 30d Replay"]
+    subgraph L4["L4 — Execution Engine and Authoritative Ledger"]
+        OMS["arb-oms\nSharded RiskEngine · OrderFsm · redb WAL · PositionManager"]
+        LEDGER["arb-ledger\n6-Venue Cash/Perp Sync and 30d Realized Replay"]
     end
 
     subgraph L3["L3 — Pure Alpha Kernel and Venue Drivers"]
-        STRAT["arb-strategy\n25-Variant Algorithm Registry · Arrow/Parquet · GBDT\n(Zero Network · Zero SQL · Zero Credentials)"]
+        STRAT["arb-strategy\n25-Variant Registry · Arrow/Parquet Lake · GBDT\n(Zero HTTP · Zero WS · Zero SQL · Zero Credentials)"]
         VENUES["arb-venues\n6-Venue Drivers · Private WS Hub · Ambiguous Reconcile"]
     end
 
     subgraph L2["L2 — Lock-Free Market and Portfolio State"]
-        STATE["arb-state\nCachePadded MarketStore · AccountPortfolio · SubscriptionGovernor"]
+        STATE["arb-state\n64B CachePadded MarketStore · AccountPortfolio · Governor"]
     end
 
-    subgraph L1["L1 — Runtime, Config and Cryptography"]
+    subgraph L1["L1 — Runtime Primitives, Config and Cryptography"]
         RT["arb-runtime\nInterners · Conflating Mailboxes · HdrHistogram P99.9"]
-        CFG["arb-config\nVIP0 Fee SSOT · Secret Masking · RCU Rollback"]
+        CFG["arb-config\nSystemConfig · VIP0 Fee SSOT · RCU TOML Rollback"]
         SEC["arb-security\nAES-256-GCM · HKDF · TOTP · ES256 WebAuthn · RBAC"]
     end
 
     subgraph L0["L0 — Pure Domain Primitives"]
-        TYPES["arb-types\nAlgorithmId (25) · RoundTripCost · ExitPlan · Wire v3 · DeskPublic* DTOs"]
+        TYPES["arb-types\nAlgorithmId (25) · RoundTripCost · ExitPlan · Wire v3 · DeskPublic*"]
     end
 
     CP --> OMS & LEDGER & VENUES & STRAT & SEC & CFG
@@ -86,14 +116,14 @@ flowchart TD
     RT & CFG & SEC --> TYPES
 ```
 
-#### Deterministic Tick-to-Fill & Fail-Closed Lifecycle
+### 3.2 Deterministic Tick-to-Fill & Fail-Closed Lifecycle
 
 ```mermaid
 flowchart LR
-    FEED["6-Venue BBO / L2 Feeds\n(Binance · OKX · Bybit\nAstralX · Hotcoin · Hyperliquid)"]
-    STORE["CachePadded MarketStore\nStrict Freshness and FX\n(Missing -> None / NaN)"]
-    KERNEL["Pure Strategy Kernel\n9-Part RoundTripCost\nNet Edge > 2x Cost"]
-    RISK["Sharded RiskEngine\nIn-Flight Reservation\nConcentration and Kill-Switch"]
+    FEED["6-Venue BBO / L2 Feeds\nPublic WS + Private Order WS"]
+    STORE["CachePadded MarketStore\nFreshness and FX Peg Guard\n(Missing -> None / NaN)"]
+    KERNEL["Pure Strategy Kernel\n9-Part RoundTripCost\nfactor_score_bps (Research)"]
+    RISK["EntryAdmission & RiskEngine\nTarget-Bound EdgeEstimate\nIn-Flight Exposure & Kill-Switch"]
     REVAL["Execution Re-Valuation\nFresh Book Quote and\nSpot Gross-Up Lot SSOT"]
     OMS["OrderFsm and redb WAL\nAmbiguous Quarantine\nEscape Cancel Quota"]
     RECON["Reconciler and Ledger\n6-Bucket Double-Entry PnL\nSurvival Auto-Demotion"]
@@ -101,69 +131,285 @@ flowchart LR
     FEED --> STORE --> KERNEL --> RISK --> REVAL --> OMS --> RECON
 ```
 
-#### Layered Domain Crates (`crates/*`)
+### 3.3 Layered Domain Crates (`crates/*`)
 
-| Layer | Crate | Single Responsibility | Compile-Time Boundary |
-| --- | --- | --- | --- |
-| L0 | `crates/arb-types` | Domain primitives, 25-variant `AlgorithmId`, `RoundTripCost`, `ExitPlan`, `PnlAttributionBreakdown`, `OrderDeliveryCertainty`, v2 HKDF auth, `AW3\x01` Wire v3 (`bincode` + `CRC-32C` + `Snappy` + `seq_id`), compile-time whitelist `DeskPublic*` DTOs | Zero I/O, zero network, zero SQL |
-| L1 | `crates/arb-config` | `SystemConfig`, VIP0 fee schedules SSOT, DSN/secret masking, RCU TOML rollback `ConfigManager` | Zero network, zero SQL |
-| L1 | `crates/arb-runtime` | Lock-free `SymbolId(u16)` / `AccountId(u16)` interners, inverted symbol index, conflating shard mailboxes, 6-stage microsecond `HdrHistogram` (`P50/P99/P99.9`), panic sandbox | Zero network, zero SQL |
-| L1 | `crates/arb-security` | `SecretCipher` (AES-256-GCM + HKDF), bounded `spawn_blocking` PBKDF2, RFC 6238 TOTP, ES256 WebAuthn Passkeys, SSRF URL guards, `RbacManager` | Zero SQL drivers, zero `reqwest` |
-| L2 | `crates/arb-state` | 64-byte `CachePadded<ArcSwapOption<OrderBookSnapshot>>` lock-free `MarketStore`, `AccountId`-isolated `AccountPortfolio`, `InventoryRebalancer`, `SubscriptionGovernor` (`DepthTier::Bbo` default) | Zero network, zero SQL, zero credentials |
-| L3 | `crates/arb-strategy` | Unified 25-algorithm `StrategyPluginRegistry`, Carry + Multi-Day Stat Arb (`72h–1080h` OU half-life), 50-col Arrow/Parquet Snappy lake, `15m` Purged-Embargo GBDT trainer, `1×/2×/3×` fee stress & DSR/PBO replay backtester | Transitively zero `reqwest`, zero `tokio-tungstenite`, zero SQL, zero credentials |
-| L3 | `crates/arb-venues` | Open-closed `VenueDriver` / `VenueRegistry` for 6 exchanges (Binance, OKX, Bybit, AstralX, Hotcoin, Hyperliquid), `DashMap` `CredentialVault`, private user-data WS hub, `reconcile_ambiguous_order` | Zero SQL drivers |
-| L4 | `crates/arb-ledger` | 6-venue live cash/derivatives ledger sync, 30-day rolling realized settlement replay, Reconciler v2 RPC contracts | Zero SQL drivers, zero `arb-security`, zero `arb-oms`, zero `arb-strategy` |
-| L4 | `crates/arb-oms` | Sharded lock-free `RiskEngine`, monotonic `OrderFsm`, pure-Rust `redb` `ExecutionCrashWal`, `PositionManager`, dual-leg `ExecutionCoordinator` with Fail-Closed FX | Zero SQL drivers |
+| Layer | Crate | Single Responsibility | Compile-Time Isolation Boundary |
+| :---: | --- | --- | --- |
+| **L0** | `crates/arb-types` | Domain primitives, 25-variant `AlgorithmId`, `RoundTripCost`, `ExitPlan`, `PnlAttributionBreakdown`, `OrderDeliveryCertainty`, v2 HKDF auth, `AW3\x01` Wire v3, compile-time whitelist `DeskPublic*` DTOs | Zero I/O, zero network, zero SQL |
+| **L1** | `crates/arb-config` | `SystemConfig`, VIP0 exchange fee SSOT, DSN/secret masking, RCU TOML rollback `ConfigManager` | Zero network, zero SQL |
+| **L1** | `crates/arb-runtime` | Lock-free `SymbolId(u16)` / `AccountId(u16)` interners, inverted symbol index, conflating shard mailboxes, 6-stage microsecond `HdrHistogram` (`P50/P99/P99.9`), panic sandbox | Zero network, zero SQL |
+| **L1** | `crates/arb-security` | `SecretCipher` (AES-256-GCM + HKDF), bounded `spawn_blocking` PBKDF2, RFC 6238 TOTP, ES256 WebAuthn Passkeys (`p256`), SSRF URL guards, `RbacManager` | Zero SQL drivers, zero `reqwest` |
+| **L2** | `crates/arb-state` | 64-byte `CachePadded<ArcSwapOption<OrderBookSnapshot>>` lock-free `MarketStore`, `AccountId`-isolated `AccountPortfolio`, `InventoryRebalancer`, `SubscriptionGovernor` (`DepthTier::Bbo` default) | Zero network, zero SQL, zero credentials |
+| **L3** | `crates/arb-strategy` | Unified 25-algorithm `StrategyPluginRegistry`, Funding/Basis Carry, Slow Multi-Day Stat Arb (`72h–1080h` OU half-life), 50-col Arrow/Parquet Snappy lake, `15m` Purged-Embargo GBDT trainer, `1×/2×/3×` fee stress & DSR/PBO backtester | Transitively zero `reqwest`, zero `tokio-tungstenite`, zero SQL, zero credentials |
+| **L3** | `crates/arb-venues` | 6-exchange `VenueDriver` / `VenueRegistry`, `DashMap` `CredentialVault`, private user-data WS hub, Spot↔Perp internal transfer API, `reconcile_ambiguous_order` | Zero SQL drivers |
+| **L4** | `crates/arb-ledger` | 6-venue live cash/derivatives ledger sync, 30-day rolling realized settlement replay, Reconciler v2 RPC contracts (`LedgerStorageBackend`) | Zero SQL drivers, zero `arb-security`, zero `arb-oms`, zero `arb-strategy` |
+| **L4** | `crates/arb-oms` | Sharded lock-free `RiskEngine` (`ArcSwap` + atomic bitmask), monotonic `OrderFsm`, pure-Rust `redb` `ExecutionCrashWal`, `PositionManager`, dual-leg `ExecutionCoordinator` | Zero SQL drivers |
 
-#### Privilege- & Fault-Isolated Service Binaries (`services/*`)
+### 3.4 Privilege- & Fault-Isolated Service Binaries (`services/*`)
 
-| Binary | Default Port | Role & Security Boundary |
-| --- | --- | --- |
-| `arb-control-plane` | `:8080` | Async `sqlx` (`arb_v7_*` schema + CAS) & embedded `redb`, encrypted credential Vault, 4-role RBAC, zero-withdrawal-key treasury, fleet lease authority, survival auto-demotion & Wire v3 streams |
-| `arb-reconciler` | `:9092` | Fault-isolated background 6-venue REST ledger, realized funding/settlement & wallet balance reconciler (`ClusterPrincipalRole::Reconciler`) |
-| `arb-desk-api` | `:8081` | **Physically read-only** observer gateway speaking `AW3\x01` Wire v3 over compile-time whitelist `DeskPublicReadModel` (links **only** `arb-types`) |
-| `arb-worker` | `:9091` | Low-latency sharded live execution node (4 resident actors, `ArcSwap` leases, local `redb` crash WAL `--wal-path`, execution-time fresh re-valuation, zero SQL, zero `arb-security`) |
+| Binary | Default Port | Runtime / Storage | Role & Blast-Radius Boundary |
+| --- | :---: | --- | --- |
+| `arb-control-plane` | `:8080` | 6 Tokio worker threads · async `sqlx` (`arb_v7_*` + CAS) & embedded `redb` | Control plane, encrypted API Vault, 4-role RBAC, zero-withdrawal treasury, fleet lease authority, survival auto-demotion & Wire v3 publisher |
+| `arb-reconciler` | `:9092` | 2 Tokio worker threads · stateless REST daemon | Fault-isolated 6-venue REST ledger, realized funding/settlement & wallet balance reconciler (`ClusterPrincipalRole::Reconciler`) |
+| `arb-desk-api` | `:8081` | Stateless read-only Axum gateway | **Physically read-only** observer gateway consuming `AW3\x01` Wire v3 `DeskPublicReadModel` (**links ONLY `arb-types`**) |
+| `arb-worker` | `:9091` | 4 resident execution shard actors · local `redb` Crash WAL | Low-latency sharded live execution node (`ArcSwap` leases, execution-time fresh re-valuation, **zero SQL, zero `arb-security`**) |
 
 ---
 
-### Reproducible Verification Gates
+## 4. `AW3\x01` Wire v3 Binary Protocol & Cryptography
 
-All 4 deterministic gates mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and run locally from a fresh clone:
+Internal cluster telemetry and lease streams travel over `AW3\x01` Wire v3 (`crates/arb-types/src/wire_v3.rs`), replacing unverified text JSON polling with bounded, checksummed, Snappy-compressed binary frames:
 
-#### Gate 1 — Compile-Time Physical Privilege Isolation (`cargo tree --locked`)
-
-```bash
-# 1) arb-desk-api must NEVER link sqlx, arb-security, arb-venues, or arb-oms
-! cargo tree --locked -p arb-desk-api -e normal | grep -E '\b(sqlx|arb-security|arb-venues|arb-oms)\b' \
-  && echo "PASS: arb-desk-api read-only isolation verified"
-
-# 2) arb-strategy must NEVER link reqwest, tokio-tungstenite, sqlx, or arb-security
-! cargo tree --locked -p arb-strategy -e normal | grep -E '\b(reqwest|tokio-tungstenite|sqlx|arb-security)\b' \
-  && echo "PASS: arb-strategy pure-kernel isolation verified"
-
-# 3) arb-worker must NEVER link sqlx or arb-security
-! cargo tree --locked -p arb-worker -e normal | grep -E '\b(sqlx|arb-security)\b' \
-  && echo "PASS: arb-worker hot-path privilege isolation verified"
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|      Magic = "AW3\x01" (0x41 0x57 0x33 0x01, 4 Bytes)         |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|      protocol_version (u16)   |       seq_id (u64, 8B) ...    |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                 ... seq_id / ack_seq_id (u64, 8B)             |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                   sent_at_ms (i64, UTC ms, 8B)                |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+| compressed(1B)|         uncompressed_len (u32, 4B)            |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|          crc32c (u32 Castagnoli over Header + Payload)        |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|      payload (bincode fixint, Snappy if >= 160 B, <= 4 MiB)   |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-#### Gate 2 — Full Workspace Invariant & Chaos Test Suite
+**Built-in Wire & Cryptographic Defenses**:
+- **Anti-OOM & Anti-Zip-Bomb Limits**: Hard caps of `MAX_WIRE_V3_PAYLOAD_BYTES = 4 MiB` and `MAX_WIRE_V3_ENVELOPE_BYTES = 4 MiB + 4 KiB` with `reject_trailing_bytes()` and bounded channel backpressure (`capacity = 64`).
+- **Fail-Closed `WireDecimal128`**: Fixed 16-byte decimal encoding validates `scale <= 28` and reserved bits on decode; any corrupted bit pattern fails closed instead of silently decoding as `0`.
+- **v2 HKDF Role-Scoped Cluster Auth**: `ARB_CLUSTER_SECRET` is **never** sent in cleartext. HKDF-SHA256 derives cryptographically isolated subkeys per `ClusterPrincipalRole` (`Worker`, `Reconciler`, `Desk`) with request-method, path, body-hash, and timestamp anti-replay signing.
+- **Vault & Operator Auth**: Exchange credentials and TOTP seeds are encrypted at rest with `AES-256-GCM` + `AAD` (`aes-gcm`), operator passwords use bounded `spawn_blocking` PBKDF2, and interactive governance enforces `ES256` WebAuthn Passkeys (`p256`) + RFC 6238 TOTP.
+
+---
+
+## 5. Quantitative Strategy Taxonomy, Cost Math & Anti-Overfitting Gates
+
+### 5.1 Strategy Families (`AlgorithmId` — 25 Variants)
+
+Default live posture concentrates on **high-capacity, latency-tolerant structural edges** viable under BBO feeds and VIP0 fees. All L2-dependent microstructure strategies are strictly gated on `OrderBookSnapshot::has_multi_level_l2()` (`>= 5` bid and ask levels) and **Fail-Closed** under BBO feeds:
+
+| Strategy Family | Representative Algorithms | Market Data Required | Horizon | Default Live Posture |
+| --- | --- | :---: | :---: | :---: |
+| **Funding & Basis Carry** | `DerivativesFundingLifecycle` (Spot-Perp), `CrossPerpFundingArb` (`8h` vs `1h`) | **BBO (`DepthTier::Bbo`)** | `8h – 7d` | **Enabled by default** (mark-index crowding veto, 72h carry decay, basis & flip invalidation exits) |
+| **Slow Multi-Day Stat Arb** | `QuantPairMeanReversion` (OLS Cointegration), `QuantXsMomentum` (BTC-Neutral Cross-Sectional Residual) | **BBO (`DepthTier::Bbo`)** | `4h – 5d` | **BBO-Compatible** (requires `72h–1080h` causal hourly bars & AR(1)/OU half-life in `[2h, 120h]`) |
+| **Spatial / Basis / Triangular** | `SpatialTakerTaker`, `PerpSpatialTaker`, `PerpBasisMeanReversion`, `AutoGraphTriangular`, `SpatialMakerTaker`, `VipVolumeRebalanceAssist` | **Multi-Level L2 (`>= 5` levels)** | `ms – 30m` | Disabled by default; Fail-Closed under BBO |
+| **Dislocation & Microstructure** | `DislocationWickSniper`, `QuantObiReversal`, `QuantVolBreakout`, `QuantHlCascade`, `QuantAdaptiveGrid`, `QuantAsMarketMaker`, `QuantCvdDivergence`, `QuantMlGbdt` | **Multi-Level L2 (`>= 5` levels)** | `15s – 15m` | Disabled by default; Fail-Closed under BBO (`NaN` L2 features) |
+
+### 5.2 Unified Cost, Sizing & Double-Entry Attribution Formulas
+
+- **9-Component `RoundTripCost` SSOT (`crates/arb-types/src/lifecycle.rs`)**:
+  ```text
+  total_cost_bps = entry_fee_bps + exit_fee_bps
+                 + entry_vwap_impact_bps + exit_vwap_impact_bps   // L2 VWAP sweep or >= 1.5 bps BBO unobserved impact (<= 50% top-1 cap)
+                 + spread_crossing_bps
+                 + funding_or_carry_drag_bps                      // funding + 8% APR capital-occupancy drag
+                 + fx_cushion_bps                                 // cross-stablecoin USDC/USDT buffer
+                 + tick_lot_drag_bps                              // step/tick quantization drag
+                 + adverse_selection_bps
+  ```
+- **T0 Live Entry Admission (`entry_admission`, `crates/arb-types/src/admission.rs`) & T1 Canonical PnL SSOT (`crates/arb-ledger/src/round_trip.rs`)**:
+  ```text
+  // Research/ranking only (never treated as tradable expected profit):
+  factor_score_bps = raw_spread_bps - estimated_cost_bps
+
+  // Live new-entry admission (Fail-Closed unless all invariants hold):
+  ADMIT iff edge_estimate is Some(est)
+        AND est binds (opportunity_id, algorithm, symbol, venues, notional <= max_notional_usd, feature_snapshot_hash)
+        AND est.data_fidelity == RawL2 AND est.lower_net_bps > 0
+        AND ValidationStore verifies model_hash, cost_model_version, sample_n, clusters, regime, and expiry
+  // ReduceOnlyExit bypasses entry_admission and uses dedicated escape risk quotas.
+
+  // Realized PnL SSOT (per-leg account_id & Option<Decimal> FX, Fail-Closed -> Ambiguous):
+  net_pnl_usd = price_pnl_usd + funding_usd + fx_pnl_usd - fee_usd
+  ```
+- **Risk-Budget Position Sizing & Spot-Buy Gross-Up SSOT**:
+  ```text
+  notional_usd = min(max_notional_usd, (equity_usd * per_trade_risk_fraction) / (stop_distance_bps / 10_000))
+  buy_order_qty = ceil_step(sell_order_qty / (1 - spot_buy_fee_rate))   // guarantees buy_qty * (1 - fee) >= sell_qty
+  ```
+- **Conserved 6-Bucket Double-Entry `PnlAttributionBreakdown`**: Every position and replay result separates `price_spread_pnl_usd`, `explicit_fees_usd`, `funding_cashflow_usd`, `execution_slippage_usd`, `fx_conversion_pnl_usd`, and `unrealized_mtm_usd` with strict conservation against `net_pnl_usd`.
+- **Anti-Overfitting Backtest Gates (`crates/arb-strategy/src/backtest/mod.rs`)**:
+  - **`1× / 2× / 3×` Fee Stress Suite** (`run_fee_stress_suite`) verifying monotonic net-PnL degradation under fee multipliers.
+  - **Deflated Sharpe Ratio (DSR)** adjusted for skewness, kurtosis, and multiple-testing trial count.
+  - **Block-Bootstrap Probability of Backtest Overfitting (PBO)** and `15m` Purged-Embargo GBDT walk-forward splits (stripping `930s` label-overlap boundaries).
+
+---
+
+## 6. Hostile-Network OMS, `OrderFsm` & Crash Recovery
+
+### 6.1 Monotonic `OrderLifecycleState` Lattice (`crates/arb-oms/src/order_fsm.rs`)
+
+Out-of-order REST acknowledgments, private WebSocket fills, and timeout probes are reconciled through a strict partial-order FSM where terminal states (`Filled`, `Canceled`, `Rejected`) are irreversible and cumulative `filled_qty` is monotonically non-decreasing:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PendingNew
+    PendingNew --> Open: Venue Ack
+    PendingNew --> PartiallyFilled: Partial Fill WS/REST
+    PendingNew --> Ambiguous: Network Timeout / Unknown Delivery
+    PendingNew --> Filled: Immediate Fill
+    PendingNew --> Rejected: Venue Reject
+
+    Open --> PartiallyFilled: Partial Fill
+    Open --> PendingCancel: Cancel Dispatched
+    Open --> Filled: Full Fill
+    Open --> Canceled: Venue Cancel / IOC Expire
+
+    PartiallyFilled --> PendingCancel: Cancel Remainder
+    PartiallyFilled --> Filled: Remaining Qty Filled
+    PartiallyFilled --> Canceled: Remainder Canceled
+
+    PendingCancel --> Filled: Fill Raced Cancel
+    PendingCancel --> Canceled: Cancel Confirmed
+    PendingCancel --> Ambiguous: Cancel Timeout
+
+    Ambiguous --> Open: Authoritative Reconcile (Resting)
+    Ambiguous --> PartiallyFilled: Authoritative Reconcile (Partial)
+    Ambiguous --> Filled: Authoritative Reconcile (Filled)
+    Ambiguous --> Canceled: Authoritative Reconcile (Zero Exposure)
+    Ambiguous --> Rejected: Authoritative Reconcile (Not Found / Rejected)
+
+    Filled --> [*]
+    Canceled --> [*]
+    Rejected --> [*]
+```
+
+### 6.2 Crash Safety, Risk Ceilings & Survival Rules
+
+- **Embedded `redb` `ExecutionCrashWal`**: Dual-leg intents and exit plans are persisted atomically before venue dispatch. On worker restart, any in-flight orphaned leg is reconciled against the exchange before flattening residual delta — never assuming `0` fill.
+- **Pre-Trade Worst-Case Exposure & Concentration Caps**: Reserves `confirmed_exposure + worst_case_inflight_exposure` before firing orders, enforcing `max_total_exposure_usd`, `max_single_symbol_exposure_usd`, `max_single_venue_exposure_usd`, `max_net_directional_exposure_usd`, and `max_per_trade_risk_pct`.
+- **Reserved Escape Rate-Limit Quotas**: `Cancel` and `Reduce-Only` unwind orders draw from dedicated high-priority rate-limit buckets so entry bursts can never starve emergency exits.
+- **Fault Sandboxes & Survival Auto-Demotion**: Every strategy plugin executes inside `std::panic::catch_unwind` (quarantining a panicking strategy without impacting sibling strategies). Live strategy instances automatically demote to `ShadowPaper` upon exceeding `max_consecutive_losing_trades` (default `8`) or `max_drawdown_demotion_pct` (default `2.0%`).
+
+---
+
+## 7. Repository Directory Structure
+
+```text
+arb-engine/
+├── Cargo.toml                         # Virtual Rust workspace (v1.0.0, edition 2021, MIT)
+├── Cargo.lock                         # Pinned lockfile enforced by CI (--locked)
+├── .env.example                       # Sanitized local development environment template
+├── .github/workflows/ci.yml           # Secret guard + 3 cargo-tree isolation gates + full workspace tests
+├── crates/                            # 9 acyclic layered domain libraries (L0 -> L4)
+│   ├── arb-types/                     # L0: AlgorithmId (25), RoundTripCost, ExitPlan, Wire v3, DeskPublic*
+│   ├── arb-config/                    # L1: SystemConfig, VIP0 fee schedules, config/{default,worker.default}.toml
+│   ├── arb-runtime/                   # L1: Symbol/Account interners, shard mailboxes, HdrHistogram P99.9
+│   ├── arb-security/                  # L1: AES-256-GCM Vault, HKDF, PBKDF2, TOTP, ES256 Passkeys, RBAC
+│   ├── arb-state/                     # L2: CachePadded MarketStore, AccountPortfolio, SubscriptionGovernor
+│   ├── arb-strategy/                  # L3: 25-algo registry, Carry, Slow Stat Arb, Arrow/Parquet, GBDT, Backtester
+│   ├── arb-venues/                    # L3: 6-exchange drivers, Private WS Hub, Ambiguous order reconciler
+│   ├── arb-ledger/                    # L4: 6-venue cash/perp ledger sync & 30d realized settlement replay
+│   └── arb-oms/                       # L4: Sharded RiskEngine, OrderFsm, redb Crash WAL, PositionManager
+├── services/                          # 4 privilege- and fault-isolated executable binaries
+│   ├── arb-control-plane/             # (:8080) Control-Plane API, Vault, RBAC, Fleet Lease & Wire v3 streams
+│   ├── arb-reconciler/                # (:9092) Standalone 6-venue REST ledger & balance reconciler daemon
+│   ├── arb-desk-api/                  # (:8081) Physically read-only Desk observer gateway (links ONLY arb-types)
+│   └── arb-worker/                    # (:9091) Sharded low-latency execution worker (zero SQL, zero arb-security)
+└── deploy/
+    ├── env/cluster.env.example        # Sanitized production cluster environment template
+    ├── systemd/                       # systemd unit files for all 4 isolated binaries
+    └── caddy/Caddyfile                # Reverse-proxy TLS template
+```
+
+---
+
+## 8. Getting Started, CLI Reference & Deployment Topologies
+
+### Prerequisites
+
+- **Rust**: Stable toolchain (`1.82+`, Edition 2021) via `rustup`
+- **Database**: PostgreSQL `15+` for production Control-Plane (`sqlx`), or zero-config local embedded storage for `paper` sandbox evaluation
+- **Cross-Compilation (optional)**: `cargo-zigbuild` + `zig` for building Linux `x86_64-unknown-linux-gnu` release binaries from macOS/ARM64
+
+### Mode A — Local `paper` Sandbox Quick Start
 
 ```bash
+git clone https://github.com/dhlyf666666/arb-engine.git
+cd arb-engine
+cp .env.example .env
+
+# Terminal 1: Launch Control-Plane (:8080) in safe paper mode
+cargo run --bin arb-control-plane
+
+# Terminal 2: Launch Physically Read-Only Desk Gateway (:8081)
+cargo run --bin arb-desk-api -- --admin-upstream http://127.0.0.1:8080
+```
+
+### Mode B — Full 4-Process Distributed Cluster Topology
+
+```bash
+# 1. Control-Plane (:8080) delegating 6-venue REST ledger sync to arb-reconciler
+cargo run --release --bin arb-control-plane -- \
+  --host 0.0.0.0 --port 8080 --external-reconciler --data-dir ./data
+
+# 2. Fault-Isolated 6-Venue Reconciler Daemon (:9092)
+cargo run --release --bin arb-reconciler -- \
+  --reconciler-id reconciler-local-01 --control-url http://127.0.0.1:8080 --poll-interval-secs 20
+
+# 3. Physically Read-Only Observation Desk Gateway (:8081)
+cargo run --release --bin arb-desk-api -- \
+  --host 0.0.0.0 --port 8081 --admin-upstream http://127.0.0.1:8080
+
+# 4. Sharded Execution Worker (:9091) with persistent redb Crash-Recovery WAL
+cargo run --release --bin arb-worker -- \
+  --node-id worker-local-01 --region ap-southeast-1 --zone az1 \
+  --control-url http://127.0.0.1:8080 --shards 4 --mode paper --feed live \
+  --wal-path ./data/worker-crash-wal.redb
+```
+
+### Service CLI Reference
+
+| Binary | Key Flags & Defaults |
+| --- | --- |
+| `arb-control-plane` | `--host 0.0.0.0`, `--port 8080`, `--desk-api-url http://127.0.0.1:8081`, `--config <path>`, `--data-dir <path>`, `--no-reference-feed`, `--purge-demo-data`, `--external-reconciler` |
+| `arb-reconciler` | `--reconciler-id reconciler-sg-prod-01`, `--control-url http://127.0.0.1:8080`, `--poll-interval-secs 20`, `--listen-host 127.0.0.1`, `--listen-port 9092` |
+| `arb-desk-api` | `--host 0.0.0.0`, `--port 8081`, `--admin-upstream http://127.0.0.1:8080`, `--allow-insecure-http` (non-loopback upstreams require `https://`) |
+| `arb-worker` | `--node-id <id>`, `--region ap-northeast-1`, `--zone tokyo-az1`, `--control-url http://127.0.0.1:8080`, `--listen-host 127.0.0.1`, `--listen-port 9091`, `--shards 4`, `--tags spot,perp,uta`, `--mode paper\|live`, `--feed live\|hybrid_auto\|simulated`, `--config <path>`, `--wal-path <path>`, `--allow-insecure-http` |
+
+### Key Environment Variables (`.env.example` / `deploy/env/cluster.env.example`)
+
+| Variable | Description | Default / Example |
+| --- | --- | --- |
+| `ARB_EXECUTION_MODE` | Execution mode (`paper` or `live`) | `paper` |
+| `ARB_FEED_MODE` | Market feed mode (`live`, `hybrid_auto`, `simulated`) | `hybrid_auto` |
+| `ARB_CLUSTER_SECRET` | Master secret for HKDF-SHA256 role-isolated cluster subkeys | 64-hex random string |
+| `ARB_MASTER_KEY` / `ARB_VAULT_MASTER_KEY` | AES-256-GCM master passphrase encrypting API keys & TOTP seeds at rest | 64-hex random string |
+| `ARB_STRICT_SECRETS` | Refuse startup if default dev secrets are detected | `false` (`true` in prod) |
+| `ARB_DATABASE_DRIVER` / `ARB_DB_DRIVER` | Control-Plane relational backend (`postgres` or `sqlite`) | `postgres` |
+| `ARB_DATABASE_URL` / `ARB_DB_*` | PostgreSQL connection parameters (`sslmode=require` in prod) | — |
+| `ARB_DATABASE_FALLBACK_SQLITE` | Must be `false` in production to prevent silent SQLite split-brain | `false` |
+| `ARB_EXTERNAL_RECONCILER` | Delegate 6-venue REST ledger polling to `arb-reconciler` (`:9092`) | `false` |
+| `ARB_ALLOWED_ORIGINS` | Comma-separated CORS origins for `@arb/admin` and `@arb/desk` | `https://arb-admin.vercel.app,...` |
+
+Production `systemd` unit files and a TLS reverse-proxy `Caddyfile` are provided under [`deploy/systemd/`](deploy/systemd/) and [`deploy/caddy/Caddyfile`](deploy/caddy/Caddyfile).
+
+---
+
+## 9. Reproducible Verification & CI Quality Gates
+
+All 4 gates match [`.github/workflows/ci.yml`](.github/workflows/ci.yml) verbatim:
+
+```bash
+# Gate 1: Compile-time physical privilege isolation (all 3 must print PASS)
+! cargo tree --locked -p arb-desk-api -e normal | grep -E '\b(sqlx|arb-security|arb-venues|arb-oms)\b' && echo "PASS: arb-desk-api"
+! cargo tree --locked -p arb-strategy -e normal | grep -E '\b(reqwest|tokio-tungstenite|sqlx|arb-security)\b' && echo "PASS: arb-strategy"
+! cargo tree --locked -p arb-worker -e normal | grep -E '\b(sqlx|arb-security)\b' && echo "PASS: arb-worker"
+
+# Gate 2: Full workspace unit, integration, chaos & anti-overfitting test suite
 cargo test --workspace --locked
-```
 
-Covers cryptography & `AW3\x01` Wire v3 (`CRC-32C` / Snappy-bomb / HKDF role isolation), `OrderFsm` monotonicity, `AmbiguousTimeout` quarantine, `redb` crash-recovery WAL orphan-leg flattening, BBO-only Fail-Closed L2 gating, VIP0 cost honesty, `Net > 2× Cost` gates, `1×/2×/3×` fee stress monotonicity, double-entry PnL conservation, DSR/PBO overfitting gates, and `72h+` OU half-life stat-arb verification.
-
-#### Gate 3 — Zero-Secret Tracked-Tree Guard
-
-```bash
+# Gate 3: Zero-secret tracked-tree verification
 ! git ls-files | grep -E '(^|/)(cluster\.env|\.env(\..+)?|AGENTS\.md|GEMINI\.md|\.idea/|\.agents/|.*\.(pem|key|p12|pfx|secret))$' | grep -v '\.env\.example$' \
-  && echo "PASS: zero prohibited secret or credential files tracked"
-```
+  && echo "PASS: zero prohibited secret files tracked"
 
-#### Gate 4 — Linux `x86_64` Production Cross-Build (Optional, via `cargo-zigbuild`)
-
-```bash
+# Gate 4: Linux x86_64 release cross-compilation (optional, requires cargo-zigbuild)
 cargo zigbuild --release --target x86_64-unknown-linux-gnu \
   --bin arb-control-plane \
   --bin arb-reconciler \
@@ -173,78 +419,22 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu \
 
 ---
 
-### Quick Start
+## 10. Security Model & Operational Red Lines
 
-Only sanitized environment templates ([`.env.example`](.env.example) and [`deploy/env/cluster.env.example`](deploy/env/cluster.env.example)) are committed to the repository — never real keys or database credentials:
-
-```bash
-cp .env.example .env
-# Populate local PostgreSQL test DSN and 32-byte random ARB_CLUSTER_SECRET / ARB_MASTER_KEY
-cargo run --bin arb-control-plane
-cargo run --bin arb-desk-api
-```
+- **Zero-Withdrawal API Keys**: Exchange API keys stored in the encrypted Vault must **never** hold withdrawal permissions; treasury monitoring enforces zero-withdrawal-key policies and pauses on drift.
+- **Mandatory TLS Across Hosts**: Both `arb-worker` and `arb-desk-api` refuse non-loopback `http://` Control-Plane URLs by default unless explicitly overridden for isolated local testing.
+- **Zero Secrets in Git**: `.env`, `cluster.env`, `*.pem`, `*.key`, `*.secret`, `*.redb`, and `*.parquet` are ignored and actively blocked by CI.
+- **Responsible Disclosure**: Do not open public issues for security vulnerabilities; report them privately to the repository maintainers with reproduction steps.
 
 ---
 
-## 🇨🇳 中文文档
+## 11. Contributing & License
 
-### 为什么构建 `arb-engine`？——把「执行与成本诚实」做成护城河
+Contributions are welcome, subject to strict adherence to the workspace's architectural and quantitative invariants:
 
-绝大多数加密货币量化系统在实盘中持续失血，根因往往不是缺少指标，而是回测与执行层在系统性地自欺欺人：默认假设 VIP9 负返佣、幻觉般的无限 L2 深度、零延迟成交、盘口缺失或稳定币脱锚时静默填 `0 / 1.0`，以及网络超时后盲目重发或反向裸对冲。
+1. **Preserve Acyclic Isolation**: Never introduce `sqlx`, `reqwest`, `tokio-tungstenite`, or `arb-security` into forbidden crates (`cargo tree --locked` CI gates must pass).
+2. **Zero Float Money Math & Fail-Closed Boundaries**: Use `rust_decimal::Decimal` for all prices, quantities, fees, and PnL; never substitute `0` or `1.0` for missing market data or FX rates.
+3. **Single Source of Truth**: Never duplicate fee tables, lot quantization, exit barriers, or deduplication logic across crates.
+4. **Property & Chaos Verification**: Accompany behavioral changes with invariant or fault-injection tests (never static hand-crafted positive-PnL tapes).
 
-**`arb-engine`** 从第一性原理出发，将**编译期物理隔离、真实 BBO + VIP0 成本诚实、敌对网络崩溃恢复与反过拟合统计门禁**写进系统底座：
-
-| 核心支柱 | 生产级工程与数理保障 |
-| --- | --- |
-| **编译期物理权限隔离** | 由 Cargo 依赖图（`cargo tree --locked` CI 门禁）强制锁死，不依赖运行时 `if` 约定。`arb-desk-api` **仅链接** `arb-types`（物理无法触碰 SQL、密钥或下单路径）；`arb-strategy` 传递闭包**零网络、零 SQL、零凭据**（实盘与回放 100% 同源）；`arb-worker` 热路径**零 SQL、零 `arb-security`**。 |
-| **BBO + VIP0 现实主义默认配置** | 开箱即按真实**纯一档盘口（`DepthTier::Bbo`）与 6 大交易所（Binance / OKX / Bybit / AstralX / Hotcoin / Hyperliquid）原生 VIP0 费率**校准，严禁隐含平台币折扣、负 Maker 返佣或虚构多档深度。 |
-| **单一成本事实源与 `> 2×` 硬门禁** | 全局唯一 9 项 `RoundTripCost` SSOT（双边显式手续费、L2 VWAP 或 BBO 未观测冲击 + 50% 顶档参与度上限、点差穿越、资金费与资金占用拖累、跨稳定币 FX 缓冲、Tick/Lot 截断拖累、逆向选择），策略侧与执行发单侧双重强制 **`净边际 > 2× 保守成本`**。 |
-| **敌对网络 OMS 与 `redb` 崩溃 WAL** | 单调 `OrderFsm`、内嵌纯 Rust `redb` `ExecutionCrashWal`（进程崩溃重启后自动核实并平仓孤儿单腿）、网络超时 `AmbiguousTimeout` 隔离冻结（权威核实前严禁重发或反向加倍）、最坏在途敞口预扣，以及独立预留高优先级 `Cancel / Reduce-Only` 逃生限频配额。 |
-| **严苛 Fail-Closed 与组合级风控** | 盘口陈旧、滚动窗口未预热或 `USDC/USDT` 汇率缺失/脱锚一律返回 `None` / `f32::NAN`，**绝不静默回退 `0` 或 `1.0`**。内置单币种 / 单交易所 / 净方向组合集中度上限、风险预算动态仓位（`仓位 = 风险预算 / 止损距离`）及连亏/回撤自动降级至 `ShadowPaper` 的存活规则。 |
-| **反过拟合统计验真与复式归因** | 默认实盘聚焦高容量、低延迟敏感的结构性 Alpha：**资金费/基差 Carry**（含 Mark-Index 拥挤度 veto、72h 衰减与基差失效退出）与**慢频多日 BTC 中性/协整统计套利**（`72h–1080h` 小时桶 + AR(1)/OU 半衰期检验）；全部 18 套 L2 微观策略在无 5 档深度时自动 Fail-Closed。内置 6 桶复式损益归因 `PnlAttributionBreakdown`、**`1× / 2× / 3×` 费率压力测试**、**Deflated Sharpe Ratio (DSR)** 与分块 **PBO** 过拟合门禁。 |
-
----
-
-### 系统分层与进程边界
-
-#### 九层无环领域 Crates (`crates/*`)
-
-| 层级 | Crate | 单一职责 | 编译期硬隔离边界 |
-| --- | --- | --- | --- |
-| L0 | `crates/arb-types` | 领域原语、25 变体 `AlgorithmId`、`RoundTripCost`、`ExitPlan`、`PnlAttributionBreakdown`、`OrderDeliveryCertainty`、v2 HKDF 集群鉴权、`AW3\x01` Wire v3（`bincode` + `CRC-32C` + `Snappy` + `seq_id`）、编译期白名单 `DeskPublic*` DTO | 零 I/O、零网络、零 SQL |
-| L1 | `crates/arb-config` | `SystemConfig`、全所 VIP0 费率 SSOT、DSN/密钥脱敏、RCU TOML 热回滚 `ConfigManager` | 零网络、零 SQL |
-| L1 | `crates/arb-runtime` | 无锁 `SymbolId(u16)`/`AccountId(u16)` 驻留表、倒排币对索引、合并分片邮箱、6 阶段微秒级 `HdrHistogram`（`P50/P99/P99.9`）、Panic 隔离沙箱 | 零网络、零 SQL |
-| L1 | `crates/arb-security` | `SecretCipher`（AES-256-GCM + HKDF）、有界 `spawn_blocking` PBKDF2、RFC 6238 TOTP、ES256 WebAuthn Passkeys、SSRF 守卫、`RbacManager` | 零 SQL 驱动、零 `reqwest` |
-| L2 | `crates/arb-state` | 64 字节对齐 `CachePadded<ArcSwapOption<OrderBookSnapshot>>` 无锁行情库、`AccountId` 隔离 `AccountPortfolio`、`InventoryRebalancer`、`SubscriptionGovernor`（默认 `DepthTier::Bbo`） | 零网络、零 SQL、零凭据 |
-| L3 | `crates/arb-strategy` | 统一 25 算法 `StrategyPluginRegistry`、资金费 Carry + 慢频多日统计套利（`72h–1080h` OU 半衰期）、50 列 Arrow/Parquet Snappy 特征湖、`15m` Purged-Embargo GBDT 训练器、`1×/2×/3×` 费率压测与 DSR/PBO 回放回测器 | 传递闭包零 `reqwest`、零 `tokio-tungstenite`、零 SQL、零凭据 |
-| L3 | `crates/arb-venues` | 6 大交易所（Binance / OKX / Bybit / AstralX / Hotcoin / Hyperliquid）`VenueDriver`、私有订单流 WS Hub、现货/合约划转、`reconcile_ambiguous_order` | 零 SQL 驱动 |
-| L4 | `crates/arb-ledger` | 6 交易所实盘现货/衍生品账本同步、30 天滚动已实现结算回放、Reconciler v2 RPC 契约 | 零 SQL 驱动、零 `arb-security`、零 `arb-oms`、零 `arb-strategy` |
-| L4 | `crates/arb-oms` | 分片无锁事前硬风控 `RiskEngine`、单调 `OrderFsm`、纯 Rust `redb` 崩溃恢复 WAL、对冲持仓管理 `PositionManager`（Fail-Closed 汇率核算）与 `ExecutionCoordinator` | 零 SQL 驱动 |
-
-#### 四个权限与故障物理隔离进程 (`services/*`)
-
-| 服务二进制 | 默认端口 | 核心职责与权限边界 |
-| --- | --- | --- |
-| `arb-control-plane` | `:8080` | 异步 `sqlx`（`arb_v7_*` schema + CAS）与内嵌 `redb`、加密密钥金库、4 角色 RBAC、零提币权限资金调度、集群租约签发、策略存活自动降级与 Wire v3 推送流 |
-| `arb-reconciler` | `:9092` | 故障隔离后台 6 交易所 REST 账本、已实现资金费/交割结算与钱包余额持续对账进程（`ClusterPrincipalRole::Reconciler`） |
-| `arb-desk-api` | `:8081` | **物理只读**观察台网关，仅消费 Wire v3 编译期白名单 `DeskPublicReadModel`（编译期**仅链接** `arb-types`，物理阻断一切写路径与密钥接触） |
-| `arb-worker` | `:9091` | 低延迟分片实盘执行节点（4 常驻执行 Actor、`ArcSwap` 租约、本地 `redb` 崩溃恢复 WAL `--wal-path`、发单前最新盘口重估，编译期**零 SQL、零 `arb-security`**） |
-
----
-
-### 可复现本地验证与快速启动
-
-```bash
-# 1) 编译期物理隔离审计（三条命令均须输出 PASS）
-! cargo tree --locked -p arb-desk-api -e normal | grep -E '\b(sqlx|arb-security|arb-venues|arb-oms)\b' && echo "PASS: arb-desk-api"
-! cargo tree --locked -p arb-strategy -e normal | grep -E '\b(reqwest|tokio-tungstenite|sqlx|arb-security)\b' && echo "PASS: arb-strategy"
-! cargo tree --locked -p arb-worker -e normal | grep -E '\b(sqlx|arb-security)\b' && echo "PASS: arb-worker"
-
-# 2) 运行全工作区不变量、风控、混沌崩溃恢复与统计验真测试套件
-cargo test --workspace --locked
-
-# 3) 复制脱敏环境变量模板并按需填入本地测试库与 32 字节随机密钥启动
-cp .env.example .env
-cargo run --bin arb-control-plane
-cargo run --bin arb-desk-api
-```
+Licensed under the **MIT License** (see `[workspace.package]` in [`Cargo.toml`](Cargo.toml)).

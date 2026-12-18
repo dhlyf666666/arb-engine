@@ -97,6 +97,10 @@ pub struct WorkerExecutionNode {
     pub exec_wal: arb_oms::wal::ExecutionCrashWal,
     pub observability: crate::observability::WorkerObservability,
     leased_instances: Arc<ArcSwapOption<Vec<StrategyAssignmentLease>>>,
+    /// T0 实盘准入唯一只读样本外模型与成本版本注册表（默认空，无模型绑定一律 Fail-Closed）。
+    validation_store: Arc<arc_swap::ArcSwap<arb_types::ValidationStore>>,
+    /// T0 实盘新开仓拒绝聚合统计器（按 `(instance_id, reason)` 聚合计数并 60s 节流日志）。
+    admission_rejections: Arc<Mutex<arb_types::AdmissionRejectionTracker>>,
     resident_exec_tx: Arc<RwLock<Option<mpsc::Sender<tick_evaluator::PreparedExecutionPlan>>>>,
     verified_perps: Arc<RwLock<VerifiedPerps>>,
     paused_new_order_instances: Arc<RwLock<HashSet<String>>>,
@@ -278,6 +282,12 @@ impl WorkerExecutionNode {
             exec_wal,
             observability: crate::observability::WorkerObservability::new(),
             leased_instances: Arc::new(ArcSwapOption::empty()),
+            validation_store: Arc::new(arc_swap::ArcSwap::from_pointee(
+                arb_types::ValidationStore::new(),
+            )),
+            admission_rejections: Arc::new(Mutex::new(
+                arb_types::AdmissionRejectionTracker::default(),
+            )),
             resident_exec_tx: Arc::new(RwLock::new(None)),
             verified_perps: Arc::default(),
             paused_new_order_instances: Arc::new(RwLock::new(HashSet::new())),
@@ -316,6 +326,21 @@ impl WorkerExecutionNode {
     /// 绑定实时无锁交易所 RTT 探测器。
     pub fn attach_rtt_prober(&self, prober: ExchangeRttProber) {
         self.coordinator.attach_rtt_prober(prober);
+    }
+
+    /// 原子同步控制面下发的样本外验证与成本模型注册表（供 T0 `entry_admission` 无锁读取）。
+    pub fn sync_validation_store(&self, store: arb_types::ValidationStore) {
+        self.validation_store.store(Arc::new(store));
+    }
+
+    /// 读取当前生效的样本外模型与成本版本注册表快照。
+    pub fn validation_store(&self) -> Arc<arb_types::ValidationStore> {
+        self.validation_store.load_full()
+    }
+
+    /// 导出按 `(instance_id, reason)` 聚合的实盘开仓拒绝计数快照。
+    pub fn admission_rejection_snapshot(&self) -> Vec<arb_types::AdmissionRejectionSummary> {
+        self.admission_rejections.lock().snapshot()
     }
 
     /// 返回当前节点正在异步执行或驻留挂单中的真实交易腿数量。
@@ -1045,7 +1070,7 @@ impl WorkerExecutionNode {
                 || rep.critical_alert
                 || !rep.recovered_open_legs.is_empty()
             {
-                let wal_exec_rep = Self::build_wal_recovery_execution_report(rep, now_ms);
+                let wal_exec_rep = self.build_wal_recovery_execution_report(rep, now_ms);
                 self.outbox
                     .enqueue_execution(wal_exec_rep, rep.instance_id.as_deref());
             }
@@ -1055,6 +1080,7 @@ impl WorkerExecutionNode {
     }
 
     fn build_wal_recovery_execution_report(
+        &self,
         rep: &arb_oms::wal::OrphanRecoveryReport,
         now_ms: i64,
     ) -> ExecutionReport {
@@ -1065,6 +1091,11 @@ impl WorkerExecutionNode {
             .map(|(idx, l)| LegExecutionResult {
                 leg_index: idx,
                 exchange: l.request.exchange,
+                account_id: rep
+                    .scoped_accounts
+                    .get(&l.request.exchange)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned(),
                 symbol: l.request.symbol.clone(),
                 instrument: l.request.instrument,
                 side: l.request.side,
@@ -1072,13 +1103,19 @@ impl WorkerExecutionNode {
                 filled_qty: l.net_filled_qty,
                 avg_fill_price: l.avg_fill_price,
                 fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
                 fee_in_base_qty: Decimal::ZERO,
+                quote_to_usd_fx: self
+                    .store
+                    .try_venue_quote_to_usdt_rate_at(l.request.exchange, &l.request.symbol, now_ms)
+                    .filter(|r| *r > Decimal::ZERO),
                 success: true,
                 is_rollback: false,
                 certainty: OrderDeliveryCertainty::Confirmed,
                 exchange_order_id: None,
                 error: None,
                 latency_us: 0,
+                execution_microstructure: None,
             })
             .collect();
         let status = match rep.final_phase {
@@ -1087,14 +1124,18 @@ impl WorkerExecutionNode {
             _ => ExecutionStatus::RollbackFailed,
         };
         ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             execution_id: Uuid::new_v4(),
             execution_instance_id: rep.instance_id.clone(),
             opportunity_id: rep.intent_id,
+            round_trip_id: rep.intent_id,
+            execution_role: arb_types::ExecutionRole::Rollback,
+            cost_model_version: None,
             strategy: rep.strategy,
             summary: format!("[CRASH_WAL_RECOVERY] {}", rep.summary),
             status,
             notional_usd: Decimal::ZERO,
-            expected_profit_usd: Decimal::ZERO,
+            calibrated_ev_usd: None,
             realized_pnl_usd: Decimal::ZERO,
             total_fees_usd: Decimal::ZERO,
             leg_results: legs,
@@ -1586,16 +1627,17 @@ mod leverage_tests {
             reduce_only: false,
         };
         let mut opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: uuid::Uuid::new_v4(),
             strategy: StrategyKind::FundingRate,
-            algorithm: Some(crate::types::AlgorithmId::CrossPerpFundingArb),
+            algorithm: crate::types::AlgorithmId::CrossPerpFundingArb,
             route_key: "cross_funding:ATOM".into(),
             summary: String::new(),
-            gross_edge_bps: Decimal::ZERO,
-            estimated_fees_bps: Decimal::ZERO,
-            net_edge_bps: Decimal::ZERO,
+            raw_spread_bps: Decimal::ZERO,
+            estimated_cost_bps: Decimal::ZERO,
+            factor_score_bps: Decimal::ZERO,
+            edge_estimate: None,
             notional_usd: Decimal::ONE,
-            expected_profit_usd: Decimal::ZERO,
             annualized_yield_pct: None,
             legs: vec![
                 leg(ExchangeId::Binance, "ATOM/USDT"),
@@ -1605,6 +1647,7 @@ mod leverage_tests {
             intent_kind: crate::types::OpportunityIntentKind::Entry,
             exit_plan: None,
             cost_breakdown: None,
+            cost_estimate: None,
         };
         let first = (instance.into(), ExchangeId::Binance, "ATOM/USDT".into());
         let second = (instance.into(), ExchangeId::Hyperliquid, "ATOM/USDT".into());

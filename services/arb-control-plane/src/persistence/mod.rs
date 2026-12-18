@@ -636,6 +636,128 @@ impl RelationalStore {
         }
     }
 
+    pub fn upsert_round_trip(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        link: Option<&arb_ledger::RoundTripExecutionLink>,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_round_trip(rt, link),
+            Err(emb) => emb.upsert_round_trip(rt, link),
+        }
+    }
+
+    pub fn upsert_round_trip_funding_event(
+        &self,
+        rt: &arb_ledger::CanonicalRoundTrip,
+        ev: &arb_ledger::AuthoritativeFundingEvent,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_round_trip_funding_event(rt, ev),
+            Err(emb) => emb.upsert_round_trip_funding_event(rt, ev),
+        }
+    }
+
+    pub fn load_round_trips(&self) -> Result<Vec<arb_ledger::CanonicalRoundTrip>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_round_trips(),
+            Err(emb) => emb.load_round_trips(),
+        }
+    }
+
+    pub fn load_round_trip_execution_links(
+        &self,
+    ) -> Result<Vec<arb_ledger::RoundTripExecutionLink>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_round_trip_execution_links(),
+            Err(emb) => emb.load_round_trip_execution_links(),
+        }
+    }
+
+    pub fn load_round_trip_funding_events(
+        &self,
+    ) -> Result<Vec<arb_ledger::AuthoritativeFundingEvent>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_round_trip_funding_events(),
+            Err(emb) => emb.load_round_trip_funding_events(),
+        }
+    }
+
+    pub fn load_all_executions_unbounded(&self) -> Result<Vec<ExecutionReport>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_all_executions_unbounded(),
+            Err(emb) => emb.load_all_executions_unbounded(),
+        }
+    }
+
+    pub fn replace_all_round_trips(
+        &self,
+        rts: &[arb_ledger::CanonicalRoundTrip],
+        links: &[arb_ledger::RoundTripExecutionLink],
+        events: &[arb_ledger::AuthoritativeFundingEvent],
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.replace_all_round_trips(rts, links, events),
+            Err(emb) => emb.replace_all_round_trips(rts, links, events),
+        }
+    }
+
+    /// 仅追加持久化已核准模型记录（禁止覆盖既有 `model_hash`）。
+    pub fn insert_validation_model(&self, rec: &arb_types::ApprovedModelRecord) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.insert_validation_model(rec),
+            Err(emb) => emb.insert_validation_model(rec),
+        }
+    }
+
+    /// 唯一允许的单向变更：永久撤销指定已登记模型。
+    pub fn revoke_validation_model_status(&self, model_hash: &str) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.revoke_validation_model_status(model_hash),
+            Err(emb) => emb.revoke_validation_model_status(model_hash),
+        }
+    }
+
+    pub fn load_validation_models(&self) -> Result<Vec<arb_types::ApprovedModelRecord>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_validation_models(),
+            Err(emb) => emb.load_validation_models(),
+        }
+    }
+
+    /// 仅追加持久化经验成本表（禁止覆盖既有 `version`）。
+    pub fn insert_cost_model(&self, table: &arb_types::EmpiricalCostTable) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.insert_cost_model(table),
+            Err(emb) => emb.insert_cost_model(table),
+        }
+    }
+
+    pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_cost_models(),
+            Err(emb) => emb.load_cost_models(),
+        }
+    }
+
+    /// 仅追加持久化服务端签封验证报告（禁止覆盖既有 `report_id`）。
+    pub fn insert_validation_report(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.insert_validation_report(report),
+            Err(emb) => emb.insert_validation_report(report),
+        }
+    }
+
+    pub fn load_validation_reports(&self) -> Result<Vec<arb_types::VerifiableValidationReport>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_validation_reports(),
+            Err(emb) => emb.load_validation_reports(),
+        }
+    }
+
     pub fn insert_opportunity(&self, opp: &ArbitrageOpportunity) -> Result<()> {
         match self.clone_active() {
             Ok(pool) => pool.insert_opportunity(opp),

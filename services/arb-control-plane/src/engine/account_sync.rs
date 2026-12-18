@@ -601,9 +601,8 @@ impl ArbitrageEngine {
             }
         }
 
-        if is_live_mode {
-            self.apply_synced_funding_cashflows(&ledger);
-        }
+        let ok_acct_vec: Vec<String> = ok_account_ids.iter().map(|s| (*s).to_string()).collect();
+        self.sync_authoritative_funding_and_reconcile_settlements(&ok_acct_vec);
         self.position_mgr
             .reconcile_with_live_portfolio(&self.portfolio);
         if is_live_mode {
@@ -660,25 +659,102 @@ impl ArbitrageEngine {
         );
     }
 
-    /// 将交易所实仓账本最新结算的资金费净现金流增量同步至对应策略实例与系统全局盈亏。
-    fn apply_synced_funding_cashflows(&self, ledger: &crate::types::ExchangeLedgerSnapshot) {
-        let deltas = self
-            .position_mgr
-            .sync_funding_cashflows_from_ledger(ledger, Some(&self.store));
-        if deltas.is_empty() {
-            return;
-        }
-        let mut total_delta = Decimal::ZERO;
-        for (strategy_ids, delta) in deltas {
-            total_delta += delta;
-            if let Some(primary_id) = strategy_ids.first() {
-                self.rule_engine
-                    .record_instance_funding_cashflow(primary_id, delta);
+    /// 按账户同步交易所权威成交手续费与权威资金费流水（按 `history_cutover_ts_ms` 切分边界过滤），
+    /// 并自动触发单账户结算对账守卫 `verify_account_settlement_reconciliation`。
+    fn sync_authoritative_funding_and_reconcile_settlements(&self, ok_account_ids: &[String]) {
+        let cutoff_ms = self.history_cutover_ts_ms().unwrap_or(0);
+        for acct_id in ok_account_ids {
+            let synced_trades = self.exchange_ledger.account_synced_trades(acct_id);
+            if !synced_trades.is_empty() {
+                let _ = self
+                    .rule_engine
+                    .apply_authoritative_account_trade_fees(acct_id, &synced_trades);
+            }
+            let funding_records = self
+                .exchange_ledger
+                .account_funding_records_since(acct_id, cutoff_ms);
+            for rec in &funding_records {
+                let _ = self
+                    .rule_engine
+                    .ingest_exchange_funding_record(acct_id, rec, true);
+            }
+            if let Some(settlement_pnl) = self
+                .exchange_ledger
+                .account_realized_pnl_since(acct_id, cutoff_ms)
+            {
+                let _ = self.verify_account_settlement_reconciliation(
+                    acct_id,
+                    settlement_pnl.start_ms,
+                    settlement_pnl.through_ms,
+                    &settlement_pnl,
+                );
             }
         }
-        if !total_delta.is_zero() {
-            let mut guard = self.telemetry.write();
-            guard.cumulative_pnl_usd = (guard.cumulative_pnl_usd + total_delta).round_dp(4);
+    }
+
+    /// T1/§2.2 结算对账守卫：将单账户时间窗内规范闭环净盈亏与交易所权威结算比对，
+    /// 超出 `max(0.01 USD, 1bp × turnover)` 或存在 `Ambiguous` 闭环时按账户去重告警并冻结受影响实例新开仓；
+    /// 恢复正常后自动清除活跃告警状态并输出一条恢复通知。
+    pub fn verify_account_settlement_reconciliation(
+        &self,
+        account_id: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        settlement: &arb_types::RealizedLedgerPnl,
+    ) -> arb_ledger::AccountReconciliationReport {
+        let report = self.rule_engine.round_trip_ledger().reconcile_account_window(
+            account_id,
+            window_start_ms,
+            window_end_ms,
+            settlement,
+        );
+        if report.reconciliation_break {
+            let msg = format!(
+                "reconciliation_break on account '{}': canonical={} USD vs exchange={} USD (diff={} > tol={}, ambiguous={})",
+                report.account_id,
+                report.canonical_net_usd,
+                report.exchange_net_usd,
+                report.reconciliation_diff_usd,
+                report.tolerance_usd,
+                report.ambiguous_round_trips
+            );
+            self.reconciliation_break_active
+                .insert(report.account_id.clone(), report.reconciliation_diff_usd);
+            self.alert_mgr.emit_deduped(
+                &format!("recon_break:{}", report.account_id),
+                300_000,
+                crate::alerts::AlertSeverity::Critical,
+                "reconciliation_break",
+                format!("Settlement Reconciliation Break ({})", report.account_id),
+                msg.clone(),
+            );
+            let mut freeze_ids = report.affected_instance_ids.clone();
+            if freeze_ids.is_empty() && !report.account_id.is_empty() {
+                for inst in self.rule_engine.list_instances() {
+                    if inst.account_ids.iter().any(|a| a == &report.account_id) {
+                        freeze_ids.push(inst.instance_id);
+                    }
+                }
+            }
+            self.rule_engine
+                .freeze_instances_on_reconciliation_break(&freeze_ids, &msg);
+        } else if self
+            .reconciliation_break_active
+            .remove(&report.account_id)
+            .is_some()
+        {
+            self.alert_mgr.emit_deduped(
+                &format!("recon_recovered:{}", report.account_id),
+                60_000,
+                crate::alerts::AlertSeverity::Info,
+                "reconciliation_break",
+                format!("Settlement Reconciliation Recovered ({})", report.account_id),
+                format!(
+                    "Account '{}' settlement reconciliation returned within tolerance (diff={} <= tol={}).",
+                    report.account_id, report.reconciliation_diff_usd, report.tolerance_usd
+                ),
+            );
         }
+        report
     }
 }

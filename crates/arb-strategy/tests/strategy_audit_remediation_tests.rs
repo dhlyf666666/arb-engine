@@ -289,10 +289,15 @@ fn test_str_p0_04_btc_quoted_triangular_dimensional_conversion_and_worst_price()
         dec!(0.0402),
         "Multi-level L2 sweep must set PlannedLeg.expected_price to marginal worst_price (0.0402), not avg_price"
     );
+    let implied_usd = (opp.notional_usd * opp.factor_score_bps / dec!(10000)).round_dp(4);
     assert!(
-        opp.expected_profit_usd > dec!(5.0) && opp.expected_profit_usd < dec!(30.0),
-        "Expected profit must be converted back to USD (~$8), not raw BTC: got {}",
-        opp.expected_profit_usd
+        implied_usd > dec!(5.0) && implied_usd < dec!(30.0),
+        "Factor-implied USD scale must be in USD (~$8), not raw BTC: got {}",
+        implied_usd
+    );
+    assert!(
+        opp.edge_estimate.is_none(),
+        "Uncalibrated strategy detector must never fabricate EdgeEstimate"
     );
 }
 
@@ -526,16 +531,17 @@ fn test_str_p0_01_03_05_round_trip_friction_funding_alignment_and_dislocation_pe
 
     // 4. STR-P1-03: Decay probe on Sell-Maker SpatialMakerTaker must treat legs[0] (Sell) as Maker and legs[1] (Buy) as Anchor
     let sell_maker_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::SpatialMakerTaker),
+        algorithm: AlgorithmId::SpatialMakerTaker,
         route_key: "maker_taker:SOL/USDT:sell-hotcoin:buy-binance".to_string(),
         summary: "Sell Maker test".to_string(),
-        gross_edge_bps: dec!(25.0),
-        estimated_fees_bps: dec!(18.0),
-        net_edge_bps: dec!(7.0),
+        raw_spread_bps: dec!(25.0),
+        estimated_cost_bps: dec!(18.0),
+        factor_score_bps: dec!(7.0),
+        edge_estimate: None,
         notional_usd: dec!(500),
-        expected_profit_usd: dec!(0.35),
         annualized_yield_pct: None,
         legs: vec![
             PlannedLeg {
@@ -565,6 +571,7 @@ fn test_str_p0_01_03_05_round_trip_friction_funding_alignment_and_dislocation_pe
         intent_kind: arb_types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     };
     store.update_book(mk_book(
         ExchangeId::Hotcoin,
@@ -1126,22 +1133,24 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
         }
         fn evaluate(&self, ctx: &StrategyPluginEvalContext<'_>) -> Vec<ArbitrageOpportunity> {
             vec![ArbitrageOpportunity {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
                 id: Uuid::new_v4(),
                 strategy: StrategyKind::Spatial,
-                algorithm: Some(AlgorithmId::SpatialTakerTaker),
+                algorithm: AlgorithmId::SpatialTakerTaker,
                 route_key: "spatial:CUSTOM_SSOT".to_string(),
                 summary: "Custom SSOT".to_string(),
-                gross_edge_bps: dec!(15),
-                estimated_fees_bps: dec!(5),
-                net_edge_bps: dec!(10),
+                raw_spread_bps: dec!(15),
+                estimated_cost_bps: dec!(5),
+                factor_score_bps: dec!(10),
+                edge_estimate: None,
                 notional_usd: dec!(500),
-                expected_profit_usd: dec!(0.5),
                 annualized_yield_pct: None,
                 legs: Vec::new(),
                 detected_at_ms: ctx.now_ms,
         intent_kind: arb_types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
             }]
         }
     }
@@ -2232,16 +2241,17 @@ fn test_sec_5_2_pre_dispatch_edge_verifier_staleness_l2_vwap_and_single_interval
     let now = Utc::now().timestamp_millis();
 
     let spatial_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::SpatialTakerTaker),
+        algorithm: AlgorithmId::SpatialTakerTaker,
         route_key: "spatial:SOL/USDT:okx:binance".to_string(),
         summary: "Pre-dispatch test".to_string(),
-        gross_edge_bps: dec!(40.0),
-        estimated_fees_bps: dec!(10.0),
-        net_edge_bps: dec!(30.0),
+        raw_spread_bps: dec!(40.0),
+        estimated_cost_bps: dec!(10.0),
+        factor_score_bps: dec!(30.0),
+        edge_estimate: None,
         notional_usd: dec!(1500),
-        expected_profit_usd: dec!(4.50),
         annualized_yield_pct: None,
         legs: vec![
             PlannedLeg {
@@ -2271,6 +2281,7 @@ fn test_sec_5_2_pre_dispatch_edge_verifier_staleness_l2_vwap_and_single_interval
         intent_kind: arb_types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     };
 
     // 1. Stale LiveWs book (12s old > LiveWs freshness limit) AND stale Simulated book (120s old > Simulated limit) MUST return None!
@@ -2372,16 +2383,17 @@ fn test_sec_5_2_pre_dispatch_edge_verifier_staleness_l2_vwap_and_single_interval
         source: FeedSource::LiveWs,
     });
     let funding_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::FundingRate,
-        algorithm: Some(AlgorithmId::DerivativesFundingLifecycle),
+        algorithm: AlgorithmId::DerivativesFundingLifecycle,
         route_key: "funding_single:SOL/USDT:binance:hyperliquid".to_string(),
         summary: "HL 1h funding".to_string(),
-        gross_edge_bps: dec!(24.0),
-        estimated_fees_bps: dec!(18.0),
-        net_edge_bps: dec!(6.0),
+        raw_spread_bps: dec!(24.0),
+        estimated_cost_bps: dec!(18.0),
+        factor_score_bps: dec!(6.0),
+        edge_estimate: None,
         notional_usd: dec!(750),
-        expected_profit_usd: dec!(0.45),
         annualized_yield_pct: Some(dec!(25.0)),
         legs: vec![
             PlannedLeg {
@@ -2411,6 +2423,7 @@ fn test_sec_5_2_pre_dispatch_edge_verifier_staleness_l2_vwap_and_single_interval
         intent_kind: arb_types::OpportunityIntentKind::Entry,
         exit_plan: None,
         cost_breakdown: None,
+        cost_estimate: None,
     };
     // Without USDC/USDT hydrated after LiveWs mode is active, Hyperliquid (USDC-settled) MUST Fail-Closed return None!
     assert_eq!(
@@ -3511,16 +3524,17 @@ fn test_p0_6_paper_passive_trade_through_and_ml_nan_split_stamp() {
         t0,
     ));
     let passive_opp = ArbitrageOpportunity {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: Uuid::new_v4(),
         strategy: StrategyKind::Spatial,
-        algorithm: Some(AlgorithmId::QuantAdaptiveGrid),
+        algorithm: AlgorithmId::QuantAdaptiveGrid,
         route_key: "quant_grid:SOL/USDT:long:L1:binance".to_string(),
         summary: "Passive grid test".to_string(),
-        gross_edge_bps: dec!(18.0),
-        estimated_fees_bps: dec!(5.0),
-        net_edge_bps: dec!(13.0),
+        raw_spread_bps: dec!(18.0),
+        estimated_cost_bps: dec!(5.0),
+        factor_score_bps: dec!(13.0),
+        edge_estimate: None,
         notional_usd: dec!(500),
-        expected_profit_usd: dec!(0.65),
         annualized_yield_pct: None,
         legs: vec![arb_types::PlannedLeg {
             leg_index: 0,
@@ -3542,6 +3556,7 @@ fn test_p0_6_paper_passive_trade_through_and_ml_nan_split_stamp() {
             dec!(4.9),
         ),
         cost_breakdown: None,
+        cost_estimate: None,
     };
     quant.record_accepted_quant_signal(&passive_opp);
     let (_, stats) = quant.paper_verification_snapshot(&store, t0 + 180_000);
@@ -3834,7 +3849,7 @@ fn carry_predicted_funding_crowding_veto_two_x_cost_gate_and_invalidation_exit()
         entry
             .cost_breakdown
             .as_ref()
-            .is_some_and(|c| c.passes_conservative_net_edge_gate(entry.net_edge_bps)),
+            .is_some_and(|c| c.passes_conservative_net_edge_gate(entry.effective_ranking_bps())),
         "accepted Carry entry must satisfy net_edge > 2x conservative RoundTripCost"
     );
 

@@ -266,7 +266,7 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
         raw.into_iter()
             .filter(|opp| opp.resolved_algorithm() == self.algo)
             .map(|mut opp| {
-                opp.algorithm = Some(self.algo);
+                opp.algorithm = self.algo;
                 opp
             })
             .collect()
