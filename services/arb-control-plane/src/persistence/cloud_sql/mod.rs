@@ -452,11 +452,31 @@ impl CloudSqlPool {
         }
     }
 
-    /// 优雅停机刷盘栅栏：等待当前排队的全部高优先级治理变更与遥测批次写入云端 PostgreSQL。
+    /// 优雅停机刷盘栅栏：等待当前排队的全部高优先级治理变更与遥测批次写入云端 PostgreSQL；超时或通道关闭时记录告警日志。
     pub async fn flush_pending_writes_async(&self) {
+        const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
+
         let (tx1, rx1) = tokio::sync::oneshot::channel();
-        let _ = self.gov_write_tx.send(AsyncPgMutation::FlushBarrier { ack: tx1 });
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx1).await;
+        if self
+            .gov_write_tx
+            .send(AsyncPgMutation::FlushBarrier { ack: tx1 })
+            .is_ok()
+        {
+            match tokio::time::timeout(FLUSH_BARRIER_TIMEOUT, rx1).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("PostgreSQL governance flush barrier dropped before acknowledgement");
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_secs = FLUSH_BARRIER_TIMEOUT.as_secs(),
+                        "PostgreSQL governance flush barrier timed out before completing"
+                    );
+                }
+            }
+        } else {
+            warn!("PostgreSQL governance write worker closed before flush barrier");
+        }
 
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         if self
@@ -465,7 +485,20 @@ impl CloudSqlPool {
             .await
             .is_ok()
         {
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx2).await;
+            match tokio::time::timeout(FLUSH_BARRIER_TIMEOUT, rx2).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("PostgreSQL telemetry flush barrier dropped before acknowledgement");
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_secs = FLUSH_BARRIER_TIMEOUT.as_secs(),
+                        "PostgreSQL telemetry flush barrier timed out before completing"
+                    );
+                }
+            }
+        } else {
+            warn!("PostgreSQL telemetry write worker closed before flush barrier");
         }
     }
 
