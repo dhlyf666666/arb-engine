@@ -29,7 +29,8 @@ pub struct BboUpdate<'a> {
     pub sequence: u64,
 }
 
-const MAX_MERGED_DEPTH_LEVELS: usize = 5;
+/// 最多保留 50 档新鲜深档（Worker 5 档下仅分配 `<=6`，DataNode 下完整保留 20~50 档供深层流动性建模）。
+const MAX_MERGED_DEPTH_LEVELS: usize = 50;
 pub const MAX_FRESH_BOOK_AGE_MS: i64 = 12_000;
 /// 一线锚定所核心高流动性币对（BTC/ETH/SOL/BNB/XRP/DOGE）实盘最大允许盘口年龄（毫秒）。
 pub const LIVE_ANCHOR_CORE_MAX_STALENESS_MS: i64 = 450;
@@ -43,8 +44,8 @@ pub const LIVE_FOLLOWER_MAX_STALENESS_MS: i64 = 4_500;
 const LIVE_FOLLOWER_SOCKET_LIVENESS_MS: i64 = 5_500;
 /// 资金费率低频建仓扫描实盘最大允许盘口年龄（毫秒）。
 const LIVE_FUNDING_BOOK_MAX_STALENESS_MS: i64 = 5_000;
-/// 模拟行情与确定性单测最大允许盘口年龄（毫秒）。
-const SIMULATED_BOOK_MAX_STALENESS_MS: i64 = 12_000;
+/// 模拟行情与历史归档回放最大允许盘口年龄（62 分钟，兼容 15m/1h 归档帧；实盘 `LiveWs` 阈值不受影响）。
+const SIMULATED_BOOK_MAX_STALENESS_MS: i64 = 3_720_000;
 
 const MICRO_TOXICITY_RING_CAP: usize = 8;
 const MICRO_SAMPLE_MIN_GAP_MS: i64 = 20;
@@ -287,6 +288,13 @@ struct TakerFlowAccumulator {
 /// 直通分片路由器绑定信息：盘口更新时无需经过 `broadcast::channel` 中转协程，直接推入对应分片合并邮箱。
 type DirectShardRouter = (ClusterRuntime, Arc<AtomicU64>);
 
+/// 可选的行情冷平面录制观察钩子（仅 `arb-data-node` 挂载；执行节点恒为 `None`，热路径零开销）。
+pub trait MarketTapeObserver: Send + Sync {
+    fn on_orderbook(&self, book: &OrderBookSnapshot, recv_ts_us: i64);
+    fn on_funding(&self, tick: &FundingRateTick, recv_ts_ms: i64);
+    fn on_onchain(&self, tel: &OnchainPerpTelemetry, recv_ts_ms: i64);
+}
+
 /// 实时行情内存仓库：热路径采用 64 字节对齐 `CachePadded<HotBookSlot>` 预分配无锁数组槽位（零全局锁、零 `MarketKey` 字符串堆拷贝），
 /// 仅当唯一交易对超出 `1,024` 槽上限时才溢出至 `overflow_books` 兜底表。
 #[derive(Clone)]
@@ -309,6 +317,7 @@ pub struct MarketStore {
     venue_errors: Arc<DashMap<ExchangeId, (i64, String)>>,
     event_tx: broadcast::Sender<MarketEvent>,
     direct_router: Arc<ArcSwapOption<DirectShardRouter>>,
+    tape_observer: Arc<ArcSwapOption<Arc<dyn MarketTapeObserver>>>,
     total_updates: Arc<AtomicU64>,
     write_revision: Arc<AtomicU64>,
 }
@@ -353,12 +362,18 @@ impl MarketStore {
             venue_errors: Arc::new(DashMap::new()),
             event_tx,
             direct_router: Arc::new(ArcSwapOption::empty()),
+            tape_observer: Arc::new(ArcSwapOption::empty()),
             total_updates: Arc::new(AtomicU64::new(0)),
             write_revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// 记录交易所永续逐笔主动成交（`@aggTrade` / Hyperliquid `trades`），单调累计主动买/卖美元成交额供 CVD 因子计算。
+    /// 挂载可选的行情冷平面录制观察钩子（供 `arb-data-node` 无阻塞分流原始 L2 盘口与辅助流）。
+    pub fn attach_market_tape_observer(&self, observer: Arc<dyn MarketTapeObserver>) {
+        self.tape_observer.store(Some(Arc::new(observer)));
+    }
+
+    /// 绑定直通分片路由器，消除热路径额外的异步任务跳转。
     pub fn record_taker_trade(
         &self,
         exchange: ExchangeId,
@@ -627,6 +642,9 @@ impl MarketStore {
 
         let sym_str = snapshot.symbol.clone();
         let arc_snap = Arc::new(snapshot);
+        if let Some(obs) = self.tape_observer.load_full() {
+            obs.on_orderbook(&arc_snap, Utc::now().timestamp_micros());
+        }
         self.commit_book_slot(hot_idx, ex, inst, &sym_str, arc_snap);
         self.venue_counters[venue_slot_offset(ex)].fetch_add(1, Ordering::Relaxed);
         self.total_updates.fetch_add(1, Ordering::Relaxed);
@@ -730,12 +748,16 @@ impl MarketStore {
             sequence: next_seq,
             source: FeedSource::LiveWs,
         };
+        let arc_snap = Arc::new(snapshot);
+        if let Some(obs) = self.tape_observer.load_full() {
+            obs.on_orderbook(&arc_snap, Utc::now().timestamp_micros());
+        }
         self.commit_book_slot(
             hot_idx,
             tick.exchange,
             tick.instrument,
             tick.symbol,
-            Arc::new(snapshot),
+            arc_snap,
         );
         self.record_ws_heartbeat(tick.exchange, tick.instrument, tick.timestamp_ms);
         self.observe_micro_tick_slot(
@@ -831,6 +853,9 @@ impl MarketStore {
             }
         }
         self.update_funding_ema(&key, tick.funding_rate, tick.timestamp_ms);
+        if let Some(obs) = self.tape_observer.load_full() {
+            obs.on_funding(&tick, Utc::now().timestamp_millis());
+        }
         let rev = self.write_revision.fetch_add(1, Ordering::Relaxed) + 1;
         self.funding.insert(key.clone(), Arc::new(tick));
         self.funding_revisions.insert(key.clone(), rev);
@@ -1083,6 +1108,9 @@ impl MarketStore {
 
     /// 写入链上永续合约透明持仓量（OI）、预言机溢价与冲击价格快照。
     pub fn update_onchain_telemetry(&self, telemetry: OnchainPerpTelemetry) {
+        if let Some(obs) = self.tape_observer.load_full() {
+            obs.on_onchain(&telemetry, Utc::now().timestamp_millis());
+        }
         let key = (telemetry.exchange, telemetry.symbol.clone());
         self.onchain_metrics.insert(key, Arc::new(telemetry));
     }
@@ -1106,8 +1134,13 @@ impl MarketStore {
             let Some(book) = self.get_book(ex, "USDC/USDT", InstrumentType::Spot) else {
                 continue;
             };
+            let max_fx_age_ms = if book.source == FeedSource::Simulated {
+                SIMULATED_BOOK_MAX_STALENESS_MS
+            } else {
+                MAX_FRESH_FX_PEG_AGE_MS
+            };
             if now_ms < book.timestamp_ms
-                || now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS
+                || now_ms.saturating_sub(book.timestamp_ms) > max_fx_age_ms
             {
                 continue;
             }

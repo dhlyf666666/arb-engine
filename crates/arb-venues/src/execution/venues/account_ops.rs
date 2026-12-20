@@ -359,10 +359,13 @@ async fn fetch_hotcoin_wallet_balances(
     let resp: Value = client
         .get(&url)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
         .json()
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
     parse_hotcoin_balances(&resp)
 }
 
@@ -732,7 +735,7 @@ async fn verify_okx_credentials(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
                 "OKX 网络连接失败",
-                e.to_string(),
+                e.without_url().to_string(),
             );
         }
     };
@@ -881,7 +884,7 @@ async fn verify_astralx_credentials(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
                 "AstralX 网络连接失败",
-                e.to_string(),
+                e.without_url().to_string(),
             );
         }
     };
@@ -945,7 +948,7 @@ async fn verify_hotcoin_credentials(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
                 "Hotcoin 网络连接失败",
-                e.to_string(),
+                e.without_url().to_string(),
             );
         }
     };

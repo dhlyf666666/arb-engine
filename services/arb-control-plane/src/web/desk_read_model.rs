@@ -149,6 +149,7 @@ pub struct DeskPublicReadModel {
     pub cluster: ClusterRuntimeSnapshot,
     pub fleet: FleetClusterSnapshot,
     pub quant_feature_store: FeatureStoreStatusSnapshot,
+    pub data_lake: crate::types::DataLakeStatusSnapshot,
     pub pool_conflicts: Vec<DeskPublicPoolConflict>,
 }
 
@@ -193,6 +194,13 @@ pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadM
     }
     let mut sanitized_fs = snap.quant_feature_store;
     sanitized_fs.storage_dir = "columnar://apache-arrow-parquet-snappy".to_string();
+    let mut sanitized_lake = snap.data_lake;
+    sanitized_lake.oss_bucket_masked = if sanitized_lake.oss_enabled {
+        "oss://managed-lake".to_string()
+    } else {
+        "disabled".to_string()
+    };
+    sanitized_lake.recent_objects.clear();
 
     let mut bounded_books = snap.books;
     bounded_books.truncate(180);
@@ -240,6 +248,7 @@ pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadM
         cluster: snap.cluster,
         fleet: sanitized_fleet,
         quant_feature_store: sanitized_fs,
+        data_lake: sanitized_lake,
         pool_conflicts: snap
             .pool_conflicts
             .iter()

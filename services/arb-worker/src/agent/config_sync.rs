@@ -340,6 +340,24 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
         leased_symbols.insert("USDC/USDT".to_string());
         leased_symbols.insert("FDUSD/USDT".to_string());
     }
+    // 任意量化租约启用时自动订阅 BTC/USDT 作为大盘趋势因子基准（不写入 lease.symbols，避免误发 $100 最小名义订单）。
+    let has_quant_lease = sync
+        .assigned_leases
+        .iter()
+        .any(|l| l.enabled && !sync.drain_requested && l.archetype_key.starts_with("quant_"));
+    if has_quant_lease {
+        leased_symbols.insert("BTC/USDT".to_string());
+    }
+    // 若涉及 Hyperliquid 或未限定交易所的启用租约，自动订阅 USDC/USDT 保证汇率锚恒常新鲜水合。
+    let needs_usdc_peg = sync.assigned_leases.iter().any(|l| {
+        l.enabled
+            && !sync.drain_requested
+            && (l.allowed_exchanges.is_empty()
+                || l.allowed_exchanges.contains(&ExchangeId::Hyperliquid))
+    });
+    if needs_usdc_peg {
+        leased_symbols.insert("USDC/USDT".to_string());
+    }
     let mut active_syms_vec: Vec<String> = leased_symbols.into_iter().collect();
     active_syms_vec.sort();
     let discovered_cycles = crate::strategy::triangular::discover_cycles_from_symbols(
@@ -459,8 +477,22 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
         node.portfolio.set_live_mode_strict(true);
     }
 
-    // 同步完凭证后，按当前节点实际承接的策略租约收敛行情订阅交易所，并在无密钥时静默休眠 AstralX 防 401 刷屏与高 CPU
-    if !sync.assigned_leases.is_empty() && !any_unscoped_lease && !leased_exchanges.is_empty() {
+    // 同步完凭证后，按当前节点实际承接的策略租约收敛行情订阅交易所；
+    // Live 模式下无活跃租约或排空态时休眠全部 6 所 WS 连接，避免空跑 Worker 占用同 IP 配额。
+    let has_active_lease = !sync.drain_requested && sync.assigned_leases.iter().any(|l| l.enabled);
+    if !has_active_lease {
+        let _ = node.config_mgr.update_with(false, |cfg| {
+            if cfg.feed_mode == crate::config::FeedMode::Live {
+                cfg.exchanges.binance.enabled = false;
+                cfg.exchanges.okx.enabled = false;
+                cfg.exchanges.bybit.enabled = false;
+                cfg.exchanges.hotcoin.enabled = false;
+                cfg.exchanges.hyperliquid.enabled = false;
+                cfg.exchanges.astralx.enabled = false;
+            }
+            Ok(())
+        });
+    } else if !any_unscoped_lease && !leased_exchanges.is_empty() {
         let mut active_exs = leased_exchanges;
         if active_exs.contains(&ExchangeId::Hyperliquid) {
             active_exs.insert(ExchangeId::Binance);
@@ -492,12 +524,22 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
     }
     node.set_new_entries_paused(should_pause || hold_new_entries_paused);
 
-    if sync
-        .pending_sim_scenarios
-        .iter()
-        .any(|s| s == "retrain_quant_ml")
-    {
-        node.spawn_manual_quant_retrain();
+    // 若管控面广播了专职 `arb-data-node` 晋升的新一代 GBDT 模型，则校验 OOS 门禁后纯内存无锁热切换（零本地 Parquet/JSON 落盘）。
+    if let Some(ref rt) = sync.runtime_config {
+        if rt.promoted_gbdt_generation > node.active_gbdt_generation() {
+            if let Some(ref model_json) = rt.promoted_gbdt_model_json {
+                match crate::quant::ml_trainer::QuantGbdtModel::from_json_str(model_json) {
+                    Ok(model) => {
+                        if let Err(err) = node.quant_engine.apply_promoted_gbdt_model(model) {
+                            warn!(error = %err, "广播 GBDT 模型未通过 OOS 门禁复核，拒绝热加载");
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "广播 GBDT 模型 JSON 解析或 DAG 拓扑校验失败");
+                    }
+                }
+            }
+        }
     }
 
     let is_live_exec = node.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live;

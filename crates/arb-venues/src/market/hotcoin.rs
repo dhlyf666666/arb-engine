@@ -480,8 +480,8 @@ fn build_normalized_book(
     if bids[0].price >= asks[0].price {
         return None;
     }
-    bids.truncate(20);
-    asks.truncate(20);
+    bids.truncate(50);
+    asks.truncate(50);
 
     Some(OrderBookSnapshot {
         exchange: ExchangeId::Hotcoin,

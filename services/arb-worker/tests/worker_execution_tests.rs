@@ -477,22 +477,26 @@ async fn test_hotcoin_worker_ws_tuple_funding_and_stale_book_rejection() {
     // 验证盘口过期 (>12s) 时执行节点绝不产生虚假跨所套利信号
     let node = WorkerExecutionNode::from_system_config(paper_l2_worker_config());
     let now = Utc::now().timestamp_millis();
-    node.store.update_book(make_book(
+    let mut bn_book = make_book(
         ExchangeId::Binance,
         "BTC/USDT",
         InstrumentType::Spot,
         vec![(dec!(95000), dec!(5))],
         vec![(dec!(95010), dec!(5))],
         now,
-    ));
-    node.store.update_book(make_book(
+    );
+    bn_book.source = FeedSource::LiveWs;
+    node.store.update_book(bn_book);
+    let mut hc_book = make_book(
         ExchangeId::Hotcoin,
         "BTC/USDT",
         InstrumentType::Spot,
         vec![(dec!(95500), dec!(5))],
         vec![(dec!(95520), dec!(5))],
         now - 20_000,
-    ));
+    );
+    hc_book.source = FeedSource::LiveWs;
+    node.store.update_book(hc_book);
     node.evaluate_dirty_batch(&["BTC/USDT".to_string()]).await;
     assert_eq!(node.opportunities_total(), 0);
 }
@@ -564,6 +568,7 @@ fn test_zero_copy_bbo_monotonic_merge_and_direct_shard_routing() {
         symbol_map: &byb_map,
         store: &node.store,
         now_ms: now,
+        export_depth: 5,
     };
     let byb_l1 = r#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1752974767759,"data":{"s":"BTCUSDT","b":[["95021.0","0.95"]],"a":[["95024.0","1.15"]],"u":19,"seq":9901}}"#;
     assert!(ingest_bybit_ws_frame(byb_l1, &byb_ctx, &mut byb_books));

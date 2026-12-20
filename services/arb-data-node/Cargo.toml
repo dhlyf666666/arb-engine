@@ -1,0 +1,31 @@
+[package]
+name = "arb-data-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dedicated zero-key, zero-OMS market data lake recorder, 50-column feature builder, global GBDT trainer, and OSS archiver daemon."
+
+[dependencies]
+# 编译期物理隔离红线：严禁依赖 arb-oms、arb-security、arb-ledger 或 sqlx！
+arb-types = { workspace = true }
+arb-config = { workspace = true }
+arb-runtime = { workspace = true }
+arb-state = { workspace = true }
+arb-strategy = { workspace = true }
+arb-venues = { workspace = true }
+arb-lake = { workspace = true }
+
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+dotenvy = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

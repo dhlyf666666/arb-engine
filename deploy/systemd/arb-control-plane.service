@@ -6,13 +6,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/opt/arbitrage/cluster.env
+Environment="ARB_RAW_L2_DATASETS_ROOT=/opt/arbitrage/data-lake/validation_datasets"
 WorkingDirectory=/opt/arbitrage
 ExecStart=/opt/arbitrage/bin/arb-control-plane \
   --host 127.0.0.1 \
   --port 8080 \
   --desk-api-url ${ARB_DESK_API_PUBLIC_URL} \
   --data-dir /opt/arbitrage/system/data \
-  --external-reconciler
+  --external-reconciler \
+  --no-reference-feed
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

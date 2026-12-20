@@ -482,8 +482,24 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(enterprise::get_quant_feature_store),
         )
         .route(
+            "/api/admin/quant/lake/presign",
+            get(enterprise::presign_lake_object_download),
+        )
+        .route(
             "/api/admin/quant/auto-train",
             post(enterprise::trigger_quant_auto_train),
+        )
+        .route(
+            "/api/v1/cluster/internal/data-node/heartbeat",
+            post(enterprise::internal_data_node_heartbeat),
+        )
+        .route(
+            "/api/v1/cluster/internal/data-node/promoted-model",
+            post(enterprise::internal_data_node_promoted_model),
+        )
+        .route(
+            "/api/v1/cluster/internal/data-node/canary-calibration",
+            post(enterprise::internal_data_node_canary_calibration),
         )
         .route(
             "/api/admin/quant/feature-store/download/:file_name",

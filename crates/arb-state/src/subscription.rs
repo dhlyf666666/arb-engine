@@ -284,6 +284,29 @@ impl SubscriptionGovernor {
         syms.into_iter().collect()
     }
 
+    /// 计算指定交易所、市场类型与币对分片所需的最高深度档位（`active_topics` 为空时返回 `default_depth_tier`）。
+    pub fn shard_depth_tier(
+        &self,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        symbols: &[String],
+    ) -> DepthTier {
+        let guard = self.active_topics.read();
+        if guard.is_empty() {
+            return self.config.read().default_depth_tier;
+        }
+        guard
+            .iter()
+            .filter(|t| {
+                t.exchange == exchange
+                    && t.instrument == instrument
+                    && symbols.iter().any(|s| s.eq_ignore_ascii_case(&t.symbol))
+            })
+            .map(|t| t.depth_tier)
+            .max()
+            .unwrap_or(DepthTier::Bbo)
+    }
+
     /// 判断指定交易所、市场类型与币对分片是否显式要求多档 L2 深度（默认 `DepthTier::Bbo` 返回 `false`，绝不隐式订阅多档 L2）。
     pub fn shard_requires_l2_depth(
         &self,
@@ -291,16 +314,7 @@ impl SubscriptionGovernor {
         instrument: InstrumentType,
         symbols: &[String],
     ) -> bool {
-        let guard = self.active_topics.read();
-        if guard.is_empty() {
-            return self.config.read().default_depth_tier > DepthTier::Bbo;
-        }
-        guard.iter().any(|t| {
-            t.exchange == exchange
-                && t.instrument == instrument
-                && t.depth_tier > DepthTier::Bbo
-                && symbols.iter().any(|s| s.eq_ignore_ascii_case(&t.symbol))
-        })
+        self.shard_depth_tier(exchange, instrument, symbols) > DepthTier::Bbo
     }
 
     pub fn snapshot(&self) -> SubscriptionPlanSnapshot {

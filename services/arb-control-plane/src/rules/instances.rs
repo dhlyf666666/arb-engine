@@ -34,6 +34,20 @@ fn default_max_drawdown_demotion_pct() -> Decimal {
     dec!(2.0)
 }
 
+/// 策略进入「暂停新单（只平不开）」模式的精确触发来源枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseNewOrdersCause {
+    /// 操作员在管理端手动点击「暂停开新单」。
+    OperatorManual,
+    /// 操作员手动触发「平掉该策略实仓 / 卖出现货库存」时系统自动冻结新单防边平边开。
+    ManualPositionUnwind,
+    /// 实盘模型准入门禁隔离（未绑定有效样本外校准模型、模型已过期/已撤销，或超出金丝雀阶段/单笔上限）。
+    ModelAdmissionQuarantine,
+    /// 交易所真实账本对账检测到未归因余额或持仓偏差超容差，自动冻结新开仓。
+    ReconciliationDriftFreeze,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyInstance {
     pub instance_id: String,
@@ -88,6 +102,9 @@ pub struct StrategyInstance {
     /// 暂停新订单开关：开启后拒绝一切新开仓信号，但保持策略租约与行情订阅以继续维护存量仓位和在途挂单。
     #[serde(default)]
     pub pause_new_orders: bool,
+    /// 策略最近一次进入「暂停新单」模式的精确触发原因（恢复开单或停用时自动清空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_new_orders_cause: Option<PauseNewOrdersCause>,
     /// 策略最近一次启用的单调递增毫秒序号（用于同账户池抢占时保障先运行策略优先）。
     #[serde(default)]
     pub activated_at_ms: i64,
@@ -152,6 +169,7 @@ impl Default for StrategyInstance {
             loss_guard_tripped_at_ms: None,
             target_leverage: Decimal::ZERO,
             pause_new_orders: false,
+            pause_new_orders_cause: None,
             activated_at_ms: 0,
             version: 1,
             consecutive_losing_trades: 0,
@@ -710,6 +728,8 @@ pub struct InstanceLiveMonitorView {
     #[serde(default)]
     pub pause_new_orders: bool,
     #[serde(default)]
+    pub pause_new_orders_cause: Option<PauseNewOrdersCause>,
+    #[serde(default)]
     pub status_code: String,
     #[serde(default)]
     pub status_label_zh: String,
@@ -719,6 +739,10 @@ pub struct InstanceLiveMonitorView {
     pub status_reason_zh: Option<String>,
     #[serde(default)]
     pub status_reason_en: Option<String>,
+    #[serde(default)]
+    pub status_resolution_zh: Option<String>,
+    #[serde(default)]
+    pub status_resolution_en: Option<String>,
     #[serde(default)]
     pub isolated_bound_exchanges: Vec<ExchangeId>,
     #[serde(default)]
@@ -778,11 +802,12 @@ impl RuleAndInstanceEngine {
         Some(updated)
     }
 
-    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并立即持久化（绑定 `ConservativePublicPrior` 且越过 Canary 边界时强制保持暂停）。
-    pub fn set_instance_pause_new_orders(
+    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并记录精确触发原因（绑定 `ConservativePublicPrior` 且越过 Canary 边界时强制保持隔离）。
+    pub fn set_instance_pause_new_orders_with_cause(
         &self,
         instance_id: &str,
         pause_new_orders: bool,
+        cause: Option<PauseNewOrdersCause>,
     ) -> Option<StrategyInstance> {
         let updated = {
             let mut guard = self.instances.write();
@@ -790,12 +815,95 @@ impl RuleAndInstanceEngine {
             let prior_violates_canary = self.instance_bound_to_public_prior(inst)
                 && (inst.stage == InstanceLifecycleStage::ProductionLive
                     || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
-            inst.pause_new_orders = pause_new_orders || prior_violates_canary;
+            if prior_violates_canary {
+                inst.pause_new_orders = true;
+                inst.pause_new_orders_cause = Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
+            } else if pause_new_orders {
+                inst.pause_new_orders = true;
+                inst.pause_new_orders_cause = cause.or(Some(PauseNewOrdersCause::OperatorManual));
+            } else {
+                inst.pause_new_orders = false;
+                inst.pause_new_orders_cause = None;
+            }
             inst.version = inst.version.max(1).saturating_add(1);
             inst.clone()
         };
         self.persist_instance(&updated);
         Some(updated)
+    }
+
+    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并默认标记为操作员手动触发。
+    pub fn set_instance_pause_new_orders(
+        &self,
+        instance_id: &str,
+        pause_new_orders: bool,
+    ) -> Option<StrategyInstance> {
+        self.set_instance_pause_new_orders_with_cause(
+            instance_id,
+            pause_new_orders,
+            pause_new_orders.then_some(PauseNewOrdersCause::OperatorManual),
+        )
+    }
+
+    /// 诊断实盘阶段实例（`CanaryLive` / `ProductionLive`）的模型准入封条健康状态，不合规时返回 `(原因, 解决办法)` 双语文案。
+    pub fn diagnose_live_model_admission(
+        &self,
+        instance_id: &str,
+        now_ms: i64,
+    ) -> Option<((String, String), (String, String))> {
+        let inst = self.get_instance(instance_id)?;
+        let is_live_stage = matches!(
+            inst.stage,
+            InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+        );
+        if !is_live_stage {
+            return None;
+        }
+        let Some(ref model_hash) = inst.approved_model_hash else {
+            return Some((
+                (
+                    "该策略处于实盘阶段，但尚未绑定经过样本外校准的实盘模型封条，安全门禁已阻断新开仓".to_string(),
+                    "Live-stage strategy has no bound OOS-calibrated model seal; new entries blocked".to_string(),
+                ),
+                (
+                    "若不再使用请点击「仅停用策略」并在策略列表中删除；若需开启实盘，请先完成历史 WFO 样本外校准并绑定金丝雀模型".to_string(),
+                    "Click 'Stop Only' and delete if unused, or run WFO calibration to bind an approved Canary model".to_string(),
+                ),
+            ));
+        };
+        let model_valid = {
+            let vs = self.validation_store.read();
+            vs.get_model(model_hash)
+                .is_some_and(|m| !m.revoked && m.valid_until_ms > now_ms)
+        };
+        if !model_valid {
+            return Some((
+                (
+                    "绑定的实盘校准模型封条已过期或已被撤销，安全门禁已自动锁定为只平不开".to_string(),
+                    "Bound live validation model seal is expired or revoked; locked in close-only mode".to_string(),
+                ),
+                (
+                    "请重新执行最新样本外校准更新模型封条；若准备下线，待持仓清空后点击「仅停用策略」".to_string(),
+                    "Run a fresh OOS validation to bind a new model seal, or stop the strategy once flat".to_string(),
+                ),
+            ));
+        }
+        let prior_violates = self.instance_bound_to_public_prior(&inst)
+            && (inst.stage == InstanceLifecycleStage::ProductionLive
+                || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
+        if prior_violates {
+            return Some((
+                (
+                    "当前绑定的是公开先验成本模型（仅允许小额验证 CanaryLive 且单笔 ≤ $25），在正式实盘或超额单笔下被强制锁定只平不开".to_string(),
+                    "Bound to public-prior cost model (restricted to CanaryLive ≤ $25/order); locked in close-only mode".to_string(),
+                ),
+                (
+                    "请将阶段调回「小额验证」且单笔设为 ≤ $25 后点击「恢复开新单」，或停用本实例改用已校准的金丝雀实例".to_string(),
+                    "Switch stage to CanaryLive with order size ≤ $25 and click 'Resume New Orders', or stop this instance".to_string(),
+                ),
+            ));
+        }
+        None
     }
 
     /// 原子触发指定策略实例的单策略亏损保护熔断并持久化；仅在首次从 `enabled=true` 翻转为停跑时返回 `Some`。
@@ -869,6 +977,13 @@ impl RuleAndInstanceEngine {
                 }
                 if !inst.enabled {
                     inst.pause_new_orders = false;
+                    inst.pause_new_orders_cause = None;
+                } else if inst.pause_new_orders && inst.pause_new_orders_cause.is_none() {
+                    inst.pause_new_orders_cause = prev
+                        .pause_new_orders_cause
+                        .or(Some(PauseNewOrdersCause::OperatorManual));
+                } else if !inst.pause_new_orders {
+                    inst.pause_new_orders_cause = None;
                 }
                 // 仅当策略此前处于停用状态（`!prev.enabled`）且操作员显式重新启用（`inst.enabled`）时，才重置本轮亏损保护基线
                 if !prev.enabled
@@ -904,6 +1019,7 @@ impl RuleAndInstanceEngine {
                     || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
             {
                 inst.pause_new_orders = true;
+                inst.pause_new_orders_cause = Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
             }
             inst.version = next_ver;
             guard.insert(inst.instance_id.clone(), inst.clone());
@@ -1051,6 +1167,8 @@ impl RuleAndInstanceEngine {
             for inst_id in instance_ids {
                 if let Some(inst) = guard.get_mut(inst_id) {
                     inst.pause_new_orders = true;
+                    inst.pause_new_orders_cause =
+                        Some(PauseNewOrdersCause::ReconciliationDriftFreeze);
                     inst.loss_guard_reason = Some(reason.to_string());
                     inst.loss_guard_tripped_at_ms = Some(now_ms);
                     inst.version = inst.version.max(1).saturating_add(1);
@@ -1542,11 +1660,14 @@ impl RuleAndInstanceEngine {
             loss_guard_reason: inst.loss_guard_reason,
             target_leverage: effective_target_lev,
             pause_new_orders: inst.pause_new_orders,
+            pause_new_orders_cause: inst.pause_new_orders_cause,
             status_code: String::new(),
             status_label_zh: String::new(),
             status_label_en: String::new(),
             status_reason_zh: None,
             status_reason_en: None,
+            status_resolution_zh: None,
+            status_resolution_en: None,
             isolated_bound_exchanges: Vec::new(),
             last_gate_notice: rt.last_gate_notice,
             last_execution_at_ms: rt.last_execution_at_ms,

@@ -6,12 +6,14 @@ members = [
     "crates/arb-config",
     "crates/arb-security",
     "crates/arb-state",
+    "crates/arb-lake",
     "crates/arb-strategy",
     "crates/arb-venues",
     "crates/arb-ledger",
     "crates/arb-oms",
     "services/arb-control-plane",
     "services/arb-reconciler",
+    "services/arb-data-node",
     "services/arb-worker",
     "services/arb-desk-api",
 ]
@@ -28,6 +30,7 @@ arb-runtime = { path = "crates/arb-runtime" }
 arb-config = { path = "crates/arb-config" }
 arb-security = { path = "crates/arb-security" }
 arb-state = { path = "crates/arb-state" }
+arb-lake = { path = "crates/arb-lake" }
 arb-strategy = { path = "crates/arb-strategy" }
 arb-venues = { path = "crates/arb-venues" }
 arb-ledger = { path = "crates/arb-ledger" }
@@ -48,6 +51,7 @@ crc = "3.2"
 crossbeam-utils = "0.8"
 dashmap = "6.1"
 dotenvy = "0.15"
+flate2 = "1.0"
 futures-util = "0.3"
 hdrhistogram = { version = "7.5", default-features = false }
 hex = "0.4"
@@ -78,6 +82,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1.10", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

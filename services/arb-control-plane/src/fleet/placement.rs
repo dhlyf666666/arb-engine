@@ -66,19 +66,18 @@ impl ClusterFleetCoordinator {
         guard.push_front(ev);
     }
 
-    /// Selects the optimal `Online` worker node according to `PlacementPolicy`, per-venue RTT, and load.
-    pub(super) fn pick_best_online_node(
+    /// 从预拍摄的节点快照表按调度策略、实测延迟与负载选出最优在线工作节点（无锁纯计算）。
+    pub(super) fn pick_best_online_node_from_map(
         &self,
+        nodes_map: &HashMap<String, WorkerNodeInfo>,
         policy: PlacementPolicy,
         pinned: Option<&str>,
         affinity_ex: ExchangeId,
         load_counts: &HashMap<String, usize>,
     ) -> Option<String> {
-        let online_nodes: Vec<WorkerNodeInfo> = self
-            .nodes
-            .iter()
-            .filter(|e| e.value().status == WorkerNodeStatus::Online)
-            .map(|e| e.value().clone())
+        let online_nodes: Vec<&WorkerNodeInfo> = nodes_map
+            .values()
+            .filter(|n| n.status == WorkerNodeStatus::Online)
             .collect();
 
         if online_nodes.is_empty() {
@@ -90,7 +89,6 @@ impl ClusterFleetCoordinator {
                 if online_nodes.iter().any(|n| n.node_id == pin_id) {
                     return Some(pin_id.to_string());
                 }
-                // Pinned node is offline or draining: only fail over if auto_failover_enabled is active
                 if !self.auto_failover_enabled.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -110,7 +108,7 @@ impl ClusterFleetCoordinator {
                         .unwrap_or(10);
                     assigned * 35 + cpu
                 })
-                .map(|n| n.node_id),
+                .map(|n| n.node_id.clone()),
             PlacementPolicy::LatencyAffinity | PlacementPolicy::ManualPin => online_nodes
                 .into_iter()
                 .min_by_key(|n| {
@@ -129,7 +127,7 @@ impl ClusterFleetCoordinator {
                         .unwrap_or(10);
                     rtt * 12 + assigned * 18 + cpu
                 })
-                .map(|n| n.node_id),
+                .map(|n| n.node_id.clone()),
         }
     }
 
@@ -208,19 +206,32 @@ impl ClusterFleetCoordinator {
         self.prune_expired_handoffs(now_ms);
         let mut generated_events = Vec::new();
         let mut revocation_commands: Vec<(String, WorkerControlCommand)> = Vec::new();
+        let mut handoffs_to_remove: Vec<String> = Vec::new();
+        let mut handoffs_to_insert: Vec<(String, PendingLeaseHandoff)> = Vec::new();
+        let mut recent_leases_to_insert: Vec<((String, String), i64)> = Vec::new();
         let mut assignment_mutated = false;
 
-        let online_set: HashSet<String> = self
+        let nodes_map: HashMap<String, WorkerNodeInfo> = self
             .nodes
             .iter()
-            .filter(|e| e.value().status == WorkerNodeStatus::Online)
-            .map(|e| e.key().clone())
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let online_set: HashSet<String> = nodes_map
+            .values()
+            .filter(|n| n.status == WorkerNodeStatus::Online)
+            .map(|n| n.node_id.clone())
             .collect();
 
-        let mut assign_guard = self.assignments.write();
+        if self.recent_instance_leases.len() > 512 {
+            self.recent_instance_leases
+                .retain(|_, ts| now_ms.saturating_sub(*ts) <= 120_000);
+        }
+
         let valid_ids: HashSet<String> = instances.iter().map(|i| i.instance_id.clone()).collect();
-        assign_guard.retain(|k, _| valid_ids.contains(k));
         self.pending_handoffs.retain(|k, _| valid_ids.contains(k));
+
+        let mut assign_guard = self.assignments.write();
+        assign_guard.retain(|k, _| valid_ids.contains(k));
 
         let mut load_counts: HashMap<String, usize> = HashMap::new();
         for nid in &online_set {
@@ -234,11 +245,6 @@ impl ClusterFleetCoordinator {
                     }
                 }
             }
-        }
-
-        if self.recent_instance_leases.len() > 512 {
-            self.recent_instance_leases
-                .retain(|_, ts| now_ms.saturating_sub(*ts) <= 120_000);
         }
 
         for inst in instances {
@@ -333,7 +339,7 @@ impl ClusterFleetCoordinator {
             if !effective_enabled || online_set.is_empty() {
                 if was_enabled && !effective_enabled {
                     if let Some(ref old_id) = entry.assigned_node_id {
-                        let old_alive = self.nodes.get(old_id).is_some_and(|n| {
+                        let old_alive = nodes_map.get(old_id).is_some_and(|n| {
                             matches!(
                                 n.status,
                                 WorkerNodeStatus::Online | WorkerNodeStatus::Draining
@@ -373,16 +379,13 @@ impl ClusterFleetCoordinator {
                 || match &prev_node {
                     Some(nid) => {
                         if !online_set.contains(nid) {
-                            let node_opt = self.nodes.get(nid);
-                            if node_opt
-                                .as_ref()
-                                .is_some_and(|n| n.status == WorkerNodeStatus::Draining)
-                            {
+                            let node_opt = nodes_map.get(nid);
+                            if node_opt.is_some_and(|n| n.status == WorkerNodeStatus::Draining) {
                                 true
                             } else if !auto_fo {
                                 false
                             } else if is_stateful_directional_live {
-                                node_opt.as_ref().is_none_or(|n| {
+                                node_opt.is_none_or(|n| {
                                     now_ms.saturating_sub(n.last_heartbeat_ms)
                                         >= STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS
                                 })
@@ -398,8 +401,7 @@ impl ClusterFleetCoordinator {
                             // 活跃有状态单腿方向性策略禁止因 5ms RTT 探测波动在节点间来回漂移
                             false
                         } else if entry.placement_policy == PlacementPolicy::LatencyAffinity {
-                            let cur_rtt = self
-                                .nodes
+                            let cur_rtt = nodes_map
                                 .get(nid)
                                 .and_then(|n| {
                                     n.venue_latencies
@@ -408,13 +410,11 @@ impl ClusterFleetCoordinator {
                                         .map(|p| p.rtt_ms)
                                 })
                                 .unwrap_or(50);
-                            let min_online_rtt = self
-                                .nodes
-                                .iter()
-                                .filter(|e| e.value().status == WorkerNodeStatus::Online)
-                                .filter_map(|e| {
-                                    e.value()
-                                        .venue_latencies
+                            let min_online_rtt = nodes_map
+                                .values()
+                                .filter(|n| n.status == WorkerNodeStatus::Online)
+                                .filter_map(|n| {
+                                    n.venue_latencies
                                         .iter()
                                         .find(|p| p.exchange == affinity)
                                         .map(|p| p.rtt_ms)
@@ -435,7 +435,8 @@ impl ClusterFleetCoordinator {
                         *c = c.saturating_sub(1);
                     }
                 }
-                let chosen = self.pick_best_online_node(
+                let chosen = self.pick_best_online_node_from_map(
+                    &nodes_map,
                     entry.placement_policy,
                     entry.pinned_node_id.as_deref(),
                     affinity,
@@ -452,7 +453,8 @@ impl ClusterFleetCoordinator {
                         entry.lease_ttl_remaining_ms = ttl.max(0) as u64;
 
                         if let Some(old_id) = prev_node {
-                            self.arm_two_phase_handoff_if_needed(
+                            Self::collect_two_phase_handoff(
+                                &nodes_map,
                                 &entry.instance_id,
                                 &old_id,
                                 new_id,
@@ -460,6 +462,8 @@ impl ClusterFleetCoordinator {
                                 old_lease_expires,
                                 now_ms,
                                 trigger_note,
+                                &mut handoffs_to_remove,
+                                &mut handoffs_to_insert,
                                 &mut revocation_commands,
                             );
                             let ev = FailoverAuditEvent {
@@ -474,7 +478,6 @@ impl ClusterFleetCoordinator {
                                     .unwrap_or("Automated affinity/failover lease migration")
                                     .to_string(),
                             };
-                            self.record_failover_event(ev.clone());
                             generated_events.push(ev);
                         }
                     }
@@ -493,9 +496,34 @@ impl ClusterFleetCoordinator {
                 entry.lease_ttl_remaining_ms = ttl.max(0) as u64;
             }
             if let Some(ref cur_node) = entry.assigned_node_id {
-                self.recent_instance_leases
-                    .insert((cur_node.clone(), entry.instance_id.clone()), now_ms);
+                recent_leases_to_insert.push(((cur_node.clone(), entry.instance_id.clone()), now_ms));
             }
+        }
+
+        let mut per_node_insts: HashMap<String, Vec<String>> = HashMap::new();
+        for lease in assign_guard.values() {
+            if lease.enabled {
+                if let Some(ref nid) = lease.assigned_node_id {
+                    per_node_insts
+                        .entry(nid.clone())
+                        .or_default()
+                        .push(lease.instance_id.clone());
+                }
+            }
+        }
+        drop(assign_guard);
+
+        for inst_id in handoffs_to_remove {
+            self.pending_handoffs.remove(&inst_id);
+        }
+        for (inst_id, handoff) in handoffs_to_insert {
+            self.pending_handoffs.insert(inst_id, handoff);
+        }
+        for (key, ts) in recent_leases_to_insert {
+            self.recent_instance_leases.insert(key, ts);
+        }
+        for ev in &generated_events {
+            self.record_failover_event(ev.clone());
         }
 
         let online_count_dec = Decimal::from(online_set.len().max(1) as u64);
@@ -503,12 +531,9 @@ impl ClusterFleetCoordinator {
         let sliced_drawdown = (risk_cfg.max_daily_drawdown_usd / online_count_dec).round_dp(2);
 
         for mut node_ref in self.nodes.iter_mut() {
-            let nid = node_ref.node_id.clone();
-            let mut my_insts: Vec<String> = assign_guard
-                .values()
-                .filter(|l| l.enabled && l.assigned_node_id.as_deref() == Some(nid.as_str()))
-                .map(|l| l.instance_id.clone())
-                .collect();
+            let mut my_insts = per_node_insts
+                .remove(node_ref.node_id.as_str())
+                .unwrap_or_default();
             my_insts.sort();
             node_ref.assigned_instance_ids = my_insts;
             node_ref.risk_quota = NodeRiskQuota {
@@ -525,7 +550,6 @@ impl ClusterFleetCoordinator {
                 node_ref.status = WorkerNodeStatus::Drained;
             }
         }
-        drop(assign_guard);
 
         for (target_node, cmd) in revocation_commands {
             self.enqueue_worker_command(&target_node, cmd);
@@ -538,8 +562,8 @@ impl ClusterFleetCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn arm_two_phase_handoff_if_needed(
-        &self,
+    fn collect_two_phase_handoff(
+        nodes_map: &HashMap<String, WorkerNodeInfo>,
         instance_id: &str,
         old_id: &str,
         new_id: &str,
@@ -547,10 +571,11 @@ impl ClusterFleetCoordinator {
         old_lease_expires: i64,
         now_ms: i64,
         trigger_note: Option<&str>,
+        handoffs_to_remove: &mut Vec<String>,
+        handoffs_to_insert: &mut Vec<(String, PendingLeaseHandoff)>,
         revocation_commands: &mut Vec<(String, WorkerControlCommand)>,
     ) {
-        let old_node_state = self
-            .nodes
+        let old_node_state = nodes_map
             .get(old_id)
             .map(|n| (n.status, n.lease_expires_at_ms));
         let (requires_two_phase, effective_old_exp) = match old_node_state {
@@ -564,7 +589,7 @@ impl ClusterFleetCoordinator {
             None => (false, 0),
         };
         if !requires_two_phase {
-            self.pending_handoffs.remove(instance_id);
+            handoffs_to_remove.push(instance_id.to_string());
             return;
         }
         let fence_deadline_ms = effective_old_exp.saturating_add(500);
@@ -572,7 +597,7 @@ impl ClusterFleetCoordinator {
         let reason_str = trigger_note
             .unwrap_or("Two-phase strategy lease migration")
             .to_string();
-        self.pending_handoffs.insert(
+        handoffs_to_insert.push((
             instance_id.to_string(),
             PendingLeaseHandoff {
                 instance_id: instance_id.to_string(),
@@ -582,7 +607,7 @@ impl ClusterFleetCoordinator {
                 command_id: cmd_id,
                 fence_deadline_ms,
             },
-        );
+        ));
         revocation_commands.push((
             old_id.to_string(),
             WorkerControlCommand::RevokeStrategyLease {
@@ -974,6 +999,11 @@ impl ClusterFleetCoordinator {
                 cfg.execution_mode,
                 now_ms,
             );
+        let promoted_model = engine.data_lake.current_promoted_model();
+        let (promoted_gbdt_generation, promoted_gbdt_model_json) = match promoted_model {
+            Some((gen, json)) => (gen, Some(json)),
+            None => (0, None),
+        };
         let runtime_config = WorkerRuntimeConfigSync {
             verified_perps: perp_bundle.verified_perps,
             verified_perp_accounts: perp_bundle.verified_perp_accounts,
@@ -1026,6 +1056,8 @@ impl ClusterFleetCoordinator {
             exchange_spot_balances,
             account_fee_overrides,
             validation_store: engine.rule_engine.validation_store_snapshot(),
+            promoted_gbdt_generation,
+            promoted_gbdt_model_json,
         };
 
         let lease_ttl_remaining_ms = (node.lease_expires_at_ms - now_ms).max(0) as u64;

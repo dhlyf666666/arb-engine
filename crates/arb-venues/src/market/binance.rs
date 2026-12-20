@@ -172,7 +172,10 @@ pub fn ingest_binance_combined_frame(
         };
         return apply_binance_book_ticker(wrapper.data.get(), symbol, instrument, store, now_ms);
     }
-    if wrapper.stream.contains("@depth5") {
+    if wrapper.stream.contains("@depth5")
+        || wrapper.stream.contains("@depth10")
+        || wrapper.stream.contains("@depth20")
+    {
         let raw_sym = wrapper.stream.split('@').next().unwrap_or("");
         let Some(symbol) = symbol_map.get(raw_sym) else {
             return false;
@@ -350,24 +353,42 @@ pub async fn run_binance_spot_feed(
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
-    run_binance_spot_feed_with_depth(cfg, symbols, false, store, shutdown).await;
+    run_binance_spot_feed_with_depth(
+        cfg,
+        symbols,
+        crate::subscription::DepthTier::Bbo,
+        store,
+        shutdown,
+    )
+    .await;
 }
 
-/// 按显式深度模式启动 Binance 现货低延迟行情流：仅当 `include_l2_depth == true` 时附加 `@depth5@100ms` 多档深度流。
+/// 按显式 `DepthTier` 映射 Binance 免费公开深度流后缀。
+fn binance_depth_stream_suffix(tier: crate::subscription::DepthTier) -> Option<&'static str> {
+    match tier {
+        crate::subscription::DepthTier::Bbo => None,
+        crate::subscription::DepthTier::L2Top5 => Some("@depth5@100ms"),
+        crate::subscription::DepthTier::L2Top20
+        | crate::subscription::DepthTier::L2Incremental50 => Some("@depth20@100ms"),
+    }
+}
+
+/// 按显式深度档位启动 Binance 现货低延迟行情流。
 pub async fn run_binance_spot_feed_with_depth(
     cfg: ExchangeEndpointConfig,
     symbols: Vec<String>,
-    include_l2_depth: bool,
+    depth_tier: crate::subscription::DepthTier,
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut streams = Vec::with_capacity(symbols.len() * if include_l2_depth { 2 } else { 1 });
+    let depth_suffix = binance_depth_stream_suffix(depth_tier);
+    let mut streams = Vec::with_capacity(symbols.len() * if depth_suffix.is_some() { 2 } else { 1 });
     for sym in &symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Spot).to_ascii_lowercase();
         streams.push(format!("{}@bookTicker", ex_sym));
-        if include_l2_depth {
-            streams.push(format!("{}@depth5@100ms", ex_sym));
+        if let Some(suffix) = depth_suffix {
+            streams.push(format!("{}{}", ex_sym, suffix));
         }
     }
     let url = build_combined_url(&cfg.spot_ws_url, &streams);
@@ -415,26 +436,34 @@ pub async fn run_binance_perp_feed(
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
-    run_binance_perp_feed_with_depth(cfg, perp_symbols, false, store, shutdown).await;
+    run_binance_perp_feed_with_depth(
+        cfg,
+        perp_symbols,
+        crate::subscription::DepthTier::Bbo,
+        store,
+        shutdown,
+    )
+    .await;
 }
 
-/// 按显式深度模式启动 Binance U 本位永续低延迟行情流：将盘口快车道与成交/资金费平面物理拆分，仅在 `include_l2_depth == true` 时订阅 `@depth5@100ms`。
+/// 按显式深度档位启动 Binance U 本位永续低延迟行情流（盘口快车道与成交/资金费平面物理拆分）。
 pub async fn run_binance_perp_feed_with_depth(
     cfg: ExchangeEndpointConfig,
     perp_symbols: Vec<String>,
-    include_l2_depth: bool,
+    depth_tier: crate::subscription::DepthTier,
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
+    let depth_suffix = binance_depth_stream_suffix(depth_tier);
     let mut book_streams =
-        Vec::with_capacity(perp_symbols.len() * if include_l2_depth { 2 } else { 1 });
+        Vec::with_capacity(perp_symbols.len() * if depth_suffix.is_some() { 2 } else { 1 });
     let mut flow_streams = Vec::with_capacity(perp_symbols.len() * 2);
     for sym in &perp_symbols {
         let ex_sym =
             to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Perp).to_ascii_lowercase();
         book_streams.push(format!("{}@bookTicker", ex_sym));
-        if include_l2_depth {
-            book_streams.push(format!("{}@depth5@100ms", ex_sym));
+        if let Some(suffix) = depth_suffix {
+            book_streams.push(format!("{}{}", ex_sym, suffix));
         }
         flow_streams.push(format!("{}@aggTrade", ex_sym));
         flow_streams.push(format!("{}@markPrice@1s", ex_sym));
@@ -521,7 +550,9 @@ async fn connect_binance_stream_once(
     info!(
         instrument = %instrument,
         pairs = symbol_map.len() / 2,
-        "Connected to Binance low-latency WebSocket stream (TCP_NODELAY + 0ms bookTicker + depth5)"
+        depth_enabled = url.contains("@depth"),
+        depth_20 = url.contains("@depth20"),
+        "Connected to Binance low-latency WebSocket stream (TCP_NODELAY)"
     );
 
     let mut watchdog = tokio::time::interval(Duration::from_secs(BINANCE_WS_WATCHDOG_SECS));
@@ -702,5 +733,41 @@ mod binance_perp_ws_tests {
         assert_eq!(shards[2].len(), 1);
         assert_eq!(shards[3].len(), 6);
         assert_eq!(shards[4].len(), 2);
+    }
+
+    #[test]
+    fn binance_combined_frame_ingests_depth20_snapshot() {
+        use super::{build_binance_symbol_lookup, ingest_binance_combined_frame};
+        use crate::market::store::MarketStore;
+        use crate::types::{ExchangeId, InstrumentType};
+        use chrono::Utc;
+        use serde_json::json;
+
+        let store = MarketStore::new();
+        let map = build_binance_symbol_lookup(&["BTC/USDT".to_string()], InstrumentType::Spot);
+        let bids: Vec<[String; 2]> = (0..20)
+            .map(|i| [format!("{}", 95000 - i), "1.5".to_string()])
+            .collect();
+        let asks: Vec<[String; 2]> = (0..20)
+            .map(|i| [format!("{}", 95001 + i), "2.0".to_string()])
+            .collect();
+        let frame = json!({
+            "stream": "btcusdt@depth20@100ms",
+            "data": { "lastUpdateId": 42, "bids": bids, "asks": asks }
+        })
+        .to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        assert!(ingest_binance_combined_frame(
+            &frame,
+            InstrumentType::Spot,
+            &map,
+            &store,
+            now_ms
+        ));
+        let snap = store
+            .get_book(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot)
+            .expect("depth20 snapshot stored");
+        assert_eq!(snap.bids.len(), 20);
+        assert_eq!(snap.asks.len(), 20);
     }
 }

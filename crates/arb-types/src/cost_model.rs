@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -400,15 +401,216 @@ pub struct EmpiricalCostTable {
     pub provenance: Option<CostTableProvenance>,
 }
 
-/// 计算非空有序样本切片的保守向上取整经验分位数（`q_num / q_den`，如 `90 / 100` 为 P90）。
-fn empirical_quantile_ceil(sorted: &[Decimal], q_num: usize, q_den: usize) -> Decimal {
-    if sorted.is_empty() {
-        return Decimal::ZERO;
+/// 将 `Decimal`（bps，保留 4 位小数）转换为定点数 `i64`（单位：`1e-4 bps`）。
+fn to_e4(val: Decimal) -> i64 {
+    (val.round_dp(4) * dec!(10000))
+        .round_dp(0)
+        .to_i64()
+        .unwrap_or(0)
+}
+
+/// 紧凑型 4 位定点数序列：全值相同时仅保存标量与计数（零堆分配），否则优先压缩为 `Vec<i32>`。
+enum CompactSeriesE4 {
+    Uniform { val_e4: i64, count: usize },
+    Varied32(Vec<i32>),
+    Varied64(Vec<i64>),
+}
+
+impl CompactSeriesE4 {
+    fn new(first_e4: i64) -> Self {
+        Self::Uniform {
+            val_e4: first_e4,
+            count: 1,
+        }
     }
-    let n = sorted.len();
-    let rank = (n.saturating_mul(q_num)).div_ceil(q_den).max(1);
-    let idx = rank.saturating_sub(1).min(n - 1);
-    sorted[idx].round_dp(4)
+
+    fn push(&mut self, val_e4: i64) {
+        match self {
+            Self::Uniform { val_e4: u, count } => {
+                if *u == val_e4 {
+                    *count += 1;
+                    return;
+                }
+                let prev_u = *u;
+                let prev_n = *count;
+                if let (Ok(pu32), Ok(nv32)) = (i32::try_from(prev_u), i32::try_from(val_e4)) {
+                    let mut v = Vec::with_capacity(prev_n + 1);
+                    v.resize(prev_n, pu32);
+                    v.push(nv32);
+                    *self = Self::Varied32(v);
+                } else {
+                    let mut v = Vec::with_capacity(prev_n + 1);
+                    v.resize(prev_n, prev_u);
+                    v.push(val_e4);
+                    *self = Self::Varied64(v);
+                }
+            }
+            Self::Varied32(v) => {
+                if let Ok(nv32) = i32::try_from(val_e4) {
+                    v.push(nv32);
+                } else {
+                    let mut v64 = Vec::with_capacity(v.len() + 1);
+                    v64.extend(v.iter().map(|&x| i64::from(x)));
+                    v64.push(val_e4);
+                    *self = Self::Varied64(v64);
+                }
+            }
+            Self::Varied64(v) => v.push(val_e4),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Uniform { count, .. } => *count,
+            Self::Varied32(v) => v.len(),
+            Self::Varied64(v) => v.len(),
+        }
+    }
+
+    fn sort_and_quantiles(&mut self, qs: &[(usize, usize)]) -> Vec<Decimal> {
+        match self {
+            Self::Uniform { val_e4, count } => {
+                let d = if *count == 0 {
+                    Decimal::ZERO
+                } else {
+                    Decimal::new(*val_e4, 4)
+                };
+                vec![d; qs.len()]
+            }
+            Self::Varied32(v) => {
+                v.sort_unstable();
+                let n = v.len();
+                qs.iter()
+                    .map(|&(qn, qd)| {
+                        if n == 0 {
+                            return Decimal::ZERO;
+                        }
+                        let rank = (n.saturating_mul(qn)).div_ceil(qd).max(1);
+                        let idx = rank.saturating_sub(1).min(n - 1);
+                        Decimal::new(i64::from(v[idx]), 4)
+                    })
+                    .collect()
+            }
+            Self::Varied64(v) => {
+                v.sort_unstable();
+                let n = v.len();
+                qs.iter()
+                    .map(|&(qn, qd)| {
+                        if n == 0 {
+                            return Decimal::ZERO;
+                        }
+                        let rank = (n.saturating_mul(qn)).div_ceil(qd).max(1);
+                        let idx = rank.saturating_sub(1).min(n - 1);
+                        Decimal::new(v[idx], 4)
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// 单个成本分桶的紧凑流式分位数累积器。
+pub struct BucketSeriesAccumulator {
+    totals: CompactSeriesE4,
+    fees: CompactSeriesE4,
+    spr_imp: CompactSeriesE4,
+    slips: CompactSeriesE4,
+    fxs: CompactSeriesE4,
+}
+
+impl BucketSeriesAccumulator {
+    fn from_first(obs: &CostObservation) -> Self {
+        Self {
+            totals: CompactSeriesE4::new(to_e4(obs.total_one_way_bps())),
+            fees: CompactSeriesE4::new(to_e4(obs.explicit_fee_bps)),
+            spr_imp: CompactSeriesE4::new(to_e4(obs.half_spread_bps + obs.vwap_impact_bps)),
+            slips: CompactSeriesE4::new(to_e4(obs.realization_slippage_bps)),
+            fxs: CompactSeriesE4::new(to_e4(obs.fx_drag_bps)),
+        }
+    }
+
+    fn push(&mut self, obs: &CostObservation) {
+        self.totals.push(to_e4(obs.total_one_way_bps()));
+        self.fees.push(to_e4(obs.explicit_fee_bps));
+        self.spr_imp.push(to_e4(obs.half_spread_bps + obs.vwap_impact_bps));
+        self.slips.push(to_e4(obs.realization_slippage_bps));
+        self.fxs.push(to_e4(obs.fx_drag_bps));
+    }
+
+    fn finalize(mut self) -> CostBucketStats {
+        let sample_n = self.totals.len().min(u32::MAX as usize) as u32;
+        let t_qs = self
+            .totals
+            .sort_and_quantiles(&[(50, 100), (90, 100), (99, 100)]);
+        let fee_p90 = self.fees.sort_and_quantiles(&[(90, 100)])[0];
+        let spr_p90 = self.spr_imp.sort_and_quantiles(&[(90, 100)])[0];
+        let slip_p90 = self.slips.sort_and_quantiles(&[(90, 100)])[0];
+        let fx_p90 = self.fxs.sort_and_quantiles(&[(90, 100)])[0];
+        CostBucketStats {
+            sample_n,
+            p50_bps: t_qs[0],
+            p90_bps: t_qs[1],
+            p99_bps: t_qs[2],
+            fee_p90_bps: fee_p90,
+            spread_impact_p90_bps: spr_p90,
+            slippage_p90_bps: slip_p90,
+            fx_p90_bps: fx_p90,
+        }
+    }
+}
+
+/// 供流式磁盘扫描直接逐条累积并生成 `EmpiricalCostTable` 的低内存构建器。
+pub struct EmpiricalCostTableBuilder {
+    grouped: BTreeMap<CostBucketKey, BucketSeriesAccumulator>,
+    total_observations: u64,
+}
+
+impl Default for EmpiricalCostTableBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmpiricalCostTableBuilder {
+    /// 创建空成本表流式累积器。
+    pub fn new() -> Self {
+        Self {
+            grouped: BTreeMap::new(),
+            total_observations: 0,
+        }
+    }
+
+    /// 推入单条成本观测并即时压缩存储。
+    pub fn push(&mut self, obs: &CostObservation) {
+        self.total_observations = self.total_observations.saturating_add(1);
+        if let Some(acc) = self.grouped.get_mut(&obs.key) {
+            acc.push(obs);
+        } else {
+            self.grouped
+                .insert(obs.key.clone(), BucketSeriesAccumulator::from_first(obs));
+        }
+    }
+
+    /// 收敛全部分桶为最终确定性 `EmpiricalCostTable`。
+    pub fn finalize(
+        self,
+        version: impl Into<String>,
+        valid_until_ms: i64,
+        min_samples_required: u32,
+    ) -> EmpiricalCostTable {
+        let mut buckets = BTreeMap::new();
+        for (key, acc) in self.grouped {
+            buckets.insert(key, acc.finalize());
+        }
+        EmpiricalCostTable {
+            version: version.into(),
+            valid_until_ms,
+            min_samples_required: min_samples_required.max(1),
+            total_observations: self.total_observations,
+            buckets,
+            provenance: None,
+        }
+    }
 }
 
 impl EmpiricalCostTable {
@@ -453,6 +655,20 @@ impl EmpiricalCostTable {
         )
     }
 
+    /// 从观测迭代器流式构建确定性经验成本表（内部使用定点数紧凑序列大幅降低峰值内存）。
+    pub fn from_observation_stream<I: IntoIterator<Item = CostObservation>>(
+        version: impl Into<String>,
+        valid_until_ms: i64,
+        min_samples_required: u32,
+        observations: I,
+    ) -> Self {
+        let mut builder = EmpiricalCostTableBuilder::new();
+        for obs in observations {
+            builder.push(&obs);
+        }
+        builder.finalize(version, valid_until_ms, min_samples_required)
+    }
+
     /// 从真实成交观测切片构建确定性经验成本表。
     pub fn from_observations(
         version: impl Into<String>,
@@ -460,47 +676,12 @@ impl EmpiricalCostTable {
         min_samples_required: u32,
         observations: &[CostObservation],
     ) -> Self {
-        let mut grouped: BTreeMap<CostBucketKey, Vec<&CostObservation>> = BTreeMap::new();
-        for obs in observations {
-            grouped.entry(obs.key.clone()).or_default().push(obs);
-        }
-        let mut buckets = BTreeMap::new();
-        for (key, list) in grouped {
-            let mut totals: Vec<Decimal> = list.iter().map(|o| o.total_one_way_bps()).collect();
-            let mut fees: Vec<Decimal> = list.iter().map(|o| o.explicit_fee_bps).collect();
-            let mut spr_imp: Vec<Decimal> = list
-                .iter()
-                .map(|o| o.half_spread_bps + o.vwap_impact_bps)
-                .collect();
-            let mut slips: Vec<Decimal> = list.iter().map(|o| o.realization_slippage_bps).collect();
-            let mut fxs: Vec<Decimal> = list.iter().map(|o| o.fx_drag_bps).collect();
-            totals.sort();
-            fees.sort();
-            spr_imp.sort();
-            slips.sort();
-            fxs.sort();
-            buckets.insert(
-                key,
-                CostBucketStats {
-                    sample_n: list.len() as u32,
-                    p50_bps: empirical_quantile_ceil(&totals, 50, 100),
-                    p90_bps: empirical_quantile_ceil(&totals, 90, 100),
-                    p99_bps: empirical_quantile_ceil(&totals, 99, 100),
-                    fee_p90_bps: empirical_quantile_ceil(&fees, 90, 100),
-                    spread_impact_p90_bps: empirical_quantile_ceil(&spr_imp, 90, 100),
-                    slippage_p90_bps: empirical_quantile_ceil(&slips, 90, 100),
-                    fx_p90_bps: empirical_quantile_ceil(&fxs, 90, 100),
-                },
-            );
-        }
-        Self {
-            version: version.into(),
+        Self::from_observation_stream(
+            version,
             valid_until_ms,
-            min_samples_required: min_samples_required.max(1),
-            total_observations: observations.len() as u64,
-            buckets,
-            provenance: None,
-        }
+            min_samples_required,
+            observations.iter().cloned(),
+        )
     }
 
     /// 查询多腿组合在给定规模下的往返成本估计（任意腿缺失、样本不足或表已过期即 Fail-Closed 返回 `None`）。

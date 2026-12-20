@@ -253,7 +253,33 @@ pub struct WorkerMarketFeedContext {
     pub vault: Option<CredentialVault>,
     pub catalog: Option<InstrumentCatalog>,
     pub extra_symbols_provider: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
-    pub skip_astralx_ws_predicate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// 全交易所通用避让钩子：当集群中已有在线节点负责某交易所时休眠本地重复 WS。
+    pub skip_exchange_ws_predicate: Option<Arc<dyn Fn(ExchangeId) -> bool + Send + Sync>>,
+}
+
+const ALL_EXCHANGES: [ExchangeId; 6] = [
+    ExchangeId::Binance,
+    ExchangeId::Okx,
+    ExchangeId::Bybit,
+    ExchangeId::Astralx,
+    ExchangeId::Hotcoin,
+    ExchangeId::Hyperliquid,
+];
+
+fn should_skip_exchange(ctx: &WorkerMarketFeedContext, ex: ExchangeId) -> bool {
+    ctx.skip_exchange_ws_predicate
+        .as_ref()
+        .is_some_and(|pred| pred(ex))
+}
+
+fn compute_skip_exchange_mask(ctx: &WorkerMarketFeedContext) -> u8 {
+    let mut mask = 0u8;
+    for (idx, &ex) in ALL_EXCHANGES.iter().enumerate() {
+        if should_skip_exchange(ctx, ex) {
+            mask |= 1u8 << idx;
+        }
+    }
+    mask
 }
 
 /// 管控面兼容类型别名。
@@ -400,7 +426,7 @@ fn launch_native_ws_generation(
         "Subscribing native exchange WebSocket streams strictly to governed & listed symbol slice"
     );
 
-    if config.exchanges.binance.enabled {
+    if config.exchanges.binance.enabled && !should_skip_exchange(ctx, ExchangeId::Binance) {
         spawn_sharded_binance_feeds(
             config,
             ctx,
@@ -410,7 +436,7 @@ fn launch_native_ws_generation(
             &mut handles,
         );
     }
-    if config.exchanges.okx.enabled {
+    if config.exchanges.okx.enabled && !should_skip_exchange(ctx, ExchangeId::Okx) {
         spawn_sharded_okx_feeds(
             config,
             ctx,
@@ -420,7 +446,7 @@ fn launch_native_ws_generation(
             &mut handles,
         );
     }
-    if config.exchanges.bybit.enabled {
+    if config.exchanges.bybit.enabled && !should_skip_exchange(ctx, ExchangeId::Bybit) {
         spawn_sharded_bybit_feeds(
             config,
             ctx,
@@ -430,11 +456,7 @@ fn launch_native_ws_generation(
             &mut handles,
         );
     }
-    let skip_astralx = ctx
-        .skip_astralx_ws_predicate
-        .as_ref()
-        .is_some_and(|pred| pred());
-    if config.exchanges.astralx.enabled && !skip_astralx {
+    if config.exchanges.astralx.enabled && !should_skip_exchange(ctx, ExchangeId::Astralx) {
         spawn_sharded_astralx_feeds(
             config,
             astralx,
@@ -444,7 +466,7 @@ fn launch_native_ws_generation(
             &mut handles,
         );
     }
-    if config.exchanges.hotcoin.enabled {
+    if config.exchanges.hotcoin.enabled && !should_skip_exchange(ctx, ExchangeId::Hotcoin) {
         spawn_sharded_hotcoin_feeds(
             config,
             ctx,
@@ -454,7 +476,7 @@ fn launch_native_ws_generation(
             &mut handles,
         );
     }
-    if config.exchanges.hyperliquid.enabled {
+    if config.exchanges.hyperliquid.enabled && !should_skip_exchange(ctx, ExchangeId::Hyperliquid) {
         spawn_sharded_hyperliquid_feeds(
             config,
             ctx,
@@ -499,24 +521,26 @@ fn spawn_sharded_binance_feeds(
         InstrumentType::Perp,
     );
     for shard in partition_ws_symbol_shards_with_cap(&spot_s, shard_cap) {
-        let need_l2 = governor
-            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Binance, InstrumentType::Spot, &shard));
+        let tier = governor.map_or(crate::subscription::DepthTier::Bbo, |g| {
+            g.shard_depth_tier(ExchangeId::Binance, InstrumentType::Spot, &shard)
+        });
         handles.push(tokio::spawn(binance::run_binance_spot_feed_with_depth(
             config.exchanges.binance.clone(),
             shard,
-            need_l2,
+            tier,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
     }
     let perp_shard_cap = shard_cap.min(BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD);
     for shard in partition_binance_perp_ws_shards(&perp_s, perp_shard_cap) {
-        let need_l2 = governor
-            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Binance, InstrumentType::Perp, &shard));
+        let tier = governor.map_or(crate::subscription::DepthTier::Bbo, |g| {
+            g.shard_depth_tier(ExchangeId::Binance, InstrumentType::Perp, &shard)
+        });
         handles.push(tokio::spawn(binance::run_binance_perp_feed_with_depth(
             config.exchanges.binance.clone(),
             shard,
-            need_l2,
+            tier,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
@@ -558,9 +582,10 @@ fn spawn_sharded_okx_feeds(
         let s_slice = spot_shards.get(idx).cloned().unwrap_or_default();
         let p_slice = perp_shards.get(idx).cloned().unwrap_or_default();
         if !s_slice.is_empty() || !p_slice.is_empty() {
-            let need_l2 = governor.is_some_and(|g| {
-                g.shard_requires_l2_depth(ExchangeId::Okx, InstrumentType::Spot, &s_slice)
-                    || g.shard_requires_l2_depth(ExchangeId::Okx, InstrumentType::Perp, &p_slice)
+            let tier = governor.map_or(crate::subscription::DepthTier::Bbo, |g| {
+                let s_tier = g.shard_depth_tier(ExchangeId::Okx, InstrumentType::Spot, &s_slice);
+                let p_tier = g.shard_depth_tier(ExchangeId::Okx, InstrumentType::Perp, &p_slice);
+                s_tier.max(p_tier)
             });
             handles.push(tokio::spawn(okx::run_okx_feed_with_options(
                 config.exchanges.okx.clone(),
@@ -568,7 +593,7 @@ fn spawn_sharded_okx_feeds(
                 p_slice,
                 ctx.store.clone(),
                 ctx.catalog.clone(),
-                need_l2,
+                tier,
                 gen_shutdown.clone(),
             )));
         }
@@ -604,25 +629,27 @@ fn spawn_sharded_bybit_feeds(
         InstrumentType::Perp,
     );
     for shard in partition_ws_symbol_shards_with_cap(&spot_s, shard_cap) {
-        let need_l2 = governor
-            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Bybit, InstrumentType::Spot, &shard));
+        let tier = governor.map_or(crate::subscription::DepthTier::Bbo, |g| {
+            g.shard_depth_tier(ExchangeId::Bybit, InstrumentType::Spot, &shard)
+        });
         handles.push(tokio::spawn(bybit::run_bybit_feed_with_depth(
             config.exchanges.bybit.clone(),
             shard,
             InstrumentType::Spot,
-            need_l2,
+            tier,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
     }
     for shard in partition_ws_symbol_shards_with_cap(&perp_s, shard_cap) {
-        let need_l2 = governor
-            .is_some_and(|g| g.shard_requires_l2_depth(ExchangeId::Bybit, InstrumentType::Perp, &shard));
+        let tier = governor.map_or(crate::subscription::DepthTier::Bbo, |g| {
+            g.shard_depth_tier(ExchangeId::Bybit, InstrumentType::Perp, &shard)
+        });
         handles.push(tokio::spawn(bybit::run_bybit_feed_with_depth(
             config.exchanges.bybit.clone(),
             shard,
             InstrumentType::Perp,
-            need_l2,
+            tier,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));
@@ -758,10 +785,7 @@ pub fn spawn_governed_market_feeds(
         let initial = sup_ctx.config_mgr.get();
         let mut active_mode = initial.feed_mode;
         let mut active_symbols = resolve_effective_symbols(&initial, &sup_ctx);
-        let mut active_skip_ast = sup_ctx
-            .skip_astralx_ws_predicate
-            .as_ref()
-            .is_some_and(|pred| pred());
+        let mut active_skip_mask = compute_skip_exchange_mask(&sup_ctx);
         let mut active_venues = initial.exchanges.enabled_exchanges();
         let mut active_ast_key = sup_ctx.vault.as_ref().and_then(|v| v.get().astralx_key);
         let mut active_cat_epoch = sup_ctx.catalog.as_ref().map_or(0, |c| c.epoch());
@@ -794,10 +818,7 @@ pub fn spawn_governed_market_feeds(
                 _ = watcher.tick() => {
                     let latest = sup_ctx.config_mgr.get();
                     let latest_syms = resolve_effective_symbols(&latest, &sup_ctx);
-                    let latest_skip_ast = sup_ctx
-                        .skip_astralx_ws_predicate
-                        .as_ref()
-                        .is_some_and(|pred| pred());
+                    let latest_skip_mask = compute_skip_exchange_mask(&sup_ctx);
                     let latest_venues = latest.exchanges.enabled_exchanges();
                     let latest_ast_key = sup_ctx.vault.as_ref().and_then(|v| v.get().astralx_key);
                     let latest_epoch = sup_ctx.catalog.as_ref().map_or(0, |c| c.epoch());
@@ -808,7 +829,7 @@ pub fn spawn_governed_market_feeds(
                     let gov_changed = latest_gov_state != active_gov_state;
                     if latest.feed_mode != active_mode
                         || latest_syms != active_symbols
-                        || latest_skip_ast != active_skip_ast
+                        || latest_skip_mask != active_skip_mask
                         || latest_venues != active_venues
                         || latest_ast_key != active_ast_key
                         || latest_epoch != active_cat_epoch
@@ -825,7 +846,7 @@ pub fn spawn_governed_market_feeds(
                         }
                         active_mode = latest.feed_mode;
                         active_symbols = latest_syms;
-                        active_skip_ast = latest_skip_ast;
+                        active_skip_mask = latest_skip_mask;
                         active_venues = latest_venues;
                         active_ast_key = latest_ast_key;
                         active_cat_epoch = latest_epoch;

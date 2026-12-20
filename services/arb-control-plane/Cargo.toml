@@ -27,6 +27,7 @@ arb-runtime = { workspace = true }
 arb-config = { workspace = true }
 arb-security = { workspace = true }
 arb-state = { workspace = true }
+arb-lake = { workspace = true }
 arb-strategy = { workspace = true }
 arb-venues = { workspace = true }
 arb-ledger = { workspace = true }
@@ -39,6 +40,7 @@ chrono = { workspace = true }
 clap = { workspace = true }
 dashmap = { workspace = true }
 dotenvy = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }

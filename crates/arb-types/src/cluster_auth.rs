@@ -48,13 +48,14 @@ const PER_PRINCIPAL_NONCE_PRUNE_WATERMARK: usize = 1_024;
 const PER_PRINCIPAL_NONCE_HARD_CAP: usize = 4_096;
 const MAX_TRACKED_PRINCIPALS: usize = 256;
 
-/// 集群内部服务身份角色：通过 HKDF 域隔离确保观测端、对账守护进程与执行节点各自仅拥有本角色的最小调用域凭证。
+/// 集群内部服务身份角色：通过 HKDF 域隔离确保观测端、对账守护进程、数据湖采集节点与执行节点各自仅拥有本角色的最小调用域凭证。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClusterPrincipalRole {
     Worker,
     Desk,
     Reconciler,
+    DataNode,
 }
 
 impl ClusterPrincipalRole {
@@ -64,6 +65,7 @@ impl ClusterPrincipalRole {
             ClusterPrincipalRole::Worker => "worker",
             ClusterPrincipalRole::Desk => "desk",
             ClusterPrincipalRole::Reconciler => "reconciler",
+            ClusterPrincipalRole::DataNode => "datanode",
         }
     }
 
@@ -78,6 +80,7 @@ impl ClusterPrincipalRole {
             "worker" => ClusterPrincipalRole::Worker,
             "desk" => ClusterPrincipalRole::Desk,
             "reconciler" => ClusterPrincipalRole::Reconciler,
+            "datanode" => ClusterPrincipalRole::DataNode,
             _ => return None,
         };
         Some((role, id))

@@ -1,0 +1,35 @@
+[package]
+name = "arb-lake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arb-types = { workspace = true }
+anyhow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+crc = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+parquet = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tokio = { workspace = true }

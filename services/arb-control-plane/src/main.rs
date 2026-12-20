@@ -65,6 +65,14 @@ struct CliArgs {
     /// Optional UTC millisecond lower bound for `--rebuild-round-trip-ledger`
     #[arg(long)]
     from: Option<i64>,
+
+    /// One-shot promotion of credentialed local_paper accounts to Mainnet and live read-only key verification audit
+    #[arg(long, default_value_t = false)]
+    promote_and_verify_mainnet_accounts: bool,
+
+    /// One-shot pruning of flat uncalibrated legacy CanaryLive/ProductionLive strategy instances
+    #[arg(long, default_value_t = false)]
+    prune_uncalibrated_live_instances: bool,
 }
 
 /// 启动控制面异步网关，固定分配 6 个 Tokio 工作线程以保障 2 核云主机上高并发内部遥测与外部管理请求互不饥饿。
@@ -97,6 +105,18 @@ async fn main() -> Result<()> {
 
     if args.rebuild_round_trip_ledger {
         let report = engine.rebuild_round_trip_ledger(args.from)?;
+        engine.db.flush_pending_writes_async().await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.promote_and_verify_mainnet_accounts {
+        let report = engine.promote_and_verify_mainnet_accounts().await;
+        engine.db.flush_pending_writes_async().await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.prune_uncalibrated_live_instances {
+        let report = engine.prune_uncalibrated_flat_live_instances();
         engine.db.flush_pending_writes_async().await;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -184,9 +204,8 @@ async fn main() -> Result<()> {
                         .map(|r| r.symbol)
                         .collect()
                 })),
-                skip_astralx_ws_predicate: Some(std::sync::Arc::new(move || {
-                    fleet_for_feed
-                        .has_online_worker_for_exchange(arb_control_plane::types::ExchangeId::Astralx)
+                skip_exchange_ws_predicate: Some(std::sync::Arc::new(move |ex| {
+                    fleet_for_feed.has_online_worker_for_exchange(ex)
                 })),
             },
             &shutdown_rx,
@@ -233,7 +252,9 @@ async fn main() -> Result<()> {
     let mut probe_shutdown = shutdown_rx.clone();
     let probe_handle = tokio::spawn(async move {
         probe_engine.auto_detect_all_accounts().await;
-        if !external_reconciler {
+        if external_reconciler {
+            probe_engine.refresh_all_accounts_credential_access().await;
+        } else {
             probe_engine.sync_calibrated_accounts().await;
             tokio::select! {
                 _ = probe_shutdown.changed() => return,
@@ -259,6 +280,7 @@ async fn main() -> Result<()> {
                     if external_reconciler {
                         if tick_idx.is_multiple_of(CALIBRATION_TICKS) {
                             probe_engine.auto_detect_all_accounts().await;
+                            probe_engine.refresh_all_accounts_credential_access().await;
                         }
                     } else if tick_idx.is_multiple_of(CALIBRATION_TICKS) {
                         probe_engine.sync_calibrated_accounts().await;

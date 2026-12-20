@@ -188,7 +188,7 @@ pub fn view_data_keys(view: &str) -> &'static [&'static str] {
             "fleet",
         ],
         "adm-leaderboard" => &["algorithm_stats"],
-        "adm-quant-ml" | "desk-quant" => &["quant_feature_store"],
+        "adm-quant-ml" | "desk-quant" => &["quant_feature_store", "data_lake"],
         "adm-accounts" => &["accounts", "account_pool_usage", "venue_health", "fleet"],
         "adm-rules" => &["rules", "accounts"],
         "adm-subscriptions" | "desk-ws" => &["subscriptions"],

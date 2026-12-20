@@ -21,18 +21,13 @@ use crate::types::{
     Side,
 };
 
-const MTF_MIN_WARM_MINUTES: usize = 60;
-const MTF_MIN_1H_TREND_BPS: f32 = 32.0;
-const MTF_MAX_EMA15_EXTENSION_BPS: f32 = 82.0;
-const MTF_MIN_ER_30M: f32 = 0.46;
-const MTF_MIN_ATR_15M_BPS: f32 = 8.0;
-const MTF_MAX_SPREAD_BPS: f32 = 8.5;
-const MTF_MIN_DEPTH5_LOG: f32 = 9.0;
-const MTF_MIN_30M_MOVE_BPS: f32 = 30.0;
-const MTF_MIN_15M_CONFIRM_BPS: f32 = 18.0;
-const MTF_MIN_5M_CONFIRM_BPS: f32 = 4.0;
-const MTF_MAX_CROWDED_FUNDING_BPS: f32 = 12.0;
-const MTF_MAX_CROWDED_HOURLY_FUNDING_BPS: f32 = 2.0;
+const MTF_MAX_SPREAD_BPS: f32 = 9.5;
+const MTF_MIN_BTC_Z72: f64 = 1.15;
+const MTF_MIN_BTC_Z168: f64 = 0.50;
+const MTF_MIN_COIN_Z12: f64 = 2.00;
+/// 12h 突破动量上限（防高潮透支追高）：超过 2.55σ 的急拉极易引发短线均值回归，拒绝 Taker 追单。
+const MTF_MAX_COIN_Z12: f64 = 2.55;
+const MTF_MAX_CROWDED_FUNDING_BPS: f32 = 2.5;
 const MTF_MIN_NET_BPS: f32 = 12.0;
 
 const OI_SQUEEZE_MAX_SPREAD_BPS: f32 = 9.0;
@@ -66,96 +61,59 @@ const SWING_TAKER_VENUES: [ExchangeId; 6] = [
     ExchangeId::Astralx,
 ];
 
-/// 波段策略 1 (`quant_mtf_cta:`): 多周期（15m/1h/4h）EMA 共振 + Kaufman 效率比 + 30m Donchian 突破顺势追踪。
+/// 波段策略 1 (`quant_mtf_cta:`): 严格已闭合 `1h` K 线 BTC 72h/168h 双周期趋势共振 + 个币 12h 波动率归一化动量突破（纯 BBO 兼容，零 L2 硬依赖）。
 pub(crate) fn evaluate_mtf_trend_trailing(
     s: &SymbolFeatureSnapshot,
     tracker: &RollingFeatureTracker,
     ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
-    if !is_liquid_for_swing(s, MTF_MAX_SPREAD_BPS, MTF_MIN_DEPTH5_LOG) {
-        return None;
-    }
-    let cur_mid = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
-    let sw = tracker.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)?;
-    if sw.warm_minutes < MTF_MIN_WARM_MINUTES
-        || sw.efficiency_ratio_30m < MTF_MIN_ER_30M
-        || sw.atr_15m_bps < MTF_MIN_ATR_15M_BPS
+    if !s.spread_bps.is_finite()
+        || s.spread_bps > MTF_MAX_SPREAD_BPS
+        || s.best_bid <= 0.0
+        || s.best_ask <= s.best_bid
     {
         return None;
     }
-
-    let (side, dir_key, reason_zh) = select_mtf_trend_side(s, &sw, cur_mid)?;
+    if is_same_side_inventory_saturated(ctx.portfolio, &s.symbol, Side::Buy, s.mid_price_usd) {
+        return None;
+    }
+    let stats = tracker.compute_hourly_mtf_breakout_stats(&s.symbol, ctx.now_ms)?;
+    if stats.btc_ret720_bps <= 0.0
+        || stats.btc_z72 < MTF_MIN_BTC_Z72
+        || stats.btc_z168 < MTF_MIN_BTC_Z168
+        || stats.coin_z12 < MTF_MIN_COIN_Z12
+        || stats.coin_z12 > MTF_MAX_COIN_Z12
+    {
+        return None;
+    }
+    if s.has_funding() && s.funding_rate_bps > MTF_MAX_CROWDED_FUNDING_BPS {
+        return None;
+    }
     let notional_usd = compute_risk_budget_notional_usd(45.0);
-    let quote = select_best_swing_taker_quote(&s.symbol, side, notional_usd, ctx)?;
+    let quote = select_best_swing_taker_quote(&s.symbol, Side::Buy, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
     let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
     let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let gross_bps = (sw.atr_15m_bps * 2.4
-        + sw.ret_30m_bps.abs() * 0.45
-        + sw.efficiency_ratio_30m * 28.0)
-        .clamp(0.0, 180.0);
+    let gross_bps = (stats.coin_z12 * 35.0).clamp(55.0, 300.0) as f32;
     let net_bps = gross_bps - cost_bps;
     if net_bps < MTF_MIN_NET_BPS {
         return None;
     }
-
     Some(build_swing_taker_opportunity(
         AlgorithmId::QuantMtfTrendTrailing,
-        format!("quant_mtf_cta:{}:{}:{}", s.symbol, quote.exchange.as_str(), dir_key),
+        format!("quant_mtf_cta:{}:{}:long", s.symbol, quote.exchange.as_str()),
         format!(
-            "[多周期波段CTA] {} {:?} {} ({} | ER={:.2}, ATR15m={:.1}bps, 30m={:+.1}bps => 净+{:.1}bps)",
-            s.symbol, side, quote.exchange, reason_zh, sw.efficiency_ratio_30m, sw.atr_15m_bps, sw.ret_30m_bps, net_bps
+            "[1h多日BTC共振突破] {} Buy {} (btc_z72={:+.2}, btc_z168={:+.2}, z12={:+.2}, vol24={:.1}bps => 净+{:.1}bps)",
+            s.symbol, quote.exchange, stats.btc_z72, stats.btc_z168, stats.coin_z12, stats.coin_vol24_bps, net_bps
         ),
         &s.symbol,
-        side,
+        Side::Buy,
         gross_bps,
         cost,
         net_bps,
         &quote,
         ctx.now_ms,
     ))
-}
-
-fn select_mtf_trend_side(
-    s: &SymbolFeatureSnapshot,
-    sw: &SwingHorizonSnapshot,
-    cur_mid: f64,
-) -> Option<(Side, &'static str, &'static str)> {
-    let ema15_ext_bps =
-        (((cur_mid - sw.ema_15m).abs() / sw.ema_15m.max(1e-12)) * 10_000.0) as f32;
-    if ema15_ext_bps > MTF_MAX_EMA15_EXTENSION_BPS {
-        return None;
-    }
-    let long_aligned = cur_mid > sw.ema_15m
-        && sw.ema_15m > sw.ema_1h
-        && sw.ema_1h >= sw.ema_4h
-        && sw.ret_1h_bps >= MTF_MIN_1H_TREND_BPS
-        && sw.ret_30m_bps >= MTF_MIN_30M_MOVE_BPS
-        && cur_mid >= sw.donchian_high_30m * 0.9998
-        && sw.ret_15m_bps >= MTF_MIN_15M_CONFIRM_BPS
-        && s.ret_5m_bps >= MTF_MIN_5M_CONFIRM_BPS
-        && (sw.cvd_5m_norm >= 0.08 || s.obi_top5 >= 0.12)
-        && s.funding_rate_bps <= MTF_MAX_CROWDED_FUNDING_BPS
-        && s.hl_hourly_funding_bps <= MTF_MAX_CROWDED_HOURLY_FUNDING_BPS;
-    if long_aligned {
-        return Some((Side::Buy, "long", "15m/1h/4h多头共振+30m通道上破"));
-    }
-
-    let short_aligned = cur_mid < sw.ema_15m
-        && sw.ema_15m < sw.ema_1h
-        && sw.ema_1h <= sw.ema_4h
-        && sw.ret_1h_bps <= -MTF_MIN_1H_TREND_BPS
-        && sw.ret_30m_bps <= -MTF_MIN_30M_MOVE_BPS
-        && cur_mid <= sw.donchian_low_30m * 1.0002
-        && sw.ret_15m_bps <= -MTF_MIN_15M_CONFIRM_BPS
-        && s.ret_5m_bps <= -MTF_MIN_5M_CONFIRM_BPS
-        && (sw.cvd_5m_norm <= -0.08 || s.obi_top5 <= -0.12)
-        && s.funding_rate_bps >= -MTF_MAX_CROWDED_FUNDING_BPS
-        && s.hl_hourly_funding_bps >= -MTF_MAX_CROWDED_HOURLY_FUNDING_BPS;
-    if short_aligned {
-        return Some((Side::Sell, "short", "15m/1h/4h空头共振+30m通道下破"));
-    }
-    None
 }
 
 /// 波段策略 2 (`quant_oi_squeeze:`): 中周期持仓量（OI）异动 + 资金费率/预言机溢价拥挤度逼空/踩踏。
@@ -544,8 +502,7 @@ mod tests {
             "预热不足 12 分钟必须严格 Fail-Closed"
         );
 
-        // 2. 构造 65 分钟多头趋势 + 负费率 OI 增仓逼空，校验 <60m 预热不误发 MTF CTA，>=60m 触发 MTF CTA 与 OI Squeeze
-        let mut mtf_hits = 0usize;
+        // 2. 构造 65 分钟负费率 OI 增仓逼空，校验 OI Squeeze；另用 180 根已闭合 1h 桶验证 MTF 趋势突破
         let mut oi_hits = 0usize;
         for m in 3..68 {
             let ts = t0 + m * 60_000;
@@ -589,21 +546,97 @@ mod tests {
                 now_ms: ts,
             };
             if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
-                if m < 59 {
-                    assert!(
-                        evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_none(),
-                        "MTF CTA 在真实预热不足 60 分钟时必须 Fail-Closed"
-                    );
-                } else if evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_some() {
-                    mtf_hits += 1;
-                }
+                assert!(
+                    evaluate_mtf_trend_trailing(s, &tracker, &ctx).is_none(),
+                    "MTF CTA 在 BTC 170h 闭合桶预热不足时必须 Fail-Closed"
+                );
                 if evaluate_oi_funding_squeeze(s, &tracker, &ctx).is_some() {
                     oi_hits += 1;
                 }
             }
         }
-        assert!(mtf_hits > 0, "多周期顺势段必须触发 QuantMtfTrendTrailing");
         assert!(oi_hits > 0, "负费率增仓逼空段必须触发 QuantOiFundingSqueeze");
+
+        // 注入 730 根已闭合 1h 桶：使用独立 store/tracker 避免推进 Step 3 时间戳；BTC 30d 宏观牛市且双周期强趋势上行，SOL 最近 12h 突破上行，验证触发 MTF CTA
+        let mtf_store = MarketStore::default();
+        let mut mtf_tracker = RollingFeatureTracker::default();
+        let eval_h = (t0 - t0.rem_euclid(3_600_000)) + 750 * 3_600_000;
+        let hour_ms = 3_600_000_i64;
+        let base_h = eval_h - 730 * hour_ms;
+        for i in 0..730_i64 {
+            let b_ts = base_h + i * hour_ms;
+            let wave = if i % 2 == 0 { 0.002 } else { -0.001 };
+            let btc_px = 60_000.0 * (1.0 + wave + (i as f64) * 0.0008);
+            let sol_px = if i < 718 {
+                150.0 * (1.0 + wave)
+            } else {
+                150.0 * (1.0 + wave + ((i - 717) as f64) * 0.0022)
+            };
+            mtf_tracker.hydrate_external_hourly_bar("BTC/USDT", b_ts, btc_px, 20_000_000.0, 0.5);
+            mtf_tracker.hydrate_external_hourly_bar(sym, b_ts, sol_px, 5_000_000.0, 0.5);
+        }
+        mtf_store.update_book(OrderBookSnapshot {
+            exchange: ExchangeId::Binance,
+            symbol: "USDC/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel { price: dec!(0.9999), quantity: dec!(50000) }],
+            asks: vec![PriceLevel { price: dec!(1.0001), quantity: dec!(50000) }],
+            timestamp_ms: eval_h,
+            sequence: eval_h as u64,
+            source: FeedSource::LiveWs,
+        });
+        mtf_store.update_book(make_book(ExchangeId::Binance, sym, 153.81, 1.5, 1.0, eval_h));
+        mtf_store.update_book(make_book(ExchangeId::Hyperliquid, sym, 153.81, 1.5, 1.0, eval_h));
+        mtf_store.update_book(make_book(ExchangeId::Binance, "BTC/USDT", 68_640.0, 1.5, 1.0, eval_h));
+        mtf_store.update_funding(FundingRateTick {
+            exchange: ExchangeId::Binance,
+            symbol: sym.to_string(),
+            funding_rate: dec!(-0.0001),
+            mark_price: dec!(153.81),
+            index_price: dec!(153.81),
+            next_funding_time_ms: eval_h + 3_600_000,
+            timestamp_ms: eval_h,
+            source: FeedSource::LiveWs,
+        });
+        let snaps_h = mtf_tracker.sample_universe(
+            &[sym.to_string(), "BTC/USDT".to_string()],
+            &mtf_store,
+            &cfg.exchanges,
+            eval_h,
+        );
+        let enabled = cfg.exchanges.enabled_exchanges();
+        let pf = crate::execution::portfolio::AccountPortfolio::new_paper(&cfg.paper, &enabled);
+        let ctx_h = RangingEvalContext {
+            store: &mtf_store,
+            exchanges: &cfg.exchanges,
+            portfolio: &pf,
+            spec_provider: None,
+            now_ms: eval_h,
+        };
+        let sol_snap = snaps_h.iter().find(|x| x.symbol == sym).unwrap();
+        assert!(
+            evaluate_mtf_trend_trailing(sol_snap, &mtf_tracker, &ctx_h).is_some(),
+            "BTC 72h/168h 多头共振且个币 12h 动量突破在 [2.00, 2.55] 窗口内时必须触发 QuantMtfTrendTrailing"
+        );
+
+        // 验证高潮过冲（0.012 斜率 => z12 > 2.55）必须 Fail-Closed 拦截追高
+        let mut climax_tracker = RollingFeatureTracker::default();
+        for i in 0..730_i64 {
+            let b_ts = base_h + i * hour_ms;
+            let wave = if i % 2 == 0 { 0.002 } else { -0.001 };
+            let btc_px = 60_000.0 * (1.0 + wave + (i as f64) * 0.0008);
+            let sol_px = if i < 718 {
+                150.0 * (1.0 + wave)
+            } else {
+                150.0 * (1.0 + wave + ((i - 717) as f64) * 0.012)
+            };
+            climax_tracker.hydrate_external_hourly_bar("BTC/USDT", b_ts, btc_px, 20_000_000.0, 0.5);
+            climax_tracker.hydrate_external_hourly_bar(sym, b_ts, sol_px, 5_000_000.0, 0.5);
+        }
+        assert!(
+            evaluate_mtf_trend_trailing(sol_snap, &climax_tracker, &ctx_h).is_none(),
+            "12h 动量过冲（z12 > 2.55）必须被防高潮上限拦截"
+        );
 
         // 3. 构造 18 分钟下跌但后半段主动买盘 CVD 吸收 + 十档买墙，触发 QuantCvdAbsorptionDivergence
         let mut cvd_hits = 0usize;

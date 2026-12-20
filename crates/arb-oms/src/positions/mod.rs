@@ -3424,9 +3424,9 @@ mod tests {
             schema_version: arb_types::CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             strategy: StrategyKind::Dislocation,
-            algorithm: crate::types::AlgorithmId::QuantMtfTrendTrailing,
-            route_key: "quant_mtf_cta:SOL/USDT:hyperliquid:long".to_string(),
-            summary: "MTF CTA Long".to_string(),
+            algorithm: crate::types::AlgorithmId::QuantOiFundingSqueeze,
+            route_key: "quant_oi_squeeze:SOL/USDT:hyperliquid:long".to_string(),
+            summary: "OI Squeeze Long".to_string(),
             raw_spread_bps: dec!(60.0),
             estimated_cost_bps: dec!(9.0),
             factor_score_bps: dec!(51.0),
@@ -3486,7 +3486,7 @@ mod tests {
         assert_eq!(mgr.all_directional_positions().len(), 1);
         assert_eq!(
             mgr.all_directional_positions()[0].trailing_activation_bps,
-            Some(dec!(55.0))
+            Some(dec!(48.0))
         );
 
         let exit_exec = Arc::new(TrailingExitExec);

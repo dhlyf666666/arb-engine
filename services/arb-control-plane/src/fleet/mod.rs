@@ -1,11 +1,13 @@
 //! 分布式工作节点集群协调器（`ClusterFleetCoordinator`）：管理节点注册、心跳租约续期、遥测归并、失联围栏接管（Fencing Watchdog）与集群全景快照。
 
 mod auth_guard;
+pub mod data_lake;
 mod leverage;
 mod placement;
 pub use auth_guard::{
     CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER, CLUSTER_TOKEN_HEADER,
 };
+pub use data_lake::DataLakeCoordinator;
 pub use leverage::{AccountClaimedStrategySummary, AccountPoolUsageView, StrategyPoolConflict};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -540,6 +542,13 @@ impl ClusterFleetCoordinator {
             _ => "spatial_",
         };
 
+        let online_ids: HashSet<String> = self
+            .nodes
+            .iter()
+            .filter(|e| e.value().status == WorkerNodeStatus::Online)
+            .map(|e| e.key().clone())
+            .collect();
+
         let lease_matched_node = self
             .assignments
             .read()
@@ -549,9 +558,7 @@ impl ClusterFleetCoordinator {
                     && l.archetype_key.starts_with(wanted_prefix)
                     && l.assigned_node_id
                         .as_deref()
-                        .and_then(|nid| self.nodes.get(nid))
-                        .map(|n| n.status == WorkerNodeStatus::Online)
-                        .unwrap_or(false)
+                        .is_some_and(|nid| online_ids.contains(nid))
             })
             .and_then(|l| l.assigned_node_id.clone());
 

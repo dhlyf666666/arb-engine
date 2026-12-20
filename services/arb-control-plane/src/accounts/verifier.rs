@@ -151,29 +151,40 @@ impl AccountRegistry {
         }
     }
 
-    /// 只读验证已启用的实盘和测试网账户，跳过刚保存或手动验证过的账户。
-    pub async fn refresh_credential_access(&self, account_id: &str) {
-        const MIN_CHECK_INTERVAL_MS: i64 = 60_000;
-        let Some(acc) = self.get(account_id) else {
-            return;
-        };
+    /// 只读验证单个已启用的主网或测试网账户密钥并更新核验状态，返回脱敏验证报告（不含任何私钥明文）。
+    pub async fn verify_account_credential_report(
+        &self,
+        account_id: &str,
+    ) -> Option<crate::execution::live::CredentialVerifyReport> {
+        let acc = self.get(account_id)?;
         let active = acc.enabled && acc.environment != AccountEnvironment::LocalPaper;
         if !active || !acc.has_api_credentials() {
-            return;
+            return None;
         }
         let checked_at_ms = Utc::now().timestamp_millis();
-        if let Some(previous) = acc.credential_access {
-            if checked_at_ms - previous.checked_at_ms < MIN_CHECK_INTERVAL_MS {
-                return;
-            }
-        }
         let mut access = CredentialAccess {
             authenticated: false,
             checked_at_ms,
         };
         let Ok((key, secret, passphrase)) = self.decrypt_account_snapshot(&acc) else {
             self.update_credential_verify_status(&acc, access, None);
-            return;
+            return Some(crate::execution::live::CredentialVerifyReport {
+                exchange: acc.exchange,
+                environment: if acc.environment == AccountEnvironment::ExchangeTestnet {
+                    "exchange_testnet".to_string()
+                } else {
+                    "mainnet".to_string()
+                },
+                authenticated: false,
+                spot_ready: false,
+                perp_ready: false,
+                withdraw_enabled_warning: false,
+                latency_ms: 0,
+                balance_summary: String::new(),
+                balances: std::collections::HashMap::new(),
+                summary: "凭据解密失败".to_string(),
+                detail: "无法使用当前 ARB_MASTER_KEY 解密已存储的交易所凭据".to_string(),
+            });
         };
         let query = WalletBalanceQuery {
             exchange: acc.exchange,
@@ -194,6 +205,26 @@ impl AccountRegistry {
                 .authenticated
                 .then_some(report.withdraw_enabled_warning),
         );
+        Some(report)
+    }
+
+    /// 只读验证已启用的实盘和测试网账户，跳过刚保存或手动验证过的账户。
+    pub async fn refresh_credential_access(&self, account_id: &str) {
+        const MIN_CHECK_INTERVAL_MS: i64 = 60_000;
+        let Some(acc) = self.get(account_id) else {
+            return;
+        };
+        let active = acc.enabled && acc.environment != AccountEnvironment::LocalPaper;
+        if !active || !acc.has_api_credentials() {
+            return;
+        }
+        let checked_at_ms = Utc::now().timestamp_millis();
+        if let Some(previous) = acc.credential_access {
+            if checked_at_ms - previous.checked_at_ms < MIN_CHECK_INTERVAL_MS {
+                return;
+            }
+        }
+        let _ = self.verify_account_credential_report(account_id).await;
     }
 
     /// 执行零下单鉴权与余额核验，并针对 OKX / Bybit / Hyperliquid 补充探测真实 API 提币权限位（Binance 已在 `verify_exchange_credentials` 内探测 `enableWithdrawals`）。

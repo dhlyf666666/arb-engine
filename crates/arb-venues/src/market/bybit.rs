@@ -26,7 +26,7 @@ const BYBIT_INITIAL_BACKOFF_SECS: u64 = 3;
 const BYBIT_MAX_BACKOFF_SECS: u64 = 60;
 const BYBIT_PING_INTERVAL_SECS: u64 = 15;
 const BYBIT_SEND_TIMEOUT_SECS: u64 = 5;
-const BYBIT_EXPORT_DEPTH: usize = 5;
+const BYBIT_MAX_EXPORT_DEPTH: usize = 50;
 
 /// 本地维护的 Bybit V5 增量订单簿镜像（严格校验 `u == last_u + 1` 连续性，支持 `snapshot` 与 `u == 1` 撮合重置及交叉盘断路重同步）。
 #[derive(Default)]
@@ -201,12 +201,13 @@ pub fn build_bybit_symbol_lookup(
     map
 }
 
-/// Bybit 单帧解析上下文（收敛市场类型、映射表、存储与时间戳入参）。
+/// Bybit 单帧解析上下文（收敛市场类型、映射表、存储、时间戳与导出深度上限入参）。
 pub struct BybitIngestContext<'a> {
     pub instrument: InstrumentType,
     pub symbol_map: &'a HashMap<String, String>,
     pub store: &'a MarketStore,
     pub now_ms: i64,
+    pub export_depth: usize,
 }
 
 /// 零拷贝解析单帧 Bybit V5 推送报文（支持免 VIP `10ms` `orderbook.1`、`orderbook.50` 与 `tickers`）。
@@ -243,6 +244,7 @@ pub fn ingest_bybit_ws_frame_with_outcome(
         symbol_map: ctx.symbol_map,
         store: ctx.store,
         now_ms: eff_ts,
+        export_depth: ctx.export_depth,
     };
     if topic.starts_with("orderbook.1.") {
         return if apply_bybit_l1_bbo(data.get(), &eff_ctx) {
@@ -353,7 +355,7 @@ fn apply_bybit_l50_book(
         }
         BybitBookApplyOutcome::Applied => {}
     }
-    let (bids, asks) = entry.top_levels(BYBIT_EXPORT_DEPTH);
+    let (bids, asks) = entry.top_levels(ctx.export_depth.clamp(1, BYBIT_MAX_EXPORT_DEPTH));
     if bids.is_empty() || asks.is_empty() {
         ctx.store.invalidate_book(
             ExchangeId::Bybit,
@@ -448,7 +450,16 @@ struct BybitSessionSpec<'a> {
     symbols: &'a [String],
     instrument: InstrumentType,
     symbol_map: &'a HashMap<String, String>,
-    include_l2_depth: bool,
+    depth_tier: crate::subscription::DepthTier,
+}
+
+fn bybit_export_depth_for(tier: crate::subscription::DepthTier) -> usize {
+    match tier {
+        crate::subscription::DepthTier::Bbo => 1,
+        crate::subscription::DepthTier::L2Top5 => 5,
+        crate::subscription::DepthTier::L2Top20
+        | crate::subscription::DepthTier::L2Incremental50 => BYBIT_MAX_EXPORT_DEPTH,
+    }
 }
 
 /// 启动 Bybit V5 低延迟公开行情流（默认纯 BBO `orderbook.1` + 资金费 `tickers`，绝不隐式订阅 `orderbook.50`）。
@@ -459,16 +470,24 @@ pub async fn run_bybit_feed(
     store: MarketStore,
     shutdown: watch::Receiver<bool>,
 ) {
-    run_bybit_feed_with_depth(cfg, symbols, instrument, false, store, shutdown).await;
+    run_bybit_feed_with_depth(
+        cfg,
+        symbols,
+        instrument,
+        crate::subscription::DepthTier::Bbo,
+        store,
+        shutdown,
+    )
+    .await;
 }
 
-/// 按显式深度模式启动 Bybit V5 低延迟公开行情流：仅当 `include_l2_depth == true` 时附加 `orderbook.50` 深度。
+/// 按显式深度档位启动 Bybit V5 低延迟公开行情流：`L2Top5` 导出前 5 档，`L2Top20`/`L2Incremental50` 导出全量 50 档。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bybit_feed_with_depth(
     cfg: ExchangeEndpointConfig,
     symbols: Vec<String>,
     instrument: InstrumentType,
-    include_l2_depth: bool,
+    depth_tier: crate::subscription::DepthTier,
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -482,7 +501,7 @@ pub async fn run_bybit_feed_with_depth(
         symbols: &symbols,
         instrument,
         symbol_map: &symbol_map,
-        include_l2_depth,
+        depth_tier,
     };
 
     let mut backoff_secs = BYBIT_INITIAL_BACKOFF_SECS;
@@ -535,7 +554,7 @@ async fn connect_bybit_once(
     for sym in spec.symbols {
         let ex_sym = to_exchange_symbol(ExchangeId::Bybit, sym, spec.instrument);
         let mut sub_args = vec![format!("orderbook.1.{}", ex_sym)];
-        if spec.include_l2_depth {
+        if spec.depth_tier > crate::subscription::DepthTier::Bbo {
             sub_args.push(format!("orderbook.50.{}", ex_sym));
         }
         if spec.instrument == InstrumentType::Perp {
@@ -587,6 +606,7 @@ async fn connect_bybit_once(
                             symbol_map: spec.symbol_map,
                             store,
                             now_ms,
+                            export_depth: bybit_export_depth_for(spec.depth_tier),
                         };
                         if let BybitIngestOutcome::NeedResubscribe(ex_sym) =
                             ingest_bybit_ws_frame_with_outcome(&text, &ctx, &mut books)
@@ -598,7 +618,7 @@ async fn connect_bybit_once(
                                 "Bybit orderbook sequence gap or crossed book detected; invalidating book and resubscribing fresh snapshot"
                             );
                             let mut topics = vec![format!("orderbook.1.{}", ex_sym)];
-                            if spec.include_l2_depth {
+                            if spec.depth_tier > crate::subscription::DepthTier::Bbo {
                                 topics.push(format!("orderbook.50.{}", ex_sym));
                             }
                             tokio::time::timeout(
@@ -646,6 +666,7 @@ mod tests {
             symbol_map: &symbol_map,
             store: &store,
             now_ms,
+            export_depth: 50,
         };
 
         let snap = json!({
@@ -725,6 +746,7 @@ mod tests {
             symbol_map: &symbol_map,
             store: &store,
             now_ms,
+            export_depth: 50,
         };
 
         let snap_ticker = json!({

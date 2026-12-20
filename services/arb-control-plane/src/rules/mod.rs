@@ -27,8 +27,15 @@ type HmacSha256 = Hmac<Sha256>;
 
 const REPORT_SEAL_KEY_STATE_KEY: &str = "validation_report_seal_key_enc";
 const MAX_VALIDATION_FOLDS: usize = 12;
-const MAX_VALIDATION_DATASET_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_VALIDATION_TICKS: usize = 250_000;
+const MAX_VALIDATION_DATASET_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_VALIDATION_TICKS: usize = 2_500_000;
+
+/// 受控数据集可选元信息文件（`dataset_meta.json`），用于显式声明归档数据保真度；缺省视为 `RawL2`。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlledDatasetMeta {
+    data_fidelity: arb_types::DataFidelity,
+}
 
 /// P0-4 服务端受控原始 L2 验证运行请求（杜绝外部提交自填统计 JSON；名义区间与持有期边界严格由实际 OOS 成交样本推导）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,6 +594,8 @@ impl RuleAndInstanceEngine {
                 ) && !inst.pause_new_orders
                 {
                     inst.pause_new_orders = true;
+                    inst.pause_new_orders_cause =
+                        Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
                     inst.version = inst.version.max(1).saturating_add(1);
                     changed.push(inst.clone());
                 }
@@ -689,10 +698,11 @@ impl RuleAndInstanceEngine {
             "ApprovedModelRecord has empty model_hash or model_id"
         );
         anyhow::ensure!(
-            rec.data_fidelity == arb_types::DataFidelity::RawL2,
-            "ApprovedModelRecord '{}' has non-RawL2 data_fidelity {:?}",
+            rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm),
+            "ApprovedModelRecord '{}' has non-promotable data_fidelity {:?} for {:?}",
             rec.model_hash,
-            rec.data_fidelity
+            rec.data_fidelity,
+            rec.algorithm
         );
         let report_id = rec
             .validation_report_id
@@ -739,7 +749,9 @@ impl RuleAndInstanceEngine {
             rec.model_hash,
             report_id
         );
-        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior {
+        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior
+            || rec.data_fidelity.requires_canary_stage_cap()
+        {
             let cost_exp = vs
                 .cost_version_valid_until(&rec.cost_model_version)
                 .ok_or_else(|| {
@@ -867,6 +879,8 @@ impl RuleAndInstanceEngine {
                             let valid = vs.get_model(mh).is_some_and(|m| !m.revoked);
                             if !valid {
                                 inst.pause_new_orders = true;
+                                inst.pause_new_orders_cause =
+                                    Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
                                 inst.version = inst.version.max(1).saturating_add(1);
                                 changed.push(inst.clone());
                             }
@@ -1066,15 +1080,40 @@ impl RuleAndInstanceEngine {
         self.verify_report_provenance_seal_against_store(report, &vs)
     }
 
-    /// 从受控 `raw_l2_datasets_root/<ds_name>` 安全加载并校验全部原始多档 L2 JSONL 分片（供验证运行与冷启动先验成本表共用）。
-    fn load_controlled_raw_l2_dataset(
+    /// 流式读取受控 `raw_l2_datasets_root/<ds_name>` 下的原始多档 L2 / 交易所归档 JSONL(.gz) 分片，
+    /// 逐行校验并回调消费，避免整文件解压缓冲与全量驻留内存造成 OOM。
+    fn stream_controlled_dataset_ticks<F>(
         &self,
         ds_name: &str,
+        mut on_tick: F,
     ) -> anyhow::Result<(
+        arb_types::DataFidelity,
         Vec<arb_types::DatasetShardDigest>,
         String,
-        Vec<arb_strategy::backtest::HistoricalMarketTick>,
-    )> {
+        u64,
+    )>
+    where
+        F: FnMut(arb_strategy::backtest::HistoricalMarketTick),
+    {
+        use std::io::{BufRead, BufReader, Read};
+
+        struct Sha256Reader<R: Read> {
+            inner: R,
+            hasher: Sha256,
+            byte_len: u64,
+        }
+
+        impl<R: Read> Read for Sha256Reader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n > 0 {
+                    self.hasher.update(&buf[..n]);
+                    self.byte_len = self.byte_len.saturating_add(n as u64);
+                }
+                Ok(n)
+            }
+        }
+
         anyhow::ensure!(
             !ds_name.is_empty()
                 && !ds_name.contains('/')
@@ -1104,27 +1143,40 @@ impl RuleAndInstanceEngine {
             "dataset path escapes controlled raw_l2_datasets_root"
         );
 
+        let meta_path = canonical_dir.join("dataset_meta.json");
+        let data_fidelity = if meta_path.is_file() {
+            let meta_bytes = std::fs::read(&meta_path)?;
+            let meta: ControlledDatasetMeta = serde_json::from_slice(&meta_bytes)
+                .map_err(|e| anyhow::anyhow!("invalid dataset_meta.json in '{}': {}", ds_name, e))?;
+            meta.data_fidelity
+        } else {
+            arb_types::DataFidelity::RawL2
+        };
+
         let mut shard_paths: Vec<PathBuf> = std::fs::read_dir(&canonical_dir)?
             .filter_map(|e| e.ok().map(|de| de.path()))
             .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                if !p.is_file() {
+                    return false;
+                }
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                name.to_ascii_lowercase().ends_with(".jsonl")
+                    || name.to_ascii_lowercase().ends_with(".jsonl.gz")
             })
             .collect();
         shard_paths.sort();
         anyhow::ensure!(
             !shard_paths.is_empty(),
-            "dataset '{}' contains zero *.jsonl raw L2 shards",
+            "dataset '{}' contains zero *.jsonl / *.jsonl.gz shards",
             ds_name
         );
 
         let mut dataset_shards = Vec::with_capacity(shard_paths.len());
-        let mut all_ticks: Vec<arb_strategy::backtest::HistoricalMarketTick> = Vec::new();
+        let mut total_ticks = 0u64;
         let mut total_dataset_bytes = 0u64;
         let mut manifest_hasher = Sha256::new();
         manifest_hasher.update(b"arb_dataset_manifest_v1:");
+        let mut line_buf = String::with_capacity(4096);
 
         for shard_path in &shard_paths {
             let file_name = shard_path
@@ -1141,32 +1193,46 @@ impl RuleAndInstanceEngine {
                 total_dataset_bytes,
                 MAX_VALIDATION_DATASET_BYTES
             );
-            let bytes = std::fs::read(shard_path)?;
-            let mut file_hasher = Sha256::new();
-            file_hasher.update(&bytes);
-            let shard_sha = format!("sha256:{}", hex::encode(file_hasher.finalize()));
-            manifest_hasher.update(file_name.as_bytes());
-            manifest_hasher.update(b":");
-            manifest_hasher.update(shard_sha.as_bytes());
-            manifest_hasher.update(b"\n");
 
-            let text = std::str::from_utf8(&bytes).map_err(|e| {
-                anyhow::anyhow!("shard '{}' is not valid UTF-8: {}", file_name, e)
-            })?;
+            let file = std::fs::File::open(shard_path)?;
+            let mut sha_reader = Sha256Reader {
+                inner: file,
+                hasher: Sha256::new(),
+                byte_len: 0,
+            };
+            let is_gz = file_name.to_ascii_lowercase().ends_with(".gz");
+            let mut reader: Box<dyn BufRead> = if is_gz {
+                Box::new(BufReader::with_capacity(
+                    256 * 1024,
+                    flate2::read::GzDecoder::new(&mut sha_reader),
+                ))
+            } else {
+                Box::new(BufReader::with_capacity(256 * 1024, &mut sha_reader))
+            };
+
             let mut tick_count = 0u64;
             let mut min_ts = i64::MAX;
             let mut max_ts = i64::MIN;
-            for (line_no, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
+            let mut line_no = 0usize;
+            loop {
+                line_buf.clear();
+                let n = reader.read_line(&mut line_buf).map_err(|e| {
+                    anyhow::anyhow!("failed to stream shard '{}': {}", file_name, e)
+                })?;
+                if n == 0 {
+                    break;
+                }
+                line_no += 1;
+                let trimmed = line_buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let tick: arb_strategy::backtest::HistoricalMarketTick =
+                let mut tick: arb_strategy::backtest::HistoricalMarketTick =
                     serde_json::from_str(trimmed).map_err(|e| {
                         anyhow::anyhow!(
-                            "failed to parse RawL2 tick in '{}:{}': {}",
+                            "failed to parse tick in '{}:{}': {}",
                             file_name,
-                            line_no + 1,
+                            line_no,
                             e
                         )
                     })?;
@@ -1180,33 +1246,49 @@ impl RuleAndInstanceEngine {
                     && tick.sell_ask > tick.sell_bid;
                 anyhow::ensure!(
                     valid_l2,
-                    "shard '{}:{}' fails strict RawL2 multi-level depth check (buy_bids={}, buy_asks={}, sell_bids={}, sell_asks={})",
+                    "shard '{}:{}' fails strict multi-level depth check (buy_bids={}, buy_asks={}, sell_bids={}, sell_asks={})",
                     file_name,
-                    line_no + 1,
+                    line_no,
                     tick.buy_bids_l2.len(),
                     tick.buy_asks_l2.len(),
                     tick.sell_bids_l2.len(),
                     tick.sell_asks_l2.len()
                 );
+                tick.symbol.shrink_to_fit();
+                tick.buy_bids_l2.shrink_to_fit();
+                tick.buy_asks_l2.shrink_to_fit();
+                tick.sell_bids_l2.shrink_to_fit();
+                tick.sell_asks_l2.shrink_to_fit();
+
                 min_ts = min_ts.min(tick.timestamp_ms);
                 max_ts = max_ts.max(tick.timestamp_ms);
                 tick_count += 1;
+                total_ticks += 1;
                 anyhow::ensure!(
-                    all_ticks.len() < MAX_VALIDATION_TICKS,
+                    total_ticks <= MAX_VALIDATION_TICKS as u64,
                     "dataset '{}' exceeds maximum tick cap ({})",
                     ds_name,
                     MAX_VALIDATION_TICKS
                 );
-                all_ticks.push(tick);
+                on_tick(tick);
             }
+            drop(reader);
+            // 确保文件末尾余留字节全部纳入 SHA-256（如 gzip footer）。
+            let mut drain = [0u8; 4096];
+            while sha_reader.read(&mut drain)? > 0 {}
             anyhow::ensure!(
                 tick_count > 0,
-                "shard '{}' contains zero RawL2 ticks",
+                "shard '{}' contains zero ticks",
                 file_name
             );
+            let shard_sha = format!("sha256:{}", hex::encode(sha_reader.hasher.finalize()));
+            manifest_hasher.update(file_name.as_bytes());
+            manifest_hasher.update(b":");
+            manifest_hasher.update(shard_sha.as_bytes());
+            manifest_hasher.update(b"\n");
             dataset_shards.push(arb_types::DatasetShardDigest {
                 file_name,
-                byte_len: bytes.len() as u64,
+                byte_len: sha_reader.byte_len,
                 sha256: shard_sha,
                 tick_count,
                 min_ts_ms: min_ts,
@@ -1214,10 +1296,34 @@ impl RuleAndInstanceEngine {
             });
         }
 
-        all_ticks.sort_by_key(|t| t.timestamp_ms);
         let dataset_manifest_sha256 =
             format!("sha256:{}", hex::encode(manifest_hasher.finalize()));
-        Ok((dataset_shards, dataset_manifest_sha256, all_ticks))
+        Ok((
+            data_fidelity,
+            dataset_shards,
+            dataset_manifest_sha256,
+            total_ticks,
+        ))
+    }
+
+    /// 从受控 `raw_l2_datasets_root/<ds_name>` 安全加载并校验全部原始多档 L2 / 交易所归档 JSONL(.gz) 分片。
+    fn load_controlled_raw_l2_dataset(
+        &self,
+        ds_name: &str,
+    ) -> anyhow::Result<(
+        arb_types::DataFidelity,
+        Vec<arb_types::DatasetShardDigest>,
+        String,
+        Vec<arb_strategy::backtest::HistoricalMarketTick>,
+    )> {
+        let mut all_ticks: Vec<arb_strategy::backtest::HistoricalMarketTick> = Vec::new();
+        let (data_fidelity, dataset_shards, dataset_manifest_sha256, _total_ticks) =
+            self.stream_controlled_dataset_ticks(ds_name, |tick| {
+                all_ticks.push(tick);
+            })?;
+        all_ticks.sort_by_key(|t| t.timestamp_ms);
+        all_ticks.shrink_to_fit();
+        Ok((data_fidelity, dataset_shards, dataset_manifest_sha256, all_ticks))
     }
 
     /// 方案 A：由控制面服务端基于受控原始多档 L2 数据集 + VIP0 公开费率下限自动计算并签封冷启动保守先验成本表：
@@ -1253,189 +1359,201 @@ impl RuleAndInstanceEngine {
             );
         }
 
-        let (_shards, dataset_manifest_sha256, all_ticks) =
-            self.load_controlled_raw_l2_dataset(req.dataset_name.trim())?;
         let mult = req.conservative_multiplier;
         let canary_buckets = [
             (arb_types::NotionalBucket::Micro25, dec!(50)),
             (arb_types::NotionalBucket::Small100, dec!(250)),
         ];
 
-        let mut prev_bbo: HashMap<(ExchangeId, String, InstrumentType), (Decimal, Decimal)> =
+        let mut prev_bbo: HashMap<(ExchangeId, String, InstrumentType), (i64, Decimal, Decimal)> =
             HashMap::new();
-        let mut obs: Vec<arb_types::CostObservation> = Vec::new();
+        let mut obs_builder = arb_types::EmpiricalCostTableBuilder::new();
 
-        for tick in &all_ticks {
-            let sym = tick.symbol.trim().to_ascii_uppercase();
-            let fx_base_bps = if sym.ends_with("/USDT") {
-                dec!(0.5)
-            } else {
-                dec!(1.5)
-            };
-            let mut books_to_sample = vec![(
-                tick.buy_exchange,
-                tick.buy_instrument,
-                &tick.buy_bids_l2,
-                &tick.buy_asks_l2,
-            )];
-            if (tick.sell_exchange, tick.sell_instrument)
-                != (tick.buy_exchange, tick.buy_instrument)
-            {
-                books_to_sample.push((
-                    tick.sell_exchange,
-                    tick.sell_instrument,
-                    &tick.sell_bids_l2,
-                    &tick.sell_asks_l2,
-                ));
-            }
-            for (ex, inst, bids_l2, asks_l2) in books_to_sample {
-                let mut snap = arb_types::OrderBookSnapshot {
-                    exchange: ex,
-                    symbol: sym.clone(),
-                    instrument: inst,
-                    bids: bids_l2.clone(),
-                    asks: asks_l2.clone(),
-                    timestamp_ms: tick.timestamp_ms,
-                    sequence: 0,
-                    source: arb_types::FeedSource::Simulated,
+        let (_fidelity, _shards, dataset_manifest_sha256, total_ticks) =
+            self.stream_controlled_dataset_ticks(req.dataset_name.trim(), |tick| {
+                let sym = tick.symbol.trim().to_ascii_uppercase();
+                let fx_base_bps = if sym.ends_with("/USDT") {
+                    dec!(0.5)
+                } else {
+                    dec!(1.5)
                 };
-                snap.bids.sort_by(|a, b| b.price.cmp(&a.price));
-                snap.asks.sort_by(|a, b| a.price.cmp(&b.price));
-                let (Some(best_bid), Some(best_ask)) = (snap.best_bid(), snap.best_ask()) else {
-                    continue;
-                };
-                if best_bid.price <= Decimal::ZERO || best_ask.price <= best_bid.price {
-                    continue;
+                let mut books_to_sample = vec![(
+                    tick.buy_exchange,
+                    tick.buy_instrument,
+                    tick.buy_bids_l2,
+                    tick.buy_asks_l2,
+                )];
+                if (tick.sell_exchange, tick.sell_instrument)
+                    != (tick.buy_exchange, tick.buy_instrument)
+                {
+                    books_to_sample.push((
+                        tick.sell_exchange,
+                        tick.sell_instrument,
+                        tick.sell_bids_l2,
+                        tick.sell_asks_l2,
+                    ));
                 }
-                let mid = (best_bid.price + best_ask.price) / dec!(2);
-                let raw_half_spread_bps =
-                    ((best_ask.price - best_bid.price) / (dec!(2) * mid) * dec!(10000)).round_dp(4);
-
-                let bbo_key = (ex, sym.clone(), inst);
-                let (adv_buy_bps, adv_sell_bps) =
-                    if let Some((prev_bid, prev_ask)) = prev_bbo.get(&bbo_key).copied() {
-                        let up = (((best_ask.price - prev_ask) / mid) * dec!(10000))
-                            .max(Decimal::ZERO)
-                            .min(dec!(100))
-                            .round_dp(4);
-                        let dn = (((prev_bid - best_bid.price) / mid) * dec!(10000))
-                            .max(Decimal::ZERO)
-                            .min(dec!(100))
-                            .round_dp(4);
-                        (up, dn)
-                    } else {
-                        (dec!(1.0), dec!(1.0))
+                for (ex, inst, bids_l2, asks_l2) in books_to_sample {
+                    let mut snap = arb_types::OrderBookSnapshot {
+                        exchange: ex,
+                        symbol: sym.clone(),
+                        instrument: inst,
+                        bids: bids_l2,
+                        asks: asks_l2,
+                        timestamp_ms: tick.timestamp_ms,
+                        sequence: 0,
+                        source: arb_types::FeedSource::Simulated,
                     };
-                prev_bbo.insert(bbo_key, (best_bid.price, best_ask.price));
+                    snap.bids.sort_by(|a, b| b.price.cmp(&a.price));
+                    snap.asks.sort_by(|a, b| a.price.cmp(&b.price));
+                    let (Some(best_bid), Some(best_ask)) = (snap.best_bid(), snap.best_ask())
+                    else {
+                        continue;
+                    };
+                    if best_bid.price <= Decimal::ZERO || best_ask.price <= best_bid.price {
+                        continue;
+                    }
+                    let mid = (best_bid.price + best_ask.price) / dec!(2);
+                    let raw_half_spread_bps =
+                        ((best_ask.price - best_bid.price) / (dec!(2) * mid) * dec!(10000))
+                            .round_dp(4);
 
-                let taker_fee_floor = arb_types::vip0_public_fee_floor_bps(
-                    ex,
-                    inst,
-                    crate::types::OrderType::IocLimit,
-                )
-                .max(sys_cfg.exchanges.taker_fee_rate(ex, inst) * dec!(10000));
-                let maker_fee_floor = arb_types::vip0_public_fee_floor_bps(
-                    ex,
-                    inst,
-                    crate::types::OrderType::PostOnly,
-                )
-                .max(sys_cfg.exchanges.maker_fee_rate(ex, inst) * dec!(10000))
-                .max(Decimal::ZERO);
+                    let bbo_key = (ex, sym.clone(), inst);
+                    let (adv_buy_bps, adv_sell_bps) =
+                        if let Some((prev_ts_ms, prev_bid, prev_ask)) =
+                            prev_bbo.get(&bbo_key).copied()
+                        {
+                            // 将跨粗粒度归档 K 线（dt_ms > 1s）的原始价格漂移按布朗运动平方根时间法则
+                            // 折算至 1,000ms 执行延迟尺度；RawL2（dt_ms <= 1s）保持 1.0 原值不变。
+                            let dt_ms = tick.timestamp_ms.saturating_sub(prev_ts_ms);
+                            let horizon_scale = if dt_ms > 1_000 {
+                                let s = (1_000.0 / (dt_ms as f64)).sqrt().clamp(0.015, 1.0);
+                                Decimal::from_f64_retain(s).unwrap_or(Decimal::ONE)
+                            } else {
+                                Decimal::ONE
+                            };
+                            let up = (((best_ask.price - prev_ask) / mid) * dec!(10000))
+                                .max(Decimal::ZERO)
+                                .min(dec!(100))
+                                * horizon_scale;
+                            let dn = (((prev_bid - best_bid.price) / mid) * dec!(10000))
+                                .max(Decimal::ZERO)
+                                .min(dec!(100))
+                                * horizon_scale;
+                            (up.round_dp(4), dn.round_dp(4))
+                        } else {
+                            (dec!(1.0), dec!(1.0))
+                        };
+                    prev_bbo.insert(bbo_key, (tick.timestamp_ms, best_bid.price, best_ask.price));
 
-                for (bucket, bucket_upper_usd) in canary_buckets {
-                    let qty = (bucket_upper_usd / mid).max(dec!(0.00000001));
-                    for side in [crate::types::Side::Buy, crate::types::Side::Sell] {
-                        let raw_vwap_impact = match side {
-                            crate::types::Side::Buy => snap
-                                .vwap_buy_base(qty)
-                                .map(|f| {
-                                    (((f.avg_price - best_ask.price) / mid) * dec!(10000))
-                                        .max(Decimal::ZERO)
-                                })
-                                .unwrap_or_else(|| {
-                                    let worst = snap
-                                        .asks
-                                        .last()
-                                        .map(|w| w.price)
-                                        .unwrap_or(best_ask.price);
-                                    (((worst - best_ask.price) / mid) * dec!(10000))
-                                        .max(Decimal::ZERO)
-                                        + dec!(10.0)
-                                }),
-                            crate::types::Side::Sell => snap
-                                .vwap_sell_base(qty)
-                                .map(|f| {
-                                    (((best_bid.price - f.avg_price) / mid) * dec!(10000))
-                                        .max(Decimal::ZERO)
-                                })
-                                .unwrap_or_else(|| {
-                                    let worst = snap
-                                        .bids
-                                        .last()
-                                        .map(|w| w.price)
-                                        .unwrap_or(best_bid.price);
-                                    (((best_bid.price - worst) / mid) * dec!(10000))
-                                        .max(Decimal::ZERO)
-                                        + dec!(10.0)
-                                }),
-                        };
-                        let adv_move = match side {
-                            crate::types::Side::Buy => adv_buy_bps,
-                            crate::types::Side::Sell => adv_sell_bps,
-                        };
-                        // 1. IocLimit 吃单保守先验观测
-                        obs.push(arb_types::CostObservation {
-                            key: arb_types::CostBucketKey::new(
-                                ex,
-                                &sym,
-                                inst,
-                                side,
-                                crate::types::OrderType::IocLimit,
-                                bucket,
-                            ),
-                            timestamp_ms: tick.timestamp_ms,
-                            explicit_fee_bps: (taker_fee_floor * mult).round_dp(4),
-                            half_spread_bps: (raw_half_spread_bps * mult).round_dp(4),
-                            vwap_impact_bps: (raw_vwap_impact * mult).round_dp(4),
-                            realization_slippage_bps: (adv_move.max(dec!(1.0)) * mult).round_dp(4),
-                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
-                        });
-                        // 2. PostOnly 被动挂单保守先验观测（计入逆向选择扫穿与最小步长损耗）
-                        obs.push(arb_types::CostObservation {
-                            key: arb_types::CostBucketKey::new(
-                                ex,
-                                &sym,
-                                inst,
-                                side,
-                                crate::types::OrderType::PostOnly,
-                                bucket,
-                            ),
-                            timestamp_ms: tick.timestamp_ms,
-                            explicit_fee_bps: (maker_fee_floor * mult).round_dp(4),
-                            half_spread_bps: Decimal::ZERO,
-                            vwap_impact_bps: (raw_half_spread_bps
-                                .max(adv_move)
-                                .max(dec!(2.0))
-                                * mult)
-                                .round_dp(4),
-                            realization_slippage_bps: (dec!(0.5) * mult).round_dp(4),
-                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
-                        });
+                    let taker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                        ex,
+                        inst,
+                        crate::types::OrderType::IocLimit,
+                    )
+                    .max(sys_cfg.exchanges.taker_fee_rate(ex, inst) * dec!(10000));
+                    let maker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                        ex,
+                        inst,
+                        crate::types::OrderType::PostOnly,
+                    )
+                    .max(sys_cfg.exchanges.maker_fee_rate(ex, inst) * dec!(10000))
+                    .max(Decimal::ZERO);
+
+                    for (bucket, bucket_upper_usd) in canary_buckets {
+                        let qty = (bucket_upper_usd / mid).max(dec!(0.00000001));
+                        for side in [crate::types::Side::Buy, crate::types::Side::Sell] {
+                            let raw_vwap_impact = match side {
+                                crate::types::Side::Buy => snap
+                                    .vwap_buy_base(qty)
+                                    .map(|f| {
+                                        (((f.avg_price - best_ask.price) / mid) * dec!(10000))
+                                            .max(Decimal::ZERO)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        let worst = snap
+                                            .asks
+                                            .last()
+                                            .map(|w| w.price)
+                                            .unwrap_or(best_ask.price);
+                                        (((worst - best_ask.price) / mid) * dec!(10000))
+                                            .max(Decimal::ZERO)
+                                            + dec!(10.0)
+                                    }),
+                                crate::types::Side::Sell => snap
+                                    .vwap_sell_base(qty)
+                                    .map(|f| {
+                                        (((best_bid.price - f.avg_price) / mid) * dec!(10000))
+                                            .max(Decimal::ZERO)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        let worst = snap
+                                            .bids
+                                            .last()
+                                            .map(|w| w.price)
+                                            .unwrap_or(best_bid.price);
+                                        (((best_bid.price - worst) / mid) * dec!(10000))
+                                            .max(Decimal::ZERO)
+                                            + dec!(10.0)
+                                    }),
+                            };
+                            let adv_move = match side {
+                                crate::types::Side::Buy => adv_buy_bps,
+                                crate::types::Side::Sell => adv_sell_bps,
+                            };
+                            // 1. IocLimit 吃单保守先验观测
+                            obs_builder.push(&arb_types::CostObservation {
+                                key: arb_types::CostBucketKey::new(
+                                    ex,
+                                    &sym,
+                                    inst,
+                                    side,
+                                    crate::types::OrderType::IocLimit,
+                                    bucket,
+                                ),
+                                timestamp_ms: tick.timestamp_ms,
+                                explicit_fee_bps: (taker_fee_floor * mult).round_dp(4),
+                                half_spread_bps: (raw_half_spread_bps * mult).round_dp(4),
+                                vwap_impact_bps: (raw_vwap_impact * mult).round_dp(4),
+                                realization_slippage_bps: (adv_move.max(dec!(1.0)) * mult)
+                                    .round_dp(4),
+                                fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                            });
+                            // 2. PostOnly 被动挂单保守先验观测（计入逆向选择扫穿与最小步长损耗）
+                            obs_builder.push(&arb_types::CostObservation {
+                                key: arb_types::CostBucketKey::new(
+                                    ex,
+                                    &sym,
+                                    inst,
+                                    side,
+                                    crate::types::OrderType::PostOnly,
+                                    bucket,
+                                ),
+                                timestamp_ms: tick.timestamp_ms,
+                                explicit_fee_bps: (maker_fee_floor * mult).round_dp(4),
+                                half_spread_bps: Decimal::ZERO,
+                                vwap_impact_bps: (raw_half_spread_bps
+                                    .max(adv_move)
+                                    .max(dec!(2.0))
+                                    * mult)
+                                    .round_dp(4),
+                                realization_slippage_bps: (dec!(0.5) * mult).round_dp(4),
+                                fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                            });
+                        }
                     }
                 }
-            }
-        }
+            })?;
 
-        let mut table = arb_types::EmpiricalCostTable::from_observations(
+        let mut table = obs_builder.finalize(
             version,
             req.valid_until_ms,
             arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
-            &obs,
         );
         table.provenance = Some(arb_types::CostTableProvenance {
             origin: arb_types::CostTableOrigin::ConservativePublicPrior,
             harvest_run_id: uuid::Uuid::new_v4(),
-            source_execution_count: all_ticks.len() as u64,
+            source_execution_count: total_ticks,
             source_execution_ids_sha256: dataset_manifest_sha256,
             harvested_at_ms: now_ms,
             conservative_multiplier: mult,
@@ -1510,8 +1628,25 @@ impl RuleAndInstanceEngine {
             );
         }
 
-        let (dataset_shards, dataset_manifest_sha256, all_ticks) =
+        let (data_fidelity, dataset_shards, dataset_manifest_sha256, all_ticks) =
             self.load_controlled_raw_l2_dataset(ds_name)?;
+        anyhow::ensure!(
+            data_fidelity.is_promotable_for_algorithm(req.algorithm),
+            "dataset '{}' fidelity {:?} is not permitted for algorithm {:?}",
+            ds_name,
+            data_fidelity,
+            req.algorithm
+        );
+        if data_fidelity.requires_canary_stage_cap() {
+            anyhow::ensure!(
+                req.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                "dataset '{}' fidelity {:?} only permits Canary validation notional <= ${} (got ${})",
+                ds_name,
+                data_fidelity,
+                arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                req.order_notional_usd
+            );
+        }
 
         // Fail-Closed: 核验经验成本表真实覆盖数据集全部观测腿与名义桶（杜绝仅检查首帧导致后续分片漏检）
         let mut observed_legs: BTreeSet<(ExchangeId, String, InstrumentType, crate::types::Side)> =
@@ -1581,6 +1716,17 @@ impl RuleAndInstanceEngine {
 
         let lab = arb_strategy::backtest::BacktestAndDecayLab::new();
         lab.bind_cost_table(cost_table.clone());
+        if req.algorithm == arb_types::AlgorithmId::QuantMlGbdt {
+            let pq_dir = std::env::var("ARB_QUANT_PARQUET_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/arbitrage/data-lake/feature_store"));
+            let trainer = arb_strategy::quant::ml_trainer::QuantAutoTrainer::from_env(pq_dir);
+            if trainer.active_model().is_some() {
+                lab.bind_ml_trainer(trainer);
+            }
+        }
         let bt_req = arb_strategy::backtest::BacktestRequest {
             symbol: req.symbol.clone(),
             archetype: req.algorithm.archetype_key().to_string(),
@@ -1595,7 +1741,7 @@ impl RuleAndInstanceEngine {
             req.algorithm,
             &all_ticks,
             &bt_req,
-            arb_types::DataFidelity::RawL2,
+            data_fidelity,
             req.folds,
             req.purge_ms,
             req.holdout_fraction,
@@ -1640,7 +1786,64 @@ impl RuleAndInstanceEngine {
         Ok(report)
     }
 
-    /// T4 登记已通过服务端受控原始 L2 验证的模型记录：
+    /// 只读诊断预检：在受控数据集上执行多折 Purged OOS 评估并返回完整指标（无论通过与否均不落盘、不签封）。
+    pub fn preview_validation_run(
+        &self,
+        req: ExecuteValidationRunRequest,
+        now_ms: i64,
+    ) -> anyhow::Result<arb_strategy::backtest::PurgedOosBlockValidationReport> {
+        let ds_name = req.dataset_name.trim();
+        let cost_table = self
+            .validation_store
+            .read()
+            .get_cost_table(req.cost_model_version.trim())
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cost_model_version '{}' not found",
+                    req.cost_model_version
+                )
+            })?;
+        cost_table
+            .validate_integrity(now_ms)
+            .map_err(|e| anyhow::anyhow!("EmpiricalCostTable integrity failed: {e}"))?;
+        let (data_fidelity, _shards, _manifest, all_ticks) =
+            self.load_controlled_raw_l2_dataset(ds_name)?;
+        let lab = arb_strategy::backtest::BacktestAndDecayLab::new();
+        lab.bind_cost_table(cost_table);
+        if req.algorithm == arb_types::AlgorithmId::QuantMlGbdt {
+            let pq_dir = std::env::var("ARB_QUANT_PARQUET_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/arbitrage/data-lake/feature_store"));
+            let trainer = arb_strategy::quant::ml_trainer::QuantAutoTrainer::from_env(pq_dir);
+            if trainer.active_model().is_some() {
+                lab.bind_ml_trainer(trainer);
+            }
+        }
+        let bt_req = arb_strategy::backtest::BacktestRequest {
+            symbol: req.symbol,
+            archetype: req.algorithm.archetype_key().to_string(),
+            initial_capital_usd: req.initial_capital_usd,
+            order_notional_usd: req.order_notional_usd,
+            min_net_spread_bps: req.min_net_spread_bps,
+            network_latency_ms: req.network_latency_ms,
+            fee_bps_per_leg: Decimal::ZERO,
+            ticks_count: all_ticks.len(),
+        };
+        Ok(lab.evaluate_purged_oos_block_validation(
+            req.algorithm,
+            &all_ticks,
+            &bt_req,
+            data_fidelity,
+            req.folds.max(4),
+            req.purge_ms,
+            req.holdout_fraction,
+        ))
+    }
+
+    /// T4 登记已通过服务端受控原始 L2 / 交易所归档验证的模型记录：
     /// 强制核验绑定报告的服务端 HMAC-SHA256 封条、数据集分片溯源、成本表摘要与全部晋级硬门禁，
     /// 并由服务端直接从报告覆写 OOS 统计字段、规模区间、白名单与多桶条件校准表（严格 append-only）。
     pub fn register_validation_model(
@@ -1653,8 +1856,10 @@ impl RuleAndInstanceEngine {
             "model_hash and model_id must be non-empty"
         );
         anyhow::ensure!(
-            rec.data_fidelity == arb_types::DataFidelity::RawL2,
-            "Only DataFidelity::RawL2 calibrated models may be registered for live admission"
+            rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm),
+            "Model data_fidelity {:?} is not permitted for algorithm {:?}",
+            rec.data_fidelity,
+            rec.algorithm
         );
         anyhow::ensure!(
             rec.valid_until_ms > now_ms,
@@ -1711,7 +1916,9 @@ impl RuleAndInstanceEngine {
         rec.sample_n = verified_report.oos_total_trades.min(u32::MAX as u64) as u32;
         rec.independent_clusters = verified_report.oos_independent_clusters;
         rec.calibration_bins = verified_report.calibration_bins.clone();
-        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior {
+        if rec.cost_table_origin == arb_types::CostTableOrigin::ConservativePublicPrior
+            || rec.data_fidelity.requires_canary_stage_cap()
+        {
             let cost_exp = self
                 .validation_store
                 .read()
@@ -1763,6 +1970,8 @@ impl RuleAndInstanceEngine {
             for inst in guard.values_mut() {
                 if inst.approved_model_hash.as_deref() == Some(model_hash) {
                     inst.pause_new_orders = true;
+                    inst.pause_new_orders_cause =
+                        Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
                     inst.version = inst.version.max(1).saturating_add(1);
                     frozen.push(inst.instance_id.clone());
                     list.push(inst.clone());
@@ -1869,9 +2078,11 @@ impl RuleAndInstanceEngine {
         };
         anyhow::ensure!(!rec.revoked, "Cannot bind revoked model '{}'", model_hash);
         anyhow::ensure!(
-            rec.data_fidelity == arb_types::DataFidelity::RawL2,
-            "Cannot bind non-RawL2 model '{}'",
-            model_hash
+            rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm),
+            "Cannot bind model '{}' with data_fidelity {:?} for algorithm {:?}",
+            model_hash,
+            rec.data_fidelity,
+            rec.algorithm
         );
         anyhow::ensure!(
             rec.valid_until_ms > now_ms && cost_exp > now_ms,
@@ -1886,7 +2097,8 @@ impl RuleAndInstanceEngine {
         );
         let is_public_prior = rec.cost_table_origin
             == arb_types::CostTableOrigin::ConservativePublicPrior
-            || cost_origin == arb_types::CostTableOrigin::ConservativePublicPrior;
+            || cost_origin == arb_types::CostTableOrigin::ConservativePublicPrior
+            || rec.data_fidelity.requires_canary_stage_cap();
         let updated = {
             let mut guard = self.instances.write();
             let inst = guard

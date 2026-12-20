@@ -37,9 +37,7 @@ use crate::market::store::MarketStore;
 use crate::oms::OmsAccountingEngine;
 use crate::persistence::ConfigManager;
 use crate::positions::PositionManager;
-use crate::quant::feature_store::QuantFeatureCollector;
 use crate::quant::strategy::QuantAlphaEngine;
-use crate::quant::FeatureStoreStatusSnapshot;
 use crate::risk::RiskEngine;
 use crate::runtime::{ClusterRuntime, LatencyStage};
 use crate::strategy::StrategyEngine;
@@ -90,7 +88,6 @@ pub struct WorkerExecutionNode {
     pub oms: OmsAccountingEngine,
     pub sim_controller: SimulationController,
     pub quant_engine: QuantAlphaEngine,
-    pub feature_collector: QuantFeatureCollector,
     pub cluster: ClusterRuntime,
     pub fencer: LeaseFencer,
     pub outbox: ResilientOutbox,
@@ -252,10 +249,6 @@ impl WorkerExecutionNode {
         store.attach_direct_router(cluster.clone(), Arc::clone(&ticks_processed));
 
         let quant_engine = QuantAlphaEngine::new();
-        let feature_collector = QuantFeatureCollector::from_env();
-        quant_engine.bind_auto_trainer(feature_collector.auto_trainer().clone());
-        quant_engine.bind_outcome_collector(feature_collector.clone());
-
         let needs_wal_gate =
             exec_wal.is_persistent() || !exec_wal.list_inflight_intents().is_empty();
 
@@ -275,7 +268,6 @@ impl WorkerExecutionNode {
             oms,
             sim_controller: SimulationController::new(),
             quant_engine,
-            feature_collector,
             cluster,
             fencer: LeaseFencer::new(),
             outbox: ResilientOutbox::new(2048),
@@ -979,26 +971,9 @@ impl WorkerExecutionNode {
         self.active_ws_streams.load(Ordering::Relaxed)
     }
 
-    /// 返回当前嵌入式列式 Parquet 特征库落盘状态、GBDT 自动训练状态与量化策略模拟验真战绩。
-    pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
-        let now_ms = Utc::now().timestamp_millis();
-        let (tracked, paper_stats) = self
-            .quant_engine
-            .paper_verification_snapshot(&self.store, now_ms);
-        self.feature_collector.status_snapshot(tracked, paper_stats)
-    }
-
-    /// 在后台独立低优线程立即强制刷盘并执行一次 GBDT 模型训练与样本外门禁热加载。
-    pub fn spawn_manual_quant_retrain(&self) {
-        let collector = self.feature_collector.clone();
-        let now_ms = Utc::now().timestamp_millis();
-        let _ = std::thread::Builder::new()
-            .name("worker-manual-gbdt".to_string())
-            .spawn(move || {
-                if let Err(err) = collector.trigger_manual_retrain(now_ms) {
-                    tracing::warn!(error = %err, "工作节点手动触发 GBDT 重训未完成");
-                }
-            });
+    /// 返回本节点当前无锁生效的 GBDT 模型代数（模型由 `arb-data-node` 训练并经管控面广播下发）。
+    pub fn active_gbdt_generation(&self) -> u64 {
+        self.quant_engine.active_gbdt_generation()
     }
 
     pub fn rebuild_shard_index(
@@ -1255,9 +1230,6 @@ impl WorkerExecutionNode {
         }
 
         self.outbox.drain_ingress_and_spawn_probes(false);
-        if let Err(err) = self.feature_collector.flush_sync() {
-            warn!(error = %err, "Parquet feature store flush on shutdown encountered warning");
-        }
     }
 
     /// 启动实盘执行引擎后台守护任务，并将 6 所私有实时账户流（`PrivateUserStreamHub`）桥接驱动至 `OrderFsmRegistry`！

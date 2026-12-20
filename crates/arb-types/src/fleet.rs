@@ -582,6 +582,12 @@ pub struct WorkerRuntimeConfigSync {
     /// 经样本外审计核准的模型与成本版本注册表快照（下发至工作节点供 T0 `entry_admission` 零网络核验）。
     #[serde(default)]
     pub validation_store: crate::admission::ValidationStore,
+    /// 由专职 `arb-data-node` 训练晋升并经管控面复核通过的全局最新 GBDT 模型代数。
+    #[serde(default)]
+    pub promoted_gbdt_generation: u64,
+    /// 由专职 `arb-data-node` 广播的全局最新 GBDT 模型序列化 JSON（工作节点纯内存无锁热切换，零本地落盘）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_gbdt_model_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

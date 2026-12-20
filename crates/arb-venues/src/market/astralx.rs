@@ -201,8 +201,8 @@ fn parse_astralx_ws_frame_fast(
                 return None;
             }
 
-            bids.truncate(20);
-            asks.truncate(20);
+            bids.truncate(50);
+            asks.truncate(50);
 
             let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
             Some(ParsedAstralxWsFrame::OrderBook(OrderBookSnapshot {

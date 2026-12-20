@@ -465,6 +465,17 @@ impl ArbitrageEngine {
                     ),
                 });
             } else if vh.live_pairs_count == 0 {
+                if is_control_plane
+                    && (self.fleet.has_online_worker_for_exchange(vh.exchange)
+                        || self
+                            .data_lake
+                            .has_online_data_node_for_exchange(
+                                vh.exchange,
+                                Utc::now().timestamp_millis(),
+                            ))
+                {
+                    continue;
+                }
                 let err_tail = vh.last_error.as_deref().unwrap_or("无实时盘口推送");
                 issues.push(DiagnosticIssue {
                     code: format!("feed_down_{}", vh.exchange.as_str()),

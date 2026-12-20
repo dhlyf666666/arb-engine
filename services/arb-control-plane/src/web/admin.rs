@@ -807,7 +807,11 @@ pub async fn close_all_positions_handler(
             if inst.enabled && inst.stage != crate::rules::InstanceLifecycleStage::ShadowPaper {
                 let _ = engine
                     .rule_engine
-                    .set_instance_pause_new_orders(&inst.instance_id, true);
+                    .set_instance_pause_new_orders_with_cause(
+                        &inst.instance_id,
+                        true,
+                        Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+                    );
             }
         }
         let dispatched = engine.fleet.enqueue_unwind_all_workers(

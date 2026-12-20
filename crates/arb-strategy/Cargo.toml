@@ -11,6 +11,7 @@ arb-runtime = { workspace = true }
 arb-config = { workspace = true }
 arb-state = { workspace = true }
 anyhow = { workspace = true }
+arc-swap = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }

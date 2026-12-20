@@ -414,7 +414,7 @@ impl WorkerExecutionNode {
             Vec::new()
         };
         let quant_universe = self.build_quant_universe(active_leases_opt, &cfg.symbols);
-        if let Some((feature_snaps, quant_signals)) = self.quant_engine.poll_cycle_with_specs(
+        if let Some((_feature_snaps, quant_signals)) = self.quant_engine.poll_cycle_with_specs(
             &quant_universe,
             &self.store,
             &cfg.exchanges,
@@ -422,8 +422,6 @@ impl WorkerExecutionNode {
             Some(&spec_adapter),
             now_ms,
         ) {
-            self.feature_collector
-                .ingest_snapshots(&feature_snaps, now_ms);
             opps.extend(quant_signals);
         }
         if let Some(leases) = active_leases_opt {
@@ -464,13 +462,21 @@ impl WorkerExecutionNode {
             return fallback_symbols.to_vec();
         };
         let mut syms = Vec::new();
+        let mut has_quant_lease = false;
         for lease in leases.iter().filter(|l| l.enabled) {
+            if lease.archetype_key.starts_with("quant_") {
+                has_quant_lease = true;
+            }
             for sym in &lease.symbols {
                 let is_usd_stable = sym.ends_with("/USDT") || sym.ends_with("/USDC");
                 if is_usd_stable && !syms.contains(sym) {
                     syms.push(sym.clone());
                 }
             }
+        }
+        // 量化因子扫描自动纳入 BTC/USDT 作为大盘动量参考基准（仅读取特征，受租约白名单约束绝不下单）。
+        if has_quant_lease && !syms.iter().any(|s| s == "BTC/USDT") {
+            syms.push("BTC/USDT".to_string());
         }
         syms
     }
@@ -1564,22 +1570,6 @@ impl WorkerExecutionNode {
             ExecutionStatus::RejectedByRisk => {}
         }
         if report.status != ExecutionStatus::RejectedByRisk {
-            let outcome_rec = serde_json::json!({
-                "kind": "execution_entry",
-                "timestamp_ms": report.timestamp_ms,
-                "execution_id": report.execution_id,
-                "instance_id": matched_live_id,
-                "route_key": opp.route_key,
-                "status": report.status,
-                "notional_usd": report.notional_usd,
-                "factor_score_bps": opp.factor_score_bps,
-                "calibrated_ev_usd": report.calibrated_ev_usd,
-                "realized_pnl_usd": report.realized_pnl_usd,
-                "total_fees_usd": report.total_fees_usd,
-                "total_latency_us": report.total_latency_us,
-            });
-            self.feature_collector
-                .append_trade_outcome_record(&outcome_rec, report.timestamp_ms);
             self.oms.record_execution_attribution(&report);
             self.outbox.enqueue_execution(report, matched_live_id);
         }
@@ -1620,22 +1610,6 @@ impl WorkerExecutionNode {
                 }
             }
         }
-        let outcome_rec = serde_json::json!({
-            "kind": "hedged_position_close",
-            "timestamp_ms": report.timestamp_ms,
-            "execution_id": report.execution_id,
-            "instance_id": matched_id,
-            "position_id": closed.id,
-            "archetype": closed.position_archetype,
-            "symbol": closed.symbol,
-            "notional_usd": closed.notional_usd,
-            "close_realized_pnl_usd": report.realized_pnl_usd,
-            "total_position_net_pnl_usd": closed.net_pnl_usd,
-            "total_fees_usd": closed.total_fees_usd,
-            "hold_ms": closed.closed_at_ms.unwrap_or(report.timestamp_ms) - closed.opened_at_ms,
-        });
-        self.feature_collector
-            .append_trade_outcome_record(&outcome_rec, report.timestamp_ms);
         self.oms.record_execution_attribution(&report);
         self.outbox.enqueue_execution(report, matched_id.as_deref());
     }
@@ -1661,19 +1635,6 @@ impl WorkerExecutionNode {
                 }
             }
         }
-        let outcome_rec = serde_json::json!({
-            "kind": "directional_quant_close",
-            "timestamp_ms": report.timestamp_ms,
-            "execution_id": report.execution_id,
-            "instance_id": matched_id,
-            "summary": report.summary,
-            "notional_usd": report.notional_usd,
-            "close_realized_pnl_usd": report.realized_pnl_usd,
-            "exit_fees_usd": report.total_fees_usd,
-            "notes": report.notes,
-        });
-        self.feature_collector
-            .append_trade_outcome_record(&outcome_rec, report.timestamp_ms);
         self.oms.record_execution_attribution(&report);
         self.outbox.enqueue_execution(report, matched_id.as_deref());
     }

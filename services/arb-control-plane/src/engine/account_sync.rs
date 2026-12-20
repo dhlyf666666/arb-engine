@@ -204,19 +204,84 @@ impl ArbitrageEngine {
         self.publish_rcu_snapshot();
     }
 
-    /// 校时后并行同步余额和验证密钥访问，避免慢速鉴权推迟本轮持仓与风控同步。
-    pub async fn sync_calibrated_accounts(&self) {
-        self.auto_detect_all_accounts().await;
+    /// 并发刷新全部已启用实盘/测试网账户的只读密钥鉴权状态并广播最新快照（不受独立对账进程开关影响）。
+    pub async fn refresh_all_accounts_credential_access(&self) {
         let accounts = self.account_registry.list();
         let tasks = accounts.iter().map(|account| {
             self.account_registry
                 .refresh_credential_access(&account.account_id)
         });
+        let _ = futures_util::future::join_all(tasks).await;
+        self.publish_rcu_snapshot();
+    }
+
+    /// 一次性将已配置完整密钥但误标为 `local_paper` 的账户归正为 `mainnet`，完成校时并逐一输出零明文密钥巡检报告。
+    pub async fn promote_and_verify_mainnet_accounts(&self) -> serde_json::Value {
+        let promoted_ids = self.account_registry.promote_credentialed_paper_accounts();
+        self.auto_detect_all_accounts().await;
+        let accounts = self.account_registry.list();
+        let mut results = Vec::with_capacity(accounts.len());
+        for acc in accounts {
+            let active = acc.enabled
+                && acc.environment != crate::accounts::AccountEnvironment::LocalPaper
+                && acc.has_api_credentials();
+            if !active {
+                results.push(serde_json::json!({
+                    "account_id": acc.account_id,
+                    "label": acc.label,
+                    "exchange": acc.exchange,
+                    "environment": acc.environment,
+                    "enabled": acc.enabled,
+                    "has_api_credentials": acc.has_api_credentials(),
+                    "skipped": true,
+                }));
+                continue;
+            }
+            let report = self
+                .account_registry
+                .verify_account_credential_report(&acc.account_id)
+                .await;
+            let refreshed = self.account_registry.get(&acc.account_id).unwrap_or(acc);
+            match report {
+                Some(r) => results.push(serde_json::json!({
+                    "account_id": refreshed.account_id,
+                    "label": refreshed.label,
+                    "exchange": refreshed.exchange,
+                    "environment": refreshed.environment,
+                    "api_key_masked": refreshed.api_key_masked,
+                    "clock_offset_ms": refreshed.clock_offset_ms,
+                    "authenticated": r.authenticated,
+                    "spot_ready": r.spot_ready,
+                    "perp_ready": r.perp_ready,
+                    "withdraw_enabled_warning": r.withdraw_enabled_warning,
+                    "latency_ms": r.latency_ms,
+                    "balance_summary": r.balance_summary,
+                    "summary": r.summary,
+                    "detail": r.detail,
+                })),
+                None => results.push(serde_json::json!({
+                    "account_id": refreshed.account_id,
+                    "exchange": refreshed.exchange,
+                    "environment": refreshed.environment,
+                    "skipped": true,
+                })),
+            }
+        }
+        self.publish_rcu_snapshot();
+        serde_json::json!({
+            "ok": true,
+            "promoted_account_ids": promoted_ids,
+            "accounts": results,
+        })
+    }
+
+    /// 校时后并行同步余额和验证密钥访问，避免慢速鉴权推迟本轮持仓与风控同步。
+    pub async fn sync_calibrated_accounts(&self) {
+        self.auto_detect_all_accounts().await;
         tokio::join!(
             self.sync_live_exchange_balances(),
-            futures_util::future::join_all(tasks)
+            self.refresh_all_accounts_credential_access()
         );
-        self.publish_rcu_snapshot();
     }
 
     /// 同步所有已启用且配置了实盘/测试网密钥的交易所账户真实钱包余额；未配置有效账户的交易所余额在非演示模式下严格归零。
@@ -633,7 +698,11 @@ impl ArbitrageEngine {
             if inst_exs.iter().any(|ex| drifted_exchanges.contains(ex)) {
                 if self
                     .rule_engine
-                    .set_instance_pause_new_orders(&inst.instance_id, true)
+                    .set_instance_pause_new_orders_with_cause(
+                        &inst.instance_id,
+                        true,
+                        Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze),
+                    )
                     .is_some()
                 {
                     paused_ids.push(inst.instance_id);

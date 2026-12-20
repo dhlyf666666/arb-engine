@@ -723,6 +723,19 @@ impl ExitPlan {
             };
         }
         match algo {
+            // 1h 多日 BTC 趋势共振突破：48h 固定持仓上限 + -1800bps 灾难闪崩硬止损（单笔 $20 最大止损 $3.60）。
+            AlgorithmId::QuantMtfTrendTrailing => Self {
+                lifecycle: PositionLifecycle::Directional,
+                max_hold_ms: 48 * 3_600_000,
+                net_take_profit_bps: None,
+                net_stop_loss_bps: Some(-dec!(1800.0)),
+                target_exit_basis_bps: None,
+                max_adverse_basis_widening_bps: None,
+                trailing_activation_net_bps: None,
+                trailing_retrace_bps: None,
+                round_trip_fee_bps: fee,
+                normal_exit_collar_bps: dec!(25.0),
+            },
             AlgorithmId::QuantAsMarketMaker => Self {
                 lifecycle: PositionLifecycle::Directional,
                 max_hold_ms: 360_000,

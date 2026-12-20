@@ -1156,6 +1156,31 @@ impl AccountRegistry {
         Ok(updated)
     }
 
+    /// 将已保存完整凭证但仍标记为 `LocalPaper` 的历史账户批量归正为 `Mainnet` 并持久化，返回变更的账户 ID 列表。
+    pub fn promote_credentialed_paper_accounts(&self) -> Vec<String> {
+        let updated_accounts: Vec<ExchangeAccount> = {
+            let mut guard = self.accounts.write();
+            let mut promoted = Vec::new();
+            for acc in guard.values_mut() {
+                if acc.environment == AccountEnvironment::LocalPaper && acc.has_api_credentials() {
+                    acc.environment = AccountEnvironment::Mainnet;
+                    acc.last_health_status = "READY (Mainnet)".to_string();
+                    acc.credential_access = None;
+                    acc.version = acc.version.max(1).saturating_add(1);
+                    promoted.push(acc.clone());
+                }
+            }
+            promoted
+        };
+        let mut promoted_ids = Vec::with_capacity(updated_accounts.len());
+        for acc in &updated_accounts {
+            self.persist_account(acc);
+            promoted_ids.push(acc.account_id.clone());
+        }
+        promoted_ids.sort();
+        promoted_ids
+    }
+
     pub fn delete(&self, account_id: &str) -> bool {
         self.limiters.lock().remove(account_id);
         let removed = self.accounts.write().remove(account_id).is_some();

@@ -475,9 +475,9 @@ fn test_risk_engine_blocks_stale_books_and_circuit_breaker() {
         AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance, ExchangeId::Okx]);
     let risk = RiskEngine::new(cfg.risk.clone(), ExecutionMode::Paper);
     let strat = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
-    // 盘口新鲜时正常产出信号；超过 12s 未更新后策略层直接拦截，风控层亦同步拒绝过期机会
+    // 盘口新鲜时正常产出信号；Simulated 数据源超过 62 分钟未更新后策略层直接拦截，风控层亦同步拒绝过期机会
     let opp = strat.evaluate(&store, &cfg.exchanges, now).remove(0);
-    let validate_after_stall_ts = now + 15_000;
+    let validate_after_stall_ts = now + 3_750_000;
     assert!(strat
         .evaluate(&store, &cfg.exchanges, validate_after_stall_ts)
         .is_empty());
@@ -4227,7 +4227,7 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
     let now = Utc::now().timestamp_millis();
     let cfg = SystemConfig::paper_sandbox_default();
 
-    // 1. 陈旧盘口防假信号校验：Bybit 盘口滞后 15s（>12s）时，即使与 Binance 存在巨大表面价差也绝不产生虚假套利机会
+    // 1. 陈旧盘口防假信号校验：Bybit Simulated 盘口滞后 62.5 分钟（>62m）时，即使与 Binance 存在巨大表面价差也绝不产生虚假套利机会
     let store = MarketStore::new();
     store.update_book(make_book(
         ExchangeId::Binance,
@@ -4243,13 +4243,13 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
         InstrumentType::Spot,
         vec![(dec!(95800), dec!(2.0))],
         vec![(dec!(95810), dec!(2.0))],
-        now - 15_000,
+        now - 3_750_000,
     ));
     let spatial = SpatialArbitrageStrategy::new(cfg.strategies.spatial.clone());
     let stale_opps = spatial.evaluate(&store, &cfg.exchanges, now);
     assert!(
         stale_opps.is_empty(),
-        "超过 12s 的陈旧盘口必须被策略层直接拦截，严禁产生假套利信号"
+        "超过 62m 的陈旧 Simulated 盘口必须被策略层直接拦截，严禁产生假套利信号"
     );
 
     // 2. Hotcoin 永续实盘二维数组资金费率帧解析
@@ -7526,6 +7526,217 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         2
     );
     let _ = Side::Buy;
+}
+
+/// 验证纯合约策略与纯现货策略的详情账本按 `uses_perp`/`uses_spot` 严格隔离，并过滤零余额及无关钱包资产。
+#[tokio::test]
+async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero_balances() {
+    use arb_control_plane::execution::exchange_ledger::AccountLedgerPullResult;
+    use arb_control_plane::rules::{StrategyArchetype, StrategyInstance};
+    use arb_control_plane::types::{
+        ExchangeId, ExchangeSyncedOrder, ExchangeSyncedPosition, ExchangeSyncedTrade,
+        InstrumentType, Side,
+    };
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    let mut spot_map = std::collections::HashMap::new();
+    spot_map.insert("SOL".to_string(), dec!(1.5));
+    spot_map.insert("DOGE".to_string(), Decimal::ZERO);
+    spot_map.insert("BNB".to_string(), dec!(0.0053));
+    spot_map.insert("USDT".to_string(), dec!(250.0));
+    engine
+        .portfolio
+        .replace_exchange_spot_balances(ExchangeId::Binance, spot_map);
+
+    let pos_sol = ExchangeSyncedPosition {
+        uid: "bn-main:binance:SOL/USDT:LONG".to_string(),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        direction: "LONG".to_string(),
+        quantity: dec!(1.0),
+        notional_usd: dec!(150.0),
+        entry_price: dec!(149.0),
+        mark_price: dec!(150.0),
+        liquidation_price: None,
+        unrealized_pnl_usd: dec!(1.0),
+        cumulative_funding_usd: Decimal::ZERO,
+        leverage: dec!(3),
+        margin_mode: "cross".to_string(),
+        margin_used_usd: dec!(50.0),
+        updated_at_ms: 1_765_600_001_000,
+    };
+    let make_order = |instrument: InstrumentType, order_id: &str| ExchangeSyncedOrder {
+        uid: format!("bn-main:{order_id}"),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        instrument,
+        order_id: order_id.to_string(),
+        client_order_id: order_id.to_string(),
+        side: Side::Buy,
+        order_type: "LIMIT".to_string(),
+        status: "FILLED".to_string(),
+        price: dec!(150.0),
+        avg_fill_price: dec!(150.0),
+        orig_qty: dec!(1.0),
+        executed_qty: dec!(1.0),
+        notional_usd: dec!(150.0),
+        reduce_only: false,
+        created_at_ms: 1_765_600_000_000,
+        updated_at_ms: 1_765_600_001_000,
+    };
+    let make_trade = |instrument: InstrumentType, trade_id: &str, order_id: &str| {
+        ExchangeSyncedTrade {
+            uid: format!("bn-main:{trade_id}"),
+            account_id: "bn-main".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument,
+            trade_id: trade_id.to_string(),
+            order_id: order_id.to_string(),
+            side: Side::Buy,
+            role: "taker".to_string(),
+            price: dec!(150.0),
+            qty: dec!(1.0),
+            quote_qty_usd: dec!(150.0),
+            fee: dec!(0.05),
+            fee_asset: "USDT".to_string(),
+            realized_pnl_usd: Decimal::ZERO,
+            timestamp_ms: 1_765_600_001_000,
+        }
+    };
+    engine
+        .exchange_ledger
+        .ingest_account_pull(AccountLedgerPullResult {
+            account_id: "bn-main".to_string(),
+            exchange: ExchangeId::Binance,
+            synced_at_ms: 1_765_600_002_000,
+            sync_ok: true,
+            error_message: None,
+            positions: vec![pos_sol],
+            orders: vec![
+                make_order(InstrumentType::Perp, "ord-perp"),
+                make_order(InstrumentType::Spot, "ord-spot"),
+            ],
+            trades: vec![
+                make_trade(InstrumentType::Perp, "tr-perp", "ord-perp"),
+                make_trade(InstrumentType::Spot, "tr-spot", "ord-spot"),
+            ],
+        });
+
+    let perp_inst = StrategyInstance {
+        instance_id: "test-pure-perp".to_string(),
+        name: "Pure Perp CTA".to_string(),
+        archetype: StrategyArchetype::QuantMtfTrendTrailing,
+        symbols: vec!["SOL/USDT".to_string(), "DOGE/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string()],
+        ..StrategyInstance::default()
+    };
+    let perp_ledger = engine.build_strategy_detail_ledger(&perp_inst);
+    assert_eq!(perp_ledger["uses_spot"], false);
+    assert_eq!(perp_ledger["uses_perp"], true);
+    assert_eq!(perp_ledger["spot_balances"].as_array().unwrap().len(), 0);
+    assert_eq!(perp_ledger["open_perp_positions"].as_array().unwrap().len(), 1);
+    assert_eq!(perp_ledger["order_history"].as_array().unwrap().len(), 1);
+    assert_eq!(perp_ledger["order_history"][0]["order_id"], "ord-perp");
+    assert_eq!(perp_ledger["trade_history"].as_array().unwrap().len(), 1);
+    assert_eq!(perp_ledger["trade_history"][0]["trade_id"], "tr-perp");
+
+    let spot_inst = StrategyInstance {
+        instance_id: "test-pure-spot".to_string(),
+        name: "Pure Spot Spatial".to_string(),
+        archetype: StrategyArchetype::SpatialTakerTaker,
+        symbols: vec!["SOL/USDT".to_string(), "DOGE/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string()],
+        ..StrategyInstance::default()
+    };
+    let spot_ledger = engine.build_strategy_detail_ledger(&spot_inst);
+    assert_eq!(spot_ledger["uses_spot"], true);
+    assert_eq!(spot_ledger["uses_perp"], false);
+    assert_eq!(spot_ledger["open_perp_positions"].as_array().unwrap().len(), 0);
+    assert_eq!(spot_ledger["open_hedged_positions"].as_array().unwrap().len(), 0);
+    assert_eq!(spot_ledger["position_history"].as_array().unwrap().len(), 0);
+    let spots = spot_ledger["spot_balances"].as_array().unwrap();
+    assert_eq!(spots.len(), 1);
+    assert_eq!(spots[0]["asset"], "SOL");
+    assert_eq!(spot_ledger["order_history"].as_array().unwrap().len(), 1);
+    assert_eq!(spot_ledger["order_history"][0]["order_id"], "ord-spot");
+    assert_eq!(spot_ledger["trade_history"].as_array().unwrap().len(), 1);
+    assert_eq!(spot_ledger["trade_history"][0]["trade_id"], "tr-spot");
+}
+
+/// 验证暂停新单精确原因与解决办法文案输出，并验证空仓未校准实盘实例清理保留影子观测策略。
+#[tokio::test]
+async fn test_strategy_status_cause_and_prune_uncalibrated_live_instances() {
+    use arb_control_plane::rules::{
+        InstanceLifecycleStage, PauseNewOrdersCause, StrategyArchetype, StrategyInstance,
+    };
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    engine.set_paused(false);
+    let legacy_id = "legacy-uncalibrated-live";
+    engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: legacy_id.to_string(),
+        name: "Legacy Uncalibrated CTA".to_string(),
+        archetype: StrategyArchetype::QuantMtfTrendTrailing,
+        stage: InstanceLifecycleStage::ProductionLive,
+        enabled: true,
+        pause_new_orders: true,
+        pause_new_orders_cause: Some(PauseNewOrdersCause::ModelAdmissionQuarantine),
+        symbols: vec!["SOL/USDT".to_string()],
+        ..StrategyInstance::default()
+    });
+    let snap = engine.dashboard_snapshot();
+    let legacy_view = snap
+        .live_strategies
+        .iter()
+        .find(|v| v.instance_id == legacy_id)
+        .expect("legacy live monitor view");
+    // 无在线 Worker 时优先报告节点缺失挂起并给出可执行解决办法。
+    assert_eq!(legacy_view.status_code, "risk_suspended");
+    assert!(legacy_view
+        .status_reason_zh
+        .as_deref()
+        .unwrap_or_default()
+        .contains("在线执行节点"));
+    assert!(legacy_view
+        .status_resolution_zh
+        .as_deref()
+        .unwrap_or_default()
+        .contains("arb-worker"));
+
+    // 直接核验未绑定模型的实盘准入诊断同时输出原因与解决办法。
+    let ((model_reason_zh, _), (model_res_zh, _)) = engine
+        .rule_engine
+        .diagnose_live_model_admission(legacy_id, chrono::Utc::now().timestamp_millis())
+        .expect("uncalibrated live instance should fail model admission diagnosis");
+    assert!(model_reason_zh.contains("未绑定"));
+    assert!(model_res_zh.contains("仅停用策略"));
+
+    let _ = engine.rule_engine.set_instance_pause_new_orders_with_cause(
+        legacy_id,
+        true,
+        Some(PauseNewOrdersCause::ManualPositionUnwind),
+    );
+    let shadow_id = "shadow-keep-me";
+    engine.rule_engine.upsert_instance(StrategyInstance {
+        instance_id: shadow_id.to_string(),
+        name: "Shadow Observer".to_string(),
+        archetype: StrategyArchetype::SpatialTakerTaker,
+        stage: InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        symbols: vec!["BTC/USDT".to_string()],
+        ..StrategyInstance::default()
+    });
+
+    let prune_report = engine.prune_uncalibrated_flat_live_instances();
+    assert_eq!(prune_report["ok"], true);
+    let pruned = prune_report["pruned_instance_ids"].as_array().unwrap();
+    assert!(pruned.iter().any(|v| v.as_str() == Some(legacy_id)));
+    assert!(engine.rule_engine.get_instance(legacy_id).is_none());
+    assert!(engine.rule_engine.get_instance(shadow_id).is_some());
 }
 
 #[tokio::test]

@@ -373,7 +373,11 @@ pub async fn toggle_instance_enabled(
     if stop_with_unwind {
         let _ = engine
             .rule_engine
-            .set_instance_pause_new_orders(&instance_id, true);
+            .set_instance_pause_new_orders_with_cause(
+                &instance_id,
+                true,
+                Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+            );
         let _ = engine.reconcile_subscriptions();
         engine.fleet.notify_control_change();
         let mut all_verified = true;
@@ -937,11 +941,58 @@ pub async fn get_quant_feature_store(
     Json(json!({
         "ok": true,
         "feature_store": engine.feature_store_status(),
+        "data_lake": engine.data_lake.status_snapshot(chrono::Utc::now().timestamp_millis()),
     }))
     .into_response()
 }
 
-/// 手动立即触发一轮服务端 GBDT 模型训练与 15m 隔离带样本外门禁校验（在线节点自动下发重训指令）。
+/// 为指定已归档 OSS 的 Parquet 分片或模型包签发 60 秒短效 V4 Pre-Signed HTTPS 下载直链。
+pub async fn presign_lake_object_download(
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    State(engine): State<ArbitrageEngine>,
+) -> impl IntoResponse {
+    if let Err(err) = resolve_request_session(&headers, &engine) {
+        return err.into_response();
+    }
+    let Some(target) = params.get("key").or_else(|| params.get("file_name")) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Missing key or file_name query parameter" })),
+        )
+            .into_response();
+    };
+    let Some(object_key) = engine.data_lake.resolve_verified_object_key(target) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Verified OSS object not found" })),
+        )
+            .into_response();
+    };
+    if !engine.data_lake.oss_client().is_enabled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "OSS client is disabled on control-plane" })),
+        )
+            .into_response();
+    }
+    match engine.data_lake.oss_client().presign_get_url(&object_key, 60).await {
+        Ok(url) => Json(json!({
+            "ok": true,
+            "object_key": object_key,
+            "url": url,
+            "expires_in_secs": 60,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 手动立即触发一轮服务端 GBDT 模型训练与 15m 隔离带样本外门禁校验（优先派发至在线专职 `arb-data-node`）。
 pub async fn trigger_quant_auto_train(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -950,23 +1001,25 @@ pub async fn trigger_quant_auto_train(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let notified_workers = engine.fleet.broadcast_worker_command("retrain_quant_ml");
-    if notified_workers > 0 {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let online_data_nodes = engine.data_lake.request_manual_retrain(now_ms);
+    if online_data_nodes > 0 {
         engine.audit_store.record(
             operator.username,
             "strategies",
             "trigger_quant_auto_train",
             format!(
-                "Dispatched GBDT auto-train & OOS gate validation to {} online worker(s)",
-                notified_workers
+                "Dispatched GBDT auto-train & OOS gate validation to {} online arb-data-node(s)",
+                online_data_nodes
             ),
             engine.config_mgr.version(),
         );
         return Json(json!({
             "ok": true,
-            "dispatched_to_workers": notified_workers,
-            "message": format!("已向 {} 台执行节点下发训练指令，数秒内将通过心跳返回最新门禁结果", notified_workers),
+            "dispatched_to_data_nodes": online_data_nodes,
+            "message": format!("已向 {} 台专职采集节点 (arb-data-node) 下发重训指令，通过门禁后将自动归档 OSS 并广播全集群 Worker", online_data_nodes),
             "feature_store": engine.feature_store_status(),
+            "data_lake": engine.data_lake.status_snapshot(now_ms),
         }))
         .into_response();
     }
@@ -1023,7 +1076,20 @@ pub async fn download_quant_parquet_file(
         )
             .into_response();
     }
-    // 严格限定仅从管控面自身配置的 canonical 数据目录异步读取，绝不信任远端 Worker 上报的 `storage_dir` 路径
+    // 若该特征分片已完成 OSS 归档且管控面启用了 OSS，优先返回 60s 预签名直链 302 重定向。
+    if engine.data_lake.oss_client().is_enabled() {
+        if let Some(object_key) = engine.data_lake.resolve_verified_object_key(&file_name) {
+            if let Ok(url) = engine.data_lake.oss_client().presign_get_url(&object_key, 60).await {
+                return (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, url)],
+                    Vec::<u8>::new(),
+                )
+                    .into_response();
+            }
+        }
+    }
+    // 严格限定仅从管控面自身配置的 canonical 数据目录异步读取，绝不信任远端上报的 `storage_dir` 路径
     let base_dir = engine.feature_collector.storage_dir().to_path_buf();
     let Ok(canon_base) = tokio::fs::canonicalize(&base_dir).await else {
         return (

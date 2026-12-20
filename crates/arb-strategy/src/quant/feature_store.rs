@@ -5,8 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -30,8 +29,9 @@ use crate::types::ExchangeId;
 
 const DEFAULT_STORAGE_DIR: &str = "./data/feature_store";
 const DEFAULT_RETENTION_DAYS: u64 = 90;
-const DEFAULT_FLUSH_BATCH_ROWS: usize = 128;
-const MAX_FLUSH_IDLE_MS: i64 = 180_000;
+/// 生产默认大批次刷盘阈值（16,384 行或 15 分钟对齐窗口，从源头根除每分钟 35KB 碎文件）。
+const DEFAULT_FLUSH_BATCH_ROWS: usize = 16_384;
+const MAX_FLUSH_IDLE_MS: i64 = 900_000;
 const MAX_PENDING_PER_MARKET: usize = 512;
 const MAX_TRACKED_PENDING_MARKETS: usize = 2_048;
 const PARQUET_WRITER_CHANNEL_CAPACITY: usize = 128;
@@ -81,10 +81,6 @@ struct PersistedLakeTelemetry {
 enum BackgroundWriterCmd {
     WriteBatch {
         rows: Vec<LabeledFeatureRow>,
-        now_ms: i64,
-    },
-    WriteTradeOutcome {
-        line: Vec<u8>,
         now_ms: i64,
     },
     FlushSync {
@@ -141,11 +137,16 @@ impl QuantFeatureCollector {
             .ok()
             .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
+        let flush_batch = env::var("ARB_FEATURE_FLUSH_BATCH_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FLUSH_BATCH_ROWS)
+            .max(1);
         Self::new_with_options(
             PathBuf::from(dir),
             enabled,
             retention,
-            DEFAULT_FLUSH_BATCH_ROWS,
+            flush_batch,
             LABEL_HORIZON_15M_MS,
         )
     }
@@ -425,23 +426,6 @@ impl QuantFeatureCollector {
         &self.storage_dir
     }
 
-    /// 将每笔实盘/模拟执行回报异步追加写入 `trade_outcomes_YYYY-MM-DD.jsonl`。
-    pub fn append_trade_outcome_record(&self, record: &serde_json::Value, now_ms: i64) {
-        if !self.enabled {
-            return;
-        }
-        let Some(ref handle) = self.writer_handle else {
-            return;
-        };
-        let Ok(mut line) = serde_json::to_vec(record) else {
-            return;
-        };
-        line.push(b'\n');
-        let _ = handle
-            .tx
-            .try_send(BackgroundWriterCmd::WriteTradeOutcome { line, now_ms });
-    }
-
     fn settle_and_enqueue_locked(
         &self,
         g: &mut AlignmentMemoryState,
@@ -644,9 +628,6 @@ fn spawn_parquet_writer_worker(
                             warn!(error = %err, rows = rows.len(), "后台线程写 Parquet 分片失败");
                         }
                     }
-                    BackgroundWriterCmd::WriteTradeOutcome { line, now_ms } => {
-                        write_trade_outcome_line(&storage_dir, &line, now_ms);
-                    }
                     BackgroundWriterCmd::FlushSync { ack } => {
                         let (files, bytes, total_rows) = scan_parquet_dir(&storage_dir);
                         {
@@ -734,16 +715,6 @@ fn format_event_utc_day(event_ts_ms: i64) -> Result<String> {
         bail!("invalid stream event timestamp_ms {}", event_ts_ms);
     };
     Ok(dt.format("%Y-%m-%d").to_string())
-}
-
-fn write_trade_outcome_line(storage_dir: &Path, line: &[u8], now_ms: i64) {
-    let Ok(day_key) = format_event_utc_day(now_ms) else {
-        return;
-    };
-    let path = storage_dir.join(format!("trade_outcomes_{}.jsonl", day_key));
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line);
-    }
 }
 
 /// 校验请求下载的 Parquet 文件名是否为单段合法 `features_*.parquet` 名称。

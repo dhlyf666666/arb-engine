@@ -1,0 +1,27 @@
+[Unit]
+Description=ArbitrageOS Dedicated Market Data Lake & OSS Archiver (arb-data-node)
+After=network-online.target arb-control-plane.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/arbitrage/cluster.env
+WorkingDirectory=/opt/arbitrage
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=35%
+ExecStart=/opt/arbitrage/bin/arb-data-node \
+  --node-id ${ARB_DATA_NODE_ID} \
+  --region ${ARB_WORKER_REGION} \
+  --zone ${ARB_WORKER_ZONE} \
+  --control-url ${ARB_CONTROL_PLANE_URL} \
+  --listen-host 127.0.0.1 \
+  --listen-port 9093 \
+  --spool-dir /opt/arbitrage/spool \
+  --bbo-min-interval-ms 50
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

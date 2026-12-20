@@ -25,13 +25,30 @@ use crate::strategy::{AlgorithmId, ArbitrageOpportunity};
 /// 告警/日志聚合节流间隔（毫秒）：同一 `(instance_id, reason)` 至少间隔 60 秒才再次输出状态日志，避免逐 tick 日志风暴。
 const REJECTION_LOG_COOLDOWN_MS: i64 = 60_000;
 
-/// 数据保真度分级：显式区分真实多档 L2、纯特征重构与合成盘口；仅 `RawL2` 具备实盘准入与晋级资格。
+/// 数据保真度分级：显式区分真实多档 L2、经校验的交易所历史归档（仅限中周期非排队型 `CanaryLive`）、纯特征重构与合成盘口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataFidelity {
     RawL2,
+    VerifiedExchangeArchive,
     FeatureOnly,
     Synthetic,
+}
+
+impl DataFidelity {
+    /// 判断该数据保真度是否允许晋级指定算法；`VerifiedExchangeArchive` 仅放行中周期非排队型策略。
+    pub const fn is_promotable_for_algorithm(self, algo: AlgorithmId) -> bool {
+        match self {
+            Self::RawL2 => true,
+            Self::VerifiedExchangeArchive => algo.permits_archive_canary_calibration(),
+            Self::FeatureOnly | Self::Synthetic => false,
+        }
+    }
+
+    /// 判断该数据保真度是否必须强制锁定在 `CanaryLive`（单笔 `<= $250`）金丝雀阶段。
+    pub const fn requires_canary_stage_cap(self) -> bool {
+        matches!(self, Self::VerifiedExchangeArchive)
+    }
 }
 
 /// 唯一合法的可审计样本外期望值产物（Expected Value SSOT）：
@@ -367,7 +384,7 @@ impl VerifiableValidationReport {
         if self.report_sha256 != expected_sha {
             reasons.push("report_sha256_mismatch".to_string());
         }
-        if self.data_fidelity != DataFidelity::RawL2 {
+        if !self.data_fidelity.is_promotable_for_algorithm(self.algorithm) {
             reasons.push(format!("non_promotable_data_fidelity:{:?}", self.data_fidelity));
         }
         if self.allowed_symbols.is_empty() {
@@ -461,7 +478,8 @@ impl VerifiableValidationReport {
         if self.min_notional_usd <= Decimal::ZERO || self.max_notional_usd < self.min_notional_usd {
             reasons.push("invalid_notional_bounds".to_string());
         }
-        if self.cost_table_origin == CostTableOrigin::ConservativePublicPrior
+        if (self.cost_table_origin == CostTableOrigin::ConservativePublicPrior
+            || self.data_fidelity.requires_canary_stage_cap())
             && self.max_notional_usd > MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD
         {
             reasons.push("public_prior_exceeds_canary_notional_cap".to_string());
@@ -680,7 +698,7 @@ impl CalibratedEdgeProducer {
         let rec = validation_store.get_model(model_hash)?;
         if rec.revoked
             || rec.valid_until_ms <= now_ms
-            || rec.data_fidelity != DataFidelity::RawL2
+            || !rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm)
             || !AlgorithmId::lease_accepts_opportunity(rec.algorithm, opp.resolved_algorithm())
             || rec.min_notional_usd <= Decimal::ZERO
             || rec.max_notional_usd < rec.min_notional_usd
@@ -719,7 +737,8 @@ impl CalibratedEdgeProducer {
         }
         let cost_table = validation_store.get_cost_table(&rec.cost_model_version)?;
         let is_public_prior = rec.cost_table_origin == CostTableOrigin::ConservativePublicPrior
-            || cost_table.origin() == CostTableOrigin::ConservativePublicPrior;
+            || cost_table.origin() == CostTableOrigin::ConservativePublicPrior
+            || rec.data_fidelity.requires_canary_stage_cap();
         if is_public_prior
             && (lease.stage_key != "canary_live"
                 || opp.notional_usd > MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
@@ -1054,8 +1073,8 @@ fn validate_model_and_cost<'a>(
     if rec.valid_until_ms <= now_ms {
         return Err(DenyReason::StaleModel);
     }
-    let calibration_ok = est.data_fidelity == DataFidelity::RawL2
-        && rec.data_fidelity == DataFidelity::RawL2
+    let calibration_ok = est.data_fidelity == rec.data_fidelity
+        && rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm)
         && est.sample_n >= rec.min_sample_n.max(1)
         && est.independent_clusters >= rec.min_independent_clusters.max(1);
     if !calibration_ok {
@@ -1073,6 +1092,7 @@ fn validate_model_and_cost<'a>(
         return Err(DenyReason::StaleCost);
     }
     let is_public_prior = rec.cost_table_origin == CostTableOrigin::ConservativePublicPrior
+        || rec.data_fidelity.requires_canary_stage_cap()
         || validation_store
             .get_cost_table(&est.cost_model_version)
             .is_some_and(|t| t.origin() == CostTableOrigin::ConservativePublicPrior);

@@ -698,8 +698,12 @@ pub(crate) async fn apply_worker_telemetry_envelope(
     engine: &ArbitrageEngine,
 ) -> crate::types::WorkerTelemetryAckResponse {
     // 仅接收本批次执行编号对应的归属，防止不同批次串联。
+    let src_node_id = envelope.base.node_id.clone();
     for report in &mut envelope.base.executions {
         report.execution_instance_id = envelope.execution_owners.remove(&report.execution_id);
+        engine
+            .data_lake
+            .record_cluster_execution_outcome(&src_node_id, report);
     }
     let has_new_execs = !envelope.base.executions.is_empty();
     let gate_notices = std::mem::take(&mut envelope.instance_gate_notices);
@@ -757,6 +761,422 @@ pub async fn internal_worker_telemetry(
     } else {
         (StatusCode::OK, Json(ack)).into_response()
     }
+}
+
+/// 处理专职 `arb-data-node` 的 v2 签名心跳并返回无重叠的交易所主采分片租约，同时接收其租约范围内的轻量 Top-5 参考行情镜像。
+pub async fn internal_data_node_heartbeat(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let (principal_id, mut req): (String, crate::types::DataNodeHeartbeatRequest) =
+        match verify_and_parse_internal_post_with_principal(
+            &headers,
+            &engine,
+            crate::types::ClusterPrincipalRole::DataNode,
+            "/api/v1/cluster/internal/data-node/heartbeat",
+            &body,
+        ) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+    if req.node_id != principal_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Cluster principal mismatch on data-node heartbeat" })),
+        )
+            .into_response();
+    }
+    if let Some(ref fs_json) = req.feature_store_status_json {
+        if let Ok(fs_status) = serde_json::from_str::<crate::quant::FeatureStoreStatusSnapshot>(fs_json) {
+            engine.update_remote_feature_store_status(fs_status);
+        }
+    }
+    let reference_books = std::mem::take(&mut req.reference_books);
+    let reference_funding = std::mem::take(&mut req.reference_funding);
+    let mut symbol_set: std::collections::BTreeSet<String> = engine
+        .config_mgr
+        .get()
+        .symbols
+        .into_iter()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| s.contains('/'))
+        .collect();
+    for rule in engine.rule_engine.list_rules() {
+        if rule.enabled {
+            let norm = rule.symbol.trim().to_uppercase();
+            if norm.contains('/') {
+                symbol_set.insert(norm);
+            }
+        }
+    }
+    let symbols: Vec<String> = symbol_set.into_iter().collect();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let sync = engine.data_lake.ingest_heartbeat(req, symbols, now_ms);
+    if let Some(ref lease) = sync.assigned_lease {
+        let allowed_ex: std::collections::HashSet<crate::types::ExchangeId> =
+            lease.assigned_exchanges.iter().copied().collect();
+        for book in reference_books {
+            if allowed_ex.contains(&book.exchange) {
+                engine.store.update_book(book);
+            }
+        }
+        for tick in reference_funding {
+            if allowed_ex.contains(&tick.exchange) {
+                engine.store.update_funding(tick);
+            }
+        }
+    }
+    Json(sync).into_response()
+}
+
+/// 接收并复核 `arb-data-node` 推送的新一代晋升 GBDT 模型，校验通过后广播至全部 `N` 个无状态 `arb-worker`。
+pub async fn internal_data_node_promoted_model(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let (principal_id, req): (String, crate::types::PromotedGbdtModelPushRequest) =
+        match verify_and_parse_internal_post_with_principal(
+            &headers,
+            &engine,
+            crate::types::ClusterPrincipalRole::DataNode,
+            "/api/v1/cluster/internal/data-node/promoted-model",
+            &body,
+        ) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+    if req.node_id != principal_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Cluster principal mismatch on data-node model push" })),
+        )
+            .into_response();
+    }
+    match engine.data_lake.accept_promoted_model(req) {
+        Ok(gen) => {
+            engine.fleet.notify_control_change();
+            Json(json!({ "ok": true, "accepted_generation": gen })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 专职 `arb-data-node` 触发的受控金丝雀校准请求参数（支持只读诊断与通过后自动注册/绑定 `CanaryLive`）。
+#[derive(Debug, Deserialize)]
+pub struct InternalCanaryCalibrationRequest {
+    pub node_id: String,
+    pub cost_model_version: String,
+    pub dataset_name: String,
+    pub report_id: String,
+    pub algorithm: arb_types::AlgorithmId,
+    #[serde(default)]
+    pub symbol: String,
+    pub order_notional_usd: Decimal,
+    pub min_net_spread_bps: Decimal,
+    #[serde(default = "default_canary_capital_usd")]
+    pub initial_capital_usd: Decimal,
+    #[serde(default = "default_canary_multiplier")]
+    pub conservative_multiplier: Decimal,
+    #[serde(default = "default_canary_latency_ms")]
+    pub network_latency_ms: u64,
+    #[serde(default = "default_canary_folds")]
+    pub folds: usize,
+    #[serde(default = "default_canary_purge_ms")]
+    pub purge_ms: i64,
+    #[serde(default = "default_canary_holdout_frac")]
+    pub holdout_fraction: f64,
+    #[serde(default)]
+    pub preview_only: bool,
+    #[serde(default)]
+    pub bind_instance_id: Option<String>,
+    #[serde(default)]
+    pub bind_account_ids: Vec<String>,
+    #[serde(default)]
+    pub pinned_node_id: Option<String>,
+}
+
+fn default_canary_capital_usd() -> Decimal {
+    dec!(200)
+}
+fn default_canary_multiplier() -> Decimal {
+    dec!(1.5)
+}
+fn default_canary_latency_ms() -> u64 {
+    1_000
+}
+fn default_canary_folds() -> usize {
+    4
+}
+fn default_canary_purge_ms() -> i64 {
+    900_000
+}
+fn default_canary_holdout_frac() -> f64 {
+    0.20
+}
+
+/// 专职 `arb-data-node` 触发的服务端受控 T3 验证、模型登记与 `CanaryLive` 绑定入口（仅在 11 项硬门禁全部通过时激活）。
+pub async fn internal_data_node_canary_calibration(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let (principal_id, req): (String, InternalCanaryCalibrationRequest) =
+        match verify_and_parse_internal_post_with_principal(
+            &headers,
+            &engine,
+            crate::types::ClusterPrincipalRole::DataNode,
+            "/api/v1/cluster/internal/data-node/canary-calibration",
+            &body,
+        ) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+    if req.node_id != principal_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Cluster principal mismatch on canary calibration" })),
+        )
+            .into_response();
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rule_engine = engine.rule_engine.clone();
+    let sys_cfg = engine.config_mgr.get();
+    let engine_clone = engine.clone();
+    let run_res = tokio::task::spawn_blocking(move || {
+        let res =
+            execute_internal_canary_calibration(&engine_clone, &rule_engine, &sys_cfg, req, now_ms);
+        trim_process_heap();
+        res
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("canary calibration join error: {e}"))
+    .and_then(|r| r);
+
+    match run_res {
+        Ok(val) => {
+            engine.publish_rcu_snapshot();
+            engine.fleet.notify_control_change();
+            Json(val).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 提示 Linux glibc 将冷平面批量回放释放后的空闲堆页归还内核，避免进程 RSS 虚高。
+fn trim_process_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // 安全说明：glibc `malloc_trim(0)` 可在多线程环境下安全触发空闲堆页收缩。
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+fn execute_internal_canary_calibration(
+    engine: &ArbitrageEngine,
+    rule_engine: &crate::rules::RuleAndInstanceEngine,
+    sys_cfg: &arb_config::SystemConfig,
+    req: InternalCanaryCalibrationRequest,
+    now_ms: i64,
+) -> anyhow::Result<serde_json::Value> {
+    let cost_ver = req.cost_model_version.trim().to_string();
+    let need_cost = rule_engine
+        .validation_store_snapshot()
+        .get_cost_table(&cost_ver)
+        .is_none();
+    if need_cost {
+        let valid_until_ms = now_ms.saturating_add(arb_types::MAX_PUBLIC_PRIOR_TTL_MS - 60_000);
+        rule_engine.bootstrap_public_prior_cost_table(
+            crate::rules::BootstrapPublicPriorCostRequest {
+                version: cost_ver.clone(),
+                dataset_name: req.dataset_name.clone(),
+                valid_until_ms,
+                conservative_multiplier: req.conservative_multiplier,
+            },
+            sys_cfg,
+            now_ms,
+        )?;
+        trim_process_heap();
+    }
+
+    let val_req = crate::rules::ExecuteValidationRunRequest {
+        report_id: req.report_id.clone(),
+        algorithm: req.algorithm,
+        cost_model_version: cost_ver.clone(),
+        dataset_name: req.dataset_name.clone(),
+        symbol: req.symbol.clone(),
+        initial_capital_usd: req.initial_capital_usd,
+        order_notional_usd: req.order_notional_usd,
+        min_net_spread_bps: req.min_net_spread_bps,
+        network_latency_ms: req.network_latency_ms,
+        folds: req.folds,
+        purge_ms: req.purge_ms,
+        holdout_fraction: req.holdout_fraction,
+    };
+    if req.preview_only {
+        let preview = rule_engine.preview_validation_run(val_req, now_ms)?;
+        return Ok(json!({ "ok": true, "mode": "preview", "evaluation": preview }));
+    }
+
+    let report = rule_engine.execute_and_seal_validation_run(val_req, now_ms)?;
+    let cost_exp = rule_engine
+        .validation_store_snapshot()
+        .cost_version_valid_until(&cost_ver)
+        .ok_or_else(|| anyhow::anyhow!("missing cost table expiry for '{cost_ver}'"))?;
+    let model_hash = format!("sha256:{}", &report.report_sha256.trim_start_matches("sha256:"));
+    let model_id = format!("canary-{}-{}", req.algorithm.archetype_key(), now_ms);
+    let rec = arb_types::ApprovedModelRecord {
+        model_id: model_id.clone(),
+        model_hash: model_hash.clone(),
+        algorithm: report.algorithm,
+        cost_model_version: report.cost_model_version.clone(),
+        cost_table_origin: report.cost_table_origin,
+        data_fidelity: report.data_fidelity,
+        valid_until_ms: cost_exp,
+        min_sample_n: arb_types::MIN_CALIBRATION_BIN_SAMPLES,
+        min_independent_clusters: arb_types::MIN_CALIBRATION_BIN_CLUSTERS,
+        allowed_regimes: report.allowed_regimes.clone(),
+        allowed_symbols: report.allowed_symbols.clone(),
+        allowed_venues: report.allowed_venues.clone(),
+        validation_report_id: Some(report.report_id.clone()),
+        validation_report_sha256: Some(report.report_sha256.clone()),
+        oos_start_ms: report.oos_start_ms,
+        oos_end_ms: report.oos_end_ms,
+        revoked: false,
+        min_notional_usd: report.min_notional_usd,
+        max_notional_usd: report.max_notional_usd,
+        horizon_ms: report.horizon_ms,
+        oos_mean_gross_bps: report.oos_mean_gross_bps,
+        oos_lower_gross_bps: report.oos_lower_gross_bps,
+        oos_p_win: report.oos_p_win,
+        sample_n: report.oos_total_trades.min(u32::MAX as u64) as u32,
+        independent_clusters: report.oos_independent_clusters,
+        calibration_bins: report.calibration_bins.clone(),
+    };
+    let registered = rule_engine.register_validation_model(rec, now_ms)?;
+    let mut bound_instance = None;
+    if let Some(inst_id) = req.bind_instance_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        // 释放未校准且暂停新单的历史占位实盘实例，避免占用同一批永续账户池触发 pool_conflicts。
+        for mut other in rule_engine.list_instances() {
+            let is_live_stage = matches!(
+                other.stage,
+                crate::rules::InstanceLifecycleStage::CanaryLive
+                    | crate::rules::InstanceLifecycleStage::ProductionLive
+            );
+            if other.instance_id != inst_id
+                && is_live_stage
+                && other.enabled
+                && other.pause_new_orders
+                && other.approved_model_hash.is_none()
+            {
+                other.enabled = false;
+                rule_engine.upsert_instance(other);
+            }
+        }
+
+        let mut inst = match rule_engine.get_instance(inst_id) {
+            Some(existing) => existing,
+            None => {
+                let arch: crate::rules::StrategyArchetype =
+                    serde_json::from_value(json!(req.algorithm.archetype_key()))?;
+                crate::rules::StrategyInstance {
+                    instance_id: inst_id.to_string(),
+                    name: format!(
+                        "金丝雀实盘-东京 {} (${}/笔)",
+                        req.algorithm.archetype_key(),
+                        req.order_notional_usd
+                            .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
+                    ),
+                    archetype: arch,
+                    symbols: report.allowed_symbols.iter().take(40).cloned().collect(),
+                    ..crate::rules::StrategyInstance::default()
+                }
+            }
+        };
+        inst.stage = crate::rules::InstanceLifecycleStage::CanaryLive;
+        inst.min_net_spread_bps = req.min_net_spread_bps;
+        inst.order_notional_usd = req
+            .order_notional_usd
+            .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
+        inst.allocated_capital_usd = inst.allocated_capital_usd.clamp(dec!(50), dec!(100));
+        inst.max_loss_usd = if inst.max_loss_usd > Decimal::ZERO {
+            inst.max_loss_usd.min(dec!(10))
+        } else {
+            dec!(8)
+        };
+        inst.target_leverage = if inst.target_leverage >= Decimal::ONE {
+            inst.target_leverage.min(dec!(3))
+        } else {
+            dec!(3)
+        };
+        let filtered_symbols: Vec<String> = inst
+            .symbols
+            .iter()
+            .filter(|s| {
+                report
+                    .allowed_symbols
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(s))
+            })
+            .cloned()
+            .collect();
+        inst.symbols = if filtered_symbols.is_empty() {
+            report.allowed_symbols.iter().take(40).cloned().collect()
+        } else {
+            filtered_symbols
+        };
+        if !req.bind_account_ids.is_empty() {
+            inst.account_ids = req.bind_account_ids.clone();
+        }
+        inst.enabled = true;
+        inst.pause_new_orders = false;
+        inst.pause_new_orders_cause = None;
+        rule_engine.upsert_instance(inst);
+        let bound =
+            rule_engine.bind_instance_calibration(inst_id, &model_hash, &cost_ver, now_ms)?;
+        if let Some(pin_node) = req.pinned_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = engine.fleet.assign_strategy(
+                arb_types::AssignStrategyNodeRequest {
+                    instance_id: inst_id.to_string(),
+                    placement_policy: crate::types::PlacementPolicy::ManualPin,
+                    target_node_id: Some(pin_node.to_string()),
+                },
+                engine,
+            );
+        }
+        engine.audit_store.record(
+            format!("datanode:{}", req.node_id),
+            "validation_store",
+            "canary_calibration_bind",
+            format!(
+                "Sealed & bound CanaryLive instance {} -> model_hash={}, cost={}, report={}",
+                bound.instance_id, model_hash, cost_ver, report.report_id
+            ),
+            engine.config_mgr.version(),
+        );
+        bound_instance = Some(bound);
+    }
+    Ok(json!({
+        "ok": true,
+        "mode": "sealed_and_bound",
+        "report": report,
+        "model": registered,
+        "bound_instance": bound_instance,
+    }))
 }
 
 // --- Standalone `arb-desk-api` <-> `arb-admin-api` Authenticated Internal Sync RPCs ---

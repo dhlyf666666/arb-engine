@@ -136,7 +136,7 @@ pub fn view_data_keys(view: &str) -> &'static [&'static str] {
         ],
         "desk-opportunities" | "adm-opportunities" => &["recent_opportunities"],
         "desk-leaderboard" | "adm-leaderboard" => &["algorithm_stats", "recent_opportunities"],
-        "desk-quant" | "adm-quant-ml" => &["quant_feature_store"],
+        "desk-quant" | "adm-quant-ml" => &["quant_feature_store", "data_lake"],
         "desk-market" | "adm-market" => &["books"],
         "desk-funding" | "adm-funding" => &["funding"],
         "desk-ws" | "adm-subscriptions" => &["subscriptions"],

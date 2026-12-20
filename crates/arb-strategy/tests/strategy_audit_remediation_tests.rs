@@ -1935,28 +1935,55 @@ fn build_targeted_tape_for_algorithm(algo: AlgorithmId) -> Vec<HistoricalMarketT
         }
         AlgorithmId::QuantMtfTrendTrailing => {
             let mut ticks = Vec::new();
-            for step in 0..70i64 {
-                let ts = t0 + step * 60_000;
-                let mid = dec!(150.00) + Decimal::from(step) * dec!(0.16);
+            let base_h = t0 - t0.rem_euclid(3_600_000);
+            for step in 0..730i64 {
+                let ts = base_h + step * 3_600_000;
+                let wave = if step % 2 == 0 { dec!(0.002) } else { dec!(-0.001) };
+                let btc_mid = (dec!(60000) * (Decimal::ONE + wave + Decimal::from(step) * dec!(0.0008))).round_dp(2);
+                let sol_mid = if step < 718 {
+                    (dec!(150) * (Decimal::ONE + wave)).round_dp(4)
+                } else {
+                    (dec!(150) * (Decimal::ONE + wave + Decimal::from(step - 717) * dec!(0.0022))).round_dp(4)
+                };
+                ticks.push(HistoricalMarketTick {
+                    timestamp_ms: ts,
+                    symbol: "BTC/USDT".to_string(),
+                    buy_exchange: ExchangeId::Binance,
+                    buy_instrument: InstrumentType::Perp,
+                    buy_bid: btc_mid - dec!(5),
+                    buy_ask: btc_mid + dec!(5),
+                    buy_bid_qty: dec!(50),
+                    buy_ask_qty: dec!(50),
+                    sell_exchange: ExchangeId::Binance,
+                    sell_instrument: InstrumentType::Perp,
+                    sell_bid: btc_mid - dec!(5),
+                    sell_ask: btc_mid + dec!(5),
+                    sell_bid_qty: dec!(50),
+                    sell_ask_qty: dec!(50),
+                    funding_rate_bps: dec!(0.5),
+                    taker_buy_notional_usd: Some(dec!(10_000_000)),
+                    taker_sell_notional_usd: Some(dec!(10_000_000)),
+                    ..Default::default()
+                });
                 ticks.push(HistoricalMarketTick {
                     timestamp_ms: ts,
                     symbol: "SOL/USDT".to_string(),
                     buy_exchange: ExchangeId::Hyperliquid,
                     buy_instrument: InstrumentType::Perp,
-                    buy_bid: mid - dec!(0.015),
-                    buy_ask: mid + dec!(0.015),
+                    buy_bid: sol_mid - dec!(0.015),
+                    buy_ask: sol_mid + dec!(0.015),
                     buy_bid_qty: dec!(900),
                     buy_ask_qty: dec!(250),
                     sell_exchange: ExchangeId::Binance,
                     sell_instrument: InstrumentType::Perp,
-                    sell_bid: mid - dec!(0.015),
-                    sell_ask: mid + dec!(0.015),
+                    sell_bid: sol_mid - dec!(0.015),
+                    sell_ask: sol_mid + dec!(0.015),
                     sell_bid_qty: dec!(900),
                     sell_ask_qty: dec!(250),
                     funding_rate_bps: dec!(0.5),
-                    open_interest_base: Some(dec!(10_000)),
-                    hl_oracle_premium_bps: Some(dec!(0.5)),
-                    hl_hourly_funding_bps: Some(dec!(0.05)),
+                    buy_funding_rate_bps: Some(dec!(0.05)),
+                    taker_buy_notional_usd: Some(dec!(2_500_000)),
+                    taker_sell_notional_usd: Some(dec!(2_500_000)),
                     ..Default::default()
                 });
             }
@@ -4153,15 +4180,17 @@ fn missing_fx_or_price_fails_closed_without_zero_or_one_fallback() {
         "Non-USDT quote pair without BTC/USDT book must return None (never 1.0)"
     );
 
-    // 2. 注入过期 USDC/USDT 盘口（超过 MAX_FRESH_FX_PEG_AGE_MS=120s）后依然必须 Fail-Closed 返回 None
-    store.update_book(mk_book(
+    // 2. 注入过期 USDC/USDT 实时盘口（超过 MAX_FRESH_FX_PEG_AGE_MS=120s）后依然必须 Fail-Closed 返回 None
+    let mut stale_usdc_book = mk_book(
         ExchangeId::Binance,
         "USDC/USDT",
         InstrumentType::Spot,
         vec![(dec!(0.9999), dec!(100_000))],
         vec![(dec!(1.0001), dec!(100_000))],
         t0 - 125_000,
-    ));
+    );
+    stale_usdc_book.source = FeedSource::LiveWs;
+    store.update_book(stale_usdc_book);
     assert!(
         store
             .try_venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, "SOL/USDT", t0)

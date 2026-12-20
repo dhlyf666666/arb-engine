@@ -153,6 +153,8 @@ pub struct DashboardStatePayload {
     #[serde(default)]
     pub quant_feature_store: FeatureStoreStatusSnapshot,
     #[serde(default)]
+    pub data_lake: crate::types::DataLakeStatusSnapshot,
+    #[serde(default)]
     pub pool_conflicts: Vec<crate::fleet::StrategyPoolConflict>,
     #[serde(default)]
     pub account_pool_usage: Vec<crate::fleet::AccountPoolUsageView>,
@@ -218,6 +220,7 @@ pub struct ArbitrageEngine {
     pub backtest_lab: BacktestAndDecayLab,
     pub cluster: ClusterRuntime,
     pub fleet: ClusterFleetCoordinator,
+    pub data_lake: crate::fleet::DataLakeCoordinator,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub quant_engine: QuantAlphaEngine,
@@ -467,6 +470,7 @@ impl ArbitrageEngine {
             backtest_lab,
             cluster,
             fleet,
+            data_lake: crate::fleet::DataLakeCoordinator::new(),
             store,
             sim_controller,
             quant_engine,
@@ -1000,7 +1004,11 @@ impl ArbitrageEngine {
                 .ok_or_else(|| anyhow::anyhow!("Open hedged position '{}' not found", position_id))?;
             let owner_id = hp.opening_strategy_ids.first().cloned();
             if let Some(ref inst_id) = owner_id {
-                let _ = self.rule_engine.set_instance_pause_new_orders(inst_id, true);
+                let _ = self.rule_engine.set_instance_pause_new_orders_with_cause(
+                    inst_id,
+                    true,
+                    Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+                );
                 let _ = self.reconcile_subscriptions();
                 let _ = self.fleet.enqueue_strategy_unwind(
                     inst_id,
@@ -2158,6 +2166,7 @@ impl ArbitrageEngine {
                 .aggregated_cluster_runtime(self.cluster.snapshot()),
             fleet: fleet_snap,
             quant_feature_store: self.feature_store_status(),
+            data_lake: self.data_lake.status_snapshot(Utc::now().timestamp_millis()),
             pool_conflicts,
             account_pool_usage,
             history_cutover: self.history_cutover.read().clone(),
@@ -2201,10 +2210,8 @@ impl ArbitrageEngine {
 
     /// 返回当前集群或单机模式下的列式 Parquet 特征库状态及三套量化策略实盘验真统计。
     pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
-        if self.fleet.online_worker_count() > 0 {
-            if let Some(remote) = self.remote_feature_store.read().clone() {
-                return remote;
-            }
+        if let Some(remote) = self.remote_feature_store.read().clone() {
+            return remote;
         }
         let now_ms = Utc::now().timestamp_millis();
         let (tracked, paper_stats) = self

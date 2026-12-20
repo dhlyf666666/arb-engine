@@ -14,9 +14,10 @@ use arb_worker::agent::{spawn_worker_control_agent, WorkerAgentConfig};
 use arb_worker::config::{ExecutionMode, FeedMode, SystemConfig};
 use arb_worker::http_probe::{build_worker_probe_router, WorkerHttpState};
 use arb_worker::market::rtt_prober::ExchangeRttProber;
-use arb_worker::market::{spawn_market_feeds, WorkerMarketFeedContext};
+use arb_worker::market::{spawn_governed_market_feeds, WorkerMarketFeedContext};
 use arb_worker::node::WorkerExecutionNode;
 use arb_worker::persistence::ConfigManager;
+use arb_worker::subscription::{DepthTier, SubscriptionGovernor, SubscriptionGovernorConfig};
 use arb_worker::types::{ExchangeId, NodeRole, VenueLatencyProbe};
 
 #[derive(Debug, Parser)]
@@ -250,7 +251,11 @@ async fn main() -> Result<()> {
     }
 
     let rtt_handle = rtt_prober.spawn_background_probe(shutdown_rx.clone());
-    let feed_handles = spawn_market_feeds(
+    let worker_gov = SubscriptionGovernor::new(SubscriptionGovernorConfig {
+        default_depth_tier: DepthTier::L2Top5,
+        ..Default::default()
+    });
+    let feed_handles = spawn_governed_market_feeds(
         WorkerMarketFeedContext {
             config_mgr: cfg_mgr.clone(),
             store: node.store.clone(),
@@ -258,8 +263,9 @@ async fn main() -> Result<()> {
             vault: Some(node.credential_vault.clone()),
             catalog: Some(node.catalog.clone()),
             extra_symbols_provider: None,
-            skip_astralx_ws_predicate: None,
+            skip_exchange_ws_predicate: None,
         },
+        Some(worker_gov),
         &shutdown_rx,
     );
     let cat_node = node.clone();
@@ -279,6 +285,7 @@ async fn main() -> Result<()> {
         }
     });
     let runtime_handle = node.spawn_runtime_loop(shutdown_rx.clone());
+    let warmup_handle = spawn_hourly_kline_warmup(node.clone(), shutdown_rx.clone());
     let exec_daemon_handles = node.spawn_execution_daemons(shutdown_rx.clone());
     let agent_handle = spawn_worker_control_agent(
         WorkerAgentConfig {
@@ -344,6 +351,7 @@ async fn main() -> Result<()> {
     let _ = rtt_handle.await;
     let _ = agent_handle.await;
     let _ = runtime_handle.await;
+    let _ = warmup_handle.await;
     let _ = cat_handle.await;
     for h in exec_daemon_handles {
         let _ = h.await;
@@ -352,4 +360,98 @@ async fn main() -> Result<()> {
         let _ = h.await;
     }
     Ok(())
+}
+
+/// 在独立冷平面后台任务中拉取 Binance UM-Perp 最近 200 根已闭合 `1h` 公开 K 线，
+/// 为 `1h` 多日 BTC 趋势共振突破策略完成启动期特征水合（零热路径阻塞，零私有密钥依赖）。
+fn spawn_hourly_kline_warmup(
+    node: WorkerExecutionNode,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        else {
+            return;
+        };
+        let mut last_hydrated: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        let mut cycle: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tick.tick() => {
+                    cycle += 1;
+                    // 每 10s 检测新加入租约的币对；每 30 分钟（180 轮）全量刷新一次已水合集合。
+                    let mut targets: Vec<String> = node.config_mgr.get_arc().symbols.clone();
+                    if !targets.iter().any(|s| s == "BTC/USDT") {
+                        targets.push("BTC/USDT".to_string());
+                    }
+                    let need_full_refresh = cycle % 180 == 1;
+                    let pending: Vec<String> = targets
+                        .into_iter()
+                        .filter(|s| s.ends_with("/USDT") && s != "USDC/USDT" && s != "FDUSD/USDT")
+                        .filter(|s| need_full_refresh || !last_hydrated.contains(s))
+                        .collect();
+                    if pending.is_empty() {
+                        continue;
+                    }
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let mut newly_ok = 0usize;
+                    for sym in pending {
+                        if let Some(bars) = fetch_binance_closed_1h_klines(&client, &sym, now_ms).await {
+                            if !bars.is_empty() {
+                                node.quant_engine.hydrate_external_hourly_bars(&bars);
+                                last_hydrated.insert(sym);
+                                newly_ok += 1;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if newly_ok > 0 {
+                        info!(
+                            hydrated_symbols = newly_ok,
+                            total_hydrated = last_hydrated.len(),
+                            "冷平面 1h 公开历史 K 线水合完成（供 QuantMtfTrendTrailing 零等待评估）"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// 从 Binance UM-Perp 公开接口拉取单币种最近 760 根已闭合 `1h` K 线（覆盖 30d/720h 宏观牛熊过滤与 72h/168h 趋势统计）`(symbol, open_ts_ms, close_px, quote_vol_usd, funding_bps)`。
+async fn fetch_binance_closed_1h_klines(
+    client: &reqwest::Client,
+    symbol: &str,
+    now_ms: i64,
+) -> Option<Vec<(String, i64, f64, f64, f32)>> {
+    let raw_sym = symbol.replace('/', "");
+    let url = format!(
+        "https://fapi.binance.com/fapi/v1/klines?symbol={raw_sym}&interval=1h&limit=760"
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let rows: Vec<Vec<serde_json::Value>> = resp.json().await.ok()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        if r.len() < 8 {
+            continue;
+        }
+        let open_ts = r[0].as_i64()?;
+        let close_ts = r[6].as_i64().unwrap_or(open_ts + 3_599_999);
+        if close_ts >= now_ms {
+            continue;
+        }
+        let close_px: f64 = r[4].as_str()?.parse().ok()?;
+        let qvol: f64 = r[7].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        if close_px > 0.0 {
+            out.push((symbol.to_string(), open_ts, close_px, qvol, 0.0));
+        }
+    }
+    Some(out)
 }

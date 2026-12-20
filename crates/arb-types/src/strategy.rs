@@ -222,12 +222,28 @@ impl AlgorithmId {
         )
     }
 
+    /// 判断该算法是否允许使用经校验的交易所公开历史归档（`VerifiedExchangeArchive`）执行小额 `CanaryLive` 校准。
+    /// 仅放行中周期（`>= 15m`）、不依赖亚秒级队列排队优先级的 Taker/Carry 策略；所有高频/跨所秒级/被动挂单策略一律禁止。
+    pub const fn permits_archive_canary_calibration(self) -> bool {
+        matches!(
+            self,
+            AlgorithmId::QuantMtfTrendTrailing
+                | AlgorithmId::QuantVolBreakout
+                | AlgorithmId::QuantOiFundingSqueeze
+                | AlgorithmId::QuantXsMomentum
+                | AlgorithmId::QuantPairMeanReversion
+                | AlgorithmId::QuantHlCascade
+                | AlgorithmId::QuantFundingSnapback
+                | AlgorithmId::QuantMlGbdt
+                | AlgorithmId::DerivativesFundingLifecycle
+                | AlgorithmId::CrossPerpFundingArb
+                | AlgorithmId::PerpBasisMeanReversion
+        )
+    }
+
     /// 返回单腿波段/接针/瀑布策略的统一三屏障与 Chandelier 追踪止盈规格 `(max_hold_ms, tp_bps, sl_bps, activation_bps, retrace_bps)`（实盘 OMS 与回测 1:1 严格同源）。
     pub fn swing_trailing_barrier_spec(self) -> Option<(u64, Decimal, Decimal, Decimal, Decimal)> {
         match self {
-            AlgorithmId::QuantMtfTrendTrailing => {
-                Some((7_200_000, dec!(260.0), -dec!(36.0), dec!(55.0), dec!(22.0)))
-            }
             AlgorithmId::QuantOiFundingSqueeze => {
                 Some((5_400_000, dec!(220.0), -dec!(34.0), dec!(48.0), dec!(20.0)))
             }
@@ -346,7 +362,6 @@ impl AlgorithmId {
                 | AlgorithmId::QuantBollingerLimitFade
                 | AlgorithmId::QuantAdaptiveGrid
                 | AlgorithmId::QuantAsMarketMaker
-                | AlgorithmId::QuantMtfTrendTrailing
                 | AlgorithmId::QuantOiFundingSqueeze
                 | AlgorithmId::QuantCvdAbsorptionDivergence
                 | AlgorithmId::QuantHlCascade

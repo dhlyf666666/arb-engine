@@ -204,11 +204,12 @@ pub(super) fn build_quant_leg(
     }
 }
 
-/// 基于多交易所实时滚动行情特征评估七套规则与 GBDT 量化策略信号。
+/// 基于多交易所实时滚动行情特征评估七套规则与 GBDT 量化策略信号（支持无锁热切换管控面广播的远程晋升模型）。
 #[derive(Clone)]
 pub struct QuantAlphaEngine {
     horizon_obi_ms: i64,
     horizon_trend_ms: i64,
+    remote_model: Arc<arc_swap::ArcSwapOption<crate::quant::ml_trainer::QuantGbdtModel>>,
     inner: Arc<Mutex<QuantEngineInner>>,
 }
 
@@ -229,6 +230,7 @@ impl QuantAlphaEngine {
         Self {
             horizon_obi_ms: horizon_obi_ms.max(100),
             horizon_trend_ms: horizon_trend_ms.max(200),
+            remote_model: Arc::new(arc_swap::ArcSwapOption::empty()),
             inner: Arc::new(Mutex::new(QuantEngineInner {
                 tracker: RollingFeatureTracker::default(),
                 last_eval_ms: 0,
@@ -246,6 +248,44 @@ impl QuantAlphaEngine {
     /// 绑定自动机器学习训练器句柄。
     pub fn bind_auto_trainer(&self, trainer: QuantAutoTrainer) {
         self.inner.lock().ml_trainer = Some(trainer);
+    }
+
+    /// 无锁热加载由专职 `arb-data-node` 训练并通过管控面广播的新一代 GBDT 模型（强制通过 OOS 显著性门禁校验且仅允许代数单调递增）。
+    pub fn apply_promoted_gbdt_model(
+        &self,
+        model: crate::quant::ml_trainer::QuantGbdtModel,
+    ) -> anyhow::Result<u64> {
+        model.validate_for_activation()?;
+        let cur_gen = self.active_gbdt_generation();
+        if model.generation <= cur_gen {
+            return Ok(cur_gen);
+        }
+        let next_gen = model.generation;
+        self.remote_model.store(Some(Arc::new(model)));
+        Ok(next_gen)
+    }
+
+    /// 返回当前生效的 GBDT 模型代数（优先取本地训练器模型，否则读取广播模型槽位）。
+    pub fn active_gbdt_generation(&self) -> u64 {
+        let local = self
+            .inner
+            .lock()
+            .ml_trainer
+            .as_ref()
+            .and_then(|t| t.active_model());
+        if let Some(m) = local {
+            return m.generation;
+        }
+        self.remote_model.load_full().map_or(0, |m| m.generation)
+    }
+
+    /// 注入外部冷平面启动预热的已闭合 `1h` 历史 K 线桶 `(symbol, bucket_ms, close_usd, quote_vol_usd, funding_bps)`。
+    pub fn hydrate_external_hourly_bars(&self, bars: &[(String, i64, f64, f64, f32)]) {
+        let mut g = self.inner.lock();
+        for (sym, bucket_ms, close_usd, quote_vol_usd, funding_bps) in bars {
+            g.tracker
+                .hydrate_external_hourly_bar(sym, *bucket_ms, *close_usd, *quote_vol_usd, *funding_bps);
+        }
     }
 
     /// 绑定特征与交易结果收集器句柄，并从本地 Parquet 特征分片倒序扫描至 `now_ms - 260m` 因果回填 1 分钟波段 K 线（强制 `<= now_ms` 上界，移除 48 文件硬截断，P1 #10）。
@@ -413,7 +453,11 @@ impl QuantAlphaEngine {
             g.latest_features.insert(snap.symbol.clone(), snap.clone());
         }
 
-        let active_ml = g.ml_trainer.as_ref().and_then(|t| t.active_model());
+        let active_ml = g
+            .ml_trainer
+            .as_ref()
+            .and_then(|t| t.active_model())
+            .or_else(|| self.remote_model.load_full());
         let mut signals = Vec::new();
         if let Some(xs_opp) = evaluate_cross_sectional_momentum(
             &snapshots,
@@ -427,6 +471,15 @@ impl QuantAlphaEngine {
         if let Some(pair_opp) = evaluate_cointegrated_pair_mr(&snapshots, &g.tracker, ctx) {
             signals.push(pair_opp);
         }
+        // 1h 多日 BTC 趋势共振突破独立于 5s 切片计数，自带 >= 170h 已闭合小时桶预热门禁，按因子得分降序输出。
+        let mut mtf_signals = Vec::new();
+        for snap in &snapshots {
+            if let Some(mtf_opp) = evaluate_mtf_trend_trailing(snap, &g.tracker, ctx) {
+                mtf_signals.push(mtf_opp);
+            }
+        }
+        mtf_signals.sort_by_key(|o| std::cmp::Reverse(o.effective_ranking_bps()));
+        signals.extend(mtf_signals);
         for snap in &snapshots {
             if snap.bars_count < MIN_WARM_BARS_FOR_SIGNALS {
                 continue;
@@ -474,9 +527,6 @@ impl QuantAlphaEngine {
                 {
                     signals.push(ofi_opp);
                 }
-            }
-            if let Some(mtf_opp) = evaluate_mtf_trend_trailing(snap, &g.tracker, ctx) {
-                signals.push(mtf_opp);
             }
             if let Some(oi_opp) = evaluate_oi_funding_squeeze(snap, &g.tracker, ctx) {
                 signals.push(oi_opp);
@@ -526,7 +576,12 @@ impl QuantAlphaEngine {
             return false;
         }
         let g = self.inner.lock();
-        let Some(model) = g.ml_trainer.as_ref().and_then(|t| t.active_model()) else {
+        let Some(model) = g
+            .ml_trainer
+            .as_ref()
+            .and_then(|t| t.active_model())
+            .or_else(|| self.remote_model.load_full())
+        else {
             return false;
         };
         let first_leg = &opp.legs[0];
@@ -843,21 +898,6 @@ impl QuantAlphaEngine {
                 }
                 led.sum_realized_net_bps += net_bps;
                 led.sum_realized_pnl_usd += net_usd;
-                if let Some(ref collector) = g.outcome_collector {
-                    let rec = serde_json::json!({
-                        "kind": "quant_paper_markout",
-                        "timestamp_ms": now_ms,
-                        "algo_key": ticket.algo_key,
-                        "route_key": ticket.route_key,
-                        "notional_usd": ticket.notional_usd,
-                        "gross_bps": gross_bps,
-                        "fees_bps": ticket.round_trip_fees_bps,
-                        "net_bps": net_bps,
-                        "net_pnl_usd": net_usd,
-                        "won": net_bps > 0.0,
-                    });
-                    collector.append_trade_outcome_record(&rec, now_ms);
-                }
             } else if now_ms <= ticket.due_at_ms + 120_000 {
                 remaining.push_back(ticket);
             }

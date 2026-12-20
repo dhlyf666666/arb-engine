@@ -93,8 +93,6 @@ pub(super) struct WorkerTelemetryOutbound {
     venue_funding: Vec<FundingRateTick>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     decay_samples: Vec<outbox::AlphaDecaySample>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    feature_store_status: Option<crate::quant::FeatureStoreStatusSnapshot>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     instance_gate_notices: HashMap<String, crate::node::StrategyGateNotice>,
 }
@@ -351,7 +349,6 @@ pub(super) fn build_telemetry_outbound(
         venue_funding,
         next_book_rev,
         next_funding_rev,
-        feature_store_status,
         instance_gate_notices,
     ) = if spec.include_periodic_mirror {
         let (b, f, b_rev, f_rev) = collect_mirrored_astralx_feeds_delta(
@@ -359,21 +356,13 @@ pub(super) fn build_telemetry_outbound(
             spec.since_book_rev,
             spec.since_funding_rev,
         );
-        (
-            b,
-            f,
-            b_rev,
-            f_rev,
-            Some(node.feature_store_status()),
-            node.snapshot_instance_gate_notices(),
-        )
+        (b, f, b_rev, f_rev, node.snapshot_instance_gate_notices())
     } else {
         (
             Vec::new(),
             Vec::new(),
             spec.since_book_rev,
             spec.since_funding_rev,
-            None,
             if has_unflushed || !command_acks.is_empty() {
                 node.snapshot_instance_gate_notices()
             } else {
@@ -385,7 +374,6 @@ pub(super) fn build_telemetry_outbound(
         && command_acks.is_empty()
         && venue_books.is_empty()
         && venue_funding.is_empty()
-        && feature_store_status.is_none()
         && instance_gate_notices.is_empty()
     {
         return None;
@@ -415,7 +403,6 @@ pub(super) fn build_telemetry_outbound(
         && command_acks.is_empty()
         && venue_books.is_empty()
         && venue_funding.is_empty()
-        && feature_store_status.is_none()
         && instance_gate_notices.is_empty()
     {
         return None;
@@ -438,7 +425,6 @@ pub(super) fn build_telemetry_outbound(
         venue_books,
         venue_funding,
         decay_samples,
-        feature_store_status,
         instance_gate_notices,
     };
     Some((

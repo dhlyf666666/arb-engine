@@ -58,12 +58,19 @@ impl ArbitrageEngine {
     }
 
     /// 按单套策略的账户隔离、交易所与币对范围汇总持仓、历史平仓、订单、成交、归因执行回报和现货余额，剔除已证实归属其他策略的同账户记录。
+    /// 按策略实例的交易品种（现货/永续）与账户/币对范围构建隔离后的详情账本快照。
     pub fn build_strategy_detail_ledger(&self, inst: &StrategyInstance) -> serde_json::Value {
+        let uses_spot = inst.archetype.uses_spot();
+        let uses_perp = inst.archetype.uses_perp();
         let exchanges = self.resolve_instance_exchanges(inst);
         let scope = strategy_records::StrategyScope::new(inst, exchanges.clone());
         let (scoped_accounts, exclusively_owned_by_others) =
             self.resolve_instance_account_boundaries(inst);
         let match_scope = |ex, sym: &str| scope.matches(ex, sym);
+        let match_instrument = |instrument: InstrumentType| match instrument {
+            InstrumentType::Spot => uses_spot,
+            InstrumentType::Perp => uses_perp,
+        };
         let match_account = |acc_id: &str| {
             let norm = acc_id.trim().to_lowercase();
             if norm.is_empty() {
@@ -93,64 +100,72 @@ impl ArbitrageEngine {
         };
 
         let venue_sync = strategy_records::venue_sync(&ledger, &exchanges);
-        let open_perp: Vec<_> = ledger
-            .positions
-            .iter()
-            .filter(|p| match_scope(p.exchange, &p.symbol) && match_account(&p.account_id))
-            .cloned()
-            .collect();
-        let all_hedged = self.position_mgr.all_positions();
-        let match_hedged_owner = |hp: &HedgedPosition| {
-            hp.opening_strategy_ids.is_empty()
-                || hp
-                    .opening_strategy_ids
-                    .iter()
-                    .any(|sid| sid == &inst.instance_id)
+        let (open_perp, open_hedged, position_history) = if uses_perp {
+            let perp: Vec<_> = ledger
+                .positions
+                .iter()
+                .filter(|p| match_scope(p.exchange, &p.symbol) && match_account(&p.account_id))
+                .cloned()
+                .collect();
+            let all_hedged = self.position_mgr.all_positions();
+            let match_hedged_owner = |hp: &HedgedPosition| {
+                hp.opening_strategy_ids.is_empty()
+                    || hp
+                        .opening_strategy_ids
+                        .iter()
+                        .any(|sid| sid == &inst.instance_id)
+            };
+            let hedged: Vec<_> = all_hedged
+                .iter()
+                .filter(|p| {
+                    p.status == crate::positions::PositionStatus::Open
+                        && match_scope(p.exchange, &p.symbol)
+                        && match_hedged_owner(p)
+                })
+                .cloned()
+                .collect();
+            let filtered_closed_perps: Vec<_> = ledger
+                .closed_positions
+                .iter()
+                .filter(|cp| {
+                    if !match_scope(cp.exchange, &cp.symbol) || !match_account(&cp.account_id) {
+                        return false;
+                    }
+                    let owner = strategy_records::resolve_closed_position_owner(
+                        &cp.account_id,
+                        cp.exchange,
+                        cp.instrument,
+                        &cp.symbol,
+                        cp.opened_at_ms,
+                        cp.closed_at_ms,
+                        &market_fills,
+                    );
+                    !is_owned_by_other(owner.as_ref())
+                })
+                .cloned()
+                .collect();
+            let filtered_hedged: Vec<_> = all_hedged
+                .iter()
+                .filter(|hp| match_hedged_owner(hp))
+                .cloned()
+                .collect();
+            let history = self.collect_unified_position_history(
+                &filtered_closed_perps,
+                &filtered_hedged,
+                &match_scope,
+            );
+            (perp, hedged, history)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
         };
-        let open_hedged: Vec<_> = all_hedged
-            .iter()
-            .filter(|p| {
-                p.status == crate::positions::PositionStatus::Open
-                    && match_scope(p.exchange, &p.symbol)
-                    && match_hedged_owner(p)
-            })
-            .cloned()
-            .collect();
-        let filtered_closed_perps: Vec<_> = ledger
-            .closed_positions
-            .iter()
-            .filter(|cp| {
-                if !match_scope(cp.exchange, &cp.symbol) || !match_account(&cp.account_id) {
-                    return false;
-                }
-                let owner = strategy_records::resolve_closed_position_owner(
-                    &cp.account_id,
-                    cp.exchange,
-                    cp.instrument,
-                    &cp.symbol,
-                    cp.opened_at_ms,
-                    cp.closed_at_ms,
-                    &market_fills,
-                );
-                !is_owned_by_other(owner.as_ref())
-            })
-            .cloned()
-            .collect();
-        let filtered_hedged: Vec<_> = all_hedged
-            .iter()
-            .filter(|hp| match_hedged_owner(hp))
-            .cloned()
-            .collect();
-        let position_history = self.collect_unified_position_history(
-            &filtered_closed_perps,
-            &filtered_hedged,
-            &match_scope,
-        );
         let order_history: Vec<_> = ledger
             .orders
             .iter()
             .filter(|o| {
-                if !match_scope(o.exchange, &o.symbol) || !match_account(&o.account_id) {
+                if !match_instrument(o.instrument)
+                    || !match_scope(o.exchange, &o.symbol)
+                    || !match_account(&o.account_id)
+                {
                     return false;
                 }
                 let key = (o.exchange, o.instrument, o.symbol.clone(), o.order_id.clone());
@@ -163,7 +178,10 @@ impl ArbitrageEngine {
             .trades
             .iter()
             .filter(|t| {
-                if !match_scope(t.exchange, &t.symbol) || !match_account(&t.account_id) {
+                if !match_instrument(t.instrument)
+                    || !match_scope(t.exchange, &t.symbol)
+                    || !match_account(&t.account_id)
+                {
                     return false;
                 }
                 let key = (t.exchange, t.instrument, t.symbol.clone(), t.order_id.clone());
@@ -177,11 +195,19 @@ impl ArbitrageEngine {
             .find(|v| v.instance_id == inst.instance_id)
             .map(|v| v.recent_executions)
             .unwrap_or_default();
-        let spot_balances = self.collect_strategy_spot_balances(&exchanges, &inst.symbols);
+        // 策略详情页现货库存仅面向涉及现货的策略，并剔除稳定币计价资产与零余额记录。
+        let spot_balances: Vec<_> = if uses_spot {
+            self.collect_strategy_spot_balances(&exchanges, &inst.symbols)
+                .into_iter()
+                .filter(|row| !row["is_quote_currency"].as_bool().unwrap_or(false))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         serde_json::json!({
-            "uses_spot": inst.archetype.uses_spot(),
-            "uses_perp": inst.archetype.uses_perp(),
+            "uses_spot": uses_spot,
+            "uses_perp": uses_perp,
             "bound_exchanges": exchanges,
             "symbols": inst.symbols,
             "account_statuses": venue_sync,
@@ -259,6 +285,7 @@ impl ArbitrageEngine {
         rows.into_iter().take(100).map(|(_, v)| v).collect()
     }
 
+    /// 采集非零现货余额：指定 `symbols` 时仅返回对应非稳定币基础资产，空切片时返回全部非零钱包余额。
     pub(super) fn collect_strategy_spot_balances(
         &self,
         exchanges: &[ExchangeId],
@@ -276,31 +303,33 @@ impl ArbitrageEngine {
         let wallets = self.portfolio.snapshot_wallets(&self.store);
         let mut rows = Vec::new();
         for &ex in exchanges {
-            let wallet_opt = wallets.iter().find(|w| w.exchange == ex);
-            let mut seen_assets = std::collections::HashSet::new();
-            for base in &base_assets {
-                seen_assets.insert(base.clone());
-                let amt = self.portfolio.spot_balance(ex, base);
-                let px = self.store.estimate_usd_price(base).unwrap_or(Decimal::ZERO);
-                let usd_val = (amt * px).round_dp(2);
-                let sell_sym = format!("{}/USDT", base);
-                rows.push(serde_json::json!({
-                    "exchange": ex,
-                    "asset": base,
-                    "amount": amt.round_dp(6),
-                    "usd_price": px.round_dp(6),
-                    "usd_value": usd_val,
-                    "is_quote_currency": false,
-                    "sell_symbol": sell_sym,
-                    "can_market_sell": amt > Decimal::ZERO && (usd_val >= dec!(1.0) || px.is_zero()),
-                }));
-            }
-            if let Some(w) = wallet_opt {
-                for (asset, &amt) in &w.spot_balances {
-                    let up = asset.to_uppercase();
-                    if seen_assets.contains(&up) || amt <= Decimal::ZERO {
+            if !base_assets.is_empty() {
+                for base in &base_assets {
+                    let amt = self.portfolio.spot_balance(ex, base);
+                    if amt <= Decimal::ZERO {
                         continue;
                     }
+                    let px = self.store.estimate_usd_price(base).unwrap_or(Decimal::ZERO);
+                    let usd_val = (amt * px).round_dp(2);
+                    rows.push(serde_json::json!({
+                        "exchange": ex,
+                        "asset": base,
+                        "amount": amt.round_dp(6),
+                        "usd_price": px.round_dp(6),
+                        "usd_value": usd_val,
+                        "is_quote_currency": false,
+                        "sell_symbol": format!("{}/USDT", base),
+                        "can_market_sell": usd_val >= dec!(1.0) || px.is_zero(),
+                    }));
+                }
+                continue;
+            }
+            if let Some(w) = wallets.iter().find(|w| w.exchange == ex) {
+                for (asset, &amt) in &w.spot_balances {
+                    if amt <= Decimal::ZERO {
+                        continue;
+                    }
+                    let up = asset.to_uppercase();
                     let is_quote = STABLE_QUOTES.contains(&up.as_str());
                     let px = if is_quote {
                         Decimal::ONE
@@ -316,7 +345,7 @@ impl ArbitrageEngine {
                         "usd_value": usd_val,
                         "is_quote_currency": is_quote,
                         "sell_symbol": (!is_quote).then(|| format!("{}/USDT", up)),
-                        "can_market_sell": !is_quote && amt > Decimal::ZERO && (usd_val >= dec!(1.0) || px.is_zero()),
+                        "can_market_sell": !is_quote && (usd_val >= dec!(1.0) || px.is_zero()),
                     }));
                 }
             }
@@ -730,7 +759,11 @@ impl ArbitrageEngine {
     ) -> serde_json::Value {
         let _ = self
             .rule_engine
-            .set_instance_pause_new_orders(&inst.instance_id, true);
+            .set_instance_pause_new_orders_with_cause(
+                &inst.instance_id,
+                true,
+                Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+            );
         let _ = self.reconcile_subscriptions();
 
         let scoped_account_id = target_ex.and_then(|ex| {
@@ -1495,6 +1528,10 @@ impl ArbitrageEngine {
                     lv.loss_guard_reason.clone().unwrap_or(fallback_zh),
                     lv.loss_guard_reason.clone().unwrap_or(fallback_en),
                 )),
+                Some((
+                    "请先核对「已平仓历史」确认亏损原因；确认无异常并要恢复运行时，点击顶部「启用策略」（将自动重置本轮止损基线）".to_string(),
+                    "Review Closed History to verify the loss; click 'Start Strategy' to re-enable (resets loss-guard baseline)".to_string(),
+                )),
             );
             return;
         }
@@ -1507,10 +1544,14 @@ impl ArbitrageEngine {
                     "管理员已停止该策略，不再下发新订单；若有存量持仓可随时平仓处理".to_string(),
                     "Manually stopped by operator; no new orders will be placed".to_string(),
                 )),
+                Some((
+                    "需要恢复运行请点击顶部「启用策略」；不再使用可在策略列表中点击「删除」".to_string(),
+                    "Click 'Start Strategy' to resume, or delete it from the Strategies list if unused".to_string(),
+                )),
             );
             return;
         }
-        if let Some(reasons) =
+        if let Some((reasons, resolutions)) =
             self.detect_risk_suspension_reason(lv, &risk_snap, pool_conflicts, now_ms, RISK_SUSPEND_NOTICE_TTL_MS)
         {
             Self::assign_live_status(
@@ -1518,22 +1559,38 @@ impl ArbitrageEngine {
                 "risk_suspended",
                 ("风控挂起 · 暂停开仓", "Risk Suspended"),
                 Some(reasons),
+                Some(resolutions),
             );
             return;
         }
+        let is_live_env = self.config_mgr.get().execution_mode == ExecutionMode::Live
+            || crate::config::is_live_execution_env();
         if lv.pause_new_orders {
+            let (reasons, resolutions) = self.describe_paused_new_orders(lv, now_ms);
             Self::assign_live_status(
                 lv,
                 "paused_new_orders",
                 ("已暂停新单 · 仅维护存量", "New Orders Paused"),
-                Some((
-                    "当前处于仅维护存量模式：拒绝一切新开仓信号，已有持仓照常盯市与自动/手动平仓".to_string(),
-                    "Maintaining existing positions only; new entry signals are rejected".to_string(),
-                )),
+                Some(reasons),
+                Some(resolutions),
             );
             return;
         }
-        if let Some(reasons) =
+        if is_live_env {
+            if let Some((reasons, resolutions)) =
+                self.rule_engine.diagnose_live_model_admission(&lv.instance_id, now_ms)
+            {
+                Self::assign_live_status(
+                    lv,
+                    "risk_suspended",
+                    ("模型准入阻断 · 暂停开仓", "Model Gate Blocked"),
+                    Some(reasons),
+                    Some(resolutions),
+                );
+                return;
+            }
+        }
+        if let Some((reasons, resolutions)) =
             Self::detect_running_guarded_reason(lv, pool_conflicts, now_ms, GUARDED_NOTICE_TTL_MS)
         {
             Self::assign_live_status(
@@ -1541,10 +1598,67 @@ impl ArbitrageEngine {
                 "running_guarded",
                 ("运行中 · 受风控/配额约束", "Running (Guarded)"),
                 Some(reasons),
+                Some(resolutions),
             );
             return;
         }
-        Self::assign_live_status(lv, "running", ("正常运行中", "Running"), None);
+        Self::assign_live_status(lv, "running", ("正常运行中", "Running"), None, None);
+    }
+
+    /// 结合实时模型准入门禁与 `pause_new_orders_cause` 生成「暂停新单」的精确原因与可执行解决办法。
+    fn describe_paused_new_orders(
+        &self,
+        lv: &crate::rules::InstanceLiveMonitorView,
+        now_ms: i64,
+    ) -> ((String, String), (String, String)) {
+        if let Some(admission_diag) = self
+            .rule_engine
+            .diagnose_live_model_admission(&lv.instance_id, now_ms)
+        {
+            return admission_diag;
+        }
+        match lv.pause_new_orders_cause {
+            Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind) => (
+                (
+                    "此前执行过「手动平仓 / 卖出现货库存」，系统为防止边平边开已自动切入只平不开模式".to_string(),
+                    "Switched to close-only automatically during manual position/spot unwind to prevent re-entry".to_string(),
+                ),
+                (
+                    "确认下方持仓已清空后：继续运行请点击顶部蓝色「恢复开新单」；不再运行请点击「仅停用策略」".to_string(),
+                    "Once flat, click 'Resume New Orders' to continue trading or 'Stop Only' to shut down".to_string(),
+                ),
+            ),
+            Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze) => (
+                (
+                    "后台对账检测到关联交易所真实余额或持仓与本地账本存在未归因偏差（如手动下单或划转），已自动冻结新开仓".to_string(),
+                    "Auto-frozen due to unattributed balance/position drift between venue ledger and local state".to_string(),
+                ),
+                (
+                    "前往「交易所账本」点击「立即同步实仓账本」核对仓位无误后，返回本页点击「恢复开新单」".to_string(),
+                    "Click 'Sync Live Ledger' on Exchange Ledger page to verify flat/aligned positions, then click 'Resume New Orders'".to_string(),
+                ),
+            ),
+            Some(crate::rules::PauseNewOrdersCause::ModelAdmissionQuarantine) => (
+                (
+                    "该实盘实例未通过模型或成本封条准入校验，系统已强制锁定只平不开".to_string(),
+                    "Locked in close-only mode by live model/cost admission gate".to_string(),
+                ),
+                (
+                    "请完成样本外校准绑定有效模型封条；若为废弃旧实例，确认空仓后点击「仅停用策略」并删除".to_string(),
+                    "Complete OOS calibration to bind an approved model, or stop and delete this legacy instance once flat".to_string(),
+                ),
+            ),
+            Some(crate::rules::PauseNewOrdersCause::OperatorManual) | None => (
+                (
+                    "已开启「暂停新单」收敛模式：拒绝一切新开仓信号，已有持仓照常盯市与自动/手动平仓".to_string(),
+                    "Manual close-only draining mode active: new entry signals rejected while existing positions remain managed".to_string(),
+                ),
+                (
+                    "需要恢复开仓时直接点击顶部蓝色「恢复开新单」；准备下线时待持仓归零后点击「仅停用策略」".to_string(),
+                    "Click 'Resume New Orders' to resume entries, or 'Stop Only' after positions are flat".to_string(),
+                ),
+            ),
+        }
     }
 
     fn assign_live_status(
@@ -1552,6 +1666,7 @@ impl ArbitrageEngine {
         code: &str,
         labels: (&str, &str),
         reasons: Option<(String, String)>,
+        resolutions: Option<(String, String)>,
     ) {
         lv.status_code = code.to_string();
         lv.status_label_zh = labels.0.to_string();
@@ -1566,6 +1681,16 @@ impl ArbitrageEngine {
                 lv.status_reason_en = None;
             }
         }
+        match resolutions {
+            Some((zh, en)) => {
+                lv.status_resolution_zh = Some(zh);
+                lv.status_resolution_en = Some(en);
+            }
+            None => {
+                lv.status_resolution_zh = None;
+                lv.status_resolution_en = None;
+            }
+        }
     }
 
     fn detect_risk_suspension_reason(
@@ -1575,15 +1700,21 @@ impl ArbitrageEngine {
         pool_conflicts: &[crate::fleet::StrategyPoolConflict],
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Option<(String, String)> {
+    ) -> Option<((String, String), (String, String))> {
         if risk_snap.circuit_breaker_active {
             let msg = risk_snap
                 .circuit_breaker_reason
                 .clone()
                 .unwrap_or_else(|| "手动紧急停机".to_string());
             return Some((
-                format!("全局紧急风控熔断已开启：{}", msg),
-                format!("Global emergency circuit breaker active: {}", msg),
+                (
+                    format!("全局紧急风控熔断已开启：{}", msg),
+                    format!("Global emergency circuit breaker active: {}", msg),
+                ),
+                (
+                    "确认风险已解除后，前往「全局状态与风控」页面解除紧急熔断开关".to_string(),
+                    "Verify the issue is resolved, then reset the Kill-Switch on the Global Status page".to_string(),
+                ),
             ));
         }
         let effective_paused = if self.fleet.online_worker_count() > 0 {
@@ -1593,8 +1724,14 @@ impl ArbitrageEngine {
         };
         if effective_paused {
             return Some((
-                "系统全局已暂停自动下单（安全挂起模式）".to_string(),
-                "Global auto-trading is paused on control plane".to_string(),
+                (
+                    "系统全局已暂停自动下单（安全挂起模式）".to_string(),
+                    "Global auto-trading is paused on control plane".to_string(),
+                ),
+                (
+                    "前往「全局状态与风控」页面点击「恢复全局自动交易」".to_string(),
+                    "Resume global auto-trading on the Global Status page".to_string(),
+                ),
             ));
         }
         if !lv.isolated_bound_exchanges.is_empty() {
@@ -1605,8 +1742,14 @@ impl ArbitrageEngine {
                 .collect();
             let joined = names.join(" / ");
             return Some((
-                format!("关联交易所 {} 处于风控隔离中，该策略已自动暂停开仓", joined),
-                format!("Bound exchange {} is isolated by Risk Shield", joined),
+                (
+                    format!("关联交易所 {} 处于风控隔离中，该策略已自动暂停开仓", joined),
+                    format!("Bound exchange {} is isolated by Risk Shield", joined),
+                ),
+                (
+                    format!("检查 {} 接口连通性与密钥状态，待风控盾解除隔离后自动恢复", joined),
+                    format!("Check {} connectivity and API keys; resumes automatically once un-isolated", joined),
+                ),
             ));
         }
         let my_conflicts: Vec<_> = pool_conflicts
@@ -1615,8 +1758,14 @@ impl ArbitrageEngine {
             .collect();
         if my_conflicts.iter().any(|c| c.fully_blocked) {
             return Some((
-                "账户与目标杠杆冲突且池内无空闲子账户，整条策略已自动挂起避让（方案 A）".to_string(),
-                "Account/leverage conflict with no free subaccount; strategy suspended (Scheme A)".to_string(),
+                (
+                    "账户与目标杠杆冲突且池内无空闲子账户，整条策略已自动挂起避让（方案 A）".to_string(),
+                    "Account/leverage conflict with no free subaccount; strategy suspended (Scheme A)".to_string(),
+                ),
+                (
+                    "停用或删除占用同一子账户币对的重复旧策略，或为本策略绑定独立子账户".to_string(),
+                    "Stop/delete the conflicting legacy strategy on the same account, or bind a dedicated subaccount".to_string(),
+                ),
             ));
         }
         let is_live_stage = matches!(
@@ -1627,13 +1776,25 @@ impl ArbitrageEngine {
         if is_live_stage && !lv.node_online {
             return Some(if lv.assigned_node_id.is_some() {
                 (
-                    "承载执行节点离线，防脑裂租约保护挂起中".to_string(),
-                    "Assigned execution worker is offline; lease fenced".to_string(),
+                    (
+                        "承载执行节点离线，防脑裂租约保护挂起中".to_string(),
+                        "Assigned execution worker is offline; lease fenced".to_string(),
+                    ),
+                    (
+                        "前往「集群节点」检查对应 Worker 服务状态并等待在线节点自动接管租约".to_string(),
+                        "Inspect the worker node on Fleet Nodes page and wait for lease failover".to_string(),
+                    ),
                 )
             } else {
                 (
-                    "当前无可用在线执行节点，等待节点接入分配租约".to_string(),
-                    "Waiting for an online execution worker to claim lease".to_string(),
+                    (
+                        "当前无可用在线执行节点，等待节点接入分配租约".to_string(),
+                        "Waiting for an online execution worker to claim lease".to_string(),
+                    ),
+                    (
+                        "检查新加坡/东京 `arb-worker` 服务是否正常运行并接入控制面".to_string(),
+                        "Ensure at least one arb-worker node is running and registered with control plane".to_string(),
+                    ),
                 )
             });
         }
@@ -1644,7 +1805,13 @@ impl ArbitrageEngine {
                 "anti_ban_shield" | "venue_isolated" | "circuit_breaker" | "loss_budget_exhausted"
             );
             if fresh && severe {
-                return Some((notice.message.clone(), notice.message.clone()));
+                return Some((
+                    (notice.message.clone(), notice.message.clone()),
+                    (
+                        "请排查该门禁告警原因（限频保护、交易所隔离或亏损预算耗尽），恢复后自动放行".to_string(),
+                        "Resolve the gate condition (rate shield, venue isolation, or loss budget); resumes automatically once cleared".to_string(),
+                    ),
+                ));
             }
         }
         None
@@ -1655,10 +1822,16 @@ impl ArbitrageEngine {
         pool_conflicts: &[crate::fleet::StrategyPoolConflict],
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Option<(String, String)> {
+    ) -> Option<((String, String), (String, String))> {
         if let Some(ref notice) = lv.last_gate_notice {
             if now_ms.saturating_sub(notice.updated_at_ms) <= ttl_ms {
-                return Some((notice.message.clone(), notice.message.clone()));
+                return Some((
+                    (notice.message.clone(), notice.message.clone()),
+                    (
+                        "请核对提示涉及的流动性、延迟或杠杆对齐状态；连续 5 分钟无新拦截后自动恢复绿灯".to_string(),
+                        "Check liquidity, RTT, or leverage alignment; clears automatically after 5 minutes without blocks".to_string(),
+                    ),
+                ));
             }
         }
         let skipped_syms: std::collections::BTreeSet<&str> = pool_conflicts
@@ -1669,11 +1842,69 @@ impl ArbitrageEngine {
         if !skipped_syms.is_empty() {
             let count = skipped_syms.len();
             return Some((
-                format!("账户杠杆冲突自动降级（方案 A）：已避让 {} 个重叠币对，其余币对正常交易", count),
-                format!("Scheme A active: {} overlapping pairs skipped; remaining pairs running", count),
+                (
+                    format!("账户杠杆冲突自动降级（方案 A）：已避让 {} 个重叠币对，其余币对正常交易", count),
+                    format!("Scheme A active: {} overlapping pairs skipped; remaining pairs running", count),
+                ),
+                (
+                    "停用或删除重复占用同一子账户币对的旧策略，即可释放重叠币对恢复全量运行".to_string(),
+                    "Stop or delete the overlapping legacy strategy on the same account to restore full pair coverage".to_string(),
+                ),
             ));
         }
         None
+    }
+
+    /// 清理所有未通过实盘模型准入门禁且确认空仓/无活跃挂单的历史实盘实例，保留已校准金丝雀及影子观测策略。
+    pub fn prune_uncalibrated_flat_live_instances(&self) -> serde_json::Value {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut pruned_ids = Vec::new();
+        let mut skipped_non_flat = Vec::new();
+        let mut remaining_live = Vec::new();
+
+        for inst in self.rule_engine.list_instances() {
+            let is_live_stage = matches!(
+                inst.stage,
+                crate::rules::InstanceLifecycleStage::CanaryLive
+                    | crate::rules::InstanceLifecycleStage::ProductionLive
+            );
+            if !is_live_stage {
+                continue;
+            }
+            if self
+                .rule_engine
+                .diagnose_live_model_admission(&inst.instance_id, now_ms)
+                .is_none()
+            {
+                remaining_live.push(inst.instance_id);
+                continue;
+            }
+            let (open_pos, open_ord) =
+                self.count_scoped_open_positions_and_orders(&inst, None, None, true);
+            if open_pos > 0 || open_ord > 0 {
+                skipped_non_flat.push(serde_json::json!({
+                    "instance_id": inst.instance_id,
+                    "open_positions": open_pos,
+                    "open_orders": open_ord,
+                }));
+                remaining_live.push(inst.instance_id);
+                continue;
+            }
+            if self.rule_engine.delete_instance(&inst.instance_id) {
+                pruned_ids.push(inst.instance_id);
+            }
+        }
+        if !pruned_ids.is_empty() {
+            let _ = self.reconcile_subscriptions();
+            self.publish_rcu_snapshot();
+            self.fleet.notify_control_change();
+        }
+        serde_json::json!({
+            "ok": true,
+            "pruned_instance_ids": pruned_ids,
+            "skipped_non_flat": skipped_non_flat,
+            "remaining_live_instance_ids": remaining_live,
+        })
     }
 
     pub(super) fn collect_recent_execution_symbols(&self) -> Vec<String> {

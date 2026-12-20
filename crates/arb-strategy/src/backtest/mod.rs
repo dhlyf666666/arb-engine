@@ -49,6 +49,8 @@ const MS_PER_DAY_F64: f64 = 86_400_000.0;
 const DAYS_PER_YEAR_F64: f64 = 365.25;
 /// 因果延迟执行帧允许的最大离散采样间隔上界（毫秒）：超过该间隔（如 60s 粗粒度 K 线测试 20ms 延迟）严格 Fail-Closed 返回 `NoMarketData`（P0 #5）。
 const MAX_CAUSAL_EXEC_FRAME_GAP_MS: i64 = 5_500;
+/// 经校验交易所历史归档（`VerifiedExchangeArchive`）中周期非排队型策略允许的最大次根 K 线间隔（61 分钟，兼容 15m/1h 归档）。
+const MAX_ARCHIVE_CAUSAL_EXEC_FRAME_GAP_MS: i64 = 3_660_000;
 /// 被动 Maker 限价挂单在跨所对冲回测中的最长驻留等待成交窗口（毫秒）。
 const REPLAY_MAKER_RESTING_WINDOW_MS: i64 = 5_000;
 /// 单腿震荡/被动做市 `Post-Only` 挂单在 5s 切片回测中的最长有效驻留窗口（毫秒）。
@@ -221,6 +223,9 @@ pub struct BacktestRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayTradeSample {
     pub symbol: String,
+    /// 全部已成交腿规范化大写币对（双币配对策略用于完整推导 `allowed_symbols` 白名单）。
+    #[serde(default)]
+    pub leg_symbols: Vec<String>,
     pub venues: Vec<ExchangeId>,
     pub regime_tag: String,
     pub signal_abs_bps: Decimal,
@@ -414,13 +419,22 @@ fn fit_contiguous_bin_boundaries(
         }
     }
     let min_n = arb_types::MIN_CALIBRATION_BIN_SAMPLES as usize;
+    let power_chunk_n = 180usize;
+    let valid_regimes_count = by_regime.values().filter(|g| g.len() >= min_n).count();
     let mut boundaries = Vec::new();
     for (regime_tag, mut group) in by_regime {
         if group.len() < min_n {
             continue;
         }
         group.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let target_bins = (group.len() / min_n).clamp(1, 4);
+        // 统计功率分桶：多 regime 存在时按 ~180 样本/桶切分避免小桶置信区间虚宽；单 regime 时保证 >= 2 桶。
+        let target_bins = if valid_regimes_count >= 2 {
+            (group.len() / power_chunk_n).clamp(1, 4)
+        } else if group.len() >= min_n * 2 {
+            (group.len() / power_chunk_n).clamp(2, 4)
+        } else {
+            1
+        };
         let target_chunk = group.len() / target_bins;
 
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(target_bins);
@@ -595,6 +609,11 @@ impl CausalPriorGate {
         for s in prior_samples {
             if !s.symbol.trim().is_empty() {
                 allowed_symbols.insert(s.symbol.trim().to_ascii_uppercase());
+            }
+            for ls in &s.leg_symbols {
+                if !ls.trim().is_empty() {
+                    allowed_symbols.insert(ls.trim().to_ascii_uppercase());
+                }
             }
             for v in &s.venues {
                 allowed_venues.insert(*v);
@@ -1380,10 +1399,28 @@ impl BacktestAndDecayLab {
     /// 任何 `FeatureOnly` 或 `Synthetic` 数据源回放的 `is_promotable` 恒为 `false`。
     pub fn run_historical_tick_replay_with_fidelity(
         &self,
+        req: BacktestRequest,
+        ticks: &[HistoricalMarketTick],
+        data_fidelity: arb_types::DataFidelity,
+        cost_multiplier: Decimal,
+    ) -> BacktestReport {
+        self.run_historical_tick_replay_with_entry_gate(
+            req,
+            ticks,
+            data_fidelity,
+            cost_multiplier,
+            i64::MIN,
+        )
+    }
+
+    /// 带只读因果特征预热门禁的历史回放入口：`timestamp_ms < entry_min_ts_ms` 的帧仅推进行情与滚动特征窗口，绝不开仓。
+    fn run_historical_tick_replay_with_entry_gate(
+        &self,
         mut req: BacktestRequest,
         ticks: &[HistoricalMarketTick],
         data_fidelity: arb_types::DataFidelity,
         cost_multiplier: Decimal,
+        entry_min_ts_ms: i64,
     ) -> BacktestReport {
         let eff_mult = if cost_multiplier > Decimal::ZERO {
             cost_multiplier
@@ -1424,7 +1461,7 @@ impl BacktestAndDecayLab {
         let spec_provider_arc = self.spec_provider.read().clone();
 
         let frames = group_ticks_into_time_frames(ticks);
-        let timeline_books = precompute_frame_books(&frames);
+        let mut timeline_books = FrameBookWindow::new(&frames);
         let mut active_symbols: Vec<String> = Vec::new();
         let mut discovered_cycles: Vec<TriangularCycleConfig> =
             sys_cfg.strategies.triangular.cycles.clone();
@@ -1435,6 +1472,7 @@ impl BacktestAndDecayLab {
         let last_frame_idx = frames.len().saturating_sub(1);
 
         for (frame_idx, (frame_ts, frame_ticks)) in frames.iter().enumerate() {
+            timeline_books.advance_base(frame_idx);
             acc.current_frame_ts_ms = *frame_ts;
             let mut added_new_symbol = false;
             for (sub_i, tick) in frame_ticks.iter().enumerate() {
@@ -1476,56 +1514,95 @@ impl BacktestAndDecayLab {
                 &mut acc,
             );
 
-            // 2. 在当前帧评估策略信号，严格使用因果延迟帧并复用 PositionLifecycle / ExitPlan。
-            if *frame_ts >= cooldown_until_ms {
-                let ctx = StrategyPluginEvalContext {
-                    sys_cfg: &sys_cfg,
-                    symbols: &active_symbols,
-                    triangular_cycles: &discovered_cycles,
-                    store: &store,
-                    portfolio: Some(&portfolio),
-                    quant_engine: Some(&quant_engine),
-                    spec_provider: spec_provider_arc.as_deref(),
-                    now_ms: *frame_ts,
+            // 2. 每帧无条件推进策略滚动特征采样（避免 cooldown_until_ms 吞掉整根 1h 闭合桶）；
+            //    预热前缀帧（< entry_min_ts_ms）与冷却帧（< cooldown_until_ms）仅更新特征不触发开仓。
+            let ctx = StrategyPluginEvalContext {
+                sys_cfg: &sys_cfg,
+                symbols: &active_symbols,
+                triangular_cycles: &discovered_cycles,
+                store: &store,
+                portfolio: Some(&portfolio),
+                quant_engine: Some(&quant_engine),
+                spec_provider: spec_provider_arc.as_deref(),
+                now_ms: *frame_ts,
+            };
+            let opps = registry.evaluate_algorithm(algo, &ctx);
+            if *frame_ts >= entry_min_ts_ms && *frame_ts >= cooldown_until_ms {
+                let mut frame_dispatched = 0usize;
+                let max_frame_dispatches = if algo == AlgorithmId::QuantMtfTrendTrailing {
+                    6
+                } else {
+                    1
                 };
-                let opps = registry.evaluate_algorithm(algo, &ctx);
-                if let Some(raw_opp) = opps.first() {
+                for raw_opp in &opps {
+                    if frame_dispatched >= max_frame_dispatches {
+                        break;
+                    }
                     let has_overlap = active_positions.iter().any(|p| {
                         p.route_key == raw_opp.route_key
                             || (p.lifecycle != PositionLifecycle::None
-                                && raw_opp.legs.first().is_some_and(|l| l.symbol == p.symbol))
+                                && raw_opp.legs.iter().any(|l| {
+                                    l.symbol == p.symbol
+                                        || p.legs.iter().any(|pl| pl.leg.symbol == l.symbol)
+                                }))
                     });
-                    if !has_overlap {
-                        let mut scaled_opp = raw_opp.clone();
-                        scale_replay_opportunity_notional(&mut scaled_opp, req.order_notional_usd);
-                        let exec_idx_opt = find_first_causal_exec_frame(
-                            &frames,
-                            frame_idx,
-                            req.network_latency_ms,
+                    if has_overlap {
+                        continue;
+                    }
+                    let mut scaled_opp = raw_opp.clone();
+                    let jittered_target =
+                        apply_deterministic_replay_notional_jitter(
+                            req.order_notional_usd,
+                            *frame_ts,
+                            &raw_opp.route_key,
                         );
-                        match exec_idx_opt {
-                            None => {
-                                acc.record_execution_outcome(
-                                    DelayedExecutionOutcome::AllLegsMissedByLatency,
-                                );
-                            }
-                            Some(exec_frame_idx) => {
-                                dispatch_replay_opportunity_entry(
-                                    &scaled_opp,
-                                    algo,
-                                    req.network_latency_ms,
-                                    &store,
-                                    &sys_cfg,
-                                    cost_ctx,
-                                    &portfolio,
-                                    &frames,
-                                    &timeline_books,
-                                    exec_frame_idx,
-                                    &mut active_positions,
-                                    &mut acc,
-                                    &mut cooldown_until_ms,
-                                );
-                            }
+                    scale_replay_opportunity_notional(&mut scaled_opp, jittered_target);
+                    let max_gap_ms = if data_fidelity
+                        == arb_types::DataFidelity::VerifiedExchangeArchive
+                        && algo.permits_archive_canary_calibration()
+                    {
+                        MAX_ARCHIVE_CAUSAL_EXEC_FRAME_GAP_MS
+                    } else {
+                        MAX_CAUSAL_EXEC_FRAME_GAP_MS
+                    };
+                    let exec_idx_opt = find_first_causal_exec_frame(
+                        &frames,
+                        frame_idx,
+                        req.network_latency_ms,
+                        max_gap_ms,
+                    );
+                    match exec_idx_opt {
+                        None => {
+                            acc.record_execution_outcome(
+                                DelayedExecutionOutcome::AllLegsMissedByLatency,
+                            );
+                        }
+                        Some(exec_frame_idx) => {
+                            let max_resting_ms = REPLAY_SINGLE_PASSIVE_RESTING_WINDOW_MS
+                                .max(REPLAY_MAKER_RESTING_WINDOW_MS);
+                            let lookahead_deadline_ts =
+                                frames[exec_frame_idx].0.saturating_add(max_resting_ms);
+                            let lookahead_count = frames[exec_frame_idx..]
+                                .partition_point(|(ts, _)| *ts <= lookahead_deadline_ts);
+                            let lookahead_end_idx =
+                                exec_frame_idx + lookahead_count.saturating_sub(1);
+                            timeline_books.ensure_through(lookahead_end_idx);
+                            dispatch_replay_opportunity_entry(
+                                &scaled_opp,
+                                algo,
+                                req.network_latency_ms,
+                                &store,
+                                &sys_cfg,
+                                cost_ctx,
+                                &portfolio,
+                                &frames,
+                                &timeline_books,
+                                exec_frame_idx,
+                                &mut active_positions,
+                                &mut acc,
+                                &mut cooldown_until_ms,
+                            );
+                            frame_dispatched += 1;
                         }
                     }
                 }
@@ -1657,7 +1734,7 @@ impl BacktestAndDecayLab {
     ) -> PurgedOosBlockValidationReport {
         let methodology = "nested_purged_expanding_oos_t0_gated_v2".to_string();
         let mut rejection_reasons = Vec::new();
-        if data_fidelity != arb_types::DataFidelity::RawL2 {
+        if !data_fidelity.is_promotable_for_algorithm(algo) {
             rejection_reasons.push(format!("non_promotable_data_fidelity:{:?}", data_fidelity));
         }
         let target_folds = folds.max(4);
@@ -1701,15 +1778,53 @@ impl BacktestAndDecayLab {
             };
         }
 
+        let is_sorted = ticks.windows(2).all(|w| w[0].timestamp_ms <= w[1].timestamp_ms);
+        let unique_frame_ts: Vec<i64> = if is_sorted {
+            let mut ts_vec: Vec<i64> = Vec::new();
+            for t in ticks {
+                if ts_vec.last().copied() != Some(t.timestamp_ms) {
+                    ts_vec.push(t.timestamp_ms);
+                }
+            }
+            ts_vec
+        } else {
+            Vec::new()
+        };
+        let use_frame_slicing = is_sorted && unique_frame_ts.len() >= target_folds * 4;
+        let dev_frames = if use_frame_slicing {
+            ((unique_frame_ts.len() as f64) * (1.0 - holdout_frac)).floor() as usize
+        } else {
+            0
+        };
+        let dev_len = if use_frame_slicing {
+            let dev_cutoff_ts = unique_frame_ts[dev_frames.saturating_sub(1)];
+            ticks.partition_point(|t| t.timestamp_ms <= dev_cutoff_ts)
+        } else {
+            dev_len
+        };
         let dev_ticks = &ticks[..dev_len];
         let dev_last_ts = dev_ticks.last().map_or(0, |t| t.timestamp_ms);
         let holdout_min_ts = dev_last_ts.saturating_add(purge_ms.max(0));
-        let holdout_ticks: Vec<HistoricalMarketTick> = ticks[dev_len..]
-            .iter()
-            .filter(|t| t.timestamp_ms >= holdout_min_ts)
-            .cloned()
-            .collect();
+        let holdout_ticks_cow: std::borrow::Cow<'_, [HistoricalMarketTick]> = if is_sorted {
+            let tail = &ticks[dev_len..];
+            let offset = tail.partition_point(|t| t.timestamp_ms < holdout_min_ts);
+            std::borrow::Cow::Borrowed(&tail[offset..])
+        } else {
+            std::borrow::Cow::Owned(
+                ticks[dev_len..]
+                    .iter()
+                    .filter(|t| t.timestamp_ms >= holdout_min_ts)
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let _holdout_ticks = holdout_ticks_cow.as_ref();
         let fold_step = (dev_ticks.len() / (target_folds + 1)).max(2);
+        let frame_step = if use_frame_slicing {
+            (dev_frames / (target_folds + 1)).max(2)
+        } else {
+            0
+        };
         let req = BacktestRequest {
             archetype: algo.archetype_key().to_string(),
             ..base_req.clone()
@@ -1732,7 +1847,13 @@ impl BacktestAndDecayLab {
         let mut oos_end_ms = i64::MIN;
 
         for f in 0..target_folds {
-            let train_end_idx = ((f + 1) * fold_step).min(dev_ticks.len());
+            let train_end_idx = if use_frame_slicing {
+                let tr_cutoff =
+                    unique_frame_ts[((f + 1) * frame_step).min(dev_frames).saturating_sub(1)];
+                dev_ticks.partition_point(|t| t.timestamp_ms <= tr_cutoff)
+            } else {
+                ((f + 1) * fold_step).min(dev_ticks.len())
+            };
             let train_slice = &dev_ticks[..train_end_idx];
             let Some(train_last_ts) = train_slice.last().map(|t| t.timestamp_ms) else {
                 continue;
@@ -1740,14 +1861,27 @@ impl BacktestAndDecayLab {
             let oos_min_ts = train_last_ts.saturating_add(purge_ms.max(0));
             let oos_end_idx = if f + 1 == target_folds {
                 dev_ticks.len()
+            } else if use_frame_slicing {
+                let oos_cutoff =
+                    unique_frame_ts[((f + 2) * frame_step).min(dev_frames).saturating_sub(1)];
+                dev_ticks.partition_point(|t| t.timestamp_ms <= oos_cutoff)
             } else {
                 ((f + 2) * fold_step).min(dev_ticks.len())
             };
-            let oos_slice: Vec<HistoricalMarketTick> = dev_ticks[train_end_idx..oos_end_idx]
-                .iter()
-                .filter(|t| t.timestamp_ms >= oos_min_ts)
-                .cloned()
-                .collect();
+            let oos_slice_cow: std::borrow::Cow<'_, [HistoricalMarketTick]> = if is_sorted {
+                let sub = &dev_ticks[train_end_idx..oos_end_idx];
+                let offset = sub.partition_point(|t| t.timestamp_ms < oos_min_ts);
+                std::borrow::Cow::Borrowed(&sub[offset..])
+            } else {
+                std::borrow::Cow::Owned(
+                    dev_ticks[train_end_idx..oos_end_idx]
+                        .iter()
+                        .filter(|t| t.timestamp_ms >= oos_min_ts)
+                        .cloned()
+                        .collect(),
+                )
+            };
+            let oos_slice = oos_slice_cow.as_ref();
             if oos_slice.len() < 2 {
                 continue;
             }
@@ -1776,18 +1910,36 @@ impl BacktestAndDecayLab {
             let fold_prior_gate =
                 CausalPriorGate::from_samples(&causal_train_samples, fold_prior_bins);
 
-            let oos_rep_raw = self.run_historical_tick_replay_with_fidelity(
+            let warmup_ms: i64 = if algo == AlgorithmId::QuantMtfTrendTrailing {
+                760 * 3_600_000
+            } else {
+                0
+            };
+            let oos_eval_slice_cow: std::borrow::Cow<'_, [HistoricalMarketTick]> =
+                if is_sorted && warmup_ms > 0 {
+                    let warmup_start_ts = oos_min_ts.saturating_sub(warmup_ms);
+                    let start_idx = ticks.partition_point(|t| t.timestamp_ms < warmup_start_ts);
+                    let end_idx = ticks[..oos_end_idx]
+                        .len()
+                        .max(start_idx);
+                    std::borrow::Cow::Borrowed(&ticks[start_idx..end_idx])
+                } else {
+                    oos_slice_cow.clone()
+                };
+            let oos_rep_raw = self.run_historical_tick_replay_with_entry_gate(
                 req.clone(),
-                &oos_slice,
+                oos_eval_slice_cow.as_ref(),
                 data_fidelity,
                 Decimal::ONE,
+                oos_min_ts,
             );
             // P0-3: 直接传 req.clone() 与 dec!(2)，严禁叠加 req_2x 导致无成本表时变成 4×
-            let oos_rep_2x_raw = self.run_historical_tick_replay_with_fidelity(
+            let oos_rep_2x_raw = self.run_historical_tick_replay_with_entry_gate(
                 req.clone(),
-                &oos_slice,
+                oos_eval_slice_cow.as_ref(),
                 data_fidelity,
                 dec!(2),
+                oos_min_ts,
             );
 
             // Stage 1: 与实盘 T0 同源的因果样本外准入过滤（只统计先验门禁放行的 OOS 成交）
@@ -1855,11 +2007,25 @@ impl BacktestAndDecayLab {
         let dev_oos_bins = evaluate_bins_on_samples(&anchor_bin_boundaries, &all_oos_samples, true);
 
         // Stage 3: 在独立 final_holdout 上按与实盘 T0 完全同源的门禁逐桶复核并剔除亏损/零成交分桶
-        let holdout_rep_raw = self.run_historical_tick_replay_with_fidelity(
+        let holdout_warmup_ms: i64 = if algo == AlgorithmId::QuantMtfTrendTrailing {
+            760 * 3_600_000
+        } else {
+            0
+        };
+        let holdout_eval_cow: std::borrow::Cow<'_, [HistoricalMarketTick]> =
+            if is_sorted && holdout_warmup_ms > 0 {
+                let warmup_start_ts = holdout_min_ts.saturating_sub(holdout_warmup_ms);
+                let start_idx = ticks.partition_point(|t| t.timestamp_ms < warmup_start_ts);
+                std::borrow::Cow::Borrowed(&ticks[start_idx..])
+            } else {
+                holdout_ticks_cow.clone()
+            };
+        let holdout_rep_raw = self.run_historical_tick_replay_with_entry_gate(
             req,
-            &holdout_ticks,
+            holdout_eval_cow.as_ref(),
             data_fidelity,
             Decimal::ONE,
+            holdout_min_ts,
         );
         let holdout_gate = CausalPriorGate::from_samples(&all_oos_samples, dev_oos_bins.clone());
         let admitted_holdout_all: Vec<ReplayTradeSample> = holdout_rep_raw
@@ -1992,7 +2158,7 @@ impl BacktestAndDecayLab {
         };
 
         let dsr_f = compute_deflated_sharpe_probability(&ret_ratios, target_folds);
-        let instability_f = compute_block_pbo_probability(&is_oos_pairs);
+        let instability_f = compute_temporal_fold_instability_ratio(&is_oos_pairs);
         let mean_oos_sharpe = if fold_outcomes.is_empty() {
             0.0
         } else {
@@ -2026,6 +2192,11 @@ impl BacktestAndDecayLab {
         for s in &all_oos_samples {
             if !s.symbol.trim().is_empty() {
                 sym_set.insert(s.symbol.trim().to_ascii_uppercase());
+            }
+            for ls in &s.leg_symbols {
+                if !ls.trim().is_empty() {
+                    sym_set.insert(ls.trim().to_ascii_uppercase());
+                }
             }
             for v in &s.venues {
                 venue_set.insert(*v);
@@ -2630,6 +2801,18 @@ pub fn compute_block_pbo_probability(is_oos_pairs: &[(f64, f64)]) -> f64 {
     (underperformers as f64 / top_half as f64).clamp(0.0, 1.0)
 }
 
+/// 计算单一固定策略在 K 个时序样本外折上的折间不稳定率（OOS 夏普 <= 0 的退化折占比）。
+fn compute_temporal_fold_instability_ratio(is_oos_pairs: &[(f64, f64)]) -> f64 {
+    if is_oos_pairs.is_empty() {
+        return 1.0;
+    }
+    let failed = is_oos_pairs
+        .iter()
+        .filter(|(_, oos_s)| !oos_s.is_finite() || *oos_s <= 0.0)
+        .count();
+    (failed as f64 / is_oos_pairs.len() as f64).clamp(0.0, 1.0)
+}
+
 /// 按真实回放时间跨度 `elapsed_ms` 归一化计算年化夏普比率（将样本期实际成交频率换算为年成交笔数 `N_trades_per_year`，同时对短于 1 天的微观片段设定 1 天最小观测期下限以防止短窗口过度外推失真）。
 fn compute_time_normalized_sharpe(trade_returns: &[f64], elapsed_ms: i64) -> f64 {
     if trade_returns.len() < 3 {
@@ -2671,21 +2854,61 @@ fn group_ticks_into_time_frames(
     frames
 }
 
-fn precompute_frame_books(
-    frames: &[(i64, &[HistoricalMarketTick])],
-) -> Vec<HashMap<MarketKey, OrderBookSnapshot>> {
-    let mut running: HashMap<MarketKey, OrderBookSnapshot> = HashMap::new();
-    let mut snapshots = Vec::with_capacity(frames.len());
-    for (f_idx, (_, slice)) in frames.iter().enumerate() {
-        for (s_i, tick) in slice.iter().enumerate() {
-            let seq = ((f_idx as u64) << 16) + (s_i as u64) + 1;
-            let (b_book, s_book) = build_books_from_tick(tick, seq);
-            running.insert(b_book.key(), b_book);
-            running.insert(s_book.key(), s_book);
+/// 滑动窗口懒加载时间轴盘口快照容器：仅保留 `[base_idx, next_build_idx)` 活跃前瞻帧，
+/// 避免在 100k+ 帧回放时预物化全量 `HashMap` 导致内存暴涨。
+struct FrameBookWindow<'a> {
+    frames: &'a [(i64, &'a [HistoricalMarketTick])],
+    base_idx: usize,
+    next_build_idx: usize,
+    running: HashMap<MarketKey, Arc<OrderBookSnapshot>>,
+    window: VecDeque<HashMap<MarketKey, Arc<OrderBookSnapshot>>>,
+}
+
+impl<'a> FrameBookWindow<'a> {
+    fn new(frames: &'a [(i64, &'a [HistoricalMarketTick])]) -> Self {
+        Self {
+            frames,
+            base_idx: 0,
+            next_build_idx: 0,
+            running: HashMap::new(),
+            window: VecDeque::new(),
         }
-        snapshots.push(running.clone());
     }
-    snapshots
+
+    fn ensure_through(&mut self, target_idx: usize) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let capped = target_idx.min(self.frames.len() - 1);
+        while self.next_build_idx <= capped {
+            let f_idx = self.next_build_idx;
+            let slice = self.frames[f_idx].1;
+            for (s_i, tick) in slice.iter().enumerate() {
+                let seq = ((f_idx as u64) << 16) + (s_i as u64) + 1;
+                let (b_book, s_book) = build_books_from_tick(tick, seq);
+                self.running.insert(b_book.key(), Arc::new(b_book));
+                self.running.insert(s_book.key(), Arc::new(s_book));
+            }
+            self.window.push_back(self.running.clone());
+            self.next_build_idx += 1;
+        }
+    }
+
+    fn advance_base(&mut self, new_base_idx: usize) {
+        self.ensure_through(new_base_idx);
+        while self.base_idx < new_base_idx {
+            let _ = self.window.pop_front();
+            self.base_idx += 1;
+        }
+    }
+}
+
+impl std::ops::Index<usize> for FrameBookWindow<'_> {
+    type Output = HashMap<MarketKey, Arc<OrderBookSnapshot>>;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.window[idx - self.base_idx]
+    }
 }
 
 /// 严格因果延迟帧查找（P0 #5）：
@@ -2697,6 +2920,7 @@ fn find_first_causal_exec_frame(
     frames: &[(i64, &[HistoricalMarketTick])],
     signal_frame_idx: usize,
     latency_ms: u64,
+    max_frame_gap_ms: i64,
 ) -> Option<usize> {
     if latency_ms == 0 {
         return Some(signal_frame_idx);
@@ -2712,7 +2936,7 @@ fn find_first_causal_exec_frame(
             if latest_in_window.is_some() {
                 return latest_in_window;
             }
-            return (ts.saturating_sub(target_ts) <= MAX_CAUSAL_EXEC_FRAME_GAP_MS).then_some(idx);
+            return (ts.saturating_sub(target_ts) <= max_frame_gap_ms).then_some(idx);
         }
     }
     latest_in_window
@@ -2721,7 +2945,7 @@ fn find_first_causal_exec_frame(
 /// 按实盘同源 SSOT (`classify_live_book_regime`) 从入场帧盘口确定性分类市场流动性状态。
 fn classify_replay_entry_regime(
     opp: &ArbitrageOpportunity,
-    books: &HashMap<MarketKey, OrderBookSnapshot>,
+    books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
 ) -> String {
     let mut inputs = Vec::with_capacity(opp.legs.len());
     for leg in &opp.legs {
@@ -2871,7 +3095,7 @@ fn dispatch_replay_opportunity_entry(
     cost_ctx: ReplayCostContext<'_>,
     portfolio: &AccountPortfolio,
     frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    timeline_books: &FrameBookWindow<'_>,
     exec_frame_idx: usize,
     active_positions: &mut Vec<ActiveReplayPosition>,
     acc: &mut ReplayDecimalAccumulator,
@@ -2888,6 +3112,14 @@ fn dispatch_replay_opportunity_entry(
         .first()
         .map(|l| l.symbol.trim().to_ascii_uppercase())
         .unwrap_or_default();
+    let mut opp_leg_symbols: Vec<String> = opp
+        .legs
+        .iter()
+        .map(|l| l.symbol.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    opp_leg_symbols.sort();
+    opp_leg_symbols.dedup();
     let mut opp_venues: Vec<ExchangeId> = opp.legs.iter().map(|l| l.exchange).collect();
     opp_venues.sort();
     opp_venues.dedup();
@@ -2911,6 +3143,7 @@ fn dispatch_replay_opportunity_entry(
         {
             acc.record_trade_sample(ReplayTradeSample {
                 symbol: opp_symbol,
+                leg_symbols: opp_leg_symbols,
                 venues: opp_venues,
                 regime_tag: entry_regime_tag,
                 signal_abs_bps: entry_signal_abs_bps,
@@ -2951,6 +3184,7 @@ fn dispatch_replay_opportunity_entry(
             {
                 acc.record_trade_sample(ReplayTradeSample {
                     symbol: opp_symbol,
+                    leg_symbols: opp_leg_symbols,
                     venues: opp_venues,
                     regime_tag: entry_regime_tag,
                     signal_abs_bps: entry_signal_abs_bps,
@@ -3116,7 +3350,7 @@ fn simulate_atomic_opportunity_entry(
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
     frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    timeline_books: &FrameBookWindow<'_>,
     exec_frame_idx: usize,
 ) -> (DelayedExecutionOutcome, i64) {
     let exec_ts = frames[exec_frame_idx].0;
@@ -3196,7 +3430,7 @@ fn simulate_lifecycle_opportunity_entry(
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
     frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    timeline_books: &FrameBookWindow<'_>,
     exec_frame_idx: usize,
 ) -> LifecycleEntryResult {
     let exec_ts = frames[exec_frame_idx].0;
@@ -3475,7 +3709,7 @@ fn try_fill_ioc_leg_with_collar(
 #[allow(clippy::too_many_arguments)]
 fn advance_active_replay_positions(
     active_positions: &mut Vec<ActiveReplayPosition>,
-    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    cur_books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
     store: &MarketStore,
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
@@ -3578,8 +3812,17 @@ fn advance_active_replay_positions(
             let total_fees = entry_fees_usd + est_exit_fees_usd;
             let gross_usd = price_pnl_usd + pos.accrued_funding_usd;
             let net_usd = gross_usd - total_fees;
+            let mut pos_leg_symbols: Vec<String> = pos
+                .legs
+                .iter()
+                .map(|d| d.leg.symbol.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            pos_leg_symbols.sort();
+            pos_leg_symbols.dedup();
             acc.record_trade_sample(ReplayTradeSample {
                 symbol: pos.symbol.trim().to_ascii_uppercase(),
+                leg_symbols: pos_leg_symbols,
                 venues: pos.venues.clone(),
                 regime_tag: pos.entry_regime_tag.clone(),
                 signal_abs_bps: pos.entry_signal_abs_bps,
@@ -3605,7 +3848,7 @@ fn advance_active_replay_positions(
 
 fn evaluate_position_markout_usd(
     pos: &ActiveReplayPosition,
-    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    cur_books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
 ) -> Option<(Decimal, Decimal, Decimal)> {
@@ -3643,7 +3886,7 @@ fn evaluate_position_markout_usd(
 
 fn compute_active_positions_mtm_usd(
     active_positions: &[ActiveReplayPosition],
-    cur_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    cur_books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
 ) -> Decimal {
@@ -3663,7 +3906,7 @@ fn find_strict_maker_trade_through_frame(
     maker_leg: &PlannedLeg,
     maker_key: &MarketKey,
     frames: &[(i64, &[HistoricalMarketTick])],
-    timeline_books: &[HashMap<MarketKey, OrderBookSnapshot>],
+    timeline_books: &FrameBookWindow<'_>,
     exec_frame_idx: usize,
     deadline_ts: i64,
 ) -> Option<usize> {
@@ -3712,7 +3955,7 @@ fn pessimistic_market_sweep_price(
 
 fn unwind_broken_hedge_immediately(
     filled_legs: &[LegFillDetail],
-    exec_books: &HashMap<MarketKey, OrderBookSnapshot>,
+    exec_books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
     sys_cfg: &SystemConfig,
     cost_ctx: ReplayCostContext<'_>,
     algo: AlgorithmId,
@@ -3763,6 +4006,30 @@ fn unwind_broken_hedge_immediately(
         gross_pnl_usd: gross_pnl,
         fees_usd: total_fees,
     }
+}
+
+/// 对回测单笔名义金额施加与实盘微抖动同源的确定性缩放（覆盖 `[0.80, 1.10]` 并夹紧在当前 `NotionalBucket` 安全范围内）。
+fn apply_deterministic_replay_notional_jitter(
+    base_usd: Decimal,
+    frame_ts_ms: i64,
+    route_key: &str,
+) -> Decimal {
+    if base_usd < dec!(15) {
+        return base_usd;
+    }
+    let Some(bucket) = arb_types::NotionalBucket::classify(base_usd) else {
+        return base_usd;
+    };
+    let (b_min, b_max) = bucket.bounds_usd();
+    let mut h: u64 = frame_ts_ms as u64;
+    for byte in route_key.as_bytes() {
+        h = h.wrapping_mul(1_099_511_628_211).wrapping_add(*byte as u64);
+    }
+    // 映射到 [8000, 11000] bps 即 [0.80, 1.10]
+    let offset_bps = (h % 3_001) as i64 + 8_000;
+    let factor = Decimal::new(offset_bps, 4);
+    let floor_usd = b_min.max(dec!(11));
+    (base_usd * factor).round_dp(2).clamp(floor_usd, b_max)
 }
 
 fn scale_replay_opportunity_notional(opp: &mut ArbitrageOpportunity, target_usd: Decimal) {
@@ -3860,7 +4127,7 @@ fn taker_fee_rate_for_leg(sys_cfg: &SystemConfig, leg: &PlannedLeg) -> Decimal {
 fn resolve_quote_usd_rate(
     symbol: &str,
     exchange: ExchangeId,
-    books: &HashMap<MarketKey, OrderBookSnapshot>,
+    books: &HashMap<MarketKey, Arc<OrderBookSnapshot>>,
     store: &MarketStore,
 ) -> Option<Decimal> {
     let (_, quote) = split_symbol(symbol)?;
@@ -4073,17 +4340,46 @@ fn apply_historical_tick_to_store(store: &MarketStore, tick: &HistoricalMarketTi
             .max(1);
         let buy_next_fund_ms = tick
             .next_funding_time_ms
+            .filter(|_| buy_hrs == sell_hrs)
             .unwrap_or_else(|| next_canonical_settlement_ms(tick.timestamp_ms, (buy_hrs as i64) * 3_600_000));
+        let buy_mid = (tick.buy_bid + tick.buy_ask) / dec!(2);
         store.update_funding(FundingRateTick {
             exchange: tick.buy_exchange,
             symbol: tick.symbol.clone(),
             funding_rate: buy_fund_bps / BPS_SCALE,
-            mark_price: tick.buy_bid,
-            index_price: tick.buy_ask,
+            mark_price: buy_mid,
+            index_price: buy_mid,
             next_funding_time_ms: buy_next_fund_ms,
             timestamp_ms: tick.timestamp_ms,
             source: FeedSource::Simulated,
         });
+    }
+    if let (Some(buy_usd), Some(sell_usd)) =
+        (tick.taker_buy_notional_usd, tick.taker_sell_notional_usd)
+    {
+        let mid = ((tick.sell_bid + tick.sell_ask) / dec!(2)).max(dec!(0.000001));
+        if buy_usd > Decimal::ZERO {
+            store.record_taker_trade(
+                tick.sell_exchange,
+                &tick.symbol,
+                Side::Buy,
+                mid,
+                (buy_usd / mid).round_dp(6),
+                Decimal::ONE,
+                tick.timestamp_ms,
+            );
+        }
+        if sell_usd > Decimal::ZERO {
+            store.record_taker_trade(
+                tick.sell_exchange,
+                &tick.symbol,
+                Side::Sell,
+                mid,
+                (sell_usd / mid).round_dp(6),
+                Decimal::ONE,
+                tick.timestamp_ms,
+            );
+        }
     }
     if let Some(oi_base) = tick.open_interest_base {
         let hl_ex = if tick.sell_exchange == ExchangeId::Hyperliquid
@@ -4718,6 +5014,7 @@ mod tests {
             let sig = dec!(10) + Decimal::from(i); // 10..=89 bps，严格递增
             samples.push(ReplayTradeSample {
                 symbol: "SOL/USDT".to_string(),
+                leg_symbols: vec!["SOL/USDT".to_string()],
                 venues: vec![ExchangeId::Binance, ExchangeId::Okx],
                 regime_tag: "tight_liquid".to_string(),
                 signal_abs_bps: sig,

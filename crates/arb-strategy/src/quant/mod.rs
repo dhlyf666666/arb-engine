@@ -67,8 +67,8 @@ const MAX_OU_HALF_LIFE_HOURS: f64 = 120.0;
 const MAX_LIVE_BOOK_STALENESS_MS: i64 = 4_500;
 /// 实盘一级流动主所（Binance / OKX / Bybit）盘口特征最大陈旧毫秒数。
 const MAX_TIER1_LIVE_BOOK_STALENESS_MS: i64 = 1_500;
-/// 离线历史回放与仿真数据源允许的最大盘口陈旧毫秒数（匹配 60s/5s 历史采样帧）。
-const MAX_SIM_BOOK_STALENESS_MS: i64 = 65_000;
+/// 离线历史回放与仿真数据源允许的最大盘口陈旧毫秒数（62 分钟，兼容 15m/1h 归档采样帧）。
+const MAX_SIM_BOOK_STALENESS_MS: i64 = 3_720_000;
 const MAX_ONCHAIN_TELEMETRY_STALENESS_MS: i64 = 90_000;
 
 /// 特征可用性位掩码：`BTC` 1 分钟领航收益率已完成预热且可用。
@@ -332,13 +332,26 @@ pub struct SlowBtcNeutralResidualStats {
     pub aligned_hours: usize,
 }
 
-/// 单币对 1 小时聚合因果统计桶（用于 3~45 天慢频协整、OU 半衰期与 BTC Beta 中性化横截面统计套利）。
+/// 单币对 1 小时聚合因果统计桶（用于 3~45 天慢频协整、OU 半衰期与 1h 多日趋势突破策略）。
 #[derive(Debug, Clone, Copy)]
 struct HourlyStatBar {
     bucket_ms: i64,
     close_usd: f64,
     log_price: f64,
+    quote_vol_usd: f64,
     funding_bps: f32,
+}
+
+/// 基于严格已闭合 `1h` 桶计算的大盘双周期 BTC 趋势确认与个币 12h 波动率归一化动量快照。
+#[derive(Debug, Clone, Copy)]
+pub struct HourlyMtfBreakoutStats {
+    pub btc_ret720_bps: f64,
+    pub btc_z72: f64,
+    pub btc_z168: f64,
+    pub coin_z12: f64,
+    pub coin_vol24_bps: f64,
+    pub avg_vol24_usd: f64,
+    pub completed_hour_bucket_ms: i64,
 }
 
 /// 单币对 1 分钟聚合 K 线与主动成交流/持仓量因果桶（用于 15m/1h/4h 波段共振与 CVD 背离核算）。
@@ -462,9 +475,26 @@ impl RollingFeatureTracker {
         funding_bps: f32,
         ts_ms: i64,
     ) {
+        self.record_hourly_bar_point_with_volume(symbol, mid_usd, funding_bps, 0.0, ts_ms);
+    }
+
+    /// 因果追加或更新单币对 1 小时聚合统计桶并累加本步真实美元成交额。
+    pub fn record_hourly_bar_point_with_volume(
+        &mut self,
+        symbol: &str,
+        mid_usd: f64,
+        funding_bps: f32,
+        delta_quote_vol_usd: f64,
+        ts_ms: i64,
+    ) {
         if !mid_usd.is_finite() || mid_usd <= 1e-12 {
             return;
         }
+        let add_vol = if delta_quote_vol_usd.is_finite() && delta_quote_vol_usd > 0.0 {
+            delta_quote_vol_usd
+        } else {
+            0.0
+        };
         let bucket_ms = ts_ms - ts_ms.rem_euclid(HOUR_BUCKET_MS);
         let ring = self.hourly_bars.entry(symbol.to_string()).or_default();
         if let Some(last) = ring.back_mut() {
@@ -474,6 +504,7 @@ impl RollingFeatureTracker {
             if bucket_ms == last.bucket_ms {
                 last.close_usd = mid_usd;
                 last.log_price = mid_usd.ln();
+                last.quote_vol_usd += add_vol;
                 if funding_bps.is_finite() {
                     last.funding_bps = funding_bps;
                 }
@@ -487,8 +518,111 @@ impl RollingFeatureTracker {
             bucket_ms,
             close_usd: mid_usd,
             log_price: mid_usd.ln(),
+            quote_vol_usd: add_vol,
             funding_bps,
         });
+    }
+
+    /// 由冷平面启动预热注入已完成的历史 `1h` K 线桶（按 `bucket_ms` 去重升序维护，不覆盖更晚的实时桶）。
+    pub fn hydrate_external_hourly_bar(
+        &mut self,
+        symbol: &str,
+        bucket_ms: i64,
+        close_usd: f64,
+        quote_vol_usd: f64,
+        funding_bps: f32,
+    ) {
+        if !close_usd.is_finite() || close_usd <= 1e-12 {
+            return;
+        }
+        let aligned = bucket_ms - bucket_ms.rem_euclid(HOUR_BUCKET_MS);
+        let vol = if quote_vol_usd.is_finite() && quote_vol_usd > 0.0 {
+            quote_vol_usd
+        } else {
+            0.0
+        };
+        let bar = HourlyStatBar {
+            bucket_ms: aligned,
+            close_usd,
+            log_price: close_usd.ln(),
+            quote_vol_usd: vol,
+            funding_bps,
+        };
+        let ring = self.hourly_bars.entry(symbol.to_string()).or_default();
+        if let Some(pos) = ring.iter().position(|b| b.bucket_ms == aligned) {
+            ring[pos] = bar;
+            return;
+        }
+        if let Some(pos) = ring.iter().position(|b| b.bucket_ms > aligned) {
+            ring.insert(pos, bar);
+        } else {
+            ring.push_back(bar);
+        }
+        while ring.len() > MAX_HOURLY_STAT_BARS {
+            ring.pop_front();
+        }
+    }
+
+    /// 基于严格已闭合 `1h` 桶（`bucket_ms < cur_hour_bucket`）计算 BTC 72h/168h 趋势强度与个币 12h 突破 Z-Score。
+    /// 任一时间序列预热不足或最新闭合桶陈旧（防停牌/下架币）时严格 Fail-Closed 返回 `None`。
+    pub fn compute_hourly_mtf_breakout_stats(
+        &self,
+        symbol: &str,
+        now_ms: i64,
+    ) -> Option<HourlyMtfBreakoutStats> {
+        if symbol.starts_with("BTC/") {
+            return None;
+        }
+        let cur_hour_bucket = now_ms - now_ms.rem_euclid(HOUR_BUCKET_MS);
+        let btc_sym = if self.hourly_bars.contains_key("BTC/USDT") {
+            "BTC/USDT"
+        } else if self.hourly_bars.contains_key("BTC/USDC") {
+            "BTC/USDC"
+        } else {
+            return None;
+        };
+        let btc_ring = self.hourly_bars.get(btc_sym)?;
+        let coin_ring = self.hourly_bars.get(symbol)?;
+        let btc_closed: Vec<&HourlyStatBar> = btc_ring
+            .iter()
+            .filter(|b| b.bucket_ms < cur_hour_bucket && b.close_usd > 1e-12)
+            .collect();
+        let coin_closed: Vec<&HourlyStatBar> = coin_ring
+            .iter()
+            .filter(|b| b.bucket_ms < cur_hour_bucket && b.close_usd > 1e-12)
+            .collect();
+        if btc_closed.len() < 721 || coin_closed.len() < 26 {
+            return None;
+        }
+        let last_btc = btc_closed[btc_closed.len() - 1];
+        let last_coin = coin_closed[coin_closed.len() - 1];
+        if cur_hour_bucket.saturating_sub(last_btc.bucket_ms) > HOUR_BUCKET_MS
+            || cur_hour_bucket.saturating_sub(last_coin.bucket_ms) > HOUR_BUCKET_MS
+        {
+            return None;
+        }
+        let btc_vol24_bps = compute_hourly_log_ret_std_bps(&btc_closed, 24).max(1.0);
+        let coin_vol24_bps = compute_hourly_log_ret_std_bps(&coin_closed, 24).max(4.0);
+        let bn = btc_closed.len();
+        let cn = coin_closed.len();
+        let btc_ret720_bps = (last_btc.log_price - btc_closed[bn - 721].log_price) * 10_000.0;
+        let btc_ret72_bps = (last_btc.log_price - btc_closed[bn - 73].log_price) * 10_000.0;
+        let btc_ret168_bps = (last_btc.log_price - btc_closed[bn - 169].log_price) * 10_000.0;
+        let coin_ret12_bps = (last_coin.log_price - coin_closed[cn - 13].log_price) * 10_000.0;
+        let avg_vol24_usd = coin_closed[cn - 24..]
+            .iter()
+            .map(|b| b.quote_vol_usd)
+            .sum::<f64>()
+            / 24.0;
+        Some(HourlyMtfBreakoutStats {
+            btc_ret720_bps,
+            btc_z72: btc_ret72_bps / (btc_vol24_bps * 72.0_f64.sqrt()),
+            btc_z168: btc_ret168_bps / (btc_vol24_bps * 168.0_f64.sqrt()),
+            coin_z12: coin_ret12_bps / (coin_vol24_bps * 12.0_f64.sqrt()),
+            coin_vol24_bps,
+            avg_vol24_usd,
+            completed_hour_bucket_ms: last_coin.bucket_ms,
+        })
     }
 
     /// 计算双币对严格无前视慢频小时级协整残差统计（`>= 72` 小时样本、纯 OLS `beta` 与 OU 均值回归半衰期 `[2h, 120h]`；样本不足或非平稳随机游走严格 Fail-Closed 返回 `None`）。
@@ -675,7 +809,7 @@ impl RollingFeatureTracker {
         funding_bps: f32,
         store: &MarketStore,
         now_ms: i64,
-    ) -> bool {
+    ) -> (bool, f64) {
         let (delta_signed_usd, delta_abs_usd, has_true_taker) =
             self.compute_causal_cvd_delta(primary_ex, symbol, micro, store);
         let bucket_ms = now_ms - now_ms.rem_euclid(MINUTE_BUCKET_MS);
@@ -690,7 +824,7 @@ impl RollingFeatureTracker {
                 last.oi_base = cur_oi;
             }
             last.funding_bps = funding_bps;
-            return has_true_taker;
+            return (has_true_taker, delta_abs_usd);
         }
         if ring.len() >= MAX_MINUTE_SWING_BARS {
             ring.pop_front();
@@ -710,7 +844,7 @@ impl RollingFeatureTracker {
             oi_base: fallback_oi,
             funding_bps,
         });
-        has_true_taker
+        (has_true_taker, delta_abs_usd)
     }
 
     /// 计算因果主动成交量差（CVD），返回 `(signed_flow_usd, abs_flow_usd, is_true_taker_flow)`：
@@ -827,7 +961,7 @@ impl RollingFeatureTracker {
             self.sample_hl_vs_binance_basis(symbol, store, exchanges, now_ms);
 
         let ring = self.series.entry(symbol.to_string()).or_default();
-        let (prev_high_15m, prev_low_15m) = compute_prior_extremes(ring, mid_usd);
+        let (prev_high_15m, prev_low_15m) = compute_prior_extremes(ring, mid_usd, now_ms);
         let should_append = ring.back().is_none_or(|last| {
             now_ms.saturating_sub(last.ts_ms) >= FEATURE_SAMPLE_INTERVAL_MS - 500
         });
@@ -855,7 +989,7 @@ impl RollingFeatureTracker {
             .filter(|t| now_ms.saturating_sub(t.timestamp_ms) <= MAX_ONCHAIN_TELEMETRY_STALENESS_MS)
             .and_then(|t| t.open_interest_base.to_f64())
             .unwrap_or(0.0);
-        let has_true_taker = self.update_minute_swing_bar(
+        let (has_true_taker, delta_abs_usd) = self.update_minute_swing_bar(
             primary_ex,
             symbol,
             mid_usd,
@@ -865,7 +999,13 @@ impl RollingFeatureTracker {
             store,
             now_ms,
         );
-        self.record_hourly_bar_point(symbol, mid_usd, funding_bps, now_ms);
+        self.record_hourly_bar_point_with_volume(
+            symbol,
+            mid_usd,
+            funding_bps,
+            if has_true_taker { delta_abs_usd } else { 0.0 },
+            now_ms,
+        );
         let mut availability_mask: u16 = 0;
         if has_funding {
             availability_mask |= FEAT_HAS_FUNDING;
@@ -1409,17 +1549,29 @@ fn compute_funding_features(
     (primary_bps, spread, min_to_next, min_since_last, has_cross)
 }
 
-fn compute_prior_extremes(ring: &VecDeque<TimedBarPoint>, fallback_mid: f64) -> (f64, f64) {
+fn compute_prior_extremes(
+    ring: &VecDeque<TimedBarPoint>,
+    fallback_mid: f64,
+    now_ms: i64,
+) -> (f64, f64) {
     if ring.is_empty() {
         return (fallback_mid, fallback_mid);
     }
     let mut hi = f64::MIN;
     let mut lo = f64::MAX;
+    let mut matched = 0usize;
     for pt in ring.iter() {
-        hi = hi.max(pt.mid);
-        lo = lo.min(pt.mid);
+        if now_ms <= pt.ts_ms || now_ms.saturating_sub(pt.ts_ms) <= 1_080_000 {
+            hi = hi.max(pt.mid);
+            lo = lo.min(pt.mid);
+            matched += 1;
+        }
     }
-    (hi, lo)
+    if matched == 0 {
+        (fallback_mid, fallback_mid)
+    } else {
+        (hi, lo)
+    }
 }
 
 /// 严格预热门禁多周期收益率计算：
@@ -1558,6 +1710,25 @@ fn assign_cross_sectional_ranks(snaps: &mut [SymbolFeatureSnapshot]) {
     for (rank, (orig_idx, _)) in scored.into_iter().enumerate() {
         snaps[orig_idx].xs_momentum_rank = (rank as f32) / denom;
     }
+}
+
+/// 计算最近 `window_len` 个已闭合 `1h` 对数收益率（bps）的样本标准差。
+fn compute_hourly_log_ret_std_bps(closed: &[&HourlyStatBar], window_len: usize) -> f64 {
+    if closed.len() <= window_len || window_len < 2 {
+        return 0.0;
+    }
+    let start = closed.len() - window_len;
+    let mut rets = Vec::with_capacity(window_len);
+    for i in start..closed.len() {
+        rets.push((closed[i].log_price - closed[i - 1].log_price) * 10_000.0);
+    }
+    let mean = rets.iter().sum::<f64>() / (rets.len() as f64);
+    let var = rets
+        .iter()
+        .map(|x| (x - mean) * (x - mean))
+        .sum::<f64>()
+        / ((rets.len() - 1) as f64);
+    var.max(0.0).sqrt()
 }
 
 /// 双指针严格因果对齐两币对在当前小时桶 `cur_hour_bucket_ms` 之前的 1 小时聚合对数价格序列（零前视泄漏）。
