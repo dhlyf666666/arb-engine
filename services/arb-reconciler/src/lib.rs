@@ -27,7 +27,9 @@ use arb_ledger::{
     ReconcilerReportRequest, ReconcilerSyncTarget, ReconcilerTargetsResponse,
 };
 use arb_types::{sign_cluster_request_v2, ClusterPrincipalRole};
-use arb_venues::execution::live::{fetch_exchange_wallet_balances, WalletBalanceQuery};
+use arb_venues::execution::live::{
+    fetch_exchange_account_fees, fetch_exchange_wallet_balances, WalletBalanceQuery,
+};
 
 pub const RECONCILER_TARGETS_PATH: &str = "/api/v1/cluster/internal/reconciler/targets";
 pub const RECONCILER_REPORT_PATH: &str = "/api/v1/cluster/internal/reconciler/report";
@@ -346,6 +348,7 @@ async fn pull_single_target_account(
                 },
                 settlement: None,
                 spot_balances: None,
+                detected_fees: None,
             };
         }
     };
@@ -370,6 +373,7 @@ async fn pull_single_target_account(
                 },
                 settlement: None,
                 spot_balances: None,
+                detected_fees: None,
             };
         }
     };
@@ -394,7 +398,7 @@ async fn pull_single_target_account(
         hint_symbols: &target.hint_symbols,
         spot_assets: &target.spot_assets,
     };
-    let ((pull, settlement), bal_res) = tokio::join!(
+    let ((pull, settlement), bal_res, detected_fees) = tokio::join!(
         ExchangeLedgerStore::pull_account_with_settlement(
             client,
             &query,
@@ -402,6 +406,13 @@ async fn pull_single_target_account(
             target.previous_settlement.clone(),
         ),
         fetch_exchange_wallet_balances(client, &wallet),
+        async {
+            if target.fee_sync_due {
+                fetch_exchange_account_fees(client, &wallet).await
+            } else {
+                None
+            }
+        },
     );
     let spot_balances = match bal_res {
         Ok(bal) => Some(bal),
@@ -424,6 +435,7 @@ async fn pull_single_target_account(
         pull,
         settlement,
         spot_balances,
+        detected_fees,
     }
 }
 

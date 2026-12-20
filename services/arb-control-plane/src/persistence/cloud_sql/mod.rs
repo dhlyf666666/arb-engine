@@ -520,11 +520,48 @@ impl CloudSqlPool {
         mut rx: mpsc::Receiver<AsyncPgMutation>,
     ) {
         tokio::spawn(async move {
+            let mut gov_pending: std::collections::VecDeque<AsyncPgMutation> =
+                std::collections::VecDeque::new();
             loop {
-                let next_cmd = tokio::select! {
-                    biased;
-                    Some(gov_cmd) = gov_rx.recv() => Some(gov_cmd),
-                    other = rx.recv() => other,
+                let next_cmd = if let Some(buffered) = gov_pending.pop_front() {
+                    Some(buffered)
+                } else {
+                    tokio::select! {
+                        biased;
+                        Some(gov_cmd) = gov_rx.recv() => {
+                            // 将积压队列中同一 state_key 的旧 UpsertGovernanceState（如 cluster_lease_epoch）合并为最新值，严禁越过 FlushBarrier。
+                            let mut batch = vec![gov_cmd];
+                            let mut hit_barrier = matches!(batch[0], AsyncPgMutation::FlushBarrier { .. });
+                            while !hit_barrier {
+                                match gov_rx.try_recv() {
+                                    Ok(c) => {
+                                        if matches!(c, AsyncPgMutation::FlushBarrier { .. }) {
+                                            hit_barrier = true;
+                                        }
+                                        batch.push(c);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let mut last_gov_idx: std::collections::HashMap<String, usize> =
+                                std::collections::HashMap::new();
+                            for (idx, item) in batch.iter().enumerate() {
+                                if let AsyncPgMutation::UpsertGovernanceState { state_key, .. } = item {
+                                    last_gov_idx.insert(state_key.clone(), idx);
+                                }
+                            }
+                            for (idx, item) in batch.into_iter().enumerate() {
+                                if let AsyncPgMutation::UpsertGovernanceState { ref state_key, .. } = item {
+                                    if last_gov_idx.get(state_key).copied() != Some(idx) {
+                                        continue;
+                                    }
+                                }
+                                gov_pending.push_back(item);
+                            }
+                            gov_pending.pop_front()
+                        }
+                        other = rx.recv() => other,
+                    }
                 };
                 let Some(cmd) = next_cmd else {
                     break;

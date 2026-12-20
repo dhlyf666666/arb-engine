@@ -204,7 +204,7 @@ impl ArbitrageEngine {
         self.publish_rcu_snapshot();
     }
 
-    /// 并发刷新全部已启用实盘/测试网账户的只读密钥鉴权状态并广播最新快照（不受独立对账进程开关影响）。
+    /// 并发刷新全部已启用实盘/测试网账户的只读密钥鉴权状态、同步主用费率至运行配置并广播最新快照（不受独立对账进程开关影响）。
     pub async fn refresh_all_accounts_credential_access(&self) {
         let accounts = self.account_registry.list();
         let tasks = accounts.iter().map(|account| {
@@ -212,7 +212,60 @@ impl ArbitrageEngine {
                 .refresh_credential_access(&account.account_id)
         });
         let _ = futures_util::future::join_all(tasks).await;
+        self.sync_account_fees_to_runtime_and_workers();
         self.publish_rcu_snapshot();
+    }
+
+    /// 将各交易所主用账户的四维费率同步进 `config_mgr.exchanges`；若有变更则立即唤醒 `< 5ms` 工作节点推送通道。
+    pub fn sync_account_fees_to_runtime_and_workers(&self) -> bool {
+        let mut updates = Vec::new();
+        let cfg = self.config_mgr.get();
+        for ex in ExchangeId::ALL {
+            let Some(acc) = self.account_registry.primary_for_exchange(ex) else {
+                continue;
+            };
+            let slot = cfg.exchanges.get(ex);
+            let changed = slot.maker_fee_bps != acc.spot_maker_bps
+                || slot.taker_fee_bps != acc.spot_taker_bps
+                || slot.perp_maker_fee_bps != Some(acc.perp_maker_bps)
+                || slot.perp_taker_fee_bps != acc.perp_taker_bps;
+            if changed {
+                updates.push((
+                    ex,
+                    acc.spot_maker_bps,
+                    acc.spot_taker_bps,
+                    acc.perp_maker_bps,
+                    acc.perp_taker_bps,
+                ));
+            }
+        }
+        if updates.is_empty() {
+            return false;
+        }
+        let updated = self
+            .config_mgr
+            .update_with(false, |c| {
+                for (ex, sm, st, pm, pt) in &updates {
+                    let slot = match ex {
+                        ExchangeId::Binance => &mut c.exchanges.binance,
+                        ExchangeId::Okx => &mut c.exchanges.okx,
+                        ExchangeId::Bybit => &mut c.exchanges.bybit,
+                        ExchangeId::Astralx => &mut c.exchanges.astralx,
+                        ExchangeId::Hotcoin => &mut c.exchanges.hotcoin,
+                        ExchangeId::Hyperliquid => &mut c.exchanges.hyperliquid,
+                    };
+                    slot.maker_fee_bps = *sm;
+                    slot.taker_fee_bps = *st;
+                    slot.perp_maker_fee_bps = Some(*pm);
+                    slot.perp_taker_fee_bps = *pt;
+                }
+                Ok(())
+            })
+            .is_ok();
+        if updated {
+            self.fleet.notify_control_change();
+        }
+        updated
     }
 
     /// 一次性将已配置完整密钥但误标为 `local_paper` 的账户归正为 `mainnet`，完成校时并逐一输出零明文密钥巡检报告。
@@ -441,6 +494,8 @@ impl ArbitrageEngine {
         &self,
         seal_for_reconciler_id: Option<&str>,
     ) -> crate::execution::exchange_ledger::ReconcilerTargetsResponse {
+        const ACCOUNT_FEE_AUTO_SYNC_INTERVAL_MS: i64 = 300_000;
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let live_accs: Vec<crate::accounts::ExchangeAccount> = self
             .account_registry
             .list()
@@ -506,6 +561,9 @@ impl ArbitrageEngine {
                 hint_symbols,
                 spot_assets,
                 previous_settlement: self.exchange_ledger.account_settlement(&acc.account_id),
+                fee_sync_due: acc
+                    .fee_synced_at_ms
+                    .is_none_or(|ts| now_ms - ts >= ACCOUNT_FEE_AUTO_SYNC_INTERVAL_MS),
             });
         }
         let catalog_sync_due = self
@@ -533,9 +591,20 @@ impl ArbitrageEngine {
         self.exchange_ledger.retain_active_accounts(&active_set);
 
         let mut live_exchanges = std::collections::HashSet::new();
+        let mut any_account_fee_changed = false;
         let ingested_accounts = req.accounts.len();
+        let reported_at_ms = req.reported_at_ms;
 
         for item in req.accounts {
+            if let Some(ref fees) = item.detected_fees {
+                if self.account_registry.apply_detected_fees_at(
+                    &item.pull.account_id,
+                    fees,
+                    reported_at_ms,
+                ) {
+                    any_account_fee_changed = true;
+                }
+            }
             if item.pull.sync_ok {
                 live_exchanges.insert(item.pull.exchange);
                 if let Some(spot_bal) = item.spot_balances {
@@ -548,6 +617,10 @@ impl ArbitrageEngine {
             }
             self.exchange_ledger
                 .ingest_with_settlement(item.pull, item.settlement);
+        }
+        let runtime_fees_changed = self.sync_account_fees_to_runtime_and_workers();
+        if any_account_fee_changed && !runtime_fees_changed {
+            self.fleet.notify_control_change();
         }
         self.exchange_ledger.publish_settlement(req.settlement_scope);
         self.reconcile_portfolio_and_positions_from_ledger(&live_exchanges, had_prior_sync);

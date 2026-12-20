@@ -178,10 +178,17 @@ fn scrub_worker_hostname(hostname: &str, fallback_node_id: &str) -> String {
     trimmed.to_string()
 }
 
-/// 从管控面状态直接组装编译期白名单观测视图（同时清洗节点租约中的内部账户映射、内部监听 IP/端口与主机磁盘绝对路径）。
+/// 从管控面状态直接组装编译期白名单观测视图（委托 `build_desk_public_read_model_from_snapshot`）。
 pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadModel {
     let snap = engine.dashboard_snapshot();
-    let mut sanitized_fleet = snap.fleet;
+    build_desk_public_read_model_from_snapshot(&snap)
+}
+
+/// 基于已构建的大盘快照单趟派生编译期白名单观测视图（清洗节点账户映射、内部监听地址与磁盘绝对路径）。
+pub fn build_desk_public_read_model_from_snapshot(
+    snap: &crate::engine::DashboardStatePayload,
+) -> DeskPublicReadModel {
+    let mut sanitized_fleet = snap.fleet.clone();
     sanitized_fleet.admin_api_origin.clear();
     sanitized_fleet.desk_api_origin.clear();
     for node in &mut sanitized_fleet.nodes {
@@ -192,9 +199,9 @@ pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadM
         lease.account_ids.clear();
         lease.claimed_accounts.clear();
     }
-    let mut sanitized_fs = snap.quant_feature_store;
+    let mut sanitized_fs = snap.quant_feature_store.clone();
     sanitized_fs.storage_dir = "columnar://apache-arrow-parquet-snappy".to_string();
-    let mut sanitized_lake = snap.data_lake;
+    let mut sanitized_lake = snap.data_lake.clone();
     sanitized_lake.oss_bucket_masked = if sanitized_lake.oss_enabled {
         "oss://managed-lake".to_string()
     } else {
@@ -202,34 +209,34 @@ pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadM
     };
     sanitized_lake.recent_objects.clear();
 
-    let mut bounded_books = snap.books;
+    let mut bounded_books = snap.books.clone();
     bounded_books.truncate(180);
     for b in &mut bounded_books {
         b.bids.truncate(5);
         b.asks.truncate(5);
     }
-    let mut bounded_opps = snap.recent_opportunities;
+    let mut bounded_opps = snap.recent_opportunities.clone();
     bounded_opps.truncate(120);
-    let mut bounded_execs = snap.recent_executions;
+    let mut bounded_execs = snap.recent_executions.clone();
     bounded_execs.truncate(120);
-    let mut bounded_pnl = snap.pnl_curve;
+    let mut bounded_pnl = snap.pnl_curve.clone();
     if bounded_pnl.len() > 240 {
         let skip = bounded_pnl.len() - 240;
         bounded_pnl.drain(0..skip);
     }
 
     DeskPublicReadModel {
-        stats: snap.stats,
-        risk: snap.risk,
-        venue_health: snap.venue_health,
-        inventory_skew: snap.inventory_skew,
-        positions: snap.positions,
-        alerts: snap.alerts,
+        stats: snap.stats.clone(),
+        risk: snap.risk.clone(),
+        venue_health: snap.venue_health.clone(),
+        inventory_skew: snap.inventory_skew.clone(),
+        positions: snap.positions.clone(),
+        alerts: snap.alerts.clone(),
         books: bounded_books,
-        funding: snap.funding,
-        wallets: snap.wallets,
+        funding: snap.funding.clone(),
+        wallets: snap.wallets.clone(),
         recent_opportunities: bounded_opps,
-        algorithm_stats: snap.algorithm_stats,
+        algorithm_stats: snap.algorithm_stats.clone(),
         recent_executions: bounded_execs,
         pnl_curve: bounded_pnl,
         instances: snap
@@ -237,15 +244,15 @@ pub fn build_desk_public_read_model(engine: &ArbitrageEngine) -> DeskPublicReadM
             .iter()
             .map(DeskPublicStrategyInstance::from)
             .collect(),
-        live_strategies: snap.live_strategies,
+        live_strategies: snap.live_strategies.clone(),
         exchange_ledger: DeskPublicExchangeLedger::from(&snap.exchange_ledger),
-        subscriptions: snap.subscriptions,
-        waterfall: snap.waterfall,
-        dust: snap.dust,
-        treasury: snap.treasury,
-        alpha_decay: snap.alpha_decay,
-        discovered_triangles: snap.discovered_triangles,
-        cluster: snap.cluster,
+        subscriptions: snap.subscriptions.clone(),
+        waterfall: snap.waterfall.clone(),
+        dust: snap.dust.clone(),
+        treasury: snap.treasury.clone(),
+        alpha_decay: snap.alpha_decay.clone(),
+        discovered_triangles: snap.discovered_triangles.clone(),
+        cluster: snap.cluster.clone(),
         fleet: sanitized_fleet,
         quant_feature_store: sanitized_fs,
         data_lake: sanitized_lake,

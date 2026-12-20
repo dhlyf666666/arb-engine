@@ -241,6 +241,8 @@ pub struct ArbitrageEngine {
     signal_dedup: Arc<parking_lot::Mutex<std::collections::HashMap<String, (i64, Decimal)>>>,
     exec_gate: Arc<tokio::sync::Mutex<()>>,
     last_rcu_publish_ms: Arc<AtomicI64>,
+    rcu_dirty: Arc<AtomicBool>,
+    cached_desk_snapshot_json: Arc<RwLock<Arc<String>>>,
     strategy_records_cache: Arc<RwLock<Option<StrategyRecordsCacheSlot>>>,
     history_cutover: Arc<RwLock<Option<crate::types::HistoryCutoverManifest>>>,
     reconciliation_break_active: Arc<dashmap::DashMap<String, Decimal>>,
@@ -510,6 +512,8 @@ impl ArbitrageEngine {
             signal_dedup: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
             last_rcu_publish_ms: Arc::new(AtomicI64::new(0)),
+            rcu_dirty: Arc::new(AtomicBool::new(true)),
+            cached_desk_snapshot_json: Arc::new(RwLock::new(Arc::new(String::new()))),
             strategy_records_cache: Arc::new(RwLock::new(None)),
             history_cutover: Arc::new(RwLock::new(history_cutover_manifest)),
             reconciliation_break_active: Arc::new(dashmap::DashMap::new()),
@@ -518,6 +522,7 @@ impl ArbitrageEngine {
         engine.restore_encrypted_alert_secrets();
         engine.restore_risk_governance_state();
         engine.sync_registry_credentials_to_vault();
+        engine.sync_account_fees_to_runtime_and_workers();
         let _ = engine.reconcile_subscriptions();
         engine
     }
@@ -1156,36 +1161,69 @@ impl ArbitrageEngine {
     }
 
 
-    /// 按需发布 RCU 快照：存在活跃 WebSocket 订阅者（管理台或观测台长流）或首次冷缓存时按 `ws_push_interval_ms`（下限 500ms）实时刷新；
-    /// 无任何订阅者时自动降频至 `5,000ms` 低功耗维护，彻底消除空载每秒 4 次全量大盘 JSON 序列化浪费。
+    /// 标记控制面状态已变更，交由后台 RCU 节流定时器按 `500ms` 窗口合并刷新，避免高频集群 RPC 同步阻塞事件循环。
+    pub fn mark_rcu_dirty(&self) {
+        self.rcu_dirty.store(true, Ordering::Release);
+    }
+
+    /// 返回最近一次单趟预序列化的脱敏只读观测快照 JSON（冷启动缓存为空时立即构建一次）。
+    pub fn latest_desk_snapshot_json(&self) -> Arc<String> {
+        {
+            let cached = self.cached_desk_snapshot_json.read();
+            if !cached.is_empty() {
+                return Arc::clone(&cached);
+            }
+        }
+        self.publish_rcu_snapshot();
+        Arc::clone(&self.cached_desk_snapshot_json.read())
+    }
+
+    /// 按需发布 RCU 快照：存在活跃订阅者时按 `1,000ms` 常规刷新（置脏时最快 `500ms` 合并刷新）；
+    /// 无任何订阅者时自动降频至 `5,000ms` 低功耗维护，彻底消除高频全量 JSON 序列化风暴。
     pub fn publish_rcu_snapshot_on_demand(&self) {
-        const ACTIVE_MIN_INTERVAL_MS: i64 = 500;
+        const DIRTY_MIN_INTERVAL_MS: i64 = 500;
+        const ACTIVE_MIN_INTERVAL_MS: i64 = 1_000;
         const IDLE_REFRESH_INTERVAL_MS: i64 = 5_000;
 
         let now_ms = Utc::now().timestamp_millis();
         let last_ms = self.last_rcu_publish_ms();
+        let elapsed_ms = now_ms.saturating_sub(last_ms);
         let has_subs = self.cluster.rcu_broadcaster.subscriber_count() > 0;
-        let cache_empty = self.cluster.rcu_broadcaster.latest_cached_json().is_empty();
+        let cache_empty = self.cluster.rcu_broadcaster.latest_cached_json().is_empty()
+            || self.cached_desk_snapshot_json.read().is_empty();
         if cache_empty {
             self.publish_rcu_snapshot();
             return;
         }
-        let target_interval = if has_subs {
-            (self.config_mgr.get_arc().server.ws_push_interval_ms as i64).max(ACTIVE_MIN_INTERVAL_MS)
-        } else {
-            IDLE_REFRESH_INTERVAL_MS
-        };
-        if now_ms.saturating_sub(last_ms) >= target_interval {
+        let is_dirty = self.rcu_dirty.load(Ordering::Acquire);
+        let should_publish = (is_dirty && elapsed_ms >= DIRTY_MIN_INTERVAL_MS)
+            || (has_subs && elapsed_ms >= ACTIVE_MIN_INTERVAL_MS)
+            || elapsed_ms >= IDLE_REFRESH_INTERVAL_MS;
+        if should_publish {
             self.publish_rcu_snapshot();
         }
     }
 
-    /// 预序列化单个共享 `Arc<String>` JSON 快照供所有并发 WebSocket 标签页零锁复用（RCU 模式），消除双倍盘口克隆并记录发布时间戳。
+    /// 单趟构建大盘快照并同步预序列化管理端与只读观测端共享 `Arc<String>` JSON 帧（RCU 模式），避免双倍盘口克隆与锁竞争。
     pub fn publish_rcu_snapshot(&self) {
         let now_ms = Utc::now().timestamp_millis();
+        self.rcu_dirty.store(false, Ordering::Release);
         self.last_rcu_publish_ms.store(now_ms, Ordering::Relaxed);
         let snap = self.dashboard_snapshot();
         let total_books = snap.books.len();
+        let mut desk_model =
+            crate::web::desk_read_model::build_desk_public_read_model_from_snapshot(&snap);
+        if let Ok(mut desk_json) = serde_json::to_string(&desk_model) {
+            if desk_json.len() > 2 * 1024 * 1024 {
+                desk_model.books.truncate(60);
+                desk_model.recent_opportunities.truncate(40);
+                desk_model.recent_executions.truncate(40);
+                if let Ok(shrunk) = serde_json::to_string(&desk_model) {
+                    desk_json = shrunk;
+                }
+            }
+            *self.cached_desk_snapshot_json.write() = Arc::new(desk_json);
+        }
         if let Ok(json_frame) = serde_json::to_string(&snap) {
             self.cluster
                 .rcu_broadcaster

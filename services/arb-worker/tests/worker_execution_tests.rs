@@ -269,10 +269,44 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             triangular_target_notional_usd: dec!(3000),
             dislocation_min_bps: dec!(180.0),
             dislocation_target_notional_usd: dec!(750),
-            binance_spot_taker_bps: dec!(7.5),
-            okx_spot_taker_bps: dec!(8.0),
-            bybit_spot_taker_bps: dec!(8.0),
-            astralx_spot_taker_bps: dec!(9.5),
+            venue_fees: vec![
+                arb_worker::types::VenueFeeSchedule {
+                    exchange: ExchangeId::Binance,
+                    spot_maker_bps: dec!(5.0),
+                    spot_taker_bps: dec!(7.5),
+                    perp_maker_bps: dec!(-0.5),
+                    perp_taker_bps: dec!(4.0),
+                },
+                arb_worker::types::VenueFeeSchedule {
+                    exchange: ExchangeId::Okx,
+                    spot_maker_bps: dec!(6.0),
+                    spot_taker_bps: dec!(8.0),
+                    perp_maker_bps: dec!(1.5),
+                    perp_taker_bps: dec!(4.5),
+                },
+                arb_worker::types::VenueFeeSchedule {
+                    exchange: ExchangeId::Bybit,
+                    spot_maker_bps: dec!(7.0),
+                    spot_taker_bps: dec!(8.0),
+                    perp_maker_bps: dec!(1.5),
+                    perp_taker_bps: dec!(5.0),
+                },
+                arb_worker::types::VenueFeeSchedule {
+                    exchange: ExchangeId::Astralx,
+                    spot_maker_bps: dec!(8.0),
+                    spot_taker_bps: dec!(9.5),
+                    perp_maker_bps: dec!(1.0),
+                    perp_taker_bps: dec!(4.5),
+                },
+            ],
+            account_fee_overrides: vec![arb_worker::types::AccountFeeOverride {
+                account_id: "bn-vip".to_string(),
+                exchange: ExchangeId::Binance,
+                spot_maker_bps: Some(dec!(3.0)),
+                spot_taker_bps: Some(dec!(6.0)),
+                perp_maker_bps: Some(dec!(-0.8)),
+                perp_taker_bps: Some(dec!(3.5)),
+            }],
             isolated_venues: vec![ExchangeId::Okx, ExchangeId::Astralx],
             wallet_overrides: vec![arb_worker::types::AssetWalletStatus {
                 exchange: ExchangeId::Binance,
@@ -297,6 +331,20 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
     assert_eq!(updated.symbols, vec!["BTC/USDT", "SOL/USDT"]);
     assert_eq!(updated.strategies.spatial.min_net_spread_bps, dec!(14.2));
     assert_eq!(updated.exchanges.astralx.taker_fee_bps, dec!(9.5));
+    assert_eq!(updated.exchanges.binance.maker_fee_bps, dec!(5.0));
+    assert_eq!(
+        updated.exchanges.binance.perp_maker_fee_bps,
+        Some(dec!(-0.5))
+    );
+    assert_eq!(updated.exchanges.binance.perp_taker_fee_bps, dec!(4.0));
+    assert_eq!(
+        node.effective_leg_fee_bps(Some("bn-vip"), ExchangeId::Binance, InstrumentType::Perp, true),
+        dec!(-0.8)
+    );
+    assert_eq!(
+        node.effective_leg_fee_bps(None, ExchangeId::Binance, InstrumentType::Perp, true),
+        dec!(-0.5)
+    );
     assert_eq!(updated.risk.max_order_notional_usd, dec!(12500));
     let iso = node.risk_engine.status_snapshot().isolated_venues;
     assert!(iso.contains(&ExchangeId::Okx));
@@ -2003,9 +2051,29 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
             "triangular_target_notional_usd": "100.0",
             "dislocation_min_bps": "120.0",
             "dislocation_target_notional_usd": "100.0",
-            "binance_spot_taker_bps": "7.5",
-            "okx_spot_taker_bps": "8.0",
-            "bybit_spot_taker_bps": "10.0",
+            "venue_fees": [
+                {
+                    "exchange": "binance",
+                    "spot_maker_bps": "5.0",
+                    "spot_taker_bps": "7.5",
+                    "perp_maker_bps": "1.5",
+                    "perp_taker_bps": "4.0"
+                },
+                {
+                    "exchange": "okx",
+                    "spot_maker_bps": "6.0",
+                    "spot_taker_bps": "8.0",
+                    "perp_maker_bps": "1.5",
+                    "perp_taker_bps": "4.5"
+                },
+                {
+                    "exchange": "bybit",
+                    "spot_maker_bps": "8.0",
+                    "spot_taker_bps": "10.0",
+                    "perp_maker_bps": "2.0",
+                    "perp_taker_bps": "5.5"
+                }
+            ],
             "funding_perp_pairs": [
                 ["ATOM/USDT", "hyperliquid", "binance", "25.0"],
                 ["ADA/USDT", "hyperliquid", "binance", "200.0"]
@@ -3749,8 +3817,8 @@ fn test_worker_audit_remediations_lease_fencing_breaker_vwap_and_outbox() {
         ExchangeId::Okx,
         "SOL/USDT",
         InstrumentType::Spot,
-        vec![(dec!(150.55), dec!(50.0))],
-        vec![(dec!(150.70), dec!(50.0))],
+        vec![(dec!(150.75), dec!(50.0))],
+        vec![(dec!(150.85), dec!(50.0))],
         now,
     ));
     assert!(

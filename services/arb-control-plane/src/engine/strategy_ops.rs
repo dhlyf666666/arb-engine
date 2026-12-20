@@ -1246,6 +1246,17 @@ impl ArbitrageEngine {
             }
         }
 
+        // 无候选永续在途持仓时直接返回，避免高频快照路径重复克隆订单/成交并重建全量归因索引。
+        let pos_only = self.exchange_ledger.snapshot(0, 0);
+        let has_candidate_perp = pos_only.positions.iter().any(|p| {
+            p.quantity.abs() > Decimal::ZERO
+                && match_ex_sym(p.exchange, &p.symbol)
+                && match_account(&p.account_id)
+        });
+        if !has_candidate_perp {
+            return (open_count, hedged_upnl.round_dp(4));
+        }
+
         let ledger = self.exchange_ledger.snapshot(
             crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
             crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,

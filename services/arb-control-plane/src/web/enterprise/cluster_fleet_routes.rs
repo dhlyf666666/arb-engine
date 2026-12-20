@@ -594,7 +594,7 @@ pub async fn internal_worker_register(
     }
     match engine.fleet.register_worker(req, &engine) {
         Ok(sync) => {
-            engine.publish_rcu_snapshot();
+            engine.mark_rcu_dirty();
             let sealed = engine.fleet.seal_sync_response_for_worker(&principal_id, sync);
             (StatusCode::OK, Json(sealed)).into_response()
         }
@@ -960,7 +960,7 @@ pub async fn internal_data_node_canary_calibration(
 
     match run_res {
         Ok(val) => {
-            engine.publish_rcu_snapshot();
+            engine.mark_rcu_dirty();
             engine.fleet.notify_control_change();
             Json(val).into_response()
         }
@@ -1458,7 +1458,13 @@ pub async fn internal_desk_snapshot(
     ) {
         return resp;
     }
-    Json(build_sanitized_desk_snapshot_json(&engine)).into_response()
+    let cached = engine.latest_desk_snapshot_json();
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        (*cached).clone(),
+    )
+        .into_response()
 }
 
 pub async fn internal_desk_executions_csv(

@@ -35,7 +35,7 @@ use crate::types::{
 };
 
 const ASTRALX_BOOK_MIRROR_DEPTH: usize = 5;
-const CONTROL_RPC_TIMEOUT_MS: u64 = 2_500;
+const CONTROL_RPC_TIMEOUT_MS: u64 = 8_000;
 const CONTROL_HTTP_FALLBACK_INTERVAL_MS: u64 = 3_000;
 const HTTP_FALLBACK_MAX_OPPS: usize = 64;
 const HTTP_FALLBACK_MAX_EXECS: usize = 32;
@@ -212,18 +212,20 @@ async fn run_control_agent_loop(
         if *shutdown.borrow() {
             break;
         }
-        if ws_stream::try_run_persistent_ws_session(
-            &base,
-            &cfg,
-            &node,
-            &rtt_prober,
-            &mut shutdown,
-        )
-        .await
-        {
-            http_registered = false;
-            if *shutdown.borrow() {
-                break;
+        if !http_registered || tick_seq.is_multiple_of(4) {
+            if ws_stream::try_run_persistent_ws_session(
+                &base,
+                &cfg,
+                &node,
+                &rtt_prober,
+                &mut shutdown,
+            )
+            .await
+            {
+                http_registered = false;
+                if *shutdown.borrow() {
+                    break;
+                }
             }
         }
         enforce_autonomous_lease_ttl_safe_hold(&cfg.node_id, &node, Utc::now().timestamp_millis());

@@ -39,9 +39,10 @@ use crate::user_stream::{
 };
 
 pub use crate::execution::venues::account_ops::{
-    default_venue_fee_profile, extract_exchange_api_error, fetch_exchange_wallet_balances,
-    format_verified_balance_summary, verify_exchange_credentials, CredentialVerifyReport,
-    DetectedAccountFeeProfile, LiveFlattenReport, WalletBalanceQuery,
+    default_venue_fee_profile, extract_exchange_api_error, fetch_exchange_account_fees,
+    fetch_exchange_wallet_balances, format_verified_balance_summary, verify_exchange_credentials,
+    CredentialVerifyOutcome, CredentialVerifyReport, DetectedAccountFeeProfile, LiveFlattenReport,
+    WalletBalanceQuery,
 };
 pub use crate::execution::venues::astralx::{
     astralx_perp_contract_multiplier, parse_astralx_balances, sign_astralx_query,

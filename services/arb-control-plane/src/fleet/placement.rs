@@ -1056,12 +1056,28 @@ impl ClusterFleetCoordinator {
             triangular_target_notional_usd: cfg.strategies.triangular.target_notional_usd,
             dislocation_min_bps: cfg.strategies.dislocation.min_dislocation_bps,
             dislocation_target_notional_usd: cfg.strategies.dislocation.target_notional_usd,
-            binance_spot_taker_bps: cfg.exchanges.binance.taker_fee_bps,
-            okx_spot_taker_bps: cfg.exchanges.okx.taker_fee_bps,
-            bybit_spot_taker_bps: cfg.exchanges.bybit.taker_fee_bps,
-            astralx_spot_taker_bps: cfg.exchanges.astralx.taker_fee_bps,
-            hotcoin_spot_taker_bps: cfg.exchanges.hotcoin.taker_fee_bps,
-            hyperliquid_spot_taker_bps: cfg.exchanges.hyperliquid.taker_fee_bps,
+            venue_fees: ExchangeId::ALL
+                .iter()
+                .map(|&ex| {
+                    if let Some(acc) = engine.account_registry.primary_for_exchange(ex) {
+                        crate::types::VenueFeeSchedule {
+                            exchange: ex,
+                            spot_maker_bps: acc.spot_maker_bps,
+                            spot_taker_bps: acc.spot_taker_bps,
+                            perp_maker_bps: acc.perp_maker_bps,
+                            perp_taker_bps: acc.perp_taker_bps,
+                        }
+                    } else {
+                        crate::types::VenueFeeSchedule {
+                            exchange: ex,
+                            spot_maker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Spot, true),
+                            spot_taker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Spot, false),
+                            perp_maker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Perp, true),
+                            perp_taker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Perp, false),
+                        }
+                    }
+                })
+                .collect(),
             isolated_venues,
             wallet_overrides: engine.catalog.list_non_default_wallets(),
             binance_key,

@@ -33,6 +33,7 @@ use crate::execution::venues::{
     extract_host_from_base_url, normalize_compact_quote_symbol, parse_json_decimal,
 };
 use crate::execution::ExchangeExecutor;
+pub use arb_types::{default_venue_fee_profile, DetectedAccountFeeProfile};
 use crate::types::{
     to_exchange_symbol, ExchangeId, ExchangeSyncedPosition, InstrumentType, OrderRequest,
     OrderType, Side,
@@ -68,48 +69,15 @@ pub struct LiveFlattenReport {
     pub errors: Vec<String>,
 }
 
-/// 自动读取或按交易所标准档位推导的账户费率与限频画像（所有费率单位为基点 `bps`，负数表示 Maker 返佣）。
-#[derive(Debug, Clone, Default, Serialize, serde::Deserialize, PartialEq)]
-pub struct DetectedAccountFeeProfile {
-    pub vip_tier: Option<String>,
-    pub spot_maker_bps: Option<Decimal>,
-    pub spot_taker_bps: Option<Decimal>,
-    pub perp_maker_bps: Option<Decimal>,
-    pub perp_taker_bps: Option<Decimal>,
-    pub max_orders_per_sec: Option<u32>,
-    pub rest_weight_per_min: Option<u32>,
-    /// 数据来源：`"exchange_api"` 表示来自交易所实时签名接口，`"venue_default"` 表示该交易所公开 VIP0 默认费率。
-    pub source: String,
-}
-
-/// 返回各交易所公开标准 VIP0 费率与保守限频默认值（用于接口不可达或未提供费率字段时的安全基线）。
-pub fn default_venue_fee_profile(exchange: ExchangeId) -> DetectedAccountFeeProfile {
-    let (tier, sm, st, pm, pt, max_ord, weight) = match exchange {
-        ExchangeId::Binance => ("VIP0", dec!(10.0), dec!(10.0), dec!(2.0), dec!(5.0), 10, 2400),
-        ExchangeId::Okx => ("OKX Lv1", dec!(8.0), dec!(10.0), dec!(2.0), dec!(5.0), 20, 1200),
-        ExchangeId::Bybit => ("VIP0", dec!(10.0), dec!(10.0), dec!(2.0), dec!(5.5), 20, 1200),
-        ExchangeId::Hyperliquid => (
-            "Base Tier",
-            dec!(4.0),
-            dec!(7.0),
-            dec!(1.5),
-            dec!(4.5),
-            20,
-            1200,
-        ),
-        ExchangeId::Astralx => ("VIP0", dec!(10.0), dec!(10.0), dec!(1.5), dec!(5.0), 10, 1200),
-        ExchangeId::Hotcoin => ("VIP0", dec!(10.0), dec!(20.0), dec!(2.0), dec!(6.0), 10, 1200),
-    };
-    DetectedAccountFeeProfile {
-        vip_tier: Some(tier.to_string()),
-        spot_maker_bps: Some(sm),
-        spot_taker_bps: Some(st),
-        perp_maker_bps: Some(pm),
-        perp_taker_bps: Some(pt),
-        max_orders_per_sec: Some(max_ord),
-        rest_weight_per_min: Some(weight),
-        source: "venue_default".to_string(),
-    }
+/// 账户凭据核验的穷尽语义分类，严格隔离瞬态网络超时、密文解密失败、配置不全与交易所明确鉴权拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialVerifyOutcome {
+    Verified,
+    AuthRejected,
+    TransportUnreachable,
+    DecryptionFailed,
+    IncompleteConfig,
 }
 
 /// 单个交易所账户 API 密钥连通性、签名鉴权、交易权限与实时余额的校验结果快照。
@@ -117,6 +85,7 @@ pub fn default_venue_fee_profile(exchange: ExchangeId) -> DetectedAccountFeeProf
 pub struct CredentialVerifyReport {
     pub exchange: ExchangeId,
     pub environment: String,
+    pub outcome: CredentialVerifyOutcome,
     pub authenticated: bool,
     pub spot_ready: bool,
     pub perp_ready: bool,
@@ -131,9 +100,27 @@ pub struct CredentialVerifyReport {
 
 impl CredentialVerifyReport {
     fn failed(q: &WalletBalanceQuery<'_>, latency_ms: u64, summary: &str, detail: String) -> Self {
+        Self::failed_with_outcome(
+            q,
+            latency_ms,
+            CredentialVerifyOutcome::AuthRejected,
+            summary,
+            detail,
+        )
+    }
+
+    /// 构造指定核验结果分类的失败报告（供瞬态网络超时、配置缺失与解密失败等场景精确区分）。
+    pub fn failed_with_outcome(
+        q: &WalletBalanceQuery<'_>,
+        latency_ms: u64,
+        outcome: CredentialVerifyOutcome,
+        summary: &str,
+        detail: String,
+    ) -> Self {
         Self {
             exchange: q.exchange,
             environment: env_tag(q.is_testnet),
+            outcome,
             authenticated: false,
             spot_ready: false,
             perp_ready: false,
@@ -146,6 +133,48 @@ impl CredentialVerifyReport {
             detected_fees: None,
         }
     }
+}
+
+/// 判断错误链是否属于网络超时、建连失败或网关瞬态不可达（不包含带明确业务错误码的交易所鉴权拒绝）。
+fn is_transport_or_gateway_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() || req_err.is_connect() || req_err.is_request() {
+                return true;
+            }
+            if matches!(
+                req_err.status(),
+                Some(
+                    reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 将交易所非 2xx 响应归类为瞬态网关故障或明确鉴权拒绝（HTTP 500 若携带 JSON 业务错误码如 AstralX 20401，仍视为鉴权拒绝）。
+fn classify_http_failure_outcome(
+    status: reqwest::StatusCode,
+    body_text: &str,
+) -> CredentialVerifyOutcome {
+    let is_gateway_status = matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    );
+    if is_gateway_status {
+        let (code_opt, _) = extract_exchange_api_error(status, body_text);
+        if code_opt.is_none() {
+            return CredentialVerifyOutcome::TransportUnreachable;
+        }
+    }
+    CredentialVerifyOutcome::AuthRejected
 }
 
 fn env_tag(is_testnet: bool) -> String {
@@ -459,7 +488,13 @@ pub async fn verify_exchange_credentials(
 ) -> CredentialVerifyReport {
     let started = Instant::now();
     if let Some(missing_msg) = check_required_credential_fields(query) {
-        return CredentialVerifyReport::failed(query, 0, "密钥未填写完整", missing_msg);
+        return CredentialVerifyReport::failed_with_outcome(
+            query,
+            0,
+            CredentialVerifyOutcome::IncompleteConfig,
+            "密钥未填写完整",
+            missing_msg,
+        );
     }
     match query.exchange {
         ExchangeId::Binance => verify_binance_credentials(client, query, started).await,
@@ -769,6 +804,305 @@ async fn probe_binance_withdraw_flag(
         .unwrap_or(false)
 }
 
+/// 轻量拉取单个实盘/测试网账户的交易所实时 VIP 档位与四维手续费率（现货/永续 × Maker/Taker，单位 bps）。
+/// 网络超时或鉴权异常时返回 `None`（Fail-Closed 保留上一轮有效费率）。
+pub async fn fetch_exchange_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    if q.api_key.trim().is_empty() && q.api_secret.trim().is_empty() {
+        return None;
+    }
+    match q.exchange {
+        ExchangeId::Binance => fetch_binance_account_fees(client, q).await,
+        ExchangeId::Hyperliquid => fetch_hyperliquid_account_fees(client, q).await,
+        ExchangeId::Okx => fetch_okx_account_fees(client, q).await,
+        ExchangeId::Bybit => fetch_bybit_account_fees(client, q).await,
+        ExchangeId::Astralx => fetch_astralx_account_fees(client, q).await,
+        ExchangeId::Hotcoin => Some(default_venue_fee_profile(ExchangeId::Hotcoin)),
+    }
+}
+
+async fn fetch_binance_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    let spot_base = if q.is_testnet {
+        "https://testnet.binance.vision"
+    } else {
+        "https://api.binance.com"
+    };
+    let perp_base = if q.is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    };
+    let (spot_res, comm_res) = tokio::join!(
+        send_binance_signed_get_with_query(
+            client,
+            spot_base,
+            "/api/v3/account",
+            "omitZeroBalances=true",
+            q,
+            q.clock_offset_ms,
+        ),
+        send_binance_signed_get_with_query(
+            client,
+            perp_base,
+            "/fapi/v1/commissionRate",
+            "symbol=BTCUSDT",
+            q,
+            q.clock_offset_ms,
+        ),
+    );
+    let mut fees = default_venue_fee_profile(ExchangeId::Binance);
+    let mut from_api = false;
+    if let Ok((st, body)) = spot_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                let (sm, st_fee) = parse_binance_spot_fees(&v);
+                if let Some(m) = sm {
+                    fees.spot_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = st_fee {
+                    fees.spot_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if let Ok((st, body)) = comm_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                let (tier, pm, pt) = parse_binance_perp_commission(&v, None);
+                if let Some(t) = tier {
+                    fees.vip_tier = Some(t);
+                    from_api = true;
+                }
+                if let Some(m) = pm {
+                    fees.perp_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = pt {
+                    fees.perp_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if from_api {
+        fees.source = "exchange_api".to_string();
+        Some(fees)
+    } else {
+        None
+    }
+}
+
+async fn fetch_hyperliquid_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    let user_addr = if !q.api_key.trim().is_empty() {
+        normalize_eth_address(q.api_key.trim()).ok()?
+    } else {
+        HyperliquidEip712Signer::from_private_key_hex(q.api_secret.trim())
+            .ok()?
+            .address_hex()
+            .to_string()
+    };
+    let base = if q.is_testnet {
+        "https://api.hyperliquid-testnet.xyz"
+    } else {
+        "https://api.hyperliquid.xyz"
+    };
+    let info_url = format!("{}/info", base);
+    let resp = client
+        .post(&info_url)
+        .json(&json!({ "type": "userFees", "user": user_addr }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let profile = parse_hyperliquid_user_fees(&val);
+    (profile.source == "exchange_api").then_some(profile)
+}
+
+async fn fetch_okx_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    let (spot_fee_res, perp_fee_res) = tokio::join!(
+        send_okx_signed_get(
+            client,
+            "/api/v5/account/trade-fee?instType=SPOT&instId=BTC-USDT",
+            q,
+        ),
+        send_okx_signed_get(
+            client,
+            "/api/v5/account/trade-fee?instType=SWAP&instFamily=BTC-USDT",
+            q,
+        ),
+    );
+    let mut fees = default_venue_fee_profile(ExchangeId::Okx);
+    let mut from_api = false;
+    if let Ok((st, b)) = spot_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let (tier, sm, st_fee) = parse_okx_trade_fee(&v);
+                if let Some(t) = tier {
+                    fees.vip_tier = Some(t);
+                    from_api = true;
+                }
+                if let Some(m) = sm {
+                    fees.spot_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = st_fee {
+                    fees.spot_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if let Ok((st, b)) = perp_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let (tier, pm, pt) = parse_okx_trade_fee(&v);
+                if let Some(t) = tier {
+                    fees.vip_tier = Some(t);
+                    from_api = true;
+                }
+                if let Some(m) = pm {
+                    fees.perp_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = pt {
+                    fees.perp_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if from_api {
+        fees.source = "exchange_api".to_string();
+        Some(fees)
+    } else {
+        None
+    }
+}
+
+async fn fetch_bybit_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    let base = if q.is_testnet {
+        "https://api-testnet.bybit.com"
+    } else {
+        "https://api.bybit.com"
+    };
+    let (spot_fee_res, perp_fee_res) = tokio::join!(
+        send_bybit_signed_get(
+            client,
+            base,
+            "/v5/account/fee-rate",
+            "category=spot&symbol=BTCUSDT",
+            q,
+        ),
+        send_bybit_signed_get(
+            client,
+            base,
+            "/v5/account/fee-rate",
+            "category=linear&symbol=BTCUSDT",
+            q,
+        ),
+    );
+    let mut fees = default_venue_fee_profile(ExchangeId::Bybit);
+    let mut from_api = false;
+    if let Ok((st, b)) = spot_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let (sm, st_fee) = parse_bybit_fee_rate(&v);
+                if let Some(m) = sm {
+                    fees.spot_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = st_fee {
+                    fees.spot_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if let Ok((st, b)) = perp_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let (pm, pt) = parse_bybit_fee_rate(&v);
+                if let Some(m) = pm {
+                    fees.perp_maker_bps = Some(m);
+                    from_api = true;
+                }
+                if let Some(tk) = pt {
+                    fees.perp_taker_bps = Some(tk);
+                    from_api = true;
+                }
+            }
+        }
+    }
+    if from_api {
+        fees.source = "exchange_api".to_string();
+        Some(fees)
+    } else {
+        None
+    }
+}
+
+async fn fetch_astralx_account_fees(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+) -> Option<DetectedAccountFeeProfile> {
+    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
+    let mut params = BTreeMap::new();
+    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
+    params.insert("timestamp".to_string(), ts.to_string());
+    let effective_secret = if q.api_secret.trim().is_empty() {
+        q.api_key.trim()
+    } else {
+        q.api_secret.trim()
+    };
+    let (qs, sig) = sign_astralx_query(&params, effective_secret);
+    let url = format!("https://www.astralx.com/openapi/account?{}&signature={}", qs, sig);
+    let resp = client
+        .get(&url)
+        .header("APIKEY-HEADER", q.api_key.trim())
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let mut fees = default_venue_fee_profile(ExchangeId::Astralx);
+    let mut from_api = false;
+    if let Some(m) = parse_opt_decimal(val.get("makerCommission")) {
+        fees.spot_maker_bps = Some(rate_to_bps(m));
+        from_api = true;
+    }
+    if let Some(tk) = parse_opt_decimal(val.get("takerCommission")) {
+        fees.spot_taker_bps = Some(rate_to_bps(tk));
+        from_api = true;
+    }
+    if from_api {
+        fees.source = "exchange_api".to_string();
+        Some(fees)
+    } else {
+        None
+    }
+}
+
 async fn verify_binance_credentials(
     client: &Client,
     q: &WalletBalanceQuery<'_>,
@@ -784,7 +1118,7 @@ async fn verify_binance_credentials(
     } else {
         "https://fapi.binance.com"
     };
-    let (spot_res, perp_res, comm_res, perp_acct_res, withdraw_warn) = tokio::join!(
+    let (spot_res, perp_res, comm_res, withdraw_warn) = tokio::join!(
         send_binance_signed_get(client, spot_base, "/api/v3/account", q, q.clock_offset_ms),
         send_binance_signed_get(client, perp_base, "/fapi/v2/balance", q, q.clock_offset_ms),
         send_binance_signed_get_with_query(
@@ -795,7 +1129,6 @@ async fn verify_binance_credentials(
             q,
             q.clock_offset_ms,
         ),
-        send_binance_signed_get(client, perp_base, "/fapi/v2/account", q, q.clock_offset_ms),
         probe_binance_withdraw_flag(client, q, q.clock_offset_ms),
     );
     let latency_ms = (started.elapsed().as_millis() as u64).max(1);
@@ -803,6 +1136,8 @@ async fn verify_binance_credentials(
     let mut balances = HashMap::new();
     let mut fees = default_venue_fee_profile(ExchangeId::Binance);
     let mut fees_from_api = false;
+    let spot_is_err = spot_res.is_err();
+    let perp_is_err = perp_res.is_err();
     let (spot_ready, spot_note) = match spot_res {
         Ok((st, body)) if st.is_success() => {
             if let Ok(v) = serde_json::from_str::<Value>(&body) {
@@ -843,14 +1178,10 @@ async fn verify_binance_credentials(
     };
 
     if perp_ready {
-        let acct_json = perp_acct_res
-            .ok()
-            .filter(|(st, _)| st.is_success())
-            .and_then(|(_, b)| serde_json::from_str::<Value>(&b).ok());
         if let Ok((st, body)) = comm_res {
             if st.is_success() {
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    let (tier, pm, pt) = parse_binance_perp_commission(&v, acct_json.as_ref());
+                    let (tier, pm, pt) = parse_binance_perp_commission(&v, None);
                     if let Some(t) = tier {
                         fees.vip_tier = Some(t);
                         fees_from_api = true;
@@ -872,6 +1203,15 @@ async fn verify_binance_credentials(
     }
 
     if !spot_ready && !perp_ready {
+        if spot_is_err && perp_is_err {
+            return CredentialVerifyReport::failed_with_outcome(
+                q,
+                latency_ms,
+                CredentialVerifyOutcome::TransportUnreachable,
+                "Binance 接口连接超时",
+                format!("{}；{}", perp_note, spot_note),
+            );
+        }
         return CredentialVerifyReport::failed(
             q,
             latency_ms,
@@ -889,6 +1229,7 @@ async fn verify_binance_credentials(
     CredentialVerifyReport {
         exchange: q.exchange,
         environment: env_tag(q.is_testnet),
+        outcome: CredentialVerifyOutcome::Verified,
         authenticated: true,
         spot_ready,
         perp_ready,
@@ -950,6 +1291,15 @@ async fn verify_hyperliquid_credentials(
     {
         Ok(note) => note,
         Err(err) => {
+            if is_transport_or_gateway_error(&err) {
+                return CredentialVerifyReport::failed_with_outcome(
+                    q,
+                    (started.elapsed().as_millis() as u64).max(1),
+                    CredentialVerifyOutcome::TransportUnreachable,
+                    "Hyperliquid 接口连接超时",
+                    err.to_string(),
+                );
+            }
             return CredentialVerifyReport::failed(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
@@ -986,6 +1336,7 @@ async fn verify_hyperliquid_credentials(
             CredentialVerifyReport {
                 exchange: q.exchange,
                 environment: env_tag(q.is_testnet),
+                outcome: CredentialVerifyOutcome::Verified,
                 authenticated: true,
                 spot_ready: true,
                 perp_ready: true,
@@ -1002,6 +1353,15 @@ async fn verify_hyperliquid_credentials(
                 ),
                 detected_fees: Some(detected_fees),
             }
+        }
+        Err(err) if is_transport_or_gateway_error(&err) => {
+            CredentialVerifyReport::failed_with_outcome(
+                q,
+                (started.elapsed().as_millis() as u64).max(1),
+                CredentialVerifyOutcome::TransportUnreachable,
+                "Hyperliquid 接口连接超时",
+                err.to_string(),
+            )
         }
         Err(err) => CredentialVerifyReport::failed(
             q,
@@ -1033,10 +1393,11 @@ async fn verify_okx_credentials(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            return CredentialVerifyReport::failed(
+            return CredentialVerifyReport::failed_with_outcome(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
-                "OKX 网络连接失败",
+                CredentialVerifyOutcome::TransportUnreachable,
+                "OKX 网络连接超时",
                 e.without_url().to_string(),
             );
         }
@@ -1106,6 +1467,7 @@ async fn verify_okx_credentials(
                 return CredentialVerifyReport {
                     exchange: q.exchange,
                     environment: env_tag(q.is_testnet),
+                    outcome: CredentialVerifyOutcome::Verified,
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
@@ -1121,10 +1483,17 @@ async fn verify_okx_credentials(
         }
     }
     let (_, msg) = extract_exchange_api_error(status, &body);
-    CredentialVerifyReport::failed(
+    let outcome = classify_http_failure_outcome(status, &body);
+    let summary = if outcome == CredentialVerifyOutcome::TransportUnreachable {
+        "OKX 网关暂不可达"
+    } else {
+        "OKX 密钥鉴权失败"
+    };
+    CredentialVerifyReport::failed_with_outcome(
         q,
         latency_ms,
-        "OKX 密钥鉴权失败",
+        outcome,
+        summary,
         format!("{}（请核对 Key / Secret / Passphrase 及 IP 白名单）", msg),
     )
 }
@@ -1169,10 +1538,11 @@ async fn verify_bybit_credentials(
     let (mut status, mut body) = match send_bybit_balance_request(client, base, "UNIFIED", q).await {
         Ok(res) => res,
         Err(e) => {
-            return CredentialVerifyReport::failed(
+            return CredentialVerifyReport::failed_with_outcome(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
-                "Bybit 网络连接失败",
+                CredentialVerifyOutcome::TransportUnreachable,
+                "Bybit 网络连接超时",
                 e.to_string(),
             );
         }
@@ -1243,6 +1613,7 @@ async fn verify_bybit_credentials(
                 return CredentialVerifyReport {
                     exchange: q.exchange,
                     environment: env_tag(q.is_testnet),
+                    outcome: CredentialVerifyOutcome::Verified,
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
@@ -1258,10 +1629,17 @@ async fn verify_bybit_credentials(
         }
     }
     let (_, msg) = extract_exchange_api_error(status, &body);
-    CredentialVerifyReport::failed(
+    let outcome = classify_http_failure_outcome(status, &body);
+    let summary = if outcome == CredentialVerifyOutcome::TransportUnreachable {
+        "Bybit 网关暂不可达"
+    } else {
+        "Bybit 密钥鉴权失败"
+    };
+    CredentialVerifyReport::failed_with_outcome(
         q,
         latency_ms,
-        "Bybit 密钥鉴权失败",
+        outcome,
+        summary,
         format!("{}（请核对 API Key / Secret 及 IP 白名单）", msg),
     )
 }
@@ -1290,10 +1668,11 @@ async fn verify_astralx_credentials(
     {
         Ok(r) => r,
         Err(e) => {
-            return CredentialVerifyReport::failed(
+            return CredentialVerifyReport::failed_with_outcome(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
-                "AstralX 网络连接失败",
+                CredentialVerifyOutcome::TransportUnreachable,
+                "AstralX 网络连接超时",
                 e.without_url().to_string(),
             );
         }
@@ -1321,6 +1700,7 @@ async fn verify_astralx_credentials(
                 return CredentialVerifyReport {
                     exchange: q.exchange,
                     environment: env_tag(q.is_testnet),
+                    outcome: CredentialVerifyOutcome::Verified,
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
@@ -1336,10 +1716,17 @@ async fn verify_astralx_credentials(
         }
     }
     let (_, msg) = extract_exchange_api_error(status, &body);
-    CredentialVerifyReport::failed(
+    let outcome = classify_http_failure_outcome(status, &body);
+    let summary = if outcome == CredentialVerifyOutcome::TransportUnreachable {
+        "AstralX 网关暂不可达"
+    } else {
+        "AstralX 密钥鉴权失败"
+    };
+    CredentialVerifyReport::failed_with_outcome(
         q,
         latency_ms,
-        "AstralX 密钥鉴权失败",
+        outcome,
+        summary,
         format!("{}（请确认 API Key 有效且 IP 白名单已放行）", msg),
     )
 }
@@ -1368,10 +1755,11 @@ async fn verify_hotcoin_credentials(
     let resp = match client.get(&url).send().await {
         Ok(r) => r,
         Err(e) => {
-            return CredentialVerifyReport::failed(
+            return CredentialVerifyReport::failed_with_outcome(
                 q,
                 (started.elapsed().as_millis() as u64).max(1),
-                "Hotcoin 网络连接失败",
+                CredentialVerifyOutcome::TransportUnreachable,
+                "Hotcoin 网络连接超时",
                 e.without_url().to_string(),
             );
         }
@@ -1386,6 +1774,7 @@ async fn verify_hotcoin_credentials(
                 return CredentialVerifyReport {
                     exchange: q.exchange,
                     environment: env_tag(q.is_testnet),
+                    outcome: CredentialVerifyOutcome::Verified,
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
@@ -1401,10 +1790,17 @@ async fn verify_hotcoin_credentials(
         }
     }
     let (_, msg) = extract_exchange_api_error(status, &body);
-    CredentialVerifyReport::failed(
+    let outcome = classify_http_failure_outcome(status, &body);
+    let summary = if outcome == CredentialVerifyOutcome::TransportUnreachable {
+        "Hotcoin 网关暂不可达"
+    } else {
+        "Hotcoin 密钥鉴权失败"
+    };
+    CredentialVerifyReport::failed_with_outcome(
         q,
         latency_ms,
-        "Hotcoin 密钥鉴权失败",
+        outcome,
+        summary,
         format!("{}（请核对 AccessKey / SecretKey 及 IP 白名单）", msg),
     )
 }
@@ -2905,5 +3301,35 @@ mod fee_parser_tests {
         assert_eq!(hl_profile.perp_taker_bps, Some(dec!(4.5)));
         assert_eq!(hl_profile.spot_maker_bps, Some(dec!(4)));
         assert_eq!(hl_profile.spot_taker_bps, Some(dec!(7)));
+    }
+
+    /// 验证 HTTP 500 业务错误码（如 AstralX 20401）保持 AuthRejected，无业务码的 502/503/504 归类为 TransportUnreachable。
+    #[test]
+    fn classifies_http_auth_rejection_vs_gateway_unreachable() {
+        assert_eq!(
+            classify_http_failure_outcome(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"code":20401,"msg":"Authentication failed, login again"}"#,
+            ),
+            CredentialVerifyOutcome::AuthRejected
+        );
+        assert_eq!(
+            classify_http_failure_outcome(reqwest::StatusCode::BAD_GATEWAY, "<html>502</html>"),
+            CredentialVerifyOutcome::TransportUnreachable
+        );
+        assert_eq!(
+            classify_http_failure_outcome(
+                reqwest::StatusCode::GATEWAY_TIMEOUT,
+                "upstream timed out",
+            ),
+            CredentialVerifyOutcome::TransportUnreachable
+        );
+        assert_eq!(
+            classify_http_failure_outcome(
+                reqwest::StatusCode::UNAUTHORIZED,
+                r#"{"code":-2015,"msg":"Invalid API-key"}"#,
+            ),
+            CredentialVerifyOutcome::AuthRejected
+        );
     }
 }

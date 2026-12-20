@@ -107,6 +107,16 @@ pub struct ExchangeAccount {
     pub last_health_status: String,
     #[serde(default)]
     pub credential_access: Option<CredentialAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_outcome: Option<crate::execution::live::CredentialVerifyOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_error: Option<String>,
+    /// 费率来源：`"exchange_api"` / `"venue_default"` / `"paper_custom"`。
+    #[serde(default)]
+    pub fee_source: String,
+    /// 最近一次向交易所成功拉取或确认费率的毫秒时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_synced_at_ms: Option<i64>,
     pub withdraw_permission_warning: bool,
     #[serde(default)]
     pub recommended_region: String,
@@ -169,6 +179,10 @@ struct PersistedExchangeAccount {
     detected_edge_pop: String,
     #[serde(default)]
     region_detect_source: String,
+    #[serde(default)]
+    fee_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fee_synced_at_ms: Option<i64>,
     #[serde(default = "default_account_version")]
     version: u64,
 }
@@ -203,6 +217,8 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
             server_utc_offset: a.server_utc_offset.clone(),
             detected_edge_pop: a.detected_edge_pop.clone(),
             region_detect_source: a.region_detect_source.clone(),
+            fee_source: a.fee_source.clone(),
+            fee_synced_at_ms: a.fee_synced_at_ms,
             version: a.version.max(1),
         }
     }
@@ -231,6 +247,16 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             has_passphrase: !a.encrypted_passphrase.is_empty(),
             credentials_decryptable: true,
             credential_access: None,
+            last_verify_outcome: None,
+            last_verify_error: None,
+            fee_source: if !a.fee_source.is_empty() {
+                a.fee_source
+            } else if a.environment == AccountEnvironment::LocalPaper {
+                "paper_custom".to_string()
+            } else {
+                "venue_default".to_string()
+            },
+            fee_synced_at_ms: a.fee_synced_at_ms,
             encrypted_api_key: a.encrypted_api_key,
             encrypted_api_secret: a.encrypted_api_secret,
             encrypted_passphrase: a.encrypted_passphrase,
@@ -459,9 +485,10 @@ impl AccountRegistry {
     ) -> Self {
         let http = Client::builder()
             .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(4))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(4)
-            .timeout(Duration::from_millis(3500))
+            .timeout(Duration::from_secs(10))
             .build()
             .expect("http client");
         let reg = Self {
@@ -498,7 +525,12 @@ impl AccountRegistry {
                 for raw in rows {
                     if let Ok(persisted) = serde_json::from_str::<PersistedExchangeAccount>(&raw) {
                         let mut acc = ExchangeAccount::from(persisted);
-                        if !acc.encrypted_api_key.is_empty() {
+                        acc.credentials_decryptable = self.compute_decryptable(
+                            &acc.encrypted_api_key,
+                            &acc.encrypted_api_secret,
+                            &acc.encrypted_passphrase,
+                        );
+                        if !acc.encrypted_api_key.is_empty() && acc.credentials_decryptable {
                             if let Ok(raw_k) = self.cipher.decrypt(&acc.encrypted_api_key) {
                                 acc.credential_fingerprint =
                                     compute_credential_fingerprint(acc.exchange, &raw_k);
@@ -566,6 +598,10 @@ impl AccountRegistry {
             last_rtt_ms: Some(15),
             last_health_status: "READY (L1 PAPER)".to_string(),
             credential_access: None,
+            last_verify_outcome: None,
+            last_verify_error: None,
+            fee_source: "paper_custom".to_string(),
+            fee_synced_at_ms: None,
             withdraw_permission_warning: false,
             recommended_region: "ap-northeast-1".to_string(),
             server_timezone: "Asia/Tokyo".to_string(),
@@ -626,6 +662,10 @@ impl AccountRegistry {
             last_rtt_ms: Some(16),
             last_health_status: "READY (PAPER)".to_string(),
             credential_access: None,
+            last_verify_outcome: None,
+            last_verify_error: None,
+            fee_source: "paper_custom".to_string(),
+            fee_synced_at_ms: None,
             withdraw_permission_warning: false,
             recommended_region: "ap-southeast-1".to_string(),
             server_timezone: "Asia/Singapore".to_string(),
@@ -687,6 +727,10 @@ impl AccountRegistry {
                 last_rtt_ms: Some(12),
                 last_health_status: "READY (PAPER)".to_string(),
                 credential_access: None,
+                last_verify_outcome: None,
+                last_verify_error: None,
+                fee_source: "paper_custom".to_string(),
+                fee_synced_at_ms: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-northeast-1".to_string(),
                 server_timezone: "Asia/Tokyo".to_string(),
@@ -723,6 +767,10 @@ impl AccountRegistry {
                 last_rtt_ms: Some(15),
                 last_health_status: "READY (UTA PAPER)".to_string(),
                 credential_access: None,
+                last_verify_outcome: None,
+                last_verify_error: None,
+                fee_source: "paper_custom".to_string(),
+                fee_synced_at_ms: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
@@ -759,6 +807,10 @@ impl AccountRegistry {
                 last_rtt_ms: Some(18),
                 last_health_status: "READY (UTA PAPER)".to_string(),
                 credential_access: None,
+                last_verify_outcome: None,
+                last_verify_error: None,
+                fee_source: "paper_custom".to_string(),
+                fee_synced_at_ms: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-southeast-1".to_string(),
                 server_timezone: "Asia/Singapore".to_string(),
@@ -795,6 +847,10 @@ impl AccountRegistry {
                 last_rtt_ms: Some(14),
                 last_health_status: "READY (PAPER)".to_string(),
                 credential_access: None,
+                last_verify_outcome: None,
+                last_verify_error: None,
+                fee_source: "paper_custom".to_string(),
+                fee_synced_at_ms: None,
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
@@ -819,33 +875,24 @@ impl AccountRegistry {
         }
     }
 
-    fn with_decryptable_flag(&self, mut acc: ExchangeAccount) -> ExchangeAccount {
-        acc.credentials_decryptable = if acc.has_api_key || acc.has_api_secret || acc.has_passphrase {
-            self.decrypt_account_snapshot(&acc).is_ok()
-        } else {
-            true
-        };
-        acc
+    /// 在加载或保存凭证时一次性检测三项密文是否可被当前主密钥解密，避免热路径 `list()`/`get()` 反复执行 AES-GCM 解密。
+    fn compute_decryptable(&self, enc_key: &str, enc_sec: &str, enc_pass: &str) -> bool {
+        if enc_key.is_empty() && enc_sec.is_empty() && enc_pass.is_empty() {
+            return true;
+        }
+        (enc_key.is_empty() || self.cipher.decrypt(enc_key).is_ok())
+            && (enc_sec.is_empty() || self.cipher.decrypt(enc_sec).is_ok())
+            && (enc_pass.is_empty() || self.cipher.decrypt(enc_pass).is_ok())
     }
 
     pub fn list(&self) -> Vec<ExchangeAccount> {
-        let mut out: Vec<ExchangeAccount> = self
-            .accounts
-            .read()
-            .values()
-            .cloned()
-            .map(|a| self.with_decryptable_flag(a))
-            .collect();
+        let mut out: Vec<ExchangeAccount> = self.accounts.read().values().cloned().collect();
         out.sort_by(|a, b| a.account_id.cmp(&b.account_id));
         out
     }
 
     pub fn get(&self, account_id: &str) -> Option<ExchangeAccount> {
-        self.accounts
-            .read()
-            .get(account_id)
-            .cloned()
-            .map(|a| self.with_decryptable_flag(a))
+        self.accounts.read().get(account_id).cloned()
     }
 
     /// 检测账户注册表当前是否使用了显式配置的自定义 `ARB_MASTER_KEY` 主密钥。
@@ -904,6 +951,7 @@ impl AccountRegistry {
                 a.exchange == ex
                     && a.enabled
                     && !a.withdraw_permission_warning
+                    && a.credentials_decryptable
                     && a.environment == AccountEnvironment::Mainnet
                     && a.has_api_credentials()
             })
@@ -1136,31 +1184,81 @@ impl AccountRegistry {
         } else {
             None
         };
+        let preserved_outcome = if credentials_unchanged {
+            existing.as_ref().and_then(|e| e.last_verify_outcome)
+        } else {
+            None
+        };
+        let preserved_error = if credentials_unchanged {
+            existing.as_ref().and_then(|e| e.last_verify_error.clone())
+        } else {
+            None
+        };
         let preserved_withdraw_warn = hl_master_key_detected
             || (credentials_unchanged
                 && existing
                     .as_ref()
                     .is_some_and(|e| e.withdraw_permission_warning));
 
-        let resolved_vip_tier = {
-            let trimmed = payload.vip_tier.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else if same_exchange {
-                existing
-                    .as_ref()
-                    .map(|e| e.vip_tier.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        crate::execution::live::default_venue_fee_profile(payload.exchange)
-                            .vip_tier
-                            .unwrap_or_else(|| "VIP0".to_string())
-                    })
+        let preserve_synced_fees = payload.environment != AccountEnvironment::LocalPaper
+            && credentials_unchanged
+            && existing
+                .as_ref()
+                .is_some_and(|e| e.fee_source == "exchange_api");
+        let (
+            resolved_vip_tier,
+            resolved_spot_maker,
+            resolved_spot_taker,
+            resolved_perp_maker,
+            resolved_perp_taker,
+            resolved_fee_source,
+            resolved_fee_synced_at,
+        ) = if preserve_synced_fees {
+            let prev = existing.as_ref().expect("checked above");
+            (
+                prev.vip_tier.clone(),
+                prev.spot_maker_bps,
+                prev.spot_taker_bps,
+                prev.perp_maker_bps,
+                prev.perp_taker_bps,
+                prev.fee_source.clone(),
+                prev.fee_synced_at_ms,
+            )
+        } else {
+            let tier = {
+                let trimmed = payload.vip_tier.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else if same_exchange {
+                    existing
+                        .as_ref()
+                        .map(|e| e.vip_tier.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            crate::execution::live::default_venue_fee_profile(payload.exchange)
+                                .vip_tier
+                                .unwrap_or_else(|| "VIP0".to_string())
+                        })
+                } else {
+                    crate::execution::live::default_venue_fee_profile(payload.exchange)
+                        .vip_tier
+                        .unwrap_or_else(|| "VIP0".to_string())
+                }
+            };
+            let source = if payload.environment == AccountEnvironment::LocalPaper {
+                "paper_custom".to_string()
             } else {
-                crate::execution::live::default_venue_fee_profile(payload.exchange)
-                    .vip_tier
-                    .unwrap_or_else(|| "VIP0".to_string())
-            }
+                "venue_default".to_string()
+            };
+            (
+                tier,
+                payload.spot_maker_bps,
+                payload.spot_taker_bps,
+                payload.perp_maker_bps,
+                payload.perp_taker_bps,
+                source,
+                None,
+            )
         };
         let updated = ExchangeAccount {
             account_id: id.clone(),
@@ -1170,10 +1268,10 @@ impl AccountRegistry {
             environment: payload.environment,
             margin_mode: payload.margin_mode,
             vip_tier: resolved_vip_tier,
-            spot_maker_bps: payload.spot_maker_bps,
-            spot_taker_bps: payload.spot_taker_bps,
-            perp_maker_bps: payload.perp_maker_bps,
-            perp_taker_bps: payload.perp_taker_bps,
+            spot_maker_bps: resolved_spot_maker,
+            spot_taker_bps: resolved_spot_taker,
+            perp_maker_bps: resolved_perp_maker,
+            perp_taker_bps: resolved_perp_taker,
             platform_token_fee_discount: payload.platform_token_fee_discount,
             max_orders_per_sec: payload.max_orders_per_sec.max(1),
             rest_weight_per_min: payload.rest_weight_per_min.max(60),
@@ -1181,11 +1279,7 @@ impl AccountRegistry {
             has_api_key: !enc_key.is_empty(),
             has_api_secret: !enc_sec.is_empty(),
             has_passphrase: !enc_pass.is_empty(),
-            credentials_decryptable: (!enc_key.is_empty()
-                && self.cipher.decrypt(&enc_key).is_ok()
-                && (enc_sec.is_empty() || self.cipher.decrypt(&enc_sec).is_ok())
-                && (enc_pass.is_empty() || self.cipher.decrypt(&enc_pass).is_ok()))
-                || (enc_key.is_empty() && enc_sec.is_empty() && enc_pass.is_empty()),
+            credentials_decryptable: self.compute_decryptable(&enc_key, &enc_sec, &enc_pass),
             encrypted_api_key: enc_key,
             encrypted_api_secret: enc_sec,
             encrypted_passphrase: enc_pass,
@@ -1193,6 +1287,10 @@ impl AccountRegistry {
             last_rtt_ms: existing.as_ref().and_then(|e| e.last_rtt_ms),
             last_health_status: format!("READY ({:?})", payload.environment),
             credential_access: preserved_access,
+            last_verify_outcome: preserved_outcome,
+            last_verify_error: preserved_error,
+            fee_source: resolved_fee_source,
+            fee_synced_at_ms: resolved_fee_synced_at,
             withdraw_permission_warning: preserved_withdraw_warn,
             recommended_region: rec_reg,
             server_timezone: srv_tz,
@@ -1220,15 +1318,33 @@ impl AccountRegistry {
         account_id: &str,
         fees: &crate::execution::live::DetectedAccountFeeProfile,
     ) -> bool {
-        if fees.source != "exchange_api" {
-            return false;
-        }
+        self.apply_detected_fees_at(account_id, fees, Utc::now().timestamp_millis())
+    }
+
+    /// 按显式同步时间戳写回交易所自动拉取的费率与 VIP 档位；`venue_default` 仅记录同步时间与默认来源，不覆盖已确认的实盘费率。
+    pub fn apply_detected_fees_at(
+        &self,
+        account_id: &str,
+        fees: &crate::execution::live::DetectedAccountFeeProfile,
+        synced_at_ms: i64,
+    ) -> bool {
         let updated = {
             let mut guard = self.accounts.write();
             let Some(acc) = guard.get_mut(account_id) else {
                 return false;
             };
+            acc.fee_synced_at_ms = Some(synced_at_ms);
+            if fees.source != "exchange_api" {
+                if acc.fee_source.is_empty() {
+                    acc.fee_source = "venue_default".to_string();
+                }
+                return false;
+            }
             let mut changed = false;
+            if acc.fee_source != "exchange_api" {
+                acc.fee_source = "exchange_api".to_string();
+                changed = true;
+            }
             if let Some(ref tier) = fees.vip_tier {
                 if !tier.trim().is_empty() && acc.vip_tier != *tier {
                     acc.vip_tier = tier.clone();

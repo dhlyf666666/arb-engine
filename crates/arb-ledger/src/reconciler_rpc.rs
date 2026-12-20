@@ -22,6 +22,9 @@ pub struct ReconcilerSyncTarget {
     pub hint_symbols: Vec<String>,
     pub spot_assets: Vec<String>,
     pub previous_settlement: Option<Settlement>,
+    /// 本轮是否需要同步该账户在交易所侧的最新 VIP 档位与四维手续费率。
+    #[serde(default)]
+    pub fee_sync_due: bool,
 }
 
 /// 管控面下发给 `arb-reconciler` 的本轮待同步账户与结算窗口快照。
@@ -40,6 +43,9 @@ pub struct ReconcilerAccountPullPayload {
     pub pull: AccountLedgerPullResult,
     pub settlement: Option<Settlement>,
     pub spot_balances: Option<HashMap<String, Decimal>>,
+    /// 由 `arb-reconciler` 按周期从交易所签名接口拉取的实时 VIP 档位与四维费率。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_fees: Option<arb_types::DetectedAccountFeeProfile>,
 }
 
 /// `arb-reconciler` 推送回管控面的整轮对账快照上报请求。

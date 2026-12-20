@@ -929,6 +929,7 @@ impl WorkerExecutionNode {
         let algo = opp.resolved_algorithm();
         let is_maker_first_algo = algo.is_maker_first_hedge();
         let is_single_passive_maker = algo.is_single_leg_passive_maker();
+        let scoped_accounts = self.resolve_scoped_accounts_for_opp(&lease.instance_id, opp);
         // 同币对双腿缩放后统一经由 `realign_same_symbol_dual_leg_sizing` 重算步长与现货买腿本币手续费毛量（SSOT，P0 #2）
         if !opp.is_reduce_only_exit()
             && opp.legs.len() == 2
@@ -971,10 +972,19 @@ impl WorkerExecutionNode {
                 ) else {
                     return false;
                 };
-                let cfg = self.config_mgr.get_arc();
+                let buy_acc = scoped_accounts
+                    .get(&opp.legs[buy_idx].exchange)
+                    .map(String::as_str);
+                let buy_is_passive_maker =
+                    buy_idx == 0 && (is_maker_first_algo || is_single_passive_maker);
                 let spot_buy_fee_rate = if opp.legs[buy_idx].instrument == InstrumentType::Spot {
-                    cfg.exchanges
-                        .taker_fee_rate(opp.legs[buy_idx].exchange, InstrumentType::Spot)
+                    (self.effective_leg_fee_bps(
+                        buy_acc,
+                        opp.legs[buy_idx].exchange,
+                        InstrumentType::Spot,
+                        buy_is_passive_maker,
+                    ) / dec!(10000))
+                    .max(Decimal::ZERO)
                 } else {
                     Decimal::ZERO
                 };
@@ -1010,7 +1020,6 @@ impl WorkerExecutionNode {
                 opp.legs[sell_idx].quantity = aligned.sell_order_qty;
             }
         }
-        let sys_cfg = self.config_mgr.get_arc();
         let mut fresh_entry_fee_bps = Decimal::ZERO;
         let mut fresh_exit_fee_bps = Decimal::ZERO;
         let mut fresh_entry_impact_bps = Decimal::ZERO;
@@ -1035,12 +1044,11 @@ impl WorkerExecutionNode {
                 return false;
             };
             let is_passive_maker = idx == 0 && (is_maker_first_algo || is_single_passive_maker);
-            let leg_entry_fee = sys_cfg
-                .exchanges
-                .fee_bps(leg.exchange, leg.instrument, is_passive_maker);
-            let leg_exit_fee = sys_cfg
-                .exchanges
-                .fee_bps(leg.exchange, leg.instrument, false);
+            let leg_acc = scoped_accounts.get(&leg.exchange).map(String::as_str);
+            let leg_entry_fee =
+                self.effective_leg_fee_bps(leg_acc, leg.exchange, leg.instrument, is_passive_maker);
+            let leg_exit_fee =
+                self.effective_leg_fee_bps(leg_acc, leg.exchange, leg.instrument, false);
             fresh_entry_fee_bps += leg_entry_fee;
             fresh_exit_fee_bps += leg_exit_fee;
             if let Some(sp) = book.spread_bps().filter(|v| *v > Decimal::ZERO) {

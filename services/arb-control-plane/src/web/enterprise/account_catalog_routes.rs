@@ -107,6 +107,7 @@ pub async fn upsert_account(
                 if bg_has_key {
                     let _ = bg_engine.sync_exchange_catalog(Some(bg_exchange)).await;
                 }
+                bg_engine.sync_account_fees_to_runtime_and_workers();
                 bg_engine.publish_rcu_snapshot();
             });
             (
@@ -222,19 +223,33 @@ pub async fn diagnose_account(
                     .verify_account_credential_report_force(&account_id)
                     .await
                 {
-                    let summary = if !cred.authenticated {
-                        format!("诊断异常 — {}：{}", cred.summary, cred.detail)
-                    } else if cred.withdraw_enabled_warning {
-                        "诊断阻断 — 检测到 API Key 开启了提币权限（违反零提币密钥红线）！".to_string()
-                    } else {
-                        format!(
-                            "{} · 时钟偏移 {}ms",
-                            cred.summary, region_report.server_clock_offset_ms
-                        )
+                    let summary = match cred.outcome {
+                        crate::execution::live::CredentialVerifyOutcome::TransportUnreachable => {
+                            format!("诊断超时（网络波动，非密钥错误）— {}", cred.detail)
+                        }
+                        crate::execution::live::CredentialVerifyOutcome::DecryptionFailed => {
+                            "诊断异常 — 历史密文无法解密，请点【编辑】重新输入并保存密钥".to_string()
+                        }
+                        crate::execution::live::CredentialVerifyOutcome::AuthRejected
+                        | crate::execution::live::CredentialVerifyOutcome::IncompleteConfig => {
+                            format!("诊断异常 — {}：{}", cred.summary, cred.detail)
+                        }
+                        crate::execution::live::CredentialVerifyOutcome::Verified => {
+                            if cred.withdraw_enabled_warning {
+                                "诊断阻断 — 检测到 API Key 开启了提币权限（违反零提币密钥红线）！".to_string()
+                            } else {
+                                format!(
+                                    "{} · 时钟偏移 {}ms",
+                                    cred.summary, region_report.server_clock_offset_ms
+                                )
+                            }
+                        }
                     };
+                    engine.sync_account_fees_to_runtime_and_workers();
                     engine.publish_rcu_snapshot();
                     Json(json!({
                         "ok": true,
+                        "outcome": cred.outcome,
                         "authenticated": cred.authenticated,
                         "withdraw_enabled_warning": cred.withdraw_enabled_warning,
                         "clock_offset_ms": region_report.server_clock_offset_ms,
@@ -416,17 +431,9 @@ fn persist_saved_account_verify_result(
     if input.has_unsaved_override || !same_target {
         return;
     }
-    let access = CredentialAccess {
-        authenticated: report.authenticated,
-        checked_at_ms,
-    };
-    engine.account_registry.update_credential_verify_status(
-        account,
-        access,
-        report
-            .authenticated
-            .then_some(report.withdraw_enabled_warning),
-    );
+    engine
+        .account_registry
+        .record_credential_verify_report(account, checked_at_ms, report);
     if report.authenticated {
         if let Some(ref fees) = report.detected_fees {
             engine

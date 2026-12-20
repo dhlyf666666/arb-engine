@@ -89,6 +89,60 @@ fn default_true_flag() -> bool {
     true
 }
 
+/// 自动读取或按交易所标准档位推导的账户费率与限频画像（所有费率单位为基点 `bps`，负数表示 Maker 返佣）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DetectedAccountFeeProfile {
+    pub vip_tier: Option<String>,
+    pub spot_maker_bps: Option<Decimal>,
+    pub spot_taker_bps: Option<Decimal>,
+    pub perp_maker_bps: Option<Decimal>,
+    pub perp_taker_bps: Option<Decimal>,
+    pub max_orders_per_sec: Option<u32>,
+    pub rest_weight_per_min: Option<u32>,
+    /// 数据来源：`"exchange_api"` 表示来自交易所实时签名接口，`"venue_default"` 表示该交易所公开 VIP0 默认费率。
+    pub source: String,
+}
+
+/// 返回各交易所公开标准 VIP0 费率与保守限频默认值（用于接口不可达或未提供费率字段时的安全基线）。
+pub fn default_venue_fee_profile(exchange: ExchangeId) -> DetectedAccountFeeProfile {
+    let (tier, sm, st, pm, pt, max_ord, weight) = match exchange {
+        ExchangeId::Binance => ("VIP0", dec!(10.0), dec!(10.0), dec!(2.0), dec!(5.0), 10, 2400),
+        ExchangeId::Okx => ("OKX Lv1", dec!(8.0), dec!(10.0), dec!(2.0), dec!(5.0), 20, 1200),
+        ExchangeId::Bybit => ("VIP0", dec!(10.0), dec!(10.0), dec!(2.0), dec!(5.5), 20, 1200),
+        ExchangeId::Hyperliquid => (
+            "Base Tier",
+            dec!(4.0),
+            dec!(7.0),
+            dec!(1.5),
+            dec!(4.5),
+            20,
+            1200,
+        ),
+        ExchangeId::Astralx => ("VIP0", dec!(10.0), dec!(10.0), dec!(1.5), dec!(5.0), 10, 1200),
+        ExchangeId::Hotcoin => ("VIP0", dec!(10.0), dec!(20.0), dec!(2.0), dec!(6.0), 10, 1200),
+    };
+    DetectedAccountFeeProfile {
+        vip_tier: Some(tier.to_string()),
+        spot_maker_bps: Some(sm),
+        spot_taker_bps: Some(st),
+        perp_maker_bps: Some(pm),
+        perp_taker_bps: Some(pt),
+        max_orders_per_sec: Some(max_ord),
+        rest_weight_per_min: Some(weight),
+        source: "venue_default".to_string(),
+    }
+}
+
+/// 交易所级权威四维手续费率快照（由管控面从主用账户实时同步并下发执行节点，单位：bps，支持负数 Maker 返佣）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueFeeSchedule {
+    pub exchange: ExchangeId,
+    pub spot_maker_bps: Decimal,
+    pub spot_taker_bps: Decimal,
+    pub perp_maker_bps: Decimal,
+    pub perp_taker_bps: Decimal,
+}
+
 /// 子账户专属 VIP 费率覆盖配置（下发至执行节点供定价与事前风控精确核算真实净边际）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountFeeOverride {
@@ -516,15 +570,9 @@ pub struct WorkerRuntimeConfigSync {
     pub triangular_target_notional_usd: Decimal,
     pub dislocation_min_bps: Decimal,
     pub dislocation_target_notional_usd: Decimal,
-    pub binance_spot_taker_bps: Decimal,
-    pub okx_spot_taker_bps: Decimal,
-    pub bybit_spot_taker_bps: Decimal,
+    /// 各交易所权威四维手续费率快照（现货/永续 × Maker/Taker，单位 bps）。
     #[serde(default)]
-    pub astralx_spot_taker_bps: Decimal,
-    #[serde(default)]
-    pub hotcoin_spot_taker_bps: Decimal,
-    #[serde(default)]
-    pub hyperliquid_spot_taker_bps: Decimal,
+    pub venue_fees: Vec<VenueFeeSchedule>,
     #[serde(default)]
     pub isolated_venues: Vec<ExchangeId>,
     #[serde(default)]

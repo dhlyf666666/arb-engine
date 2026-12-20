@@ -18,7 +18,6 @@ use crate::types::{
     WorkerCommandSyncResponse, WorkerHeartbeatRequest, WorkerRegisterRequest,
     WorkerTelemetryAckResponse, MAX_WIRE_V3_PAYLOAD_BYTES, WIRE_V3_BOUNDED_CHANNEL_CAPACITY,
 };
-use crate::web::desk_read_model::build_desk_public_read_model;
 use crate::web::enterprise::{
     apply_worker_telemetry_envelope, verify_cluster_stream_handshake,
     verify_desk_stream_handshake, WorkerTelemetryEnvelope,
@@ -190,27 +189,20 @@ async fn run_desk_stream_session(mut socket: WebSocket, engine: ArbitrageEngine)
     }
 }
 
-/// 组装编译期白名单 `DeskPublicReadModel`，以 8 字节 `(CRC32C, len)` 摘要去重并封装为 `AW3\x01` 二进制压缩帧；仅在编码成功时推进 `last_digest`，杜绝超限静默丢帧导致观测端永久冻结。
+/// 复用单趟 RCU 预序列化的脱敏只读观测快照 JSON，以 8 字节 `(CRC32C, len)` 摘要去重并封装为 `AW3\x01` 二进制压缩帧。
 fn build_desk_snapshot_v3_if_changed(
     engine: &ArbitrageEngine,
     last_digest: &mut Option<(u32, usize)>,
     session_out_seq: &mut u64,
     ack_seq_id: u64,
 ) -> Option<Vec<u8>> {
-    let mut model = build_desk_public_read_model(engine);
-    let mut snapshot_json = serde_json::to_string(&model).ok()?;
-    if snapshot_json.len() > 2 * 1024 * 1024 {
-        model.books.truncate(60);
-        model.recent_opportunities.truncate(40);
-        model.recent_executions.truncate(40);
-        snapshot_json = serde_json::to_string(&model).ok()?;
-    }
+    let snapshot_json = engine.latest_desk_snapshot_json();
     let digest = (compute_crc32c(snapshot_json.as_bytes()), snapshot_json.len());
     if *last_digest == Some(digest) {
         return None;
     }
     let frame = DeskControlStreamFrame::Snapshot {
-        snapshot_json,
+        snapshot_json: (*snapshot_json).clone(),
         disabled_usernames: engine.rbac.disabled_or_deleted_usernames(),
         revoked_session_epoch: engine.rbac.revoked_session_epoch(),
     };
@@ -376,7 +368,7 @@ async fn dispatch_upstream_frame(
             }
             match engine.fleet.register_worker(*payload, engine) {
                 Ok(sync) => {
-                    engine.publish_rcu_snapshot();
+                    engine.mark_rcu_dirty();
                     let sync_digest = ClusterFleetCoordinator::compute_worker_sync_digest(&sync);
                     let sealed = engine
                         .fleet

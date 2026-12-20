@@ -174,22 +174,15 @@ impl AccountRegistry {
             return None;
         }
         let checked_at_ms = Utc::now().timestamp_millis();
-        let mut access = CredentialAccess {
-            authenticated: false,
-            checked_at_ms,
-        };
         let Ok((key, secret, passphrase)) = self.decrypt_account_snapshot(&acc) else {
-            if let Some(slot) = self.accounts.write().get_mut(account_id) {
-                slot.credentials_decryptable = false;
-            }
-            self.update_credential_verify_status(&acc, access, None);
-            return Some(crate::execution::live::CredentialVerifyReport {
+            let report = crate::execution::live::CredentialVerifyReport {
                 exchange: acc.exchange,
                 environment: if acc.environment == AccountEnvironment::ExchangeTestnet {
                     "exchange_testnet".to_string()
                 } else {
                     "mainnet".to_string()
                 },
+                outcome: crate::execution::live::CredentialVerifyOutcome::DecryptionFailed,
                 authenticated: false,
                 spot_ready: false,
                 perp_ready: false,
@@ -200,7 +193,9 @@ impl AccountRegistry {
                 summary: "凭据解密失败".to_string(),
                 detail: "无法使用当前 ARB_MASTER_KEY 解密已存储的交易所凭据".to_string(),
                 detected_fees: None,
-            });
+            };
+            self.record_credential_verify_report(&acc, checked_at_ms, &report);
+            return Some(report);
         };
         let query = WalletBalanceQuery {
             exchange: acc.exchange,
@@ -213,17 +208,10 @@ impl AccountRegistry {
         let report = self
             .verify_and_probe_withdraw_permissions(&self.http, &query)
             .await;
-        access.authenticated = report.authenticated;
-        self.update_credential_verify_status(
-            &acc,
-            access,
-            report
-                .authenticated
-                .then_some(report.withdraw_enabled_warning),
-        );
+        self.record_credential_verify_report(&acc, checked_at_ms, &report);
         if report.authenticated {
             if let Some(ref fees) = report.detected_fees {
-                self.apply_detected_fees(account_id, fees);
+                self.apply_detected_fees_at(account_id, fees, checked_at_ms);
             }
         }
         Some(report)
@@ -296,7 +284,79 @@ impl AccountRegistry {
         report
     }
 
+    /// 按核验结果语义分类原子更新账户访问状态：瞬态网络超时绝不覆盖此前已通过鉴权的账户状态。
+    pub fn record_credential_verify_report(
+        &self,
+        tested: &ExchangeAccount,
+        checked_at_ms: i64,
+        report: &crate::execution::live::CredentialVerifyReport,
+    ) {
+        use crate::execution::live::CredentialVerifyOutcome;
+
+        let mut accounts = self.accounts.write();
+        let Some(slot) = accounts.get_mut(&tested.account_id) else {
+            return;
+        };
+        let outdated = slot
+            .credential_access
+            .is_some_and(|check| check.checked_at_ms > checked_at_ms);
+        if outdated || !slot.same_credentials(tested) {
+            return;
+        }
+        match report.outcome {
+            CredentialVerifyOutcome::Verified => {
+                slot.credentials_decryptable = true;
+                slot.credential_access = Some(CredentialAccess {
+                    authenticated: true,
+                    checked_at_ms,
+                });
+                slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
+                slot.last_verify_error = None;
+                let changed_warning = report.withdraw_enabled_warning != slot.withdraw_permission_warning;
+                if changed_warning {
+                    slot.withdraw_permission_warning = report.withdraw_enabled_warning;
+                    slot.version = slot.version.max(1).saturating_add(1);
+                    let updated = slot.clone();
+                    drop(accounts);
+                    self.persist_account(&updated);
+                }
+            }
+            CredentialVerifyOutcome::TransportUnreachable => {
+                slot.credentials_decryptable = true;
+                slot.last_verify_outcome = Some(CredentialVerifyOutcome::TransportUnreachable);
+                slot.last_verify_error = Some(format!("{} ({})", report.summary, report.detail));
+                if slot.credential_access.is_some_and(|c| c.authenticated) {
+                    tracing::warn!(
+                        account_id = %slot.account_id,
+                        exchange = %slot.exchange,
+                        summary = %report.summary,
+                        "保留已通过鉴权状态：本轮巡检遭遇瞬态网络超时"
+                    );
+                }
+            }
+            CredentialVerifyOutcome::DecryptionFailed => {
+                slot.credentials_decryptable = false;
+                slot.credential_access = Some(CredentialAccess {
+                    authenticated: false,
+                    checked_at_ms,
+                });
+                slot.last_verify_outcome = Some(CredentialVerifyOutcome::DecryptionFailed);
+                slot.last_verify_error = Some(report.detail.clone());
+            }
+            CredentialVerifyOutcome::AuthRejected | CredentialVerifyOutcome::IncompleteConfig => {
+                slot.credentials_decryptable = true;
+                slot.credential_access = Some(CredentialAccess {
+                    authenticated: false,
+                    checked_at_ms,
+                });
+                slot.last_verify_outcome = Some(report.outcome);
+                slot.last_verify_error = Some(format!("{}: {}", report.summary, report.detail));
+            }
+        }
+    }
+
     /// 按请求发起时间写入匹配当前密钥的结果，忽略换钥、删除或乱序返回的旧请求。
+    #[cfg(test)]
     pub fn update_credential_verify_status(
         &self,
         tested: &ExchangeAccount,
@@ -574,5 +634,93 @@ mod credential_access_tests {
         let result = registry.get(&id).unwrap().credential_access.unwrap();
         assert!(!result.authenticated);
         assert!(result.checked_at_ms > 0);
+    }
+
+    /// 瞬态网络超时不得覆盖已通过鉴权的账户状态，明确的鉴权拒绝与解密失败则立即置为异常并保留原因。
+    #[test]
+    pub(super) fn transient_timeout_preserves_verified_access_while_auth_error_overrides() {
+        use crate::execution::live::{CredentialVerifyOutcome, CredentialVerifyReport};
+
+        let registry = AccountRegistry::default();
+        let account = AccountRegistry::default_hotcoin_account();
+        let id = account.account_id.clone();
+        registry
+            .accounts
+            .write()
+            .insert(id.clone(), account.clone());
+
+        let verified = CredentialVerifyReport {
+            exchange: account.exchange,
+            environment: "mainnet".to_string(),
+            outcome: CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 12,
+            balance_summary: "100 USDT".to_string(),
+            balances: HashMap::new(),
+            summary: "ok".to_string(),
+            detail: "ok".to_string(),
+            detected_fees: None,
+        };
+        registry.record_credential_verify_report(&account, 1_000, &verified);
+
+        let timeout = CredentialVerifyReport {
+            outcome: CredentialVerifyOutcome::TransportUnreachable,
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
+            summary: "网络连接超时".to_string(),
+            detail: "operation timed out".to_string(),
+            ..verified.clone()
+        };
+        registry.record_credential_verify_report(&account, 2_000, &timeout);
+        let after_timeout = registry.get(&id).unwrap();
+        assert!(after_timeout.credential_access.unwrap().authenticated);
+        assert_eq!(after_timeout.credential_access.unwrap().checked_at_ms, 1_000);
+        assert_eq!(
+            after_timeout.last_verify_outcome,
+            Some(CredentialVerifyOutcome::TransportUnreachable)
+        );
+        assert!(after_timeout
+            .last_verify_error
+            .as_deref()
+            .is_some_and(|e| e.contains("operation timed out")));
+
+        let rejected = CredentialVerifyReport {
+            outcome: CredentialVerifyOutcome::AuthRejected,
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
+            summary: "鉴权失败".to_string(),
+            detail: "[20401] Authentication failed".to_string(),
+            ..verified.clone()
+        };
+        registry.record_credential_verify_report(&account, 3_000, &rejected);
+        let after_reject = registry.get(&id).unwrap();
+        assert!(!after_reject.credential_access.unwrap().authenticated);
+        assert_eq!(
+            after_reject.last_verify_outcome,
+            Some(CredentialVerifyOutcome::AuthRejected)
+        );
+
+        let decrypt_err = CredentialVerifyReport {
+            outcome: CredentialVerifyOutcome::DecryptionFailed,
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
+            summary: "凭据解密失败".to_string(),
+            detail: "bad master key".to_string(),
+            ..verified
+        };
+        registry.record_credential_verify_report(&account, 4_000, &decrypt_err);
+        let after_decrypt = registry.get(&id).unwrap();
+        assert!(!after_decrypt.credentials_decryptable);
+        assert!(!after_decrypt.credential_access.unwrap().authenticated);
+        assert_eq!(
+            after_decrypt.last_verify_outcome,
+            Some(CredentialVerifyOutcome::DecryptionFailed)
+        );
     }
 }

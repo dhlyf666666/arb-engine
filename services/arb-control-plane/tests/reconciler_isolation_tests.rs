@@ -52,6 +52,29 @@ fn build_signed_req(
 #[tokio::test]
 async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
     let engine = ArbitrageEngine::new(SystemConfig::default());
+    engine
+        .account_registry
+        .upsert(arb_control_plane::accounts::UpsertAccountPayload {
+            account_id: "bn-live-01".to_string(),
+            label: "Binance Live Test".to_string(),
+            exchange: ExchangeId::Binance,
+            enabled: true,
+            environment: arb_control_plane::accounts::AccountEnvironment::Mainnet,
+            margin_mode: arb_control_plane::accounts::AccountMarginMode::ClassicSplit,
+            vip_tier: "VIP0".to_string(),
+            spot_maker_bps: dec!(10),
+            spot_taker_bps: dec!(10),
+            perp_maker_bps: dec!(2),
+            perp_taker_bps: dec!(5),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 10,
+            rest_weight_per_min: 1200,
+            raw_api_key: Some("test-bn-key-123".to_string()),
+            raw_api_secret: Some("test-bn-sec-123".to_string()),
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .expect("register bn-live-01");
     let secret = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
 
@@ -116,6 +139,7 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
     let decoded_targets: ReconcilerTargetsResponse =
         serde_json::from_slice(&targets_bytes).unwrap();
     assert!(decoded_targets.ok);
+    assert!(decoded_targets.targets.iter().all(|t| t.fee_sync_due));
 
     // 4. Reconciler subkey SUCCEEDS on POST /report and updates ExchangeLedgerStore + AccountPortfolio
     let now_ms = Utc::now().timestamp_millis();
@@ -158,6 +182,16 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
             },
             settlement: None,
             spot_balances: Some(spot_balances),
+            detected_fees: Some(arb_control_plane::types::DetectedAccountFeeProfile {
+                vip_tier: Some("VIP2".to_string()),
+                spot_maker_bps: Some(dec!(6.0)),
+                spot_taker_bps: Some(dec!(7.5)),
+                perp_maker_bps: Some(dec!(1.2)),
+                perp_taker_bps: Some(dec!(3.6)),
+                max_orders_per_sec: None,
+                rest_weight_per_min: None,
+                source: "exchange_api".to_string(),
+            }),
         }],
         trigger_catalog_sync: false,
     };
@@ -192,4 +226,14 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
         .expect("binance wallet");
     assert_eq!(bn_wallet.spot_balances.get("USDT"), Some(&dec!(12500.50)));
     assert_eq!(bn_wallet.perp_positions.get("BTC/USDT"), Some(&dec!(-0.25)));
+
+    let synced_bn = engine.account_registry.get("bn-live-01").expect("bn-live-01");
+    assert_eq!(synced_bn.vip_tier, "VIP2");
+    assert_eq!(synced_bn.fee_source, "exchange_api");
+    assert_eq!(synced_bn.fee_synced_at_ms, Some(now_ms));
+    assert_eq!(synced_bn.perp_taker_bps, dec!(3.6));
+    assert_eq!(
+        engine.config_mgr.get().exchanges.binance.perp_taker_fee_bps,
+        dec!(3.6)
+    );
 }

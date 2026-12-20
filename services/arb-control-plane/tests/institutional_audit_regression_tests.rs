@@ -1187,7 +1187,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
 #[tokio::test]
 async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_pause() {
     use arb_control_plane::accounts::{
-        detect_exchange_withdraw_permission, is_hyperliquid_l1_master_private_key, CredentialAccess,
+        detect_exchange_withdraw_permission, is_hyperliquid_l1_master_private_key,
     };
     use arb_control_plane::execution::exchange_ledger::{
         AccountLedgerPullResult, ReconcilerAccountPullPayload, ReconcilerReportRequest,
@@ -1241,13 +1241,24 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             clear_credentials: false,
         })
         .unwrap();
-    engine.account_registry.update_credential_verify_status(
+    engine.account_registry.record_credential_verify_report(
         &initial_unsafe,
-        CredentialAccess {
+        Utc::now().timestamp_millis(),
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: initial_unsafe.exchange,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
             authenticated: true,
-            checked_at_ms: Utc::now().timestamp_millis(),
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: true,
+            latency_ms: 10,
+            balance_summary: String::new(),
+            balances: std::collections::HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
         },
-        Some(true),
     );
     // Metadata update without rotating credentials must preserve withdraw_permission_warning = true
     let updated_acc = engine
@@ -1426,6 +1437,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
                 },
                 settlement: None,
                 spot_balances: None,
+                detected_fees: None,
             }],
             trigger_catalog_sync: false,
         })
@@ -1474,6 +1486,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
                 },
                 settlement: None,
                 spot_balances: None,
+                detected_fees: None,
             }],
             trigger_catalog_sync: false,
         })

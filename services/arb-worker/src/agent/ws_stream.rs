@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static WORKER_WIRE_V3_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const STREAM_PATH: &str = "/api/v1/cluster/internal/stream";
-const WS_CONNECT_TIMEOUT_MS: u64 = 3_000;
-const WS_REPLY_TIMEOUT_MS: u64 = 4_000;
+const WS_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const WS_REPLY_TIMEOUT_MS: u64 = 8_000;
 /// 长连接稳态合并心跳与常规遥测冲刷周期（毫秒），较原双路 1.5s HTTP 轮询降低 75%+ 请求频次。
 const STREAM_PULSE_INTERVAL_MS: u64 = 3_000;
 /// 独立遥测线程排空无锁入口队列、推进时间轮衰减采样与批量冲刷水位的检查步长（毫秒）。

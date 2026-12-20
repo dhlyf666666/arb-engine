@@ -405,17 +405,19 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
             cfg.strategies.triangular.target_notional_usd = rt.triangular_target_notional_usd;
             cfg.strategies.dislocation.min_dislocation_bps = rt.dislocation_min_bps;
             cfg.strategies.dislocation.target_notional_usd = rt.dislocation_target_notional_usd;
-            cfg.exchanges.binance.taker_fee_bps = rt.binance_spot_taker_bps;
-            cfg.exchanges.okx.taker_fee_bps = rt.okx_spot_taker_bps;
-            cfg.exchanges.bybit.taker_fee_bps = rt.bybit_spot_taker_bps;
-            if rt.astralx_spot_taker_bps > rust_decimal::Decimal::ZERO {
-                cfg.exchanges.astralx.taker_fee_bps = rt.astralx_spot_taker_bps;
-            }
-            if rt.hotcoin_spot_taker_bps > rust_decimal::Decimal::ZERO {
-                cfg.exchanges.hotcoin.taker_fee_bps = rt.hotcoin_spot_taker_bps;
-            }
-            if rt.hyperliquid_spot_taker_bps > rust_decimal::Decimal::ZERO {
-                cfg.exchanges.hyperliquid.taker_fee_bps = rt.hyperliquid_spot_taker_bps;
+            for vf in &rt.venue_fees {
+                let slot = match vf.exchange {
+                    ExchangeId::Binance => &mut cfg.exchanges.binance,
+                    ExchangeId::Okx => &mut cfg.exchanges.okx,
+                    ExchangeId::Bybit => &mut cfg.exchanges.bybit,
+                    ExchangeId::Astralx => &mut cfg.exchanges.astralx,
+                    ExchangeId::Hotcoin => &mut cfg.exchanges.hotcoin,
+                    ExchangeId::Hyperliquid => &mut cfg.exchanges.hyperliquid,
+                };
+                slot.maker_fee_bps = vf.spot_maker_bps;
+                slot.taker_fee_bps = vf.spot_taker_bps;
+                slot.perp_maker_fee_bps = Some(vf.perp_maker_bps);
+                slot.perp_taker_fee_bps = vf.perp_taker_bps;
             }
         } else {
             if let Some(sp) = leased_spatial_spread_override {

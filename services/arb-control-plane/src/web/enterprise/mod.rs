@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::accounts::{CredentialAccess, UpsertAccountPayload};
+use crate::accounts::UpsertAccountPayload;
 use crate::backtest::BacktestRequest;
 use crate::catalog::{CatalogFilterQuery, InstrumentSpec};
 use crate::engine::ArbitrageEngine;

@@ -525,6 +525,7 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     Vec::new(),
                 )),
                 spot_balances: None,
+                detected_fees: None,
             },
             ReconcilerAccountPullPayload {
                 pull: AccountLedgerPullResult {
@@ -543,6 +544,7 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     vec![hl_fund_rec],
                 )),
                 spot_balances: None,
+                detected_fees: None,
             },
         ],
         trigger_catalog_sync: false,
@@ -585,6 +587,7 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                 Vec::new(),
             )),
             spot_balances: None,
+            detected_fees: None,
         }],
         trigger_catalog_sync: false,
     };
@@ -842,6 +845,7 @@ async fn p0_d_authoritative_funding_handles_post_close_sync_orphan_quarantine_an
                     vec![delayed_rec.clone(), orphan_rec.clone()],
                 )),
                 spot_balances: None,
+                detected_fees: None,
             }],
             trigger_catalog_sync: false,
         };
