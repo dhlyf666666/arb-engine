@@ -7342,7 +7342,56 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         notes: "ok".to_string(),
     });
 
-    // Seed 2 open Perp positions on Binance for `inst-uta-funding-carry` / `inst-wick-dislocation-sniper`
+    // 为该策略补录两条归因永续开仓回报，验证只有具备真实执行证据的永续实仓才会出现在策略详情中。
+    for (ord_id, sym, side, qty, px) in [
+        ("bn-perp-sol-1", "SOL/USDT", Side::Sell, dec!(2.0), dec!(151.0)),
+        ("bn-perp-eth-1", "ETH/USDT", Side::Buy, dec!(0.1), dec!(2990.0)),
+    ] {
+        engine.record_execution(arb_control_plane::types::ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            execution_id: uuid::Uuid::new_v4(),
+            execution_instance_id: Some("inst-wick-dislocation-sniper".to_string()),
+            opportunity_id: uuid::Uuid::new_v4(),
+            round_trip_id: uuid::Uuid::new_v4(),
+            execution_role: arb_control_plane::types::ExecutionRole::Entry,
+            cost_model_version: None,
+            strategy: StrategyKind::Dislocation,
+            summary: format!("{} Perp Entry", sym),
+            status: ExecutionStatus::Filled,
+            notional_usd: dec!(300.0),
+            calibrated_ev_usd: None,
+            realized_pnl_usd: Decimal::ZERO,
+            total_fees_usd: dec!(0.15),
+            leg_results: vec![arb_control_plane::types::LegExecutionResult {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: sym.to_string(),
+                instrument: InstrumentType::Perp,
+                side,
+                requested_qty: qty,
+                filled_qty: qty,
+                avg_fill_price: px,
+                fee_usd: dec!(0.15),
+                authoritative_fee_usd: None,
+                success: true,
+                is_rollback: false,
+                certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
+                exchange_order_id: Some(ord_id.to_string()),
+                error: None,
+                latency_us: 100,
+                execution_microstructure: None,
+                fee_in_base_qty: Decimal::ZERO,
+                account_id: Some("bn-main".to_string()),
+                quote_to_usd_fx: Some(Decimal::ONE),
+            }],
+            rollback_results: Vec::new(),
+            total_latency_us: 100,
+            timestamp_ms: 1_765_500_000_800,
+            notes: "ok".to_string(),
+        });
+    }
+
+    // Seed 2 open Perp positions on Binance for `inst-wick-dislocation-sniper`, plus 1 unattributed APT/USDT order
     let pos_sol = ExchangeSyncedPosition {
         uid: "bn-main:binance:SOL/USDT:SHORT".to_string(),
         account_id: "bn-main".to_string(),
@@ -7381,14 +7430,53 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         margin_used_usd: dec!(100.0),
         updated_at_ms: 1_765_500_001_000,
     };
+    let unattributed_pos = ExchangeSyncedPosition {
+        uid: "bn-main:binance:APT/USDT:LONG".to_string(),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "APT/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        direction: "LONG".to_string(),
+        quantity: dec!(10.0),
+        notional_usd: dec!(100.0),
+        entry_price: dec!(10.0),
+        mark_price: dec!(10.0),
+        liquidation_price: None,
+        unrealized_pnl_usd: Decimal::ZERO,
+        cumulative_funding_usd: Decimal::ZERO,
+        leverage: dec!(3),
+        margin_mode: "cross".to_string(),
+        margin_used_usd: dec!(33.0),
+        updated_at_ms: 1_765_500_001_000,
+    };
+    let unattributed_order = arb_control_plane::types::ExchangeSyncedOrder {
+        uid: "bn-main:ord-unattrib".to_string(),
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        order_id: "ord-unattrib".to_string(),
+        client_order_id: "ord-unattrib".to_string(),
+        side: Side::Buy,
+        order_type: "LIMIT".to_string(),
+        status: "FILLED".to_string(),
+        price: dec!(150.0),
+        avg_fill_price: dec!(150.0),
+        orig_qty: dec!(1.0),
+        executed_qty: dec!(1.0),
+        notional_usd: dec!(150.0),
+        reduce_only: false,
+        created_at_ms: 1_765_500_000_000,
+        updated_at_ms: 1_765_500_001_000,
+    };
     engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
         account_id: "bn-main".to_string(),
         exchange: ExchangeId::Binance,
         synced_at_ms: 1_765_500_002_000,
         sync_ok: true,
         error_message: None,
-        positions: vec![pos_sol, pos_eth],
-        orders: Vec::new(),
+        positions: vec![pos_sol, pos_eth, unattributed_pos],
+        orders: vec![unattributed_order],
         trades: Vec::new(),
     });
 
@@ -7420,6 +7508,14 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
             .unwrap()
             .len(),
         2
+    );
+    assert_eq!(
+        rt_json["strategy_ledger"]["order_history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "unattributed venue orders must not appear in strategy detail"
     );
     // 持仓汇总仅依赖交易所同步结果，状态列表不能包含账户信息。
     assert_eq!(rt_json["strategy_ledger"]["last_synced_at_ms"], 1_765_500_002_000_i64);
@@ -7607,6 +7703,55 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
             timestamp_ms: 1_765_600_001_000,
         }
     };
+    let make_exec = |inst_id: &str, instrument: InstrumentType, ord_id: &str, sym: &str, qty: Decimal, ts: i64| {
+        arb_control_plane::types::ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            execution_id: uuid::Uuid::new_v4(),
+            execution_instance_id: Some(inst_id.to_string()),
+            opportunity_id: uuid::Uuid::new_v4(),
+            round_trip_id: uuid::Uuid::new_v4(),
+            execution_role: arb_control_plane::types::ExecutionRole::Entry,
+            cost_model_version: None,
+            strategy: StrategyKind::Dislocation,
+            summary: format!("{} {}", inst_id, sym),
+            status: ExecutionStatus::Filled,
+            notional_usd: qty * dec!(150.0),
+            calibrated_ev_usd: None,
+            realized_pnl_usd: Decimal::ZERO,
+            total_fees_usd: dec!(0.05),
+            leg_results: vec![arb_control_plane::types::LegExecutionResult {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: sym.to_string(),
+                instrument,
+                side: Side::Buy,
+                requested_qty: qty,
+                filled_qty: qty,
+                avg_fill_price: dec!(150.0),
+                fee_usd: dec!(0.05),
+                authoritative_fee_usd: None,
+                success: true,
+                is_rollback: false,
+                certainty: arb_control_plane::types::OrderDeliveryCertainty::Confirmed,
+                exchange_order_id: Some(ord_id.to_string()),
+                error: None,
+                latency_us: 90,
+                execution_microstructure: None,
+                fee_in_base_qty: Decimal::ZERO,
+                account_id: Some("bn-main".to_string()),
+                quote_to_usd_fx: Some(Decimal::ONE),
+            }],
+            rollback_results: Vec::new(),
+            total_latency_us: 90,
+            timestamp_ms: ts,
+            notes: "ok".to_string(),
+        }
+    };
+
+    let exec_perp = make_exec("test-pure-perp", InstrumentType::Perp, "ord-perp", "SOL/USDT", dec!(1.0), 1_765_600_001_000);
+    let exec_spot = make_exec("test-pure-spot", InstrumentType::Spot, "ord-spot", "SOL/USDT", dec!(1.5), 1_765_600_001_000);
+    let exec_deleted = make_exec("deleted-old-strat", InstrumentType::Perp, "ord-old", "APT/USDT", dec!(5.0), 1_765_599_000_000);
+
     engine
         .exchange_ledger
         .ingest_account_pull(AccountLedgerPullResult {
@@ -7619,31 +7764,74 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
             orders: vec![
                 make_order(InstrumentType::Perp, "ord-perp"),
                 make_order(InstrumentType::Spot, "ord-spot"),
+                make_order(InstrumentType::Perp, "ord-manual"),
+                make_order(InstrumentType::Perp, "ord-old"),
             ],
             trades: vec![
                 make_trade(InstrumentType::Perp, "tr-perp", "ord-perp"),
                 make_trade(InstrumentType::Spot, "tr-spot", "ord-spot"),
+                make_trade(InstrumentType::Perp, "tr-manual", "ord-manual"),
+                make_trade(InstrumentType::Perp, "tr-old", "ord-old"),
             ],
         });
+    // 模拟交易所自动平仓同步归档的未归属历史仓位
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        synced_at_ms: 1_765_600_010_000,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![ExchangeSyncedPosition {
+            uid: "bn-main:binance:APT/USDT:LONG".to_string(),
+            account_id: "bn-main".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "APT/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            direction: "LONG".to_string(),
+            quantity: dec!(10.0),
+            notional_usd: dec!(100.0),
+            entry_price: dec!(10.0),
+            mark_price: dec!(10.2),
+            liquidation_price: None,
+            unrealized_pnl_usd: dec!(2.0),
+            cumulative_funding_usd: Decimal::ZERO,
+            leverage: dec!(3),
+            margin_mode: "cross".to_string(),
+            margin_used_usd: dec!(33.0),
+            updated_at_ms: 1_765_600_010_000,
+        }],
+        orders: Vec::new(),
+        trades: Vec::new(),
+    });
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        synced_at_ms: 1_765_600_020_000,
+        sync_ok: true,
+        error_message: None,
+        positions: Vec::new(),
+        orders: vec![
+            make_order(InstrumentType::Perp, "ord-perp"),
+            make_order(InstrumentType::Spot, "ord-spot"),
+            make_order(InstrumentType::Perp, "ord-manual"),
+            make_order(InstrumentType::Perp, "ord-old"),
+        ],
+        trades: vec![
+            make_trade(InstrumentType::Perp, "tr-perp", "ord-perp"),
+            make_trade(InstrumentType::Spot, "tr-spot", "ord-spot"),
+            make_trade(InstrumentType::Perp, "tr-manual", "ord-manual"),
+            make_trade(InstrumentType::Perp, "tr-old", "ord-old"),
+        ],
+    });
 
     let perp_inst = StrategyInstance {
         instance_id: "test-pure-perp".to_string(),
         name: "Pure Perp CTA".to_string(),
         archetype: StrategyArchetype::QuantMtfTrendTrailing,
-        symbols: vec!["SOL/USDT".to_string(), "DOGE/USDT".to_string()],
+        symbols: vec!["SOL/USDT".to_string(), "DOGE/USDT".to_string(), "APT/USDT".to_string()],
         account_ids: vec!["bn-main".to_string()],
         ..StrategyInstance::default()
     };
-    let perp_ledger = engine.build_strategy_detail_ledger(&perp_inst);
-    assert_eq!(perp_ledger["uses_spot"], false);
-    assert_eq!(perp_ledger["uses_perp"], true);
-    assert_eq!(perp_ledger["spot_balances"].as_array().unwrap().len(), 0);
-    assert_eq!(perp_ledger["open_perp_positions"].as_array().unwrap().len(), 1);
-    assert_eq!(perp_ledger["order_history"].as_array().unwrap().len(), 1);
-    assert_eq!(perp_ledger["order_history"][0]["order_id"], "ord-perp");
-    assert_eq!(perp_ledger["trade_history"].as_array().unwrap().len(), 1);
-    assert_eq!(perp_ledger["trade_history"][0]["trade_id"], "tr-perp");
-
     let spot_inst = StrategyInstance {
         instance_id: "test-pure-spot".to_string(),
         name: "Pure Spot Spatial".to_string(),
@@ -7652,6 +7840,100 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
         account_ids: vec!["bn-main".to_string()],
         ..StrategyInstance::default()
     };
+    let zero_inst = StrategyInstance {
+        instance_id: "zero-trade-canary".to_string(),
+        name: "Zero Trade Canary".to_string(),
+        archetype: StrategyArchetype::QuantMtfTrendTrailing,
+        symbols: vec!["SOL/USDT".to_string(), "APT/USDT".to_string()],
+        account_ids: vec!["bn-main".to_string()],
+        ..StrategyInstance::default()
+    };
+    engine.rule_engine.upsert_instance(perp_inst.clone());
+    engine.rule_engine.upsert_instance(spot_inst.clone());
+    engine.rule_engine.upsert_instance(zero_inst.clone());
+
+    // 通过启动批量水合验证：已删除旧策略的 `execution_instance_id` 不得被覆盖或串给存活策略，存活策略应自动水合 `recent_executions`。
+    engine.rule_engine.hydrate_canonical_ledger_batch(
+        &[exec_perp.clone(), exec_spot.clone(), exec_deleted.clone()],
+        &[],
+        Some(&engine.account_registry),
+    );
+    let hydrated_deleted = engine
+        .rule_engine
+        .round_trip_ledger()
+        .list_executions()
+        .into_iter()
+        .find(|r| r.execution_id == exec_deleted.execution_id)
+        .expect("deleted strategy execution preserved");
+    assert_eq!(
+        hydrated_deleted.execution_instance_id.as_deref(),
+        Some("deleted-old-strat")
+    );
+    let hydrated_perp_view = engine
+        .rule_engine
+        .get_instance_monitor_view(
+            "test-pure-perp",
+            &engine.account_registry,
+            &engine.fleet.snapshot(&engine),
+        )
+        .expect("perp view hydrated");
+    assert_eq!(hydrated_perp_view.recent_executions.len(), 1);
+    assert_eq!(hydrated_perp_view.recent_executions[0].execution_id, exec_perp.execution_id);
+
+    // 重新补入一条有归属 SOL 持仓，以验证 `test-pure-perp` 仅看到自己的持仓而看不到 `APT/USDT` 未归属平仓历史。
+    engine.exchange_ledger.ingest_account_pull(AccountLedgerPullResult {
+        account_id: "bn-main".to_string(),
+        exchange: ExchangeId::Binance,
+        synced_at_ms: 1_765_600_025_000,
+        sync_ok: true,
+        error_message: None,
+        positions: vec![ExchangeSyncedPosition {
+            uid: "bn-main:binance:SOL/USDT:LONG".to_string(),
+            account_id: "bn-main".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            direction: "LONG".to_string(),
+            quantity: dec!(1.0),
+            notional_usd: dec!(150.0),
+            entry_price: dec!(149.0),
+            mark_price: dec!(150.0),
+            liquidation_price: None,
+            unrealized_pnl_usd: dec!(1.0),
+            cumulative_funding_usd: Decimal::ZERO,
+            leverage: dec!(3),
+            margin_mode: "cross".to_string(),
+            margin_used_usd: dec!(50.0),
+            updated_at_ms: 1_765_600_025_000,
+        }],
+        orders: vec![
+            make_order(InstrumentType::Perp, "ord-perp"),
+            make_order(InstrumentType::Spot, "ord-spot"),
+            make_order(InstrumentType::Perp, "ord-manual"),
+            make_order(InstrumentType::Perp, "ord-old"),
+        ],
+        trades: vec![
+            make_trade(InstrumentType::Perp, "tr-perp", "ord-perp"),
+            make_trade(InstrumentType::Spot, "tr-spot", "ord-spot"),
+            make_trade(InstrumentType::Perp, "tr-manual", "ord-manual"),
+            make_trade(InstrumentType::Perp, "tr-old", "ord-old"),
+        ],
+    });
+
+    let perp_ledger = engine.build_strategy_detail_ledger(&perp_inst);
+    assert_eq!(perp_ledger["uses_spot"], false);
+    assert_eq!(perp_ledger["uses_perp"], true);
+    assert_eq!(perp_ledger["spot_balances"].as_array().unwrap().len(), 0);
+    assert_eq!(perp_ledger["open_perp_positions"].as_array().unwrap().len(), 1);
+    // `SOL/USDT` 属于 `test-pure-perp` 自己的已平仓历史，而未归属的 `APT/USDT` 平仓归档必须被彻底过滤。
+    let perp_hist = perp_ledger["position_history"].as_array().unwrap();
+    assert_eq!(perp_hist.len(), 1);
+    assert_eq!(perp_hist[0]["symbol"], "SOL/USDT");
+    assert_eq!(perp_ledger["order_history"].as_array().unwrap().len(), 1);
+    assert_eq!(perp_ledger["order_history"][0]["order_id"], "ord-perp");
+    assert_eq!(perp_ledger["trade_history"].as_array().unwrap().len(), 1);
+    assert_eq!(perp_ledger["trade_history"][0]["trade_id"], "tr-perp");
+
     let spot_ledger = engine.build_strategy_detail_ledger(&spot_inst);
     assert_eq!(spot_ledger["uses_spot"], true);
     assert_eq!(spot_ledger["uses_perp"], false);
@@ -7665,6 +7947,16 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
     assert_eq!(spot_ledger["order_history"][0]["order_id"], "ord-spot");
     assert_eq!(spot_ledger["trade_history"].as_array().unwrap().len(), 1);
     assert_eq!(spot_ledger["trade_history"][0]["trade_id"], "tr-spot");
+
+    // 零成交新策略不得看到同账户任何未归属/其他策略的持仓、历史、委托、成交或底仓。
+    let zero_ledger = engine.build_strategy_detail_ledger(&zero_inst);
+    assert_eq!(zero_ledger["open_perp_positions"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["open_hedged_positions"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["position_history"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["order_history"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["trade_history"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["executions"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_ledger["spot_balances"].as_array().unwrap().len(), 0);
 }
 
 /// 验证暂停新单精确原因与解决办法文案输出，并验证空仓未校准实盘实例清理保留影子观测策略。

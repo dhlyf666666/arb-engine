@@ -57,8 +57,31 @@ impl ArbitrageEngine {
         (scoped_accounts, exclusively_owned_by_others)
     }
 
-    /// 按单套策略的账户隔离、交易所与币对范围汇总持仓、历史平仓、订单、成交、归因执行回报和现货余额，剔除已证实归属其他策略的同账户记录。
-    /// 按策略实例的交易品种（现货/永续）与账户/币对范围构建隔离后的详情账本快照。
+    /// 汇总当前策略实例的全部已归因成交回报（合并规范闭环账本与全局近期回报环形缓冲，按执行编号去重）。
+    fn collect_instance_executions(&self, instance_id: &str) -> Vec<ExecutionReport> {
+        let mut by_id: std::collections::HashMap<Uuid, ExecutionReport> =
+            std::collections::HashMap::new();
+        for exec in self.rule_engine.round_trip_ledger().list_executions() {
+            if exec.execution_instance_id.as_deref() == Some(instance_id) {
+                by_id.insert(exec.execution_id, exec);
+            }
+        }
+        for exec in self.telemetry.read().recent_executions.iter() {
+            if exec.execution_instance_id.as_deref() == Some(instance_id) {
+                by_id.entry(exec.execution_id).or_insert_with(|| exec.clone());
+            }
+        }
+        let mut list: Vec<ExecutionReport> = by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            b.timestamp_ms
+                .cmp(&a.timestamp_ms)
+                .then_with(|| a.execution_id.cmp(&b.execution_id))
+        });
+        list
+    }
+
+    /// 按单套策略的严格正向归属（`owner == Some(instance_id)`）与品种（现货/永续）隔离构建策略详情账本快照，
+    /// 彻底剔除未归属或归属其他/已删除策略的交易所记录与账户底仓。
     pub fn build_strategy_detail_ledger(&self, inst: &StrategyInstance) -> serde_json::Value {
         let uses_spot = inst.archetype.uses_spot();
         let uses_perp = inst.archetype.uses_perp();
@@ -91,12 +114,10 @@ impl ArbitrageEngine {
             &self.fleet.snapshot(self),
             false,
         );
-        let (_, raw_owners) = self.record_activity(&views);
-        let disambiguated_owners = strategy_records::disambiguate_order_owners(&ledger, raw_owners);
-        let market_fills =
-            strategy_records::collect_attributed_market_fills(&ledger, &disambiguated_owners);
-        let is_owned_by_other = |owner: Option<&String>| {
-            owner.is_some_and(|oid| oid != &inst.instance_id)
+        let (disambiguated_owners, market_fills) =
+            self.build_attributed_owners_and_fills(&ledger, &views);
+        let is_owned_by_instance = |owner: Option<&String>| {
+            owner.is_some_and(|oid| oid == &inst.instance_id)
         };
 
         let venue_sync = strategy_records::venue_sync(&ledger, &exchanges);
@@ -104,16 +125,26 @@ impl ArbitrageEngine {
             let perp: Vec<_> = ledger
                 .positions
                 .iter()
-                .filter(|p| match_scope(p.exchange, &p.symbol) && match_account(&p.account_id))
+                .filter(|p| {
+                    if !match_scope(p.exchange, &p.symbol) || !match_account(&p.account_id) {
+                        return false;
+                    }
+                    let owner = strategy_records::resolve_open_position_owner(
+                        &p.account_id,
+                        p.exchange,
+                        p.instrument,
+                        &p.symbol,
+                        &market_fills,
+                    );
+                    is_owned_by_instance(owner.as_ref())
+                })
                 .cloned()
                 .collect();
             let all_hedged = self.position_mgr.all_positions();
             let match_hedged_owner = |hp: &HedgedPosition| {
-                hp.opening_strategy_ids.is_empty()
-                    || hp
-                        .opening_strategy_ids
-                        .iter()
-                        .any(|sid| sid == &inst.instance_id)
+                hp.opening_strategy_ids
+                    .iter()
+                    .any(|sid| sid == &inst.instance_id)
             };
             let hedged: Vec<_> = all_hedged
                 .iter()
@@ -140,7 +171,7 @@ impl ArbitrageEngine {
                         cp.closed_at_ms,
                         &market_fills,
                     );
-                    !is_owned_by_other(owner.as_ref())
+                    is_owned_by_instance(owner.as_ref())
                 })
                 .cloned()
                 .collect();
@@ -170,7 +201,7 @@ impl ArbitrageEngine {
                 }
                 let key = (o.exchange, o.instrument, o.symbol.clone(), o.order_id.clone());
                 let owner = disambiguated_owners.get(&key).and_then(Option::as_ref);
-                !is_owned_by_other(owner)
+                is_owned_by_instance(owner)
             })
             .cloned()
             .collect();
@@ -186,20 +217,45 @@ impl ArbitrageEngine {
                 }
                 let key = (t.exchange, t.instrument, t.symbol.clone(), t.order_id.clone());
                 let owner = disambiguated_owners.get(&key).and_then(Option::as_ref);
-                !is_owned_by_other(owner)
+                is_owned_by_instance(owner)
             })
             .cloned()
             .collect();
         let executions: Vec<_> = views
             .into_iter()
             .find(|v| v.instance_id == inst.instance_id)
-            .map(|v| v.recent_executions)
+            .map(|v| {
+                v.recent_executions
+                    .into_iter()
+                    .filter(|r| r.execution_instance_id.as_deref() == Some(inst.instance_id.as_str()))
+                    .collect()
+            })
             .unwrap_or_default();
-        // 策略详情页现货库存仅面向涉及现货的策略，并剔除稳定币计价资产与零余额记录。
+        // 策略详情页现货库存仅面向涉及现货的策略，并严格按该策略自身净买入成交上限裁剪，不展示账户个人底仓（如 BNB 手续费币）。
         let spot_balances: Vec<_> = if uses_spot {
             self.collect_strategy_spot_balances(&exchanges, &inst.symbols)
                 .into_iter()
-                .filter(|row| !row["is_quote_currency"].as_bool().unwrap_or(false))
+                .filter_map(|mut row| {
+                    if row["is_quote_currency"].as_bool().unwrap_or(false) {
+                        return None;
+                    }
+                    let ex_str = row["exchange"].as_str()?;
+                    let ex: ExchangeId = serde_json::from_value(serde_json::Value::String(ex_str.to_string())).ok()?;
+                    let asset = row["asset"].as_str()?;
+                    let (_, owned_qty) = self.compute_strategy_owned_spot_cap(inst, ex, asset)?;
+                    if owned_qty <= Decimal::ZERO {
+                        return None;
+                    }
+                    let px = row["usd_price"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Decimal>().ok())
+                        .unwrap_or(Decimal::ZERO);
+                    let usd_val = (owned_qty * px).round_dp(2);
+                    row["amount"] = serde_json::json!(owned_qty.round_dp(6));
+                    row["usd_value"] = serde_json::json!(usd_val);
+                    row["can_market_sell"] = serde_json::json!(usd_val >= dec!(1.0) || px.is_zero());
+                    Some(row)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -391,7 +447,6 @@ impl ArbitrageEngine {
             }
             let match_id = hedged_id.is_none_or(|id| hp.id == id);
             let match_owner = hedged_id.is_some()
-                || hp.opening_strategy_ids.is_empty()
                 || hp.opening_strategy_ids.iter().any(|sid| sid == instance_id);
             let match_ex_sym = exchanges.contains(&hp.exchange)
                 && (sym_filter.is_empty()
@@ -502,15 +557,31 @@ impl ArbitrageEngine {
 
         let mut perp_closed = 0usize;
         if hedged_id.is_none() {
-            let (paper_cnt, paper_notes) = self.archive_and_refresh_perp_ledger(
-                &exchanges,
-                &sym_filter,
-                &covered_perp_legs,
-                reason,
-                false,
-            );
-            perp_closed += paper_cnt;
-            closed_orders.extend(paper_notes);
+            let scoped_sym_filter: Vec<String> = if target_sym.is_some() {
+                sym_filter
+            } else {
+                let mut owned_syms: Vec<String> = self
+                    .build_strategy_detail_ledger(inst)["open_perp_positions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["symbol"].as_str().map(|s| s.to_uppercase()))
+                    .collect();
+                owned_syms.sort();
+                owned_syms.dedup();
+                owned_syms
+            };
+            if !scoped_sym_filter.is_empty() {
+                let (paper_cnt, paper_notes) = self.archive_and_refresh_perp_ledger(
+                    &exchanges,
+                    &scoped_sym_filter,
+                    &covered_perp_legs,
+                    reason,
+                    false,
+                );
+                perp_closed += paper_cnt;
+                closed_orders.extend(paper_notes);
+            }
         }
         self.publish_rcu_snapshot();
         let (remaining_open_positions, remaining_open_orders) =
@@ -887,7 +958,7 @@ impl ArbitrageEngine {
         })
     }
 
-    /// 计算指定策略实例在某交易所、某币种上经成交归因确认的自有净买入现货库存上限（杜绝单策略止损清仓越界抛售同交易所其他健康策略现货底仓）。
+    /// 计算指定策略实例在某交易所、某币种上经成交归因确认的自有净买入现货库存上限（杜绝单策略止损清仓越界抛售或误显账户底仓）。
     fn compute_strategy_owned_spot_cap(
         &self,
         inst: &StrategyInstance,
@@ -900,20 +971,8 @@ impl ArbitrageEngine {
             .filter_map(|aid| self.account_registry.get(aid))
             .find(|acc| acc.exchange == ex && acc.enabled);
 
-        let is_exclusively_bound_subaccount = dedicated_acc.as_ref().is_some_and(|acc| {
-            !self.rule_engine.list_instances().iter().any(|other| {
-                other.instance_id != inst.instance_id
-                    && other.enabled
-                    && (other.account_ids.is_empty()
-                        || other.account_ids.contains(&acc.account_id))
-            })
-        });
-
         let mut tracked_net_spot = Decimal::ZERO;
-        for exec in &self.telemetry.read().recent_executions {
-            if exec.execution_instance_id.as_deref() != Some(inst.instance_id.as_str()) {
-                continue;
-            }
+        for exec in self.collect_instance_executions(&inst.instance_id) {
             for leg in exec.leg_results.iter().chain(exec.rollback_results.iter()) {
                 if !leg.success
                     || leg.exchange != ex
@@ -938,6 +997,9 @@ impl ArbitrageEngine {
             }
         }
         tracked_net_spot = tracked_net_spot.max(Decimal::ZERO);
+        if tracked_net_spot <= Decimal::ZERO {
+            return None;
+        }
 
         if let Some(acc) = dedicated_acc {
             let sub_hydrated = self.portfolio.is_subaccount_hydrated(&acc.account_id, ex);
@@ -947,20 +1009,14 @@ impl ArbitrageEngine {
             } else {
                 self.portfolio.spot_balance(ex, asset)
             };
-            if is_exclusively_bound_subaccount && sub_hydrated {
-                return Some((Some(acc.account_id), avail_bal));
-            }
-            return (tracked_net_spot > Decimal::ZERO)
-                .then_some((Some(acc.account_id), avail_bal.min(tracked_net_spot)));
+            let capped = avail_bal.min(tracked_net_spot);
+            return (capped > Decimal::ZERO).then_some((Some(acc.account_id), capped));
         }
 
-        // 未绑定独占子账户（共享主账户池）：仅允许卖出该策略自身成交记录确认累积的净现货数量，绝不触碰其他策略底仓
-        if tracked_net_spot > Decimal::ZERO {
-            let shared_bal = self.portfolio.spot_balance(ex, asset);
-            Some((None, shared_bal.min(tracked_net_spot)))
-        } else {
-            None
-        }
+        // 未绑定独占子账户（共享主账户池）：仅允许卖出或展示该策略自身成交记录确认累积的净现货数量。
+        let shared_bal = self.portfolio.spot_balance(ex, asset);
+        let capped = shared_bal.min(tracked_net_spot);
+        (capped > Decimal::ZERO).then_some((None, capped))
     }
 
     async fn liquidate_single_spot_balance_paper(
@@ -1170,13 +1226,10 @@ impl ArbitrageEngine {
             if hp.status != crate::positions::PositionStatus::Open {
                 continue;
             }
-            let owner_ok = if !hp.opening_strategy_ids.is_empty() {
-                hp.opening_strategy_ids
-                    .iter()
-                    .any(|id| id == &inst.instance_id)
-            } else {
-                match_ex_sym(hp.exchange, &hp.symbol)
-            };
+            let owner_ok = hp
+                .opening_strategy_ids
+                .iter()
+                .any(|id| id == &inst.instance_id);
             if !owner_ok || !match_ex_sym(hp.exchange, &hp.symbol) {
                 continue;
             }
@@ -1193,10 +1246,29 @@ impl ArbitrageEngine {
             }
         }
 
-        let ledger = self.exchange_ledger.position_evidence();
+        let ledger = self.exchange_ledger.snapshot(
+            crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
+            crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
+        );
+        let views = self.rule_engine.build_live_monitor_views(
+            &self.account_registry,
+            &self.fleet.snapshot(self),
+            false,
+        );
+        let (_, market_fills) = self.build_attributed_owners_and_fills(&ledger, &views);
         let mut residual_upnl = Decimal::ZERO;
         for p in &ledger.positions {
             if !match_ex_sym(p.exchange, &p.symbol) || !match_account(&p.account_id) {
+                continue;
+            }
+            let owner = strategy_records::resolve_open_position_owner(
+                &p.account_id,
+                p.exchange,
+                p.instrument,
+                &p.symbol,
+                &market_fills,
+            );
+            if owner.as_deref() != Some(inst.instance_id.as_str()) {
                 continue;
             }
             let sym_up = p.symbol.to_uppercase();
@@ -1327,10 +1399,7 @@ impl ArbitrageEngine {
     ) -> Option<Decimal> {
         let mut total_qty = Decimal::ZERO;
         let mut total_cost = Decimal::ZERO;
-        for exec in &self.telemetry.read().recent_executions {
-            if exec.execution_instance_id.as_deref() != Some(instance_id) {
-                continue;
-            }
+        for exec in self.collect_instance_executions(instance_id) {
             for leg in &exec.leg_results {
                 if leg.success
                     && leg.exchange == ex
@@ -1602,7 +1671,24 @@ impl ArbitrageEngine {
             );
             return;
         }
-        Self::assign_live_status(lv, "running", ("正常运行中", "Running"), None, None);
+        let running_reason = if lv.candidates_scanned_count == 0
+            && lv.trades_count == 0
+            && lv.archetype == crate::rules::StrategyArchetype::QuantMtfTrendTrailing
+        {
+            Some((
+                "1h 多日大盘多头共振策略：需 BTC 30d 涨幅 > 0、72h Z ≥ 1.15、168h Z ≥ 0.50 且个币 12h 突破 Z ∈ [2.0, 2.55]，大盘下行或震荡期自动空仓等待".to_string(),
+                "1h multi-day macro bull CTA: waits flat until BTC 30d return > 0, 72h Z >= 1.15, 168h Z >= 0.50, and coin 12h Z in [2.0, 2.55]".to_string(),
+            ))
+        } else {
+            None
+        };
+        Self::assign_live_status(
+            lv,
+            "running",
+            ("正常运行中", "Running"),
+            running_reason,
+            None,
+        );
     }
 
     /// 结合实时模型准入门禁与 `pause_new_orders_cause` 生成「暂停新单」的精确原因与可执行解决办法。

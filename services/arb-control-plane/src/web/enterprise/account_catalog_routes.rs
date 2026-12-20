@@ -97,16 +97,17 @@ pub async fn upsert_account(
             let bg_has_key = acc.has_api_key;
             tokio::spawn(async move {
                 let _ = bg_engine.probe_account_region(&bg_acc_id).await;
-                // 保存后按新凭证验证，余额同步独立进行。
+                // 保存后立即按新凭证执行鉴权与实时费率读取（不跳过 60s 冷却窗），余额同步独立并行进行。
                 tokio::join!(
                     bg_engine
                         .account_registry
-                        .refresh_credential_access(&bg_acc_id),
+                        .verify_account_credential_report(&bg_acc_id),
                     bg_engine.sync_live_exchange_balances()
                 );
                 if bg_has_key {
                     let _ = bg_engine.sync_exchange_catalog(Some(bg_exchange)).await;
                 }
+                bg_engine.publish_rcu_snapshot();
             });
             (
                 StatusCode::OK,
@@ -195,17 +196,80 @@ pub async fn diagnose_account(
         return err.into_response();
     }
     match engine.probe_account_region(&account_id).await {
-        Ok(report) => {
-            engine.publish_rcu_snapshot();
-            (
-                StatusCode::OK,
+        Ok(region_report) => {
+            let acc_opt = engine.account_registry.get(&account_id);
+            let needs_auth_check = acc_opt.as_ref().is_some_and(|acc| {
+                acc.environment != crate::accounts::AccountEnvironment::LocalPaper
+                    || acc.has_api_credentials()
+            });
+            let resp = if needs_auth_check {
+                let has_creds = acc_opt
+                    .as_ref()
+                    .is_some_and(|acc| acc.has_api_credentials());
+                if !has_creds {
+                    engine.publish_rcu_snapshot();
+                    Json(json!({
+                        "ok": true,
+                        "authenticated": false,
+                        "withdraw_enabled_warning": false,
+                        "clock_offset_ms": region_report.server_clock_offset_ms,
+                        "summary": "诊断异常 — 未配置 API 密钥，无法访问实盘接口",
+                        "report": region_report,
+                        "accounts": engine.account_registry.list()
+                    }))
+                } else if let Some(cred) = engine
+                    .account_registry
+                    .verify_account_credential_report_force(&account_id)
+                    .await
+                {
+                    let summary = if !cred.authenticated {
+                        format!("诊断异常 — {}：{}", cred.summary, cred.detail)
+                    } else if cred.withdraw_enabled_warning {
+                        "诊断阻断 — 检测到 API Key 开启了提币权限（违反零提币密钥红线）！".to_string()
+                    } else {
+                        format!(
+                            "{} · 时钟偏移 {}ms",
+                            cred.summary, region_report.server_clock_offset_ms
+                        )
+                    };
+                    engine.publish_rcu_snapshot();
+                    Json(json!({
+                        "ok": true,
+                        "authenticated": cred.authenticated,
+                        "withdraw_enabled_warning": cred.withdraw_enabled_warning,
+                        "clock_offset_ms": region_report.server_clock_offset_ms,
+                        "summary": summary,
+                        "report": region_report,
+                        "credential_report": cred,
+                        "accounts": engine.account_registry.list()
+                    }))
+                } else {
+                    engine.publish_rcu_snapshot();
+                    Json(json!({
+                        "ok": true,
+                        "authenticated": false,
+                        "clock_offset_ms": region_report.server_clock_offset_ms,
+                        "summary": "诊断异常 — 无法加载账户密钥进行鉴权",
+                        "report": region_report,
+                        "accounts": engine.account_registry.list()
+                    }))
+                }
+            } else {
+                engine.publish_rcu_snapshot();
                 Json(json!({
                     "ok": true,
-                    "report": report,
+                    "authenticated": true,
+                    "local_paper_only": true,
+                    "clock_offset_ms": region_report.server_clock_offset_ms,
+                    "summary": format!(
+                        "本地模拟沙盒（未配置密钥）· 公开行情时钟偏移 {}ms",
+                        region_report.server_clock_offset_ms
+                    ),
+                    "report": region_report,
                     "accounts": engine.account_registry.list()
-                })),
-            )
-                .into_response()
+                }))
+            };
+            (StatusCode::OK, resp).into_response()
         }
         Err(err) => {
             if let Some(conflict) =
@@ -364,6 +428,11 @@ fn persist_saved_account_verify_result(
             .then_some(report.withdraw_enabled_warning),
     );
     if report.authenticated {
+        if let Some(ref fees) = report.detected_fees {
+            engine
+                .account_registry
+                .apply_detected_fees(&account.account_id, fees);
+        }
         let bg_engine = engine.clone();
         tokio::spawn(async move {
             bg_engine.sync_live_exchange_balances().await;

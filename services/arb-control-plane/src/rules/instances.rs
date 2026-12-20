@@ -1377,25 +1377,21 @@ impl RuleAndInstanceEngine {
 
         for exec in executions {
             let mut copy = exec.clone();
-            let resolved_inst_id = copy
+            // 保留已明确写入的 `execution_instance_id`（包括已删除旧策略的历史归属），严禁重分配给其他在跑策略。
+            let explicit_inst_id = copy
                 .execution_instance_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && inst_algo_map.contains_key(*s))
-                .map(str::to_string)
-                .or_else(|| {
-                    let mut cands: Vec<&StrategyInstance> = all_instances
-                        .iter()
-                        .filter(|inst| inst.matches_execution_report(&copy, registry))
-                        .collect();
-                    cands.sort_by_key(|inst| match inst.stage {
-                        InstanceLifecycleStage::ProductionLive => 0u8,
-                        InstanceLifecycleStage::CanaryLive => 1u8,
-                        InstanceLifecycleStage::ShadowPaper => 2u8,
-                        InstanceLifecycleStage::Backtest => 3u8,
-                    });
-                    cands.first().map(|i| i.instance_id.clone())
-                });
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let resolved_inst_id = explicit_inst_id.or_else(|| {
+                let cands: Vec<&StrategyInstance> = all_instances
+                    .iter()
+                    .filter(|inst| inst.matches_execution_report(&copy, registry))
+                    .collect();
+                // 仅在唯一命中时补全缺失归属，多策略同时命中时 Fail-Closed 保持未归属。
+                (cands.len() == 1).then(|| cands[0].instance_id.clone())
+            });
             if let Some(ref iid) = resolved_inst_id {
                 copy.execution_instance_id = Some(iid.clone());
                 if let Some(&algo) = inst_algo_map.get(iid) {
@@ -1409,13 +1405,67 @@ impl RuleAndInstanceEngine {
             .round_trip_ledger
             .hydrate_batch(&normalized_execs, funding_events, &algo_by_rt);
         let projections = self.round_trip_ledger.project_all_instances();
-        let mut guard = self.instances.write();
-        for (inst_id, inst) in guard.iter_mut() {
-            if let Some(proj) = projections.get(inst_id) {
-                inst.trades_count = proj.trades_count;
-                inst.realized_pnl_usd = proj.realized_pnl_usd;
-                inst.peak_realized_pnl_usd = proj.peak_realized_pnl_usd;
-                inst.consecutive_losing_trades = proj.consecutive_losing_trades;
+        {
+            let mut guard = self.instances.write();
+            for (inst_id, inst) in guard.iter_mut() {
+                if let Some(proj) = projections.get(inst_id) {
+                    inst.trades_count = proj.trades_count;
+                    inst.realized_pnl_usd = proj.realized_pnl_usd;
+                    inst.peak_realized_pnl_usd = proj.peak_realized_pnl_usd;
+                    inst.consecutive_losing_trades = proj.consecutive_losing_trades;
+                }
+            }
+        }
+
+        // 按时间升序水合存活策略的运行态成交流水，保证重启后 `recent_executions` 与统计计数立即可见且最新记录在队首。
+        let mut ordered_execs: Vec<&crate::types::ExecutionReport> = normalized_execs
+            .iter()
+            .filter(|rep| {
+                rep.execution_instance_id
+                    .as_deref()
+                    .is_some_and(|iid| inst_algo_map.contains_key(iid))
+            })
+            .collect();
+        ordered_execs.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| a.execution_id.cmp(&b.execution_id))
+        });
+        let mut acc_guard = self.runtime_acc.write();
+        for exec in ordered_execs {
+            let Some(iid) = exec.execution_instance_id.as_deref() else {
+                continue;
+            };
+            let entry = acc_guard.entry(iid.to_string()).or_default();
+            if !entry.seen_execution_ids.insert(exec.execution_id) {
+                continue;
+            }
+            match exec.status {
+                crate::types::ExecutionStatus::Filled => {
+                    entry.filled_trades_count += 1;
+                }
+                crate::types::ExecutionStatus::RolledBack
+                | crate::types::ExecutionStatus::RollbackFailed => {
+                    entry.rolled_back_trades_count += 1;
+                }
+                crate::types::ExecutionStatus::RejectedByRisk => {
+                    entry.rejected_trades_count += 1;
+                }
+            }
+            entry.last_execution_at_ms = Some(
+                entry
+                    .last_execution_at_ms
+                    .map_or(exec.timestamp_ms, |prev| prev.max(exec.timestamp_ms)),
+            );
+            if !entry
+                .recent_executions
+                .iter()
+                .any(|e| e.execution_id == exec.execution_id)
+            {
+                if entry.recent_executions.len() >= INSTANCE_RECENT_EXECUTIONS_CAP {
+                    entry.recent_executions.pop_back();
+                }
+                entry.recent_executions.push_front(exec.clone());
             }
         }
     }

@@ -397,8 +397,35 @@ impl ClusterFleetCoordinator {
                                 .pinned_node_id
                                 .as_deref()
                                 .is_some_and(|p| p != nid && online_set.contains(p))
+                        } else if is_stateful_directional_live && inst.trades_count > 0 {
+                            // 已有成交状态的有状态单腿方向性策略禁止因 RTT 波动在节点间来回漂移
+                            false
+                        } else if is_stateful_directional_live
+                            && entry.placement_policy == PlacementPolicy::LatencyAffinity
+                        {
+                            // 零成交冷启动策略允许在延迟差异显著（>40ms，如 SG 76ms vs 东京 2ms）时迁往更近节点
+                            let cur_rtt = nodes_map
+                                .get(nid)
+                                .and_then(|n| {
+                                    n.venue_latencies
+                                        .iter()
+                                        .find(|p| p.exchange == affinity)
+                                        .map(|p| p.rtt_ms)
+                                })
+                                .unwrap_or(50);
+                            let min_online_rtt = nodes_map
+                                .values()
+                                .filter(|n| n.status == WorkerNodeStatus::Online)
+                                .filter_map(|n| {
+                                    n.venue_latencies
+                                        .iter()
+                                        .find(|p| p.exchange == affinity)
+                                        .map(|p| p.rtt_ms)
+                                })
+                                .min()
+                                .unwrap_or(cur_rtt);
+                            cur_rtt > min_online_rtt.saturating_add(40)
                         } else if is_stateful_directional_live {
-                            // 活跃有状态单腿方向性策略禁止因 5ms RTT 探测波动在节点间来回漂移
                             false
                         } else if entry.placement_policy == PlacementPolicy::LatencyAffinity {
                             let cur_rtt = nodes_map

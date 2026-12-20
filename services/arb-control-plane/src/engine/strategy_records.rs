@@ -231,53 +231,25 @@ pub(super) fn collect_attributed_market_fills(
     fills
 }
 
-/// 为当前活跃永续实仓推断唯一归属策略：优先采用同账户最新已核验成交归属，其次采用唯一绑定该 `(account_id, symbol)` 的在跑实盘策略。
-fn resolve_open_position_owner(
+/// 为当前活跃永续实仓推断唯一归属策略：仅采信同账户最新已核验成交归属，冲突或无证据时返回 `None`。
+pub(super) fn resolve_open_position_owner(
     account_id: &str,
     exchange: ExchangeId,
     instrument: InstrumentType,
     symbol: &str,
     market_fills: &HashMap<MarketAccountKey, Vec<(i64, String)>>,
-    live_instances: &[StrategyInstance],
 ) -> Option<String> {
     let sym_up = symbol.trim().to_uppercase();
-    let mkey = (account_id.to_string(), exchange, instrument, sym_up.clone());
-    if let Some(list) = market_fills.get(&mkey) {
-        if let Some((latest_ts, latest_owner)) = list.last() {
-            let conflict = list
-                .iter()
-                .any(|(ts, id)| ts == latest_ts && id != latest_owner);
-            if !conflict {
-                return Some(latest_owner.clone());
-            }
-        }
-    }
-    if account_id.is_empty() {
-        return None;
-    }
-    let matched: Vec<&str> = live_instances
+    let mkey = (account_id.to_string(), exchange, instrument, sym_up);
+    let list = market_fills.get(&mkey)?;
+    let (latest_ts, latest_owner) = list.last()?;
+    let conflict = list
         .iter()
-        .filter(|inst| {
-            inst.enabled
-                && matches!(
-                    inst.stage,
-                    crate::rules::InstanceLifecycleStage::ProductionLive
-                        | crate::rules::InstanceLifecycleStage::CanaryLive
-                )
-                && inst.account_ids.iter().any(|a| a == account_id)
-                && (inst.symbols.is_empty()
-                    || inst.symbols.iter().any(|s| s.trim().eq_ignore_ascii_case(&sym_up)))
-        })
-        .map(|inst| inst.instance_id.as_str())
-        .collect();
-    if matched.len() == 1 {
-        Some(matched[0].to_string())
-    } else {
-        None
-    }
+        .any(|(ts, id)| ts == latest_ts && id != latest_owner);
+    (!conflict).then(|| latest_owner.clone())
 }
 
-/// 为历史平仓归档记录推断归属策略：匹配同账户时间窗内已核验成交归属，避免跨账户串用。
+/// 为历史平仓归档记录推断归属策略：精确生命周期已知时仅采信窗口内唯一策略成交，多策略冲突或窗口外无证据时 Fail-Closed 返回 `None`。
 pub(super) fn resolve_closed_position_owner(
     account_id: &str,
     exchange: ExchangeId,
@@ -310,10 +282,14 @@ pub(super) fn resolve_closed_position_owner(
     if in_window.len() == 1 {
         return Some(in_window[0].to_string());
     }
-    list.iter()
-        .rev()
-        .find(|(ts, _)| *ts <= window_end)
-        .map(|(_, id)| id.clone())
+    if !in_window.is_empty() || opened_at_ms > 0 {
+        return None;
+    }
+    let (latest_ts, latest_owner) = list.iter().rev().find(|(ts, _)| *ts <= window_end)?;
+    let conflict = list
+        .iter()
+        .any(|(ts, id)| ts == latest_ts && id != latest_owner);
+    (!conflict).then(|| latest_owner.clone())
 }
 
 /// 仅提供核对持仓所需的交易所同步状态，避免暴露账户标识和错误详情。
@@ -329,28 +305,188 @@ pub const MAX_STRATEGY_RECORDS_LIMIT: usize = 200;
 const STRATEGY_RECORDS_CACHE_TTL_MS: i64 = 1_500;
 
 impl ArbitrageEngine {
-    /// 按执行编号合并各实例与全局回报，返回脱敏流水和订单归属。
+    /// 合并运行态视图、全局遥测环形缓冲与规范闭环账本中的全部成交回报，按执行编号去重并按时间倒序排列。
+    pub(super) fn collect_all_known_executions(
+        &self,
+        views: &[InstanceLiveMonitorView],
+    ) -> Vec<ExecutionReport> {
+        let mut reports: HashMap<uuid::Uuid, ExecutionReport> = HashMap::new();
+        for view in views {
+            for report in &view.recent_executions {
+                reports.insert(report.execution_id, report.clone());
+            }
+        }
+        // 补入全局近期回报与规范闭环账本全量持久化回报，防止启动截断或旧策略回报丢失导致归因失真。
+        for report in self.telemetry.read().recent_executions.iter() {
+            reports.insert(report.execution_id, report.clone());
+        }
+        for report in self.rule_engine.round_trip_ledger().list_executions() {
+            reports.insert(report.execution_id, report);
+        }
+        let mut list: Vec<ExecutionReport> = reports.into_values().collect();
+        list.sort_by(|a, b| {
+            b.timestamp_ms
+                .cmp(&a.timestamp_ms)
+                .then_with(|| a.execution_id.cmp(&b.execution_id))
+        });
+        list
+    }
+
+    /// 按执行编号合并各实例、全局回报及规范闭环账本回报，返回脱敏流水和订单归属。
     pub(super) fn record_activity(
         &self,
         views: &[InstanceLiveMonitorView],
     ) -> (Vec<Value>, HashMap<OrderKey, Option<String>>) {
-        let mut reports = HashMap::new();
-        for view in views {
-            for report in &view.recent_executions {
-                reports.insert(report.execution_id, report);
+        let all_reports = self.collect_all_known_executions(views);
+        let owners = execution_owners(all_reports.iter());
+        let executions: Vec<_> = all_reports.iter().map(execution_record).collect();
+        (executions, owners)
+    }
+
+    /// 基于全量持久化成交回报、交易所已核验成交及唯一归属对冲头寸，统一构建订单归属与市场成交归因索引。
+    pub(super) fn build_attributed_owners_and_fills(
+        &self,
+        ledger: &ExchangeLedgerSnapshot,
+        views: &[InstanceLiveMonitorView],
+    ) -> (
+        HashMap<OrderKey, Option<String>>,
+        HashMap<MarketAccountKey, Vec<(i64, String)>>,
+    ) {
+        let all_reports = self.collect_all_known_executions(views);
+        let raw_owners = execution_owners(all_reports.iter());
+        let disambiguated_owners = disambiguate_order_owners(ledger, raw_owners);
+        let mut fills = collect_attributed_market_fills(ledger, &disambiguated_owners);
+
+        // 预先收集交易所内出现的唯一已知账户，用于在腿级 `account_id` 缺失时安全解析归属账户。
+        let mut known_accounts_by_ex: HashMap<ExchangeId, HashSet<String>> = HashMap::new();
+        for p in &ledger.positions {
+            if !p.account_id.trim().is_empty() {
+                known_accounts_by_ex
+                    .entry(p.exchange)
+                    .or_default()
+                    .insert(p.account_id.clone());
             }
         }
-        // 补入没有匹配到运行实例的近期回报，避免旧回报或已删除实例的成交消失。
-        let recent = self.telemetry.read().recent_executions.clone();
-        for report in &recent {
-            reports.insert(report.execution_id, report);
+        for cp in &ledger.closed_positions {
+            if !cp.account_id.trim().is_empty() {
+                known_accounts_by_ex
+                    .entry(cp.exchange)
+                    .or_default()
+                    .insert(cp.account_id.clone());
+            }
         }
-        let owners = execution_owners(reports.values().copied());
-        let executions: Vec<_> = reports
-            .values()
-            .map(|report| execution_record(report))
+        for st in &ledger.account_statuses {
+            if !st.account_id.trim().is_empty() {
+                known_accounts_by_ex
+                    .entry(st.exchange)
+                    .or_default()
+                    .insert(st.account_id.clone());
+            }
+        }
+
+        let instances_by_id: HashMap<String, StrategyInstance> = self
+            .rule_engine
+            .list_instances()
+            .into_iter()
+            .map(|inst| (inst.instance_id.clone(), inst))
             .collect();
-        (executions, owners)
+
+        for report in &all_reports {
+            if report.status == crate::types::ExecutionStatus::RejectedByRisk {
+                continue;
+            }
+            let Some(owner_id) = report
+                .execution_instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            for leg in report.leg_results.iter().chain(&report.rollback_results) {
+                if !leg.success || leg.filled_qty <= rust_decimal::Decimal::ZERO {
+                    continue;
+                }
+                let mut acc_ids: Vec<String> = Vec::new();
+                if let Some(leg_acc) = leg.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    acc_ids.push(leg_acc.to_string());
+                } else if let Some(inst) = instances_by_id.get(owner_id) {
+                    for aid in &inst.account_ids {
+                        if self
+                            .account_registry
+                            .get(aid)
+                            .is_some_and(|acc| acc.exchange == leg.exchange)
+                        {
+                            acc_ids.push(aid.clone());
+                        }
+                    }
+                    if acc_ids.is_empty() {
+                        if let Some(set) = known_accounts_by_ex.get(&leg.exchange) {
+                            if set.len() == 1 {
+                                acc_ids.extend(set.iter().cloned());
+                            }
+                        }
+                    }
+                } else if let Some(set) = known_accounts_by_ex.get(&leg.exchange) {
+                    if set.len() == 1 {
+                        acc_ids.extend(set.iter().cloned());
+                    }
+                }
+                let sym_up = leg.symbol.trim().to_uppercase();
+                for acc_id in acc_ids {
+                    let mkey = (acc_id, leg.exchange, leg.instrument, sym_up.clone());
+                    fills
+                        .entry(mkey)
+                        .or_default()
+                        .push((report.timestamp_ms, owner_id.to_string()));
+                }
+            }
+        }
+
+        // 将唯一归属策略的对冲头寸永续腿并入归因索引，保证持久化对冲仓与其永续腿归属一致。
+        for hp in self.position_mgr.all_positions() {
+            if hp.opening_strategy_ids.len() != 1 {
+                continue;
+            }
+            let owner_id = &hp.opening_strategy_ids[0];
+            let sym_up = hp.symbol.trim().to_uppercase();
+            if let Some(acc_id) = hp.scoped_accounts.get(&hp.short_venue()) {
+                if !acc_id.trim().is_empty() {
+                    let mkey = (
+                        acc_id.clone(),
+                        hp.short_venue(),
+                        InstrumentType::Perp,
+                        sym_up.clone(),
+                    );
+                    fills
+                        .entry(mkey)
+                        .or_default()
+                        .push((hp.opened_at_ms, owner_id.clone()));
+                }
+            }
+            if hp.long_instrument == InstrumentType::Perp {
+                if let Some(acc_id) = hp.scoped_accounts.get(&hp.exchange) {
+                    if !acc_id.trim().is_empty() {
+                        let mkey = (
+                            acc_id.clone(),
+                            hp.exchange,
+                            InstrumentType::Perp,
+                            sym_up.clone(),
+                        );
+                        fills
+                            .entry(mkey)
+                            .or_default()
+                            .push((hp.opened_at_ms, owner_id.clone()));
+                    }
+                }
+            }
+        }
+
+        for list in fills.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        (disambiguated_owners, fills)
     }
 
     /// 按有界上限（`limit <= 200`）与 `1.5s` 版本键缓存组装策略运行及账本归因明细，防止高频轮询触发大对象重复克隆。
@@ -393,15 +529,14 @@ impl ArbitrageEngine {
             &self.fleet.snapshot(self),
             false,
         );
-        let (mut executions, owners) = self.record_activity(&views);
+        let (mut executions, _) = self.record_activity(&views);
         if executions.len() > limit {
             executions.truncate(limit);
         }
-        let strategies: Vec<_> = views.into_iter().map(strategy_activity).collect();
         let ledger = self.exchange_ledger.snapshot(limit, limit);
-        let disambiguated_owners = disambiguate_order_owners(&ledger, owners);
-        let market_fills = collect_attributed_market_fills(&ledger, &disambiguated_owners);
-        let all_instances = self.rule_engine.list_instances();
+        let (disambiguated_owners, market_fills) =
+            self.build_attributed_owners_and_fills(&ledger, &views);
+        let strategies: Vec<_> = views.into_iter().map(strategy_activity).collect();
         let positions: Vec<_> = ledger
             .positions
             .iter()
@@ -413,7 +548,6 @@ impl ArbitrageEngine {
                     p.instrument,
                     &p.symbol,
                     &market_fills,
-                    &all_instances,
                 );
                 ledger_record(json!(p), owner.as_ref())
             })
@@ -620,11 +754,11 @@ mod tests {
         let owners = disambiguate_order_owners(&ledger, execution_owners([&report].into_iter()));
         let fills = collect_attributed_market_fills(&ledger, &owners);
         assert_eq!(
-            resolve_open_position_owner("hl-main", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills, &[]),
+            resolve_open_position_owner("hl-main", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills),
             Some("live-bb-fade".to_string())
         );
         assert_eq!(
-            resolve_open_position_owner("other-acc", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills, &[]),
+            resolve_open_position_owner("other-acc", ExchangeId::Hyperliquid, InstrumentType::Perp, "ARB/USDT", &fills),
             None
         );
         assert_eq!(

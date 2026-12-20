@@ -57,6 +57,18 @@ fn default_account_version() -> u64 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_orders_per_sec() -> u32 {
+    10
+}
+
+fn default_rest_weight_per_min() -> u32 {
+    1200
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeAccount {
     pub account_id: String,
@@ -82,6 +94,8 @@ pub struct ExchangeAccount {
     pub has_api_secret: bool,
     #[serde(default)]
     pub has_passphrase: bool,
+    #[serde(default = "default_true")]
+    pub credentials_decryptable: bool,
     #[serde(default, skip_serializing)]
     pub encrypted_api_key: String,
     #[serde(default, skip_serializing)]
@@ -215,6 +229,7 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             has_api_key: !a.encrypted_api_key.is_empty(),
             has_api_secret: !a.encrypted_api_secret.is_empty(),
             has_passphrase: !a.encrypted_passphrase.is_empty(),
+            credentials_decryptable: true,
             credential_access: None,
             encrypted_api_key: a.encrypted_api_key,
             encrypted_api_secret: a.encrypted_api_secret,
@@ -393,13 +408,17 @@ pub struct UpsertAccountPayload {
     pub enabled: bool,
     pub environment: AccountEnvironment,
     pub margin_mode: AccountMarginMode,
+    #[serde(default)]
     pub vip_tier: String,
     pub spot_maker_bps: Decimal,
     pub spot_taker_bps: Decimal,
     pub perp_maker_bps: Decimal,
     pub perp_taker_bps: Decimal,
+    #[serde(default)]
     pub platform_token_fee_discount: bool,
+    #[serde(default = "default_max_orders_per_sec", alias = "order_rate_limit_per_sec")]
     pub max_orders_per_sec: u32,
+    #[serde(default = "default_rest_weight_per_min")]
     pub rest_weight_per_min: u32,
     pub raw_api_key: Option<String>,
     pub raw_api_secret: Option<String>,
@@ -539,6 +558,7 @@ impl AccountRegistry {
             has_api_key: false,
             has_api_secret: false,
             has_passphrase: false,
+            credentials_decryptable: true,
             encrypted_api_key: String::new(),
             encrypted_api_secret: String::new(),
             encrypted_passphrase: String::new(),
@@ -598,6 +618,7 @@ impl AccountRegistry {
             has_api_key: false,
             has_api_secret: false,
             has_passphrase: false,
+            credentials_decryptable: true,
             encrypted_api_key: String::new(),
             encrypted_api_secret: String::new(),
             encrypted_passphrase: String::new(),
@@ -658,6 +679,7 @@ impl AccountRegistry {
                 has_api_key: false,
                 has_api_secret: false,
                 has_passphrase: false,
+            credentials_decryptable: true,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -693,6 +715,7 @@ impl AccountRegistry {
                 has_api_key: false,
                 has_api_secret: false,
                 has_passphrase: false,
+            credentials_decryptable: true,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -728,6 +751,7 @@ impl AccountRegistry {
                 has_api_key: false,
                 has_api_secret: false,
                 has_passphrase: false,
+            credentials_decryptable: true,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -763,6 +787,7 @@ impl AccountRegistry {
                 has_api_key: false,
                 has_api_secret: false,
                 has_passphrase: false,
+            credentials_decryptable: true,
                 encrypted_api_key: String::new(),
                 encrypted_api_secret: String::new(),
                 encrypted_passphrase: String::new(),
@@ -794,14 +819,33 @@ impl AccountRegistry {
         }
     }
 
+    fn with_decryptable_flag(&self, mut acc: ExchangeAccount) -> ExchangeAccount {
+        acc.credentials_decryptable = if acc.has_api_key || acc.has_api_secret || acc.has_passphrase {
+            self.decrypt_account_snapshot(&acc).is_ok()
+        } else {
+            true
+        };
+        acc
+    }
+
     pub fn list(&self) -> Vec<ExchangeAccount> {
-        let mut out: Vec<ExchangeAccount> = self.accounts.read().values().cloned().collect();
+        let mut out: Vec<ExchangeAccount> = self
+            .accounts
+            .read()
+            .values()
+            .cloned()
+            .map(|a| self.with_decryptable_flag(a))
+            .collect();
         out.sort_by(|a, b| a.account_id.cmp(&b.account_id));
         out
     }
 
     pub fn get(&self, account_id: &str) -> Option<ExchangeAccount> {
-        self.accounts.read().get(account_id).cloned()
+        self.accounts
+            .read()
+            .get(account_id)
+            .cloned()
+            .map(|a| self.with_decryptable_flag(a))
     }
 
     /// 检测账户注册表当前是否使用了显式配置的自定义 `ARB_MASTER_KEY` 主密钥。
@@ -914,34 +958,23 @@ impl AccountRegistry {
         } else {
             existing
         };
-        let k = match payload
-            .raw_api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        fn clean_override(raw: Option<&str>) -> Option<&str> {
+            raw.map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains("****") && !v.contains("••••"))
+        }
+        let k = match clean_override(payload.raw_api_key.as_deref()) {
             Some(raw_k) => (self.cipher.encrypt(raw_k)?, mask_api_key(raw_k)),
             None => base
                 .map(|e| (e.encrypted_api_key.clone(), e.api_key_masked.clone()))
                 .unwrap_or_default(),
         };
-        let s = match payload
-            .raw_api_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        let s = match clean_override(payload.raw_api_secret.as_deref()) {
             Some(raw_s) => self.cipher.encrypt(raw_s)?,
             None => base
                 .map(|e| e.encrypted_api_secret.clone())
                 .unwrap_or_default(),
         };
-        let p = match payload
-            .raw_passphrase
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        let p = match clean_override(payload.raw_passphrase.as_deref()) {
             Some(raw_p) => self.cipher.encrypt(raw_p)?,
             None => base
                 .map(|e| e.encrypted_passphrase.clone())
@@ -1109,6 +1142,26 @@ impl AccountRegistry {
                     .as_ref()
                     .is_some_and(|e| e.withdraw_permission_warning));
 
+        let resolved_vip_tier = {
+            let trimmed = payload.vip_tier.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else if same_exchange {
+                existing
+                    .as_ref()
+                    .map(|e| e.vip_tier.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        crate::execution::live::default_venue_fee_profile(payload.exchange)
+                            .vip_tier
+                            .unwrap_or_else(|| "VIP0".to_string())
+                    })
+            } else {
+                crate::execution::live::default_venue_fee_profile(payload.exchange)
+                    .vip_tier
+                    .unwrap_or_else(|| "VIP0".to_string())
+            }
+        };
         let updated = ExchangeAccount {
             account_id: id.clone(),
             label: payload.label,
@@ -1116,7 +1169,7 @@ impl AccountRegistry {
             enabled: payload.enabled,
             environment: payload.environment,
             margin_mode: payload.margin_mode,
-            vip_tier: payload.vip_tier,
+            vip_tier: resolved_vip_tier,
             spot_maker_bps: payload.spot_maker_bps,
             spot_taker_bps: payload.spot_taker_bps,
             perp_maker_bps: payload.perp_maker_bps,
@@ -1128,6 +1181,11 @@ impl AccountRegistry {
             has_api_key: !enc_key.is_empty(),
             has_api_secret: !enc_sec.is_empty(),
             has_passphrase: !enc_pass.is_empty(),
+            credentials_decryptable: (!enc_key.is_empty()
+                && self.cipher.decrypt(&enc_key).is_ok()
+                && (enc_sec.is_empty() || self.cipher.decrypt(&enc_sec).is_ok())
+                && (enc_pass.is_empty() || self.cipher.decrypt(&enc_pass).is_ok()))
+                || (enc_key.is_empty() && enc_sec.is_empty() && enc_pass.is_empty()),
             encrypted_api_key: enc_key,
             encrypted_api_secret: enc_sec,
             encrypted_passphrase: enc_pass,
@@ -1154,6 +1212,66 @@ impl AccountRegistry {
 
         self.persist_account(&updated);
         Ok(updated)
+    }
+
+    /// 将交易所实时接口返回的费率与 VIP 档位写回账户配置并持久化（仅在 `source == "exchange_api"` 且值有变化时落盘）。
+    pub fn apply_detected_fees(
+        &self,
+        account_id: &str,
+        fees: &crate::execution::live::DetectedAccountFeeProfile,
+    ) -> bool {
+        if fees.source != "exchange_api" {
+            return false;
+        }
+        let updated = {
+            let mut guard = self.accounts.write();
+            let Some(acc) = guard.get_mut(account_id) else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(ref tier) = fees.vip_tier {
+                if !tier.trim().is_empty() && acc.vip_tier != *tier {
+                    acc.vip_tier = tier.clone();
+                    changed = true;
+                }
+            }
+            if let Some(v) = fees.spot_maker_bps {
+                if acc.spot_maker_bps != v {
+                    acc.spot_maker_bps = v;
+                    changed = true;
+                }
+            }
+            if let Some(v) = fees.spot_taker_bps {
+                if acc.spot_taker_bps != v {
+                    acc.spot_taker_bps = v;
+                    changed = true;
+                }
+            }
+            if let Some(v) = fees.perp_maker_bps {
+                if acc.perp_maker_bps != v {
+                    acc.perp_maker_bps = v;
+                    changed = true;
+                }
+            }
+            if let Some(v) = fees.perp_taker_bps {
+                if acc.perp_taker_bps != v {
+                    acc.perp_taker_bps = v;
+                    changed = true;
+                }
+            }
+            if changed {
+                acc.version = acc.version.max(1).saturating_add(1);
+                Some(acc.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(acc) = updated {
+            self.persist_account(&acc);
+            true
+        } else {
+            false
+        }
     }
 
     /// 将已保存完整凭证但仍标记为 `LocalPaper` 的历史账户批量归正为 `Mainnet` 并持久化，返回变更的账户 ID 列表。

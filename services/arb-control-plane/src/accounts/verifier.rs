@@ -161,12 +161,27 @@ impl AccountRegistry {
         if !active || !acc.has_api_credentials() {
             return None;
         }
+        self.verify_account_credential_report_force(account_id).await
+    }
+
+    /// 强制执行单个账户的凭据解密、实时鉴权、提币权限探测与真实费率同步（即使账户当前停用也允许手动诊断核验）。
+    pub async fn verify_account_credential_report_force(
+        &self,
+        account_id: &str,
+    ) -> Option<crate::execution::live::CredentialVerifyReport> {
+        let acc = self.get(account_id)?;
+        if acc.environment == AccountEnvironment::LocalPaper && !acc.has_api_credentials() {
+            return None;
+        }
         let checked_at_ms = Utc::now().timestamp_millis();
         let mut access = CredentialAccess {
             authenticated: false,
             checked_at_ms,
         };
         let Ok((key, secret, passphrase)) = self.decrypt_account_snapshot(&acc) else {
+            if let Some(slot) = self.accounts.write().get_mut(account_id) {
+                slot.credentials_decryptable = false;
+            }
             self.update_credential_verify_status(&acc, access, None);
             return Some(crate::execution::live::CredentialVerifyReport {
                 exchange: acc.exchange,
@@ -184,6 +199,7 @@ impl AccountRegistry {
                 balances: std::collections::HashMap::new(),
                 summary: "凭据解密失败".to_string(),
                 detail: "无法使用当前 ARB_MASTER_KEY 解密已存储的交易所凭据".to_string(),
+                detected_fees: None,
             });
         };
         let query = WalletBalanceQuery {
@@ -205,6 +221,11 @@ impl AccountRegistry {
                 .authenticated
                 .then_some(report.withdraw_enabled_warning),
         );
+        if report.authenticated {
+            if let Some(ref fees) = report.detected_fees {
+                self.apply_detected_fees(account_id, fees);
+            }
+        }
         Some(report)
     }
 

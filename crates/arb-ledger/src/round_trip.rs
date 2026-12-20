@@ -1244,6 +1244,23 @@ impl CanonicalRoundTripLedger {
             .collect()
     }
 
+    /// 返回规范闭环账本中全部已登记的成交回报（按时间戳倒序、执行编号升序确定性排列）。
+    pub fn list_executions(&self) -> Vec<ExecutionReport> {
+        let mut list: Vec<ExecutionReport> = self
+            .inner
+            .read()
+            .executions_by_id
+            .values()
+            .map(|(_, _, rep)| rep.clone())
+            .collect();
+        list.sort_by(|a, b| {
+            b.timestamp_ms
+                .cmp(&a.timestamp_ms)
+                .then_with(|| a.execution_id.cmp(&b.execution_id))
+        });
+        list
+    }
+
     /// 返回全部已登记的权威资金费事件。
     pub fn list_funding_events(&self) -> Vec<AuthoritativeFundingEvent> {
         self.inner
