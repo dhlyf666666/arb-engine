@@ -16,6 +16,7 @@ pub mod alerts;
 pub mod engine;
 pub mod execution;
 pub mod fleet;
+pub mod kline_lab;
 pub mod observability;
 pub mod persistence;
 pub mod rules;

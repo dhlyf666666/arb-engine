@@ -221,6 +221,7 @@ pub struct ArbitrageEngine {
     pub cluster: ClusterRuntime,
     pub fleet: ClusterFleetCoordinator,
     pub data_lake: crate::fleet::DataLakeCoordinator,
+    pub kline_trials: crate::kline_lab::KlineTrialCoordinator,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub quant_engine: QuantAlphaEngine,
@@ -456,7 +457,7 @@ impl ArbitrageEngine {
 
         let engine = Self {
             config_mgr,
-            db,
+            db: db.clone(),
             observability,
             audit_store,
             alert_mgr,
@@ -473,6 +474,12 @@ impl ArbitrageEngine {
             cluster,
             fleet,
             data_lake: crate::fleet::DataLakeCoordinator::new(),
+            kline_trials: crate::kline_lab::KlineTrialCoordinator::new(
+                db.clone(),
+                std::path::Path::new("/opt/arbitrage/system/data")
+                    .exists()
+                    .then(|| std::path::PathBuf::from("/opt/arbitrage/system/data/kline_cache")),
+            ),
             store,
             sim_controller,
             quant_engine,
@@ -523,6 +530,7 @@ impl ArbitrageEngine {
         engine.restore_risk_governance_state();
         engine.sync_registry_credentials_to_vault();
         engine.sync_account_fees_to_runtime_and_workers();
+        let _ = engine.kline_trials.ensure_verified_24_seeded();
         let _ = engine.reconcile_subscriptions();
         engine
     }

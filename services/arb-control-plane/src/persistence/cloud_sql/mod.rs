@@ -207,6 +207,8 @@ pub(super) struct HydratedGovernanceCache {
     pub(super) validation_models: BTreeMap<String, arb_types::ApprovedModelRecord>,
     pub(super) cost_models: BTreeMap<String, arb_types::EmpiricalCostTable>,
     pub(super) validation_reports: BTreeMap<String, arb_types::VerifiableValidationReport>,
+    pub(super) kline_trial_ledgers: BTreeMap<String, arb_strategy::screening_lab::KlineTrialLedgerState>,
+    pub(super) latest_kline_lab_run: Option<arb_strategy::screening_lab::ScreeningLabReport>,
     pub(super) last_counts: DatabaseTableCounts,
 }
 
@@ -320,6 +322,18 @@ pub(super) enum AsyncPgMutation {
     },
     InsertValidationReport {
         report: Box<arb_types::VerifiableValidationReport>,
+    },
+    UpsertKlineTrialLedger {
+        ledger: Box<arb_strategy::screening_lab::KlineTrialLedgerState>,
+    },
+    UpsertKlineTrialLedgersBatch {
+        ledgers: Vec<arb_strategy::screening_lab::KlineTrialLedgerState>,
+    },
+    DeleteKlineTrialLedger {
+        strategy_id: String,
+    },
+    InsertKlineLabRun {
+        report: Box<arb_strategy::screening_lab::ScreeningLabReport>,
     },
     InsertOpportunity {
         opp: Box<ArbitrageOpportunity>,

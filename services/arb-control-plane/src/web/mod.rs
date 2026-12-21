@@ -563,6 +563,34 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             get(enterprise::get_pnl_waterfall),
         )
         .route("/api/admin/backtest/run", post(enterprise::run_backtest))
+        .route(
+            "/api/admin/kline-lab/overview",
+            get(enterprise::get_kline_lab_overview),
+        )
+        .route(
+            "/api/admin/kline-lab/run-screening",
+            post(enterprise::run_kline_screening_api),
+        )
+        .route(
+            "/api/admin/kline-lab/trials/seed-verified-24",
+            post(enterprise::seed_and_sync_kline_trials_api),
+        )
+        .route(
+            "/api/admin/kline-lab/trials/promote",
+            post(enterprise::promote_kline_candidate_api),
+        )
+        .route(
+            "/api/admin/kline-lab/trials/:id/toggle",
+            post(enterprise::toggle_kline_trial_api),
+        )
+        .route(
+            "/api/admin/kline-lab/trials/:id/close",
+            post(enterprise::close_kline_trial_api),
+        )
+        .route(
+            "/api/admin/kline-lab/pinescript/:id",
+            get(enterprise::get_kline_pinescript_api),
+        )
         .route("/api/admin/decay", get(enterprise::get_alpha_decay))
         .route(
             "/api/admin/risk/ceiling",

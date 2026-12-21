@@ -38,6 +38,8 @@ const ALL_NAMESPACES: &[&str] = &[
     "round_trips",
     "round_trip_executions",
     "round_trip_funding_events",
+    "kline_trial_ledgers",
+    "kline_lab_runs",
 ];
 
 #[derive(Default)]
@@ -768,5 +770,53 @@ impl EmbeddedRedbBackend {
             .into_iter()
             .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
             .collect())
+    }
+
+    pub fn list_kline_trial_ledgers(
+        &self,
+    ) -> Result<Vec<arb_strategy::screening_lab::KlineTrialLedgerState>> {
+        Ok(self
+            .list_ns_values("kline_trial_ledgers")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect())
+    }
+
+    pub fn upsert_kline_trial_ledger(
+        &self,
+        ledger: &arb_strategy::screening_lab::KlineTrialLedgerState,
+    ) -> Result<()> {
+        self.put_kv(
+            "kline_trial_ledgers",
+            &ledger.strategy_id,
+            &serde_json::to_string(ledger)?,
+        )
+    }
+
+    pub fn delete_kline_trial_ledger(&self, strategy_id: &str) -> Result<bool> {
+        self.remove_kv("kline_trial_ledgers", strategy_id)
+    }
+
+    pub fn latest_kline_lab_run(
+        &self,
+    ) -> Result<Option<arb_strategy::screening_lab::ScreeningLabReport>> {
+        let mut runs: Vec<arb_strategy::screening_lab::ScreeningLabReport> = self
+            .list_ns_values("kline_lab_runs")
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        runs.sort_by_key(|r| r.created_at_ms);
+        Ok(runs.pop())
+    }
+
+    pub fn save_kline_lab_run(
+        &self,
+        report: &arb_strategy::screening_lab::ScreeningLabReport,
+    ) -> Result<()> {
+        self.put_kv(
+            "kline_lab_runs",
+            &report.run_id,
+            &serde_json::to_string(report)?,
+        )
     }
 }

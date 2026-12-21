@@ -20,6 +20,7 @@ pub mod positions {
 pub mod backtest;
 pub mod plugin;
 pub mod quant;
+pub mod screening_lab;
 pub mod strategy;
 
 pub use backtest::{

@@ -758,6 +758,75 @@ impl RelationalStore {
         }
     }
 
+    /// 列出全部 K 线前向模拟试跑账本。
+    pub fn list_kline_trial_ledgers(
+        &self,
+    ) -> Result<Vec<arb_strategy::screening_lab::KlineTrialLedgerState>> {
+        match self.clone_active() {
+            Ok(pool) => pool.list_kline_trial_ledgers(),
+            Err(emb) => emb.list_kline_trial_ledgers(),
+        }
+    }
+
+    /// 新增或更新单个 K 线前向模拟试跑账本。
+    pub fn upsert_kline_trial_ledger(
+        &self,
+        ledger: &arb_strategy::screening_lab::KlineTrialLedgerState,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_kline_trial_ledger(ledger),
+            Err(emb) => emb.upsert_kline_trial_ledger(ledger),
+        }
+    }
+
+    /// 批量原子写入多个 K 线前向模拟试跑账本（单条多行 SQL，避免公网 PG 逐行往返积压）。
+    pub fn upsert_kline_trial_ledgers_batch(
+        &self,
+        ledgers: &[arb_strategy::screening_lab::KlineTrialLedgerState],
+    ) -> Result<()> {
+        if ledgers.is_empty() {
+            return Ok(());
+        }
+        match self.clone_active() {
+            Ok(pool) => pool.upsert_kline_trial_ledgers_batch(ledgers),
+            Err(emb) => {
+                for l in ledgers {
+                    emb.upsert_kline_trial_ledger(l)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 删除指定 K 线前向模拟试跑账本。
+    pub fn delete_kline_trial_ledger(&self, strategy_id: &str) -> Result<bool> {
+        match self.clone_active() {
+            Ok(pool) => pool.delete_kline_trial_ledger(strategy_id),
+            Err(emb) => emb.delete_kline_trial_ledger(strategy_id),
+        }
+    }
+
+    /// 获取最近一次已落库的 6 关回测筛选实验室报告。
+    pub fn latest_kline_lab_run(
+        &self,
+    ) -> Result<Option<arb_strategy::screening_lab::ScreeningLabReport>> {
+        match self.clone_active() {
+            Ok(pool) => pool.latest_kline_lab_run(),
+            Err(emb) => emb.latest_kline_lab_run(),
+        }
+    }
+
+    /// 保存一次完整的 13 家族 6 关回测筛选实验室报告。
+    pub fn save_kline_lab_run(
+        &self,
+        report: &arb_strategy::screening_lab::ScreeningLabReport,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.save_kline_lab_run(report),
+            Err(emb) => emb.save_kline_lab_run(report),
+        }
+    }
+
     pub fn insert_opportunity(&self, opp: &ArbitrageOpportunity) -> Result<()> {
         match self.clone_active() {
             Ok(pool) => pool.insert_opportunity(opp),

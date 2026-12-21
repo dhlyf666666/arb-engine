@@ -81,7 +81,7 @@ impl CloudSqlPool {
             sqlx::query("SELECT payload::TEXT FROM arb_v7_opportunities ORDER BY detected_at_ms DESC LIMIT 200")
                 .fetch_all(&self.pool),
         )?;
-        let (rt_rows, rt_link_rows, rt_fund_rows, val_model_rows, cost_model_rows, val_report_rows) =
+        let (rt_rows, rt_link_rows, rt_fund_rows, val_model_rows, cost_model_rows, val_report_rows, kline_trial_rows, kline_lab_rows) =
             tokio::try_join!(
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_round_trips")
                     .fetch_all(&self.pool),
@@ -96,6 +96,10 @@ impl CloudSqlPool {
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_cost_models")
                     .fetch_all(&self.pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_validation_reports")
+                    .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_kline_trial_ledgers ORDER BY strategy_id ASC")
+                    .fetch_all(&self.pool),
+                sqlx::query("SELECT payload::TEXT FROM arb_v7_kline_lab_runs ORDER BY created_at_ms DESC LIMIT 1")
                     .fetch_all(&self.pool),
             )?;
 
@@ -257,6 +261,25 @@ impl CloudSqlPool {
                 if let Ok(rep) = serde_json::from_str::<arb_types::VerifiableValidationReport>(&raw)
                 {
                     next.validation_reports.insert(rep.report_id.clone(), rep);
+                }
+            }
+        }
+        for r in kline_trial_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(ledger) =
+                    serde_json::from_str::<arb_strategy::screening_lab::KlineTrialLedgerState>(&raw)
+                {
+                    next.kline_trial_ledgers
+                        .insert(ledger.strategy_id.clone(), ledger);
+                }
+            }
+        }
+        for r in kline_lab_rows {
+            if let Ok(raw) = r.try_get::<String, _>(0) {
+                if let Ok(rep) =
+                    serde_json::from_str::<arb_strategy::screening_lab::ScreeningLabReport>(&raw)
+                {
+                    next.latest_kline_lab_run = Some(rep);
                 }
             }
         }
@@ -674,6 +697,112 @@ impl CloudSqlPool {
                 .execute(&self.pool)
                 .await?;
             }
+            AsyncPgMutation::UpsertKlineTrialLedger { ledger } => {
+                let payload = serde_json::to_string(&*ledger)?;
+                sqlx::query(
+                    "INSERT INTO arb_v7_kline_trial_ledgers (
+                        strategy_id, family, venue, timeframe, gate_tier, enabled, circuit_broken,
+                        equity_usd, max_drawdown_pct, trades_count, last_evaluated_bar_close_ms,
+                        version, updated_at_ms, payload
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13::jsonb)
+                    ON CONFLICT (strategy_id) DO UPDATE SET
+                        enabled = EXCLUDED.enabled,
+                        circuit_broken = EXCLUDED.circuit_broken,
+                        equity_usd = EXCLUDED.equity_usd,
+                        max_drawdown_pct = EXCLUDED.max_drawdown_pct,
+                        trades_count = EXCLUDED.trades_count,
+                        last_evaluated_bar_close_ms = EXCLUDED.last_evaluated_bar_close_ms,
+                        version = arb_v7_kline_trial_ledgers.version + 1,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload",
+                )
+                .bind(&ledger.strategy_id)
+                .bind(ledger.family.as_key())
+                .bind(ledger.venue.as_str())
+                .bind(ledger.timeframe.as_str())
+                .bind(&ledger.gate_tier)
+                .bind(ledger.enabled)
+                .bind(ledger.circuit_broken)
+                .bind(ledger.equity_usd)
+                .bind(ledger.max_drawdown_pct)
+                .bind(ledger.trades_count as i64)
+                .bind(ledger.last_evaluated_bar_close_ms)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
+            AsyncPgMutation::UpsertKlineTrialLedgersBatch { ledgers } => {
+                if !ledgers.is_empty() {
+                    let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
+                        "INSERT INTO arb_v7_kline_trial_ledgers (
+                            strategy_id, family, venue, timeframe, gate_tier, enabled, circuit_broken,
+                            equity_usd, max_drawdown_pct, trades_count, last_evaluated_bar_close_ms,
+                            version, updated_at_ms, payload
+                        ) ",
+                    );
+                    qb.push_values(ledgers.iter(), |mut b, ledger| {
+                        let payload = serde_json::to_string(ledger).unwrap_or_else(|_| "{}".to_string());
+                        b.push_bind(&ledger.strategy_id)
+                            .push_bind(ledger.family.as_key())
+                            .push_bind(ledger.venue.as_str())
+                            .push_bind(ledger.timeframe.as_str())
+                            .push_bind(&ledger.gate_tier)
+                            .push_bind(ledger.enabled)
+                            .push_bind(ledger.circuit_broken)
+                            .push_bind(ledger.equity_usd)
+                            .push_bind(ledger.max_drawdown_pct)
+                            .push_bind(ledger.trades_count as i64)
+                            .push_bind(ledger.last_evaluated_bar_close_ms)
+                            .push_bind(1i64)
+                            .push_bind(now_ms)
+                            .push_bind(payload)
+                            .push_unseparated("::jsonb");
+                    });
+                    qb.push(
+                        " ON CONFLICT (strategy_id) DO UPDATE SET
+                            enabled = EXCLUDED.enabled,
+                            circuit_broken = EXCLUDED.circuit_broken,
+                            equity_usd = EXCLUDED.equity_usd,
+                            max_drawdown_pct = EXCLUDED.max_drawdown_pct,
+                            trades_count = EXCLUDED.trades_count,
+                            last_evaluated_bar_close_ms = EXCLUDED.last_evaluated_bar_close_ms,
+                            version = arb_v7_kline_trial_ledgers.version + 1,
+                            updated_at_ms = EXCLUDED.updated_at_ms,
+                            payload = EXCLUDED.payload",
+                    );
+                    qb.build().execute(&self.pool).await?;
+                }
+            }
+            AsyncPgMutation::DeleteKlineTrialLedger { strategy_id } => {
+                sqlx::query("DELETE FROM arb_v7_kline_trial_ledgers WHERE strategy_id = $1")
+                    .bind(&strategy_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            AsyncPgMutation::InsertKlineLabRun { report } => {
+                let payload = serde_json::to_string(&*report)?;
+                let passed_all = report
+                    .funnel_counts
+                    .get(6)
+                    .copied()
+                    .unwrap_or(0) as i32;
+                sqlx::query(
+                    "INSERT INTO arb_v7_kline_lab_runs (
+                        run_id, venue, lookback_days, candidates_count, passed_all_count, created_at_ms, payload
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                    ON CONFLICT (run_id) DO NOTHING",
+                )
+                .bind(&report.run_id)
+                .bind(report.venue.as_str())
+                .bind(report.lookback_days as i32)
+                .bind(report.total_candidates as i32)
+                .bind(passed_all)
+                .bind(report.created_at_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
             AsyncPgMutation::InsertOpportunity { opp } => {
                 self.insert_opportunity_pg_async(&opp).await?;
             }
@@ -1027,5 +1156,82 @@ impl CloudSqlPool {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    pub fn list_kline_trial_ledgers(
+        &self,
+    ) -> Result<Vec<arb_strategy::screening_lab::KlineTrialLedgerState>> {
+        Ok(self
+            .cache
+            .read()
+            .kline_trial_ledgers
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn upsert_kline_trial_ledger(
+        &self,
+        ledger: &arb_strategy::screening_lab::KlineTrialLedgerState,
+    ) -> Result<()> {
+        self.cache
+            .write()
+            .kline_trial_ledgers
+            .insert(ledger.strategy_id.clone(), ledger.clone());
+        self.enqueue_mutation(AsyncPgMutation::UpsertKlineTrialLedger {
+            ledger: Box::new(ledger.clone()),
+        });
+        Ok(())
+    }
+
+    pub fn upsert_kline_trial_ledgers_batch(
+        &self,
+        ledgers: &[arb_strategy::screening_lab::KlineTrialLedgerState],
+    ) -> Result<()> {
+        if ledgers.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut guard = self.cache.write();
+            for ledger in ledgers {
+                guard
+                    .kline_trial_ledgers
+                    .insert(ledger.strategy_id.clone(), ledger.clone());
+            }
+        }
+        self.enqueue_mutation(AsyncPgMutation::UpsertKlineTrialLedgersBatch {
+            ledgers: ledgers.to_vec(),
+        });
+        Ok(())
+    }
+
+    pub fn delete_kline_trial_ledger(&self, strategy_id: &str) -> Result<bool> {
+        let existed = self
+            .cache
+            .write()
+            .kline_trial_ledgers
+            .remove(strategy_id)
+            .is_some();
+        self.enqueue_governance_mutation(AsyncPgMutation::DeleteKlineTrialLedger {
+            strategy_id: strategy_id.to_string(),
+        });
+        Ok(existed)
+    }
+
+    pub fn latest_kline_lab_run(
+        &self,
+    ) -> Result<Option<arb_strategy::screening_lab::ScreeningLabReport>> {
+        Ok(self.cache.read().latest_kline_lab_run.clone())
+    }
+
+    pub fn save_kline_lab_run(
+        &self,
+        report: &arb_strategy::screening_lab::ScreeningLabReport,
+    ) -> Result<()> {
+        self.cache.write().latest_kline_lab_run = Some(report.clone());
+        self.enqueue_mutation(AsyncPgMutation::InsertKlineLabRun {
+            report: Box::new(report.clone()),
+        });
+        Ok(())
     }
 }

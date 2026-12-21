@@ -64,6 +64,7 @@ fn extract_client_ip_scope(headers: &HeaderMap) -> String {
 pub mod account_catalog_routes;
 pub mod auth_routes;
 pub mod cluster_fleet_routes;
+pub mod kline_lab_routes;
 pub mod reconciler_routes;
 pub mod strategy_routes;
 pub mod treasury_risk_routes;
@@ -72,5 +73,6 @@ pub use account_catalog_routes::*;
 pub use reconciler_routes::*;
 pub use auth_routes::*;
 pub use cluster_fleet_routes::*;
+pub use kline_lab_routes::*;
 pub use strategy_routes::*;
 pub use treasury_risk_routes::*;

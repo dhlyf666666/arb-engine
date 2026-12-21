@@ -204,6 +204,7 @@ pub fn view_data_keys(view: &str) -> &'static [&'static str] {
         "adm-wallets" => &["wallets", "treasury", "venue_health"],
         "adm-catalog" => &["venue_health", "subscriptions"],
         "adm-backtest" => &["alpha_decay", "waterfall"],
+        "adm-screening-lab" => &["venue_health", "alerts"],
         "adm-fleet" | "adm-placement" => &[
             "fleet",
             "cluster",
