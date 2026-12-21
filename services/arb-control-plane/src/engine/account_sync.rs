@@ -216,7 +216,7 @@ impl ArbitrageEngine {
         self.publish_rcu_snapshot();
     }
 
-    /// 将各交易所主用账户的四维费率同步进 `config_mgr.exchanges`；若有变更则立即唤醒 `< 5ms` 工作节点推送通道。
+    /// 将各交易所主用账户的四维费率及币对级精准/成交校准覆盖同步进 `config_mgr.exchanges`；若有变更则立即唤醒 `< 5ms` 工作节点推送通道。
     pub fn sync_account_fees_to_runtime_and_workers(&self) -> bool {
         let mut updates = Vec::new();
         let cfg = self.config_mgr.get();
@@ -228,7 +228,8 @@ impl ArbitrageEngine {
             let changed = slot.maker_fee_bps != acc.spot_maker_bps
                 || slot.taker_fee_bps != acc.spot_taker_bps
                 || slot.perp_maker_fee_bps != Some(acc.perp_maker_bps)
-                || slot.perp_taker_fee_bps != acc.perp_taker_bps;
+                || slot.perp_taker_fee_bps != acc.perp_taker_bps
+                || !slot.matches_symbol_overrides(&acc.symbol_fee_overrides);
             if changed {
                 updates.push((
                     ex,
@@ -236,6 +237,7 @@ impl ArbitrageEngine {
                     acc.spot_taker_bps,
                     acc.perp_maker_bps,
                     acc.perp_taker_bps,
+                    acc.symbol_fee_overrides.clone(),
                 ));
             }
         }
@@ -245,7 +247,7 @@ impl ArbitrageEngine {
         let updated = self
             .config_mgr
             .update_with(false, |c| {
-                for (ex, sm, st, pm, pt) in &updates {
+                for (ex, sm, st, pm, pt, overrides) in &updates {
                     let slot = match ex {
                         ExchangeId::Binance => &mut c.exchanges.binance,
                         ExchangeId::Okx => &mut c.exchanges.okx,
@@ -258,6 +260,7 @@ impl ArbitrageEngine {
                     slot.taker_fee_bps = *st;
                     slot.perp_maker_fee_bps = Some(*pm);
                     slot.perp_taker_fee_bps = *pt;
+                    slot.set_symbol_overrides(overrides);
                 }
                 Ok(())
             })
@@ -520,6 +523,17 @@ impl ArbitrageEngine {
                 continue;
             };
             let mut hint_symbols = self.exchange_ledger.known_symbols_for_account(&acc.account_id);
+            for inst in self.rule_engine.list_instances() {
+                if !inst.enabled {
+                    continue;
+                }
+                for sym in &inst.symbols {
+                    let up = sym.trim().to_ascii_uppercase();
+                    if !up.is_empty() && !hint_symbols.contains(&up) {
+                        hint_symbols.push(up);
+                    }
+                }
+            }
             for sym in &exec_hint_syms {
                 if !hint_symbols.contains(sym) {
                     hint_symbols.push(sym.clone());
@@ -605,6 +619,11 @@ impl ArbitrageEngine {
                     any_account_fee_changed = true;
                 }
             }
+            if !item.pull.trades.is_empty()
+                && self.harvest_fees_from_synced_trades(&item.pull.account_id, &item.pull.trades)
+            {
+                any_account_fee_changed = true;
+            }
             if item.pull.sync_ok {
                 live_exchanges.insert(item.pull.exchange);
                 if let Some(spot_bal) = item.spot_balances {
@@ -645,6 +664,81 @@ impl ArbitrageEngine {
             open_positions_count,
             server_time_ms: chrono::Utc::now().timestamp_millis(),
         }
+    }
+
+    /// 从交易所权威成交回执（`ExchangeSyncedTrade`）反推真实手续费率并回收校准至账户 `symbol_fee_overrides`。
+    pub fn harvest_fees_from_synced_trades(
+        &self,
+        account_id: &str,
+        trades: &[arb_types::ExchangeSyncedTrade],
+    ) -> bool {
+        let mut sorted: Vec<&arb_types::ExchangeSyncedTrade> = trades.iter().collect();
+        sorted.sort_by_key(|t| t.timestamp_ms);
+        let mut changed = false;
+        for trade in sorted {
+            let target_acc = if trade.account_id.trim().is_empty() {
+                account_id
+            } else {
+                trade.account_id.trim()
+            };
+            let Some((is_maker, fee_bps)) = derive_realized_trade_fee_bps(trade, &self.store)
+            else {
+                continue;
+            };
+            if self.account_registry.harvest_symbol_fee_observation(
+                target_acc,
+                &trade.symbol,
+                trade.instrument,
+                is_maker,
+                fee_bps,
+                trade.timestamp_ms,
+            ) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 从工作节点上报的实盘成交回报中提取权威手续费腿并触发币对费率回收校准。
+    pub fn harvest_fees_from_execution_report(&self, report: &arb_types::ExecutionReport) -> bool {
+        let mut changed = false;
+        for leg in report
+            .leg_results
+            .iter()
+            .chain(report.rollback_results.iter())
+        {
+            if !leg.success || leg.filled_qty <= Decimal::ZERO || leg.avg_fill_price <= Decimal::ZERO
+            {
+                continue;
+            }
+            let (Some(auth_fee_usd), Some(fx), Some(ref acc_id)) = (
+                leg.authoritative_fee_usd,
+                leg.quote_to_usd_fx.filter(|r| *r > Decimal::ZERO),
+                leg.account_id.as_ref().filter(|s| !s.trim().is_empty()),
+            ) else {
+                continue;
+            };
+            let notional_usd = leg.filled_qty * leg.avg_fill_price * fx;
+            if notional_usd <= Decimal::ZERO {
+                continue;
+            }
+            let fee_bps = (auth_fee_usd / notional_usd) * dec!(10_000);
+            let is_maker = leg
+                .execution_microstructure
+                .as_ref()
+                .is_some_and(|m| m.order_type == arb_types::OrderType::PostOnly);
+            if self.account_registry.harvest_symbol_fee_observation(
+                acc_id,
+                &leg.symbol,
+                leg.instrument,
+                is_maker,
+                fee_bps,
+                report.timestamp_ms,
+            ) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// 在用最新 `exchange_ledger` 覆盖本地 `AccountPortfolio` 前先执行真实交叉对账（超差自动告警并暂停受影响策略新单），
@@ -899,4 +993,23 @@ impl ArbitrageEngine {
         }
         report
     }
+}
+
+/// 纯量纲安全换算：从权威成交明细 `ExchangeSyncedTrade` 反推 `(is_maker, realized_fee_bps)`。
+/// 统一委托 `MarketStore::resolve_reported_fee_bps` 作为全局单一事实源（SSOT）。
+pub fn derive_realized_trade_fee_bps(
+    trade: &arb_types::ExchangeSyncedTrade,
+    store: &crate::market::store::MarketStore,
+) -> Option<(bool, Decimal)> {
+    let bps = store.resolve_reported_fee_bps(crate::market::store::ReportedFillFeeInput {
+        exchange: trade.exchange,
+        symbol: &trade.symbol,
+        filled_qty: trade.qty,
+        avg_fill_price: trade.price,
+        reported_fee: Some(trade.fee),
+        reported_fee_asset: Some(&trade.fee_asset),
+        now_ms: trade.timestamp_ms,
+    })?;
+    let is_maker = trade.role.eq_ignore_ascii_case("MAKER");
+    Some((is_maker, bps))
 }

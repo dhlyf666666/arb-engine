@@ -1451,13 +1451,13 @@ impl RuleAndInstanceEngine {
                         inst,
                         crate::types::OrderType::IocLimit,
                     )
-                    .max(sys_cfg.exchanges.taker_fee_rate(ex, inst) * dec!(10000));
+                    .max(sys_cfg.exchanges.taker_fee_rate_for(ex, &sym, inst) * dec!(10000));
                     let maker_fee_floor = arb_types::vip0_public_fee_floor_bps(
                         ex,
                         inst,
                         crate::types::OrderType::PostOnly,
                     )
-                    .max(sys_cfg.exchanges.maker_fee_rate(ex, inst) * dec!(10000))
+                    .max(sys_cfg.exchanges.maker_fee_rate_for(ex, &sym, inst) * dec!(10000))
                     .max(Decimal::ZERO);
 
                     for (bucket, bucket_upper_usd) in canary_buckets {

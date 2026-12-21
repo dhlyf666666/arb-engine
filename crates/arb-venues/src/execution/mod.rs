@@ -56,6 +56,8 @@ pub trait ExchangeExecutor: Send + Sync {
             filled_qty: req.quantity,
             avg_fill_price: req.limit_price.unwrap_or_default(),
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })
     }
 
@@ -70,6 +72,8 @@ pub trait ExchangeExecutor: Send + Sync {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })
     }
 

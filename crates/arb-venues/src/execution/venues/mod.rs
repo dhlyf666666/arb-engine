@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::catalog::{
     okx_swap_contract_ct_val_ssot, resolve_contract_multiplier, InstrumentCatalog,
 };
-use crate::types::{ExchangeId, InstrumentType, OrderRequest, OrderType, Side};
+use crate::types::{ExchangeId, InstrumentType, MakerOrderProgress, OrderRequest, OrderType, Side};
 
 /// 实盘发单错误三态分类：严格区分「未进撮合引擎的零敞口拒单」与「请求已发出但网络超时/网关 5xx 状态未知」。
 #[derive(Debug)]
@@ -57,7 +57,41 @@ impl fmt::Display for VenuePlaceError {
 
 impl std::error::Error for VenuePlaceError {}
 
-pub type VenueOrderResult = std::result::Result<(String, Decimal, Decimal), VenuePlaceError>;
+/// 交易所下单终态回执：封装交易所订单号、实际成交数量、成交均价及可选权威手续费明细。
+#[derive(Debug, Clone)]
+pub struct VenueOrderFill {
+    pub exchange_order_id: String,
+    pub filled_qty: Decimal,
+    pub avg_fill_price: Decimal,
+    pub reported_fee: Option<Decimal>,
+    pub reported_fee_asset: Option<String>,
+}
+
+impl VenueOrderFill {
+    /// 构造不带原始手续费明细的下单回执（如 PostOnly 挂单确认或无费字段响应）。
+    pub fn new(exchange_order_id: String, filled_qty: Decimal, avg_fill_price: Decimal) -> Self {
+        Self {
+            exchange_order_id,
+            filled_qty,
+            avg_fill_price,
+            reported_fee: None,
+            reported_fee_asset: None,
+        }
+    }
+
+    /// 由查单/对账终态进度无损转换为下单回执，完整保留原始手续费与扣费币种。
+    pub fn from_progress(prog: MakerOrderProgress) -> Self {
+        Self {
+            exchange_order_id: prog.exchange_order_id,
+            filled_qty: prog.filled_qty,
+            avg_fill_price: prog.avg_fill_price,
+            reported_fee: prog.reported_fee,
+            reported_fee_asset: prog.reported_fee_asset,
+        }
+    }
+}
+
+pub type VenueOrderResult = std::result::Result<VenueOrderFill, VenuePlaceError>;
 
 /// 异步入队吃单（OKX / Bybit / Hotcoin / AstralX `Market` & `IocLimit`）确认真实成交进度的微轮询退避序列（毫秒）。
 pub const TAKER_SETTLEMENT_POLL_DELAYS_MS: [u64; 3] = [25, 65, 140];

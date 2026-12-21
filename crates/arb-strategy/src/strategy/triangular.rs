@@ -512,9 +512,9 @@ impl TriangularArbitrageStrategy {
             )
         };
 
-        let f1_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
-        let f2_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
-        let f3_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false);
+        let f1_bps = ctx.exchanges.fee_bps_for(ex, s1, InstrumentType::Spot, false);
+        let f2_bps = ctx.exchanges.fee_bps_for(ex, s2, InstrumentType::Spot, false);
+        let f3_bps = ctx.exchanges.fee_bps_for(ex, s3, InstrumentType::Spot, false);
         let spec1 = ctx.spot_spec(ex, s1);
         let spec2 = ctx.spot_spec(ex, s2);
         let spec3 = ctx.spot_spec(ex, s3);
@@ -788,8 +788,8 @@ impl TriangularArbitrageStrategy {
             return None;
         }
 
-        let buy_fee_bps = exchanges.fee_bps(buy_ex, InstrumentType::Spot, false);
-        let sell_fee_bps = exchanges.fee_bps(sell_ex, InstrumentType::Spot, false);
+        let buy_fee_bps = exchanges.fee_bps_for(buy_ex, pair, InstrumentType::Spot, false);
+        let sell_fee_bps = exchanges.fee_bps_for(sell_ex, pair, InstrumentType::Spot, false);
         let buy_fee_rate = buy_fee_bps / BPS_SCALE;
         let sell_fee_rate = sell_fee_bps / BPS_SCALE;
         let buy_spec = spec_provider.and_then(|p| p.market_spec(buy_ex, pair, InstrumentType::Spot));

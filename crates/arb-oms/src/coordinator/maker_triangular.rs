@@ -606,7 +606,7 @@ impl ExecutionCoordinator {
             .config_mgr
             .get_arc()
             .exchanges
-            .maker_fee_rate(maker_req.exchange, maker_req.instrument);
+            .maker_fee_rate_for(maker_req.exchange, &maker_req.symbol, maker_req.instrument);
         let now_ms = Utc::now().timestamp_millis();
         let notional_usd = self
             .quote_notional_to_usd(
@@ -617,6 +617,21 @@ impl ExecutionCoordinator {
             )
             .unwrap_or(Decimal::ZERO);
         res0.fee_usd = (notional_usd * fee_rate).round_dp(6);
+        res0.authoritative_fee_usd = if res0.filled_qty <= Decimal::ZERO {
+            None
+        } else {
+            self.store
+                .resolve_reported_fee_usd(crate::market::store::ReportedFillFeeInput {
+                    exchange: maker_req.exchange,
+                    symbol: &maker_req.symbol,
+                    filled_qty: res0.filled_qty,
+                    avg_fill_price: res0.avg_fill_price,
+                    reported_fee: prog.reported_fee,
+                    reported_fee_asset: prog.reported_fee_asset.as_deref(),
+                    now_ms,
+                })
+                .or(res0.authoritative_fee_usd)
+        };
         res0.fee_in_base_qty = if maker_req.instrument == InstrumentType::Spot
             && maker_req.side == Side::Buy
             && fee_rate > Decimal::ZERO
@@ -905,6 +920,22 @@ impl ExecutionCoordinator {
         } else {
             None
         };
+        let authoritative_fee_usd = if total_qty > Decimal::ZERO
+            && hedges
+                .iter()
+                .filter(|h| h.filled_qty > Decimal::ZERO)
+                .all(|h| h.authoritative_fee_usd.is_some())
+        {
+            Some(
+                hedges
+                    .iter()
+                    .filter(|h| h.filled_qty > Decimal::ZERO)
+                    .filter_map(|h| h.authoritative_fee_usd)
+                    .sum(),
+            )
+        } else {
+            None
+        };
         LegExecutionResult {
             leg_index: 1,
             exchange: anchor_leg.exchange,
@@ -916,7 +947,7 @@ impl ExecutionCoordinator {
             filled_qty: total_qty.normalize(),
             avg_fill_price: avg_px,
             fee_usd: total_fee,
-            authoritative_fee_usd: None,
+            authoritative_fee_usd,
             fee_in_base_qty: total_base_fee,
             quote_to_usd_fx,
             success: total_qty > Decimal::ZERO,
@@ -1215,8 +1246,7 @@ impl ExecutionCoordinator {
             .config_mgr
             .get_arc()
             .exchanges
-            .taker_fee_rate(leg0.exchange, leg0.instrument);
-
+            .taker_fee_rate_for(leg0.exchange, &leg0.symbol, leg0.instrument);
         let leg0_qty = self.quantize_qty_for_venue(
             leg0.exchange,
             &leg0.symbol,
@@ -1535,7 +1565,7 @@ impl ExecutionCoordinator {
             .config_mgr
             .get_arc()
             .exchanges
-            .taker_fee_rate(leg0.exchange, leg0.instrument);
+            .taker_fee_rate_for(leg0.exchange, &leg0.symbol, leg0.instrument);
         let Some((rb0_req, rb0_target_qty)) =
             self.build_reverse_hop_unwind_request(leg0, held_asset0, held_qty0)
         else {
@@ -1627,7 +1657,7 @@ impl ExecutionCoordinator {
             .config_mgr
             .get_arc()
             .exchanges
-            .taker_fee_rate(leg0.exchange, leg0.instrument);
+            .taker_fee_rate_for(leg1.exchange, &leg1.symbol, leg1.instrument);
         let Some((rb1_req, rb1_target_qty)) =
             self.build_reverse_hop_unwind_request(leg1, held_asset1, held_qty1)
         else {

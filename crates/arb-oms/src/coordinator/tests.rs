@@ -186,6 +186,8 @@ async fn ambiguous_timeout_reconciled_as_filled_prevents_bogus_rollback() {
             filled_qty: dec!(1.0),
             avg_fill_price: dec!(2005),
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })),
         rollback_orders: Mutex::new(Vec::new()),
     });
@@ -206,6 +208,8 @@ async fn ambiguous_timeout_reconciled_as_zero_exposure_safely_rolls_back() {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })),
         rollback_orders: Mutex::new(Vec::new()),
     });
@@ -441,6 +445,8 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })
     }
 
@@ -468,12 +474,16 @@ async fn ambiguous_resolver_survives_first_probe_replica_lag_without_bogus_rollb
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             }),
             Some(MakerOrderProgress {
                 exchange_order_id: "okx-lagged-fill".into(),
                 filled_qty: dec!(1.0),
                 avg_fill_price: dec!(2005),
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             }),
         ]),
         cancel_returns_none: false,
@@ -516,6 +526,8 @@ async fn maker_cancel_vs_fill_race_queries_final_fill_and_executes_anchor_hedge(
             filled_qty: dec!(1.0),
             avg_fill_price: dec!(2000),
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         }),
         rollback_fill_override: None,
         leg0_fill: (dec!(1.0), dec!(2000), Decimal::ZERO),

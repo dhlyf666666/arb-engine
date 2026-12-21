@@ -48,9 +48,12 @@ pub fn vip0_public_fee_floor_bps(
         (ExchangeId::Hyperliquid, InstrumentType::Spot, false) => dec!(7.0),
         (ExchangeId::Hyperliquid, InstrumentType::Perp, true) => dec!(1.5),
         (ExchangeId::Hyperliquid, InstrumentType::Perp, false) => dec!(4.5),
-        (ExchangeId::Astralx | ExchangeId::Hotcoin, InstrumentType::Spot, _) => dec!(10.0),
-        (ExchangeId::Astralx | ExchangeId::Hotcoin, InstrumentType::Perp, true) => dec!(2.5),
-        (ExchangeId::Astralx | ExchangeId::Hotcoin, InstrumentType::Perp, false) => dec!(6.0),
+        (ExchangeId::Astralx, InstrumentType::Spot, _) => dec!(10.0),
+        (ExchangeId::Astralx, InstrumentType::Perp, true) => dec!(2.0),
+        (ExchangeId::Astralx, InstrumentType::Perp, false) => dec!(5.0),
+        (ExchangeId::Hotcoin, InstrumentType::Spot, _) => dec!(20.0),
+        (ExchangeId::Hotcoin, InstrumentType::Perp, true) => dec!(2.0),
+        (ExchangeId::Hotcoin, InstrumentType::Perp, false) => dec!(6.0),
     }
 }
 

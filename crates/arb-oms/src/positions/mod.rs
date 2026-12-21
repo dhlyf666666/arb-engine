@@ -2968,6 +2968,8 @@ mod tests {
                     filled_qty: req.quantity,
                     avg_fill_price: dec!(2004),
                     is_terminal: true,
+                    reported_fee: None,
+                    reported_fee_asset: None,
                 })
             }
         }
@@ -3872,6 +3874,8 @@ mod tests {
                         filled_qty: req.quantity,
                         avg_fill_price: dec!(105.0),
                         is_terminal: true,
+                        reported_fee: None,
+                        reported_fee_asset: None,
                     })
                 } else {
                     None

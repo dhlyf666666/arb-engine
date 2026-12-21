@@ -761,7 +761,7 @@ fn compute_strict_trade_through_maker_long_return(
     if s.best_bid <= 0.0 || !(min_ask_seen_5m < s.best_bid) {
         return 0.0;
     }
-    let maker_plus_taker_bps = 1.5 + s.perp_taker_fee_bps;
+    let maker_plus_taker_bps = s.perp_maker_fee_bps + s.perp_taker_fee_bps;
     let raw_bps = (((cur.best_bid - s.best_bid) / s.best_bid) * 10_000.0) as f32;
     raw_bps - maker_plus_taker_bps
 }

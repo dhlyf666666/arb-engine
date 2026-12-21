@@ -20,7 +20,8 @@ use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_positive_balance, base_qty_to_contracts, is_cex_http200_code_ambiguous,
     parse_json_decimal, quantize_base_order_with_catalog, quantize_perp_limit_price,
-    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderResult, VenuePlaceError,
+    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult,
+    VenuePlaceError,
 };
 use crate::types::{
     to_exchange_symbol, ExchangeId, InstrumentType, MakerOrderProgress, OrderRequest, OrderType,
@@ -186,7 +187,7 @@ async fn place_astralx_spot_order(
         })?;
 
     if req.order_type == OrderType::PostOnly {
-        return Ok((
+        return Ok(VenueOrderFill::new(
             ord_id,
             Decimal::ZERO,
             req.limit_price.unwrap_or(Decimal::ZERO),
@@ -208,7 +209,14 @@ async fn place_astralx_spot_order(
                 .filter(|p| *p > Decimal::ZERO)
                 .or_else(|| (exec_qty > Decimal::ZERO).then_some(req.limit_price).flatten())
                 .unwrap_or(Decimal::ZERO);
-            return Ok((ord_id, exec_qty, avg_px));
+            let (reported_fee, reported_fee_asset) = extract_astralx_reported_fee(payload);
+            return Ok(VenueOrderFill {
+                exchange_order_id: ord_id,
+                filled_qty: exec_qty,
+                avg_fill_price: avg_px,
+                reported_fee,
+                reported_fee_asset,
+            });
         }
     }
     await_astralx_taker_settlement(catalog, client, vault, cfg, (&req, &ord_id)).await
@@ -328,7 +336,7 @@ async fn place_astralx_perp_order(
         })
         .unwrap_or_else(|| "astralx-perp-live".to_string());
     if req.order_type == OrderType::PostOnly {
-        return Ok((
+        return Ok(VenueOrderFill::new(
             ord_id,
             Decimal::ZERO,
             aligned_limit_px.unwrap_or(Decimal::ZERO),
@@ -355,7 +363,14 @@ async fn place_astralx_perp_order(
                         .flatten()
                 })
                 .unwrap_or(Decimal::ZERO);
-            return Ok((ord_id, filled_base_qty, avg_px));
+            let (reported_fee, reported_fee_asset) = extract_astralx_reported_fee(data);
+            return Ok(VenueOrderFill {
+                exchange_order_id: ord_id,
+                filled_qty: filled_base_qty,
+                avg_fill_price: avg_px,
+                reported_fee,
+                reported_fee_asset,
+            });
         }
     }
     await_astralx_taker_settlement(catalog, client, vault, cfg, (req, &ord_id)).await
@@ -376,7 +391,7 @@ async fn await_astralx_taker_settlement(
                 .await
         {
             if prog.is_terminal {
-                return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                return Ok(VenueOrderFill::from_progress(prog));
             }
         }
     }
@@ -385,13 +400,31 @@ async fn await_astralx_taker_settlement(
             .await
     {
         if prog.is_terminal {
-            return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+            return Ok(VenueOrderFill::from_progress(prog));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
         "AstralX taker order {} settlement unconfirmed after micro-polls",
         order_id
     )))
+}
+
+fn extract_astralx_reported_fee(payload: &Value) -> (Option<Decimal>, Option<String>) {
+    let raw_fee = payload
+        .get("fee")
+        .or_else(|| payload.get("commission"))
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO);
+    let fee_asset = raw_fee.and_then(|_| {
+        payload
+            .get("feeAsset")
+            .or_else(|| payload.get("commissionAsset"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("USDT".to_string()))
+    });
+    (raw_fee, fee_asset)
 }
 
 fn parse_astralx_progress(
@@ -411,6 +444,8 @@ fn parse_astralx_progress(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         if code_i != Some(0) && code_val.as_str() != Some("0") {
@@ -452,6 +487,7 @@ fn parse_astralx_progress(
         .or_else(|| (filled_qty > Decimal::ZERO).then_some(req.limit_price).flatten())
         .unwrap_or(Decimal::ZERO);
     let st = payload["status"].as_str().unwrap_or_default().to_uppercase();
+    let (raw_fee, fee_asset) = extract_astralx_reported_fee(payload);
     Ok(MakerOrderProgress {
         exchange_order_id: ord_id,
         filled_qty,
@@ -460,6 +496,8 @@ fn parse_astralx_progress(
             st.as_str(),
             "FILLED" | "CANCELED" | "CANCELLED" | "REJECTED"
         ),
+        reported_fee: raw_fee,
+        reported_fee_asset: fee_asset,
     })
 }
 

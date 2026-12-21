@@ -1163,7 +1163,24 @@ impl MarketStore {
     pub fn usdc_to_usdt_rate(&self) -> Decimal {
         self.usdc_to_usdt_rate_at(Utc::now().timestamp_millis())
     }
+}
 
+/// 交易所成交回执手续费换算入参：收敛成交标的、成交量价与原始扣费币种明细。
+#[derive(Debug, Clone, Copy)]
+pub struct ReportedFillFeeInput<'a> {
+    pub exchange: ExchangeId,
+    pub symbol: &'a str,
+    pub filled_qty: Decimal,
+    pub avg_fill_price: Decimal,
+    pub reported_fee: Option<Decimal>,
+    pub reported_fee_asset: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// 严格故障闭合（Fail-Closed）的手续费异常上限（250 bps = 2.5%），拦截单位错位或脏数据回执。
+const MAX_SANITY_REPORTED_FEE_BPS: Decimal = dec!(250);
+
+impl MarketStore {
     /// 严格故障闭合（Fail-Closed）获取指定交易所盘口原始计价单位折算至 `USDT` 的乘数（脱锚或缺失时返回 `None`）。
     pub fn try_venue_quote_to_usdt_rate_at(
         &self,
@@ -1181,6 +1198,52 @@ impl MarketStore {
         } else {
             self.estimate_usd_price_at(quote, now_ms)
         }
+    }
+
+    /// 纯量纲安全换算：从交易所成交回执原始扣费金额与币种反推真实费率（bps）。
+    /// 扣费币等于计价币或基础币时直接做无量纲比值（零汇率误差）；
+    /// 第三方平台币抵扣缺少新鲜盘口汇率时严格 Fail-Closed 返回 `None`。
+    pub fn resolve_reported_fee_bps(&self, input: ReportedFillFeeInput<'_>) -> Option<Decimal> {
+        if input.filled_qty <= Decimal::ZERO || input.avg_fill_price <= Decimal::ZERO {
+            return None;
+        }
+        let raw_fee = input.reported_fee?.abs();
+        let fee_asset = input.reported_fee_asset?.trim();
+        if fee_asset.is_empty() {
+            return None;
+        }
+        let (base, quote) = split_symbol(input.symbol)?;
+        let is_native_quote = fee_asset.eq_ignore_ascii_case(quote)
+            || (input.exchange == ExchangeId::Hyperliquid
+                && quote.eq_ignore_ascii_case("USDT")
+                && fee_asset.eq_ignore_ascii_case("USDC"));
+        let bps = if is_native_quote {
+            let notional_quote = input.filled_qty * input.avg_fill_price;
+            (raw_fee / notional_quote) * dec!(10_000)
+        } else if fee_asset.eq_ignore_ascii_case(base) {
+            (raw_fee / input.filled_qty) * dec!(10_000)
+        } else {
+            let quote_fx = self
+                .try_venue_quote_to_usdt_rate_at(input.exchange, input.symbol, input.now_ms)
+                .filter(|r| *r > Decimal::ZERO)?;
+            let notional_usd = input.filled_qty * input.avg_fill_price * quote_fx;
+            let fee_asset_usd = self
+                .estimate_usd_price_at(fee_asset, input.now_ms)
+                .filter(|p| *p > Decimal::ZERO)?;
+            ((raw_fee * fee_asset_usd) / notional_usd) * dec!(10_000)
+        };
+        (bps <= MAX_SANITY_REPORTED_FEE_BPS).then_some(bps)
+    }
+
+    /// 按量纲安全换算结果计算成交回执的权威美元手续费（`authoritative_fee_usd`）；
+    /// 若缺失有效汇率或扣费币种信息则严格 Fail-Closed 返回 `None`。
+    pub fn resolve_reported_fee_usd(&self, input: ReportedFillFeeInput<'_>) -> Option<Decimal> {
+        let bps = self.resolve_reported_fee_bps(input)?;
+        let quote_fx = self
+            .try_venue_quote_to_usdt_rate_at(input.exchange, input.symbol, input.now_ms)
+            .filter(|r| *r > Decimal::ZERO)?;
+        let notional_usd = input.filled_qty * input.avg_fill_price * quote_fx;
+        Some(((notional_usd * bps) / dec!(10_000)).round_dp(6))
     }
 
     /// 按指定参考毫秒时间戳将交易所盘口原始计价单位折算为统一 `USDT` 计价乘数（仅处理 Hyperliquid 原生 USDC 报价对 `*/USDT` 的汇率映射）。

@@ -688,7 +688,7 @@ impl FundingRateStrategy {
         let perp_fx = ctx.quote_fx(ex, symbol)?;
         let target_usd = ctx.risk_budgeted_target_notional_usd()?;
         let probe_spot = spot_book.vwap_buy_by_quote(target_usd / spot_fx)?;
-        let spot_fee_rate = ctx.exchanges.taker_fee_rate(ex, InstrumentType::Spot);
+        let spot_fee_rate = ctx.exchanges.taker_fee_rate_for(ex, symbol, InstrumentType::Spot);
         let spot_spec = ctx.spec(ex, symbol, InstrumentType::Spot)?;
         let perp_spec = ctx.spec(ex, symbol, InstrumentType::Perp)?;
         let sized = compute_matched_dual_leg_sizing(
@@ -744,8 +744,8 @@ impl FundingRateStrategy {
         }
 
         let hold_hrs = Decimal::from(CARRY_EVAL_HORIZON_HOURS);
-        let one_way_fees_bps = ctx.exchanges.fee_bps(ex, InstrumentType::Spot, false)
-            + ctx.exchanges.fee_bps(ex, InstrumentType::Perp, false);
+        let one_way_fees_bps = ctx.exchanges.fee_bps_for(ex, symbol, InstrumentType::Spot, false)
+            + ctx.exchanges.fee_bps_for(ex, symbol, InstrumentType::Perp, false);
         let exit_spread_drag_bps = estimate_exit_half_spread_bps(&spot_book, &perp_book);
         let adverse_entry_basis_bps = (-basis_bps).max(Decimal::ZERO);
         let tick_drag_bps = ((spot_tick_drag / spot_buy.avg_price) * BPS_SCALE
@@ -1014,8 +1014,12 @@ impl FundingRateStrategy {
             } else {
                 Decimal::ZERO
             };
-        let leg_taker_pair_bps = ctx.exchanges.fee_bps(long_ex, InstrumentType::Perp, false)
-            + ctx.exchanges.fee_bps(short_ex, InstrumentType::Perp, false);
+        let leg_taker_pair_bps = ctx
+            .exchanges
+            .fee_bps_for(long_ex, symbol, InstrumentType::Perp, false)
+            + ctx
+                .exchanges
+                .fee_bps_for(short_ex, symbol, InstrumentType::Perp, false);
         let exit_spread_drag_bps = estimate_exit_half_spread_bps(&long_book, &short_book);
         let adverse_entry_basis_bps = (-entry_spread_bps).max(Decimal::ZERO);
         let tick_drag_bps = ((long_tick_drag / long_buy.avg_price) * BPS_SCALE

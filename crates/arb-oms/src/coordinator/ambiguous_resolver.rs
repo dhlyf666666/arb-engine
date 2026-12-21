@@ -120,9 +120,9 @@ impl ExecutionCoordinator {
 
         let sys_cfg = self.config_mgr.get_arc();
         let fee_rate = if req.order_type == OrderType::PostOnly {
-            sys_cfg.exchanges.maker_fee_rate(req.exchange, req.instrument)
+            sys_cfg.exchanges.maker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
         } else {
-            sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
+            sys_cfg.exchanges.taker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
         };
         let now_ms = Utc::now().timestamp_millis();
         let notional_usd = self
@@ -131,6 +131,23 @@ impl ExecutionCoordinator {
         res.filled_qty = prog.filled_qty.normalize();
         res.avg_fill_price = fill_px.normalize();
         res.fee_usd = (notional_usd * fee_rate).round_dp(6);
+        if res.quote_to_usd_fx.is_none() {
+            res.quote_to_usd_fx = self
+                .store
+                .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, now_ms)
+                .filter(|r| *r > Decimal::ZERO);
+        }
+        res.authoritative_fee_usd =
+            self.store
+                .resolve_reported_fee_usd(crate::market::store::ReportedFillFeeInput {
+                    exchange: req.exchange,
+                    symbol: &req.symbol,
+                    filled_qty: res.filled_qty,
+                    avg_fill_price: res.avg_fill_price,
+                    reported_fee: prog.reported_fee,
+                    reported_fee_asset: prog.reported_fee_asset.as_deref(),
+                    now_ms,
+                });
         res.fee_in_base_qty = if req.instrument == InstrumentType::Spot
             && req.side == Side::Buy
             && fee_rate > Decimal::ZERO

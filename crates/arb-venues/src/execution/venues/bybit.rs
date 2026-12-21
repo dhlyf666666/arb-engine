@@ -16,7 +16,8 @@ use crate::config::ExchangeEndpointConfig;
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_signed_balance, parse_json_decimal, quantize_base_order_with_catalog,
-    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderResult, VenuePlaceError,
+    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult,
+    VenuePlaceError,
 };
 use crate::execution::ws_trade::{WsPlaceOutcome, WsTradeGateway};
 use crate::types::{
@@ -71,10 +72,10 @@ pub async fn place_bybit_order(
                 order_id,
                 filled_qty,
                 avg_price,
-            } => return Ok((order_id, filled_qty, avg_price)),
+            } => return Ok(VenueOrderFill::new(order_id, filled_qty, avg_price)),
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 if req.order_type == OrderType::PostOnly {
-                    return Ok((
+                    return Ok(VenueOrderFill::new(
                         order_id,
                         Decimal::ZERO,
                         req.limit_price.unwrap_or(Decimal::ZERO),
@@ -94,11 +95,7 @@ pub async fn place_bybit_order(
                     if prog.filled_qty > Decimal::ZERO
                         || (req.order_type == OrderType::PostOnly && !prog.is_terminal)
                     {
-                        return Ok((
-                            prog.exchange_order_id,
-                            prog.filled_qty,
-                            prog.avg_fill_price,
-                        ));
+                        return Ok(VenueOrderFill::from_progress(prog));
                     }
                 }
                 return Err(VenuePlaceError::ambiguous(ws_err));
@@ -108,7 +105,7 @@ pub async fn place_bybit_order(
 
     let ord_id = submit_bybit_rest_order(client, vault, cfg, &req).await?;
     if req.order_type == OrderType::PostOnly {
-        return Ok((
+        return Ok(VenueOrderFill::new(
             ord_id,
             Decimal::ZERO,
             req.limit_price.unwrap_or(Decimal::ZERO),
@@ -231,7 +228,7 @@ async fn await_bybit_taker_settlement(
             bybit_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, false).await
         {
             if prog.is_terminal {
-                return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                return Ok(VenueOrderFill::from_progress(prog));
             }
         }
     }
@@ -239,7 +236,7 @@ async fn await_bybit_taker_settlement(
         bybit_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, true).await
     {
         if prog.is_terminal {
-            return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+            return Ok(VenueOrderFill::from_progress(prog));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
@@ -291,6 +288,13 @@ fn parse_bybit_list_progress(
         filled_qty: filled,
         avg_fill_price: avg_px,
         is_terminal,
+        reported_fee: item
+            .get("cumExecFee")
+            .map(|v| parse_json_decimal(Some(v)).abs())
+            .filter(|f| *f > Decimal::ZERO),
+        reported_fee_asset: item
+            .get("cumExecFee")
+            .map(|_| "USDT".to_string()),
     }))
 }
 
@@ -444,6 +448,8 @@ pub async fn reconcile_bybit_by_client_id_at(
         filled_qty: Decimal::ZERO,
         avg_fill_price: Decimal::ZERO,
         is_terminal: !within_archive_lag,
+        reported_fee: None,
+        reported_fee_asset: None,
     })
 }
 
@@ -516,6 +522,8 @@ async fn query_bybit_execution_list_by_link_id(
         filled_qty: total_qty.normalize(),
         avg_fill_price: avg_px,
         is_terminal: min_leaves.is_some_and(|lv| lv <= Decimal::ZERO),
+        reported_fee: None,
+        reported_fee_asset: None,
     }))
 }
 

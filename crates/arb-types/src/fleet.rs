@@ -89,6 +89,29 @@ fn default_true_flag() -> bool {
     true
 }
 
+/// 手续费率权威来源分级：交易所接口精准返回 > 真实成交回执回收校准 > 交易所公开 VIP0 保守基线 > 本地模拟自定义。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeRateOrigin {
+    ExchangeApi,
+    FillHarvested,
+    #[default]
+    Vip0Baseline,
+    PaperCustom,
+}
+
+/// 单个交易对在特定市场（现货/永续）的精准 Maker/Taker 费率覆盖项（单位 bps，支持负数返佣）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolFeeOverride {
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub maker_bps: Decimal,
+    pub taker_bps: Decimal,
+    pub origin: FeeRateOrigin,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
 /// 自动读取或按交易所标准档位推导的账户费率与限频画像（所有费率单位为基点 `bps`，负数表示 Maker 返佣）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DetectedAccountFeeProfile {
@@ -101,6 +124,18 @@ pub struct DetectedAccountFeeProfile {
     pub rest_weight_per_min: Option<u32>,
     /// 数据来源：`"exchange_api"` 表示来自交易所实时签名接口，`"venue_default"` 表示该交易所公开 VIP0 默认费率。
     pub source: String,
+    /// 现货费率权威来源分级。
+    #[serde(default)]
+    pub spot_fee_origin: FeeRateOrigin,
+    /// 永续费率权威来源分级。
+    #[serde(default)]
+    pub perp_fee_origin: FeeRateOrigin,
+    /// 交易所接口自动探测到的平台币抵扣手续费开关状态（未开放探测时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_token_fee_discount: Option<bool>,
+    /// 与账户四维基线不同的币对专属精准费率覆盖列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_overrides: Vec<SymbolFeeOverride>,
 }
 
 /// 返回各交易所公开标准 VIP0 费率与保守限频默认值（用于接口不可达或未提供费率字段时的安全基线）。
@@ -118,8 +153,8 @@ pub fn default_venue_fee_profile(exchange: ExchangeId) -> DetectedAccountFeeProf
             20,
             1200,
         ),
-        ExchangeId::Astralx => ("VIP0", dec!(10.0), dec!(10.0), dec!(1.5), dec!(5.0), 10, 1200),
-        ExchangeId::Hotcoin => ("VIP0", dec!(10.0), dec!(20.0), dec!(2.0), dec!(6.0), 10, 1200),
+        ExchangeId::Astralx => ("VIP0", dec!(10.0), dec!(10.0), dec!(2.0), dec!(5.0), 10, 1200),
+        ExchangeId::Hotcoin => ("VIP0", dec!(20.0), dec!(20.0), dec!(2.0), dec!(6.0), 10, 1200),
     };
     DetectedAccountFeeProfile {
         vip_tier: Some(tier.to_string()),
@@ -130,6 +165,10 @@ pub fn default_venue_fee_profile(exchange: ExchangeId) -> DetectedAccountFeeProf
         max_orders_per_sec: Some(max_ord),
         rest_weight_per_min: Some(weight),
         source: "venue_default".to_string(),
+        spot_fee_origin: FeeRateOrigin::Vip0Baseline,
+        perp_fee_origin: FeeRateOrigin::Vip0Baseline,
+        platform_token_fee_discount: None,
+        symbol_overrides: Vec::new(),
     }
 }
 
@@ -141,6 +180,9 @@ pub struct VenueFeeSchedule {
     pub spot_taker_bps: Decimal,
     pub perp_maker_bps: Decimal,
     pub perp_taker_bps: Decimal,
+    /// 与交易所基准费率不同的币对专属或成交校准费率覆盖项。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_overrides: Vec<SymbolFeeOverride>,
 }
 
 /// 子账户专属 VIP 费率覆盖配置（下发至执行节点供定价与事前风控精确核算真实净边际）。
@@ -156,6 +198,9 @@ pub struct AccountFeeOverride {
     pub perp_maker_bps: Option<Decimal>,
     #[serde(default)]
     pub perp_taker_bps: Option<Decimal>,
+    /// 该子账户专属的币对级精准或成交校准费率覆盖项。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_overrides: Vec<SymbolFeeOverride>,
 }
 
 /// 由 `arb-reconciler -> arb-control-plane -> arb-worker` 全链路水合的实盘子账户真实资产与合约保证金快照。

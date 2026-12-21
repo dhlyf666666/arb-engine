@@ -21,8 +21,8 @@ use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_positive_balance, base_qty_to_contracts, extract_host_from_base_url,
     is_cex_http200_code_ambiguous, parse_json_decimal, quantize_base_order_with_catalog,
-    quantize_perp_limit_price, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderResult,
-    VenuePlaceError,
+    quantize_perp_limit_price, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill,
+    VenueOrderResult, VenuePlaceError,
 };
 use crate::market::store::MarketStore;
 use crate::types::{
@@ -261,7 +261,7 @@ async fn place_hotcoin_spot(
     }
     let ord_id = extract_hotcoin_order_id(&resp, "ID", "orderId", "hotcoin-spot-live");
     if req.order_type == OrderType::PostOnly {
-        return Ok((ord_id, Decimal::ZERO, trade_px));
+        return Ok(VenueOrderFill::new(ord_id, Decimal::ZERO, trade_px));
     }
     await_hotcoin_taker_settlement(catalog, (client, vault), cfg, (&req, &ord_id)).await
 }
@@ -370,7 +370,7 @@ async fn place_hotcoin_perp(
     }
     let ord_id = extract_hotcoin_order_id(&resp, "orderId", "id", "hotcoin-perp-live");
     if raw_req.order_type == OrderType::PostOnly {
-        return Ok((
+        return Ok(VenueOrderFill::new(
             ord_id,
             Decimal::ZERO,
             aligned_limit_px.unwrap_or(Decimal::ZERO),
@@ -394,7 +394,7 @@ async fn await_hotcoin_taker_settlement(
                 .await
         {
             if prog.is_terminal {
-                return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                return Ok(VenueOrderFill::from_progress(prog));
             }
         }
     }
@@ -404,7 +404,7 @@ async fn await_hotcoin_taker_settlement(
             .await
     {
         if prog.is_terminal {
-            return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+            return Ok(VenueOrderFill::from_progress(prog));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
@@ -531,11 +531,32 @@ async fn hotcoin_spot_lifecycle(
         .or_else(|| (filled > Decimal::ZERO).then_some(req.limit_price).flatten())
         .unwrap_or(Decimal::ZERO);
     let st = d["status"].as_i64().unwrap_or(0);
+    let raw_fee = d
+        .get("fees")
+        .or_else(|| d.get("fee"))
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO || (filled > Decimal::ZERO && d.get("fees").or_else(|| d.get("fee")).is_some()));
+    let fee_asset = raw_fee.map(|_| {
+        if let Some(asset) = d
+            .get("feeCurrency")
+            .or_else(|| d.get("feeAsset"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+        {
+            return asset;
+        }
+        crate::types::split_symbol(&req.symbol)
+            .map(|(b, q)| if req.side == Side::Buy { b } else { q }.to_ascii_uppercase())
+            .unwrap_or_else(|| "USDT".to_string())
+    });
     Ok(MakerOrderProgress {
         exchange_order_id: order_id.to_string(),
         filled_qty: filled,
         avg_fill_price: avg_px,
         is_terminal: matches!(st, 3 | 5 | 6),
+        reported_fee: raw_fee,
+        reported_fee_asset: fee_asset,
     })
 }
 
@@ -614,11 +635,19 @@ async fn hotcoin_perp_lifecycle(
         .or_else(|| (filled_qty > Decimal::ZERO).then_some(req.limit_price).flatten())
         .unwrap_or(Decimal::ZERO);
     let st = d.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let raw_fee = d
+        .get("fee")
+        .or_else(|| d.get("fees"))
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO || (filled_qty > Decimal::ZERO && d.get("fee").or_else(|| d.get("fees")).is_some()));
+    let fee_asset = raw_fee.map(|_| "USDT".to_string());
     Ok(MakerOrderProgress {
         exchange_order_id: order_id.to_string(),
         filled_qty,
         avg_fill_price: avg_px,
         is_terminal: matches!(st, 2 | -1 | 4),
+        reported_fee: raw_fee,
+        reported_fee_asset: fee_asset,
     })
 }
 
@@ -695,6 +724,17 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
                         Decimal::ZERO
                     },
                     is_terminal: matches!(st, 3 | 5 | 6),
+                    reported_fee: d
+                        .get("fees")
+                        .or_else(|| d.get("fee"))
+                        .map(|v| parse_json_decimal(Some(v)).abs())
+                        .filter(|f| *f > Decimal::ZERO),
+                    reported_fee_asset: d
+                        .get("feeCurrency")
+                        .or_else(|| d.get("feeAsset"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty()),
                 });
             }
             return Ok(MakerOrderProgress {
@@ -702,6 +742,8 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         let msg_lower = resp["msg"]
@@ -714,6 +756,8 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         anyhow::bail!("Hotcoin Spot reconcile query failed: {}", resp);
@@ -813,6 +857,8 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
         filled_qty: Decimal::ZERO,
         avg_fill_price: Decimal::ZERO,
         is_terminal: true,
+        reported_fee: None,
+        reported_fee_asset: None,
     })
 }
 
@@ -881,6 +927,15 @@ fn parse_hotcoin_perp_order_obj(
             Decimal::ZERO
         },
         is_terminal: matches!(st, 2 | -1 | 4),
+        reported_fee: found
+            .get("fee")
+            .or_else(|| found.get("fees"))
+            .map(|v| parse_json_decimal(Some(v)).abs())
+            .filter(|f| *f > Decimal::ZERO),
+        reported_fee_asset: found
+            .get("fee")
+            .or_else(|| found.get("fees"))
+            .map(|_| "USDT".to_string()),
     }
 }
 

@@ -609,6 +609,7 @@ fn test_str_p0_06_and_p1_02_background_parquet_520_symbols_and_oos_declustering(
         best_bid: (mid - 0.01) as f64,
         best_ask: (mid + 0.01) as f64,
         mid_price_usd: mid,
+        perp_maker_fee_bps: 1.5,
         perp_taker_fee_bps: 4.0,
         spread_bps: 1.3,
         obi_top1: 0.2,
@@ -2863,6 +2864,7 @@ fn test_sec_5_5_feature_lake_causal_labels_hl_33_features_and_gbdt_import_gate()
         best_bid: bid,
         best_ask: ask,
         mid_price_usd: ((bid + ask) * 0.5) as f32,
+        perp_maker_fee_bps: 1.5,
         perp_taker_fee_bps: 4.0,
         spread_bps: 1.3,
         obi_top1: 0.0,
@@ -4214,5 +4216,47 @@ fn missing_fx_or_price_fails_closed_without_zero_or_one_fallback() {
     assert!(
         portfolio.try_concentration_snapshot(&store).is_err(),
         "AccountPortfolio::try_concentration_snapshot must Fail-Closed when perp position price is missing"
+    );
+}
+
+#[test]
+fn per_symbol_zero_fee_override_unlocks_stablecoin_bridge_signal_without_affecting_baseline_pairs() {
+    let mut cfg = SystemConfig::default();
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps_for(ExchangeId::Binance, "USDC/USDT", InstrumentType::Spot, false),
+        dec!(10.0)
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps_for(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Spot, true),
+        dec!(20.0)
+    );
+
+    cfg.exchanges.binance.set_symbol_overrides(&[
+        arb_types::SymbolFeeOverride {
+            symbol: "USDC/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            maker_bps: Decimal::ZERO,
+            taker_bps: Decimal::ZERO,
+            origin: arb_types::FeeRateOrigin::ExchangeApi,
+            updated_at_ms: 1_780_000_000_000,
+        },
+    ]);
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps_for(ExchangeId::Binance, "USDC/USDT", InstrumentType::Spot, false),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps_for(ExchangeId::Binance, "usdc/usdt", InstrumentType::Spot, true),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        cfg.exchanges
+            .fee_bps_for(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot, false),
+        dec!(10.0),
+        "unoverridden pair must keep account baseline fee"
     );
 }

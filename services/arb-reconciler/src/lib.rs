@@ -28,7 +28,7 @@ use arb_ledger::{
 };
 use arb_types::{sign_cluster_request_v2, ClusterPrincipalRole};
 use arb_venues::execution::live::{
-    fetch_exchange_account_fees, fetch_exchange_wallet_balances, WalletBalanceQuery,
+    fetch_exchange_account_fees_with_symbols, fetch_exchange_wallet_balances, WalletBalanceQuery,
 };
 
 pub const RECONCILER_TARGETS_PATH: &str = "/api/v1/cluster/internal/reconciler/targets";
@@ -408,7 +408,7 @@ async fn pull_single_target_account(
         fetch_exchange_wallet_balances(client, &wallet),
         async {
             if target.fee_sync_due {
-                fetch_exchange_account_fees(client, &wallet).await
+                fetch_exchange_account_fees_with_symbols(client, &wallet, &target.hint_symbols).await
             } else {
                 None
             }

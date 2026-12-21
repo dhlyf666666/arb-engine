@@ -555,8 +555,8 @@ impl SpatialArbitrageStrategy {
         }
 
         let probe_buy = buy_book.vwap_buy_by_quote(target_buy_native)?;
-        let buy_fee_rate = ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
-        let sell_fee_rate = ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
+        let buy_fee_rate = ctx.exchanges.taker_fee_rate_for(buy_ex, symbol, InstrumentType::Spot);
+        let sell_fee_rate = ctx.exchanges.taker_fee_rate_for(sell_ex, symbol, InstrumentType::Spot);
         let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot)?;
         let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot)?;
         let sized = compute_matched_dual_leg_sizing(
@@ -703,8 +703,8 @@ impl SpatialArbitrageStrategy {
         let sell_fx = ctx.quote_fx(sell_ex, symbol)?;
         let target_buy_native = ctx.cfg.target_notional_usd / buy_fx;
         let probe_buy = buy_book.vwap_buy_by_quote(target_buy_native)?;
-        let buy_fee_rate = ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
-        let sell_fee_rate = ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
+        let buy_fee_rate = ctx.exchanges.taker_fee_rate_for(buy_ex, symbol, InstrumentType::Spot);
+        let sell_fee_rate = ctx.exchanges.taker_fee_rate_for(sell_ex, symbol, InstrumentType::Spot);
         let buy_spec = ctx.spec(buy_ex, symbol, InstrumentType::Spot)?;
         let sell_spec = ctx.spec(sell_ex, symbol, InstrumentType::Spot)?;
         let sized = compute_matched_dual_leg_sizing(
@@ -870,8 +870,8 @@ impl SpatialArbitrageStrategy {
             return None;
         }
 
-        let buy_taker_bps = ctx.exchanges.get(buy_ex).perp_taker_fee_bps;
-        let sell_taker_bps = ctx.exchanges.get(sell_ex).perp_taker_fee_bps;
+        let buy_taker_bps = ctx.exchanges.fee_bps_for(buy_ex, symbol, InstrumentType::Perp, false);
+        let sell_taker_bps = ctx.exchanges.fee_bps_for(sell_ex, symbol, InstrumentType::Perp, false);
         let open_and_close_fees_bps = (buy_taker_bps + sell_taker_bps) * dec!(2);
         let exit_spread_drag_bps = estimate_exit_half_spread_drag_bps(&buy_book, &sell_book);
         let fx_bps = SpatialScanContext::cross_stable_fx_cushion_bps(buy_ex, sell_ex, symbol);
@@ -1245,11 +1245,10 @@ impl SpatialArbitrageStrategy {
         books: (&OrderBookSnapshot, &OrderBookSnapshot),
     ) -> Decimal {
         let (maker_ex, maker_inst, maker_entry_bps) = maker_spec;
-        let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
-        let maker_exit_bps = match maker_inst {
-            InstrumentType::Perp => ctx.exchanges.get(maker_ex).perp_taker_fee_bps,
-            InstrumentType::Spot => ctx.exchanges.get(maker_ex).taker_fee_bps,
-        };
+        let anchor_taker_bps = ctx
+            .exchanges
+            .fee_bps_for(anchor_ex, symbol, InstrumentType::Perp, false);
+        let maker_exit_bps = ctx.exchanges.fee_bps_for(maker_ex, symbol, maker_inst, false);
         let exit_spread_drag_bps = estimate_exit_half_spread_drag_bps(books.0, books.1);
         let fx_bps = SpatialScanContext::cross_stable_fx_cushion_bps(maker_ex, anchor_ex, symbol);
         maker_entry_bps
@@ -1277,7 +1276,8 @@ impl SpatialArbitrageStrategy {
             {
                 // 使用交易所配置真实永续 Maker 费率（严禁硬压到 2 bps 导致策略与 OMS 费率失真，P0 #4）。
                 let perp_maker_bps =
-                    ctx.exchanges.maker_fee_rate(maker_ex, InstrumentType::Perp) * BPS_SCALE;
+                    ctx.exchanges
+                        .fee_bps_for(maker_ex, symbol, InstrumentType::Perp, true);
                 return Some((InstrumentType::Perp, perp_book, perp_maker_bps));
             }
         }
@@ -1288,7 +1288,11 @@ impl SpatialArbitrageStrategy {
         if sp < Decimal::ZERO || sp > MAX_MAKER_BOOK_SPREAD_BPS {
             return None;
         }
-        Some((InstrumentType::Spot, spot_book, ex_cfg.maker_fee_bps))
+        let spot_maker_bps = ctx
+            .exchanges
+            .fee_bps_for(maker_ex, symbol, InstrumentType::Spot, true);
+        let _ = ex_cfg;
+        Some((InstrumentType::Spot, spot_book, spot_maker_bps))
     }
 
     /// 算法 4 (`basis_mr:`): 跨所双永续基差 Z-Score 统计均值回归套利（使用实例级隔离 `spread_windows`）。
@@ -1362,8 +1366,12 @@ impl SpatialArbitrageStrategy {
         }
 
         let fx_bps = SpatialScanContext::cross_stable_fx_cushion_bps(buy_ex, sell_ex, symbol);
-        let open_close_fees_bps = (ctx.exchanges.get(buy_ex).perp_taker_fee_bps
-            + ctx.exchanges.get(sell_ex).perp_taker_fee_bps)
+        let open_close_fees_bps = (ctx
+            .exchanges
+            .fee_bps_for(buy_ex, symbol, InstrumentType::Perp, false)
+            + ctx
+                .exchanges
+                .fee_bps_for(sell_ex, symbol, InstrumentType::Perp, false))
             * dec!(2);
         let exit_spread_drag_bps = estimate_exit_half_spread_drag_bps(&buy_book, &sell_book);
         let round_trip_friction_bps = open_close_fees_bps
@@ -1626,15 +1634,20 @@ impl SpatialArbitrageStrategy {
             return None;
         }
 
-        let maker_cfg = ctx.exchanges.get(maker_ex);
-        let maker_entry_bps =
-            ctx.exchanges.maker_fee_rate(maker_ex, InstrumentType::Perp) * BPS_SCALE;
-        let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
+        let maker_entry_bps = ctx
+            .exchanges
+            .fee_bps_for(maker_ex, symbol, InstrumentType::Perp, true);
+        let maker_exit_bps = ctx
+            .exchanges
+            .fee_bps_for(maker_ex, symbol, InstrumentType::Perp, false);
+        let anchor_taker_bps = ctx
+            .exchanges
+            .fee_bps_for(anchor_ex, symbol, InstrumentType::Perp, false);
         let fx_bps = SpatialScanContext::cross_stable_fx_cushion_bps(maker_ex, anchor_ex, symbol);
         let exit_spread_drag_bps = estimate_exit_half_spread_drag_bps(books.0, books.1);
         let lifecycle_fees_bps = maker_entry_bps
             + anchor_taker_bps
-            + maker_cfg.perp_taker_fee_bps
+            + maker_exit_bps
             + anchor_taker_bps
             + exit_spread_drag_bps
             + MAKER_ADVERSE_SELECTION_BPS

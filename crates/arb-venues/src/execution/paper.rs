@@ -217,10 +217,12 @@ impl PaperExecutor {
     fn settle_paper_fill(&self, req: &OrderRequest, base_qty: Decimal, avg_price: Decimal) -> (Decimal, Decimal) {
         let sys_cfg = self.config_mgr.get();
         let fee_rate = match req.order_type {
-            OrderType::PostOnly => sys_cfg.exchanges.maker_fee_rate(req.exchange, req.instrument),
-            OrderType::Market | OrderType::IocLimit => {
-                sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
-            }
+            OrderType::PostOnly => sys_cfg
+                .exchanges
+                .maker_fee_rate_for(req.exchange, &req.symbol, req.instrument),
+            OrderType::Market | OrderType::IocLimit => sys_cfg
+                .exchanges
+                .taker_fee_rate_for(req.exchange, &req.symbol, req.instrument),
         };
         let quote_notional_usd = self.store.quote_to_usd(&req.symbol, base_qty * avg_price);
         let fee_usd = (quote_notional_usd * fee_rate).round_dp(6);
@@ -278,6 +280,8 @@ impl PaperExecutor {
                     Decimal::ZERO
                 },
                 is_terminal: ord.is_terminal,
+                reported_fee: None,
+                reported_fee_asset: None,
             }
         };
         if let Some((req, qty, px)) = should_settle {
@@ -445,6 +449,8 @@ impl ExchangeExecutor for PaperExecutor {
                 Decimal::ZERO
             },
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         })
     }
 

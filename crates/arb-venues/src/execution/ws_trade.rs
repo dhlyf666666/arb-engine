@@ -839,6 +839,8 @@ fn ingest_okx_private_order_push(
                     filled_qty,
                     avg_fill_price: avg_px,
                     is_terminal,
+                    reported_fee: None,
+                    reported_fee_asset: None,
                 },
                 now_ms,
             ),

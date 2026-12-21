@@ -1281,7 +1281,53 @@ pub(crate) async fn pull_astralx_account_ledger(
     }
     orders.extend(perp_orders);
 
-    Ok((positions, orders, Vec::new()))
+    let mut trades = Vec::new();
+    let mut active_syms: Vec<String> = Vec::new();
+    for p in &positions {
+        push_unique_upper_symbol(&mut active_syms, &p.symbol);
+    }
+    for h in q.hint_symbols {
+        push_unique_upper_symbol(&mut active_syms, h);
+    }
+    active_syms.truncate(4);
+    for sym in &active_syms {
+        let spot_sym = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Spot);
+        let perp_sym = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Perp);
+        let spot_params = [("symbol", spot_sym), ("limit", "50".to_string())];
+        let perp_params = [("symbol", perp_sym), ("limit", "50".to_string())];
+        let (sp_tr, pp_tr) = tokio::join!(
+            astralx_get_json(client, base, "/openapi/myTrades", &spot_params, &q.wallet),
+            astralx_get_json(client, base, "/openapi/contract/myTrades", &perp_params, &q.wallet),
+        );
+        if let Ok(val) = sp_tr {
+            let arr = val.get("data").unwrap_or(&val);
+            let mut sp_trades = parse_binance_trades(q.account_id, InstrumentType::Spot, arr);
+            for t in &mut sp_trades {
+                t.exchange = ExchangeId::Astralx;
+                t.uid = format!("astralx:spot:{}", t.trade_id);
+            }
+            trades.extend(sp_trades);
+        }
+        if let Ok(val) = pp_tr {
+            let arr = val
+                .get("data")
+                .and_then(|d| d.get("list").or(Some(d)))
+                .unwrap_or(&val);
+            let mut pp_trades = parse_binance_trades(q.account_id, InstrumentType::Perp, arr);
+            let mult = default_astralx_perp_contract_multiplier(sym);
+            for t in &mut pp_trades {
+                t.exchange = ExchangeId::Astralx;
+                t.uid = format!("astralx:perp:{}", t.trade_id);
+                if mult != Decimal::ONE && t.qty > Decimal::ZERO {
+                    t.qty = (t.qty * mult).normalize();
+                    t.quote_qty_usd = (t.price * t.qty).round_dp(4);
+                }
+            }
+            trades.extend(pp_trades);
+        }
+    }
+
+    Ok((positions, orders, trades))
 }
 
 async fn hotcoin_get_json(
@@ -1504,6 +1550,111 @@ fn parse_hotcoin_orders_array(
     out
 }
 
+fn parse_hotcoin_trades_array(
+    account_id: &str,
+    instrument: InstrumentType,
+    fallback_symbol: &str,
+    resp: &Value,
+) -> Vec<ExchangeSyncedTrade> {
+    let arr_opt = resp
+        .get("data")
+        .and_then(|d| {
+            d.get("list")
+                .or_else(|| d.get("trades"))
+                .or_else(|| d.get("matchResults"))
+                .or(Some(d))
+        })
+        .and_then(Value::as_array);
+    let Some(items) = arr_opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let tid = parse_json_id_str(item.get("id").or_else(|| item.get("tradeId")));
+        if tid.is_empty() {
+            continue;
+        }
+        let raw_sym = item
+            .get("contractCode")
+            .or_else(|| item.get("symbol"))
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_symbol);
+        let symbol = normalize_exchange_symbol(raw_sym, "USDT");
+        let side_raw = item
+            .get("side")
+            .or_else(|| item.get("types"))
+            .or_else(|| item.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("buy")
+            .to_ascii_lowercase();
+        let side = if side_raw.contains("sell") || side_raw == "open_short" || side_raw == "close_long" {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let is_maker = item
+            .get("isMaker")
+            .or_else(|| item.get("maker"))
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                item.get("role")
+                    .and_then(Value::as_str)
+                    .map(|r| r.eq_ignore_ascii_case("maker"))
+            })
+            .unwrap_or(false);
+        let px = parse_json_decimal(item.get("price").or_else(|| item.get("dealPrice")));
+        let qty = parse_json_decimal(
+            item.get("amount")
+                .or_else(|| item.get("count"))
+                .or_else(|| item.get("filledAmount")),
+        )
+        .abs();
+        let Some(fee_raw) = item
+            .get("fees")
+            .or_else(|| item.get("fee"))
+            .map(|v| parse_json_decimal(Some(v)).abs())
+        else {
+            continue;
+        };
+        if px <= Decimal::ZERO || qty <= Decimal::ZERO {
+            continue;
+        }
+        let fee_asset = item
+            .get("feeCurrency")
+            .or_else(|| item.get("feeAsset"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match instrument {
+                InstrumentType::Perp => "USDT".to_string(),
+                InstrumentType::Spot => crate::types::split_symbol(&symbol)
+                    .map(|(b, q)| if side == Side::Buy { b } else { q }.to_ascii_uppercase())
+                    .unwrap_or_else(|| "USDT".to_string()),
+            });
+        out.push(ExchangeSyncedTrade {
+            uid: format!("hotcoin:{}:{}", instrument.as_str(), tid),
+            account_id: account_id.to_string(),
+            exchange: ExchangeId::Hotcoin,
+            symbol,
+            instrument,
+            trade_id: tid,
+            order_id: parse_json_id_str(item.get("orderId").or_else(|| item.get("entrustId"))),
+            side,
+            role: if is_maker { "MAKER" } else { "TAKER" }.to_string(),
+            price: px,
+            qty,
+            quote_qty_usd: (px * qty).round_dp(4),
+            fee: fee_raw.round_dp(8),
+            fee_asset,
+            realized_pnl_usd: parse_json_decimal(item.get("pnl").or_else(|| item.get("profit")))
+                .round_dp(4),
+            timestamp_ms: parse_json_i64(item.get("createdAt").or_else(|| item.get("ctime")))
+                .max(Utc::now().timestamp_millis()),
+        });
+    }
+    out
+}
+
 pub(crate) async fn pull_hotcoin_account_ledger(
     client: &Client,
     q: &ExchangeLedgerQuery<'_>,
@@ -1554,12 +1705,13 @@ pub(crate) async fn pull_hotcoin_account_ledger(
     active_syms.truncate(6);
 
     let mut orders = Vec::new();
-    for sym in &active_syms {
+    let mut trades = Vec::new();
+    for (idx, sym) in active_syms.iter().enumerate() {
         let spot_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Spot);
         let perp_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Perp);
         let perp_path = format!("/api/v1/perpetual/products/{}/orders", perp_code);
         let spot_extra = [
-            ("symbol", spot_code),
+            ("symbol", spot_code.clone()),
             ("type", "1".to_string()),
             ("count", "50".to_string()),
         ];
@@ -1599,9 +1751,49 @@ pub(crate) async fn pull_hotcoin_account_ledger(
                 &pp_val,
             ));
         }
+        if idx < 4 {
+            let spot_match_extra = [("symbol", spot_code), ("count", "50".to_string())];
+            let perp_fills_path = format!("/api/v1/perpetual/products/{}/fills", perp_code);
+            let (sp_tr, pp_tr) = tokio::join!(
+                hotcoin_get_json(
+                    client,
+                    spot_base,
+                    "api.hotcoinfin.com",
+                    "/v1/order/matchresults",
+                    InstrumentType::Spot,
+                    &spot_match_extra,
+                    &q.wallet,
+                ),
+                hotcoin_get_json(
+                    client,
+                    perp_base,
+                    "api-ct.hotcoin.fit",
+                    &perp_fills_path,
+                    InstrumentType::Perp,
+                    &[],
+                    &q.wallet,
+                ),
+            );
+            if let Ok(val) = sp_tr {
+                trades.extend(parse_hotcoin_trades_array(
+                    q.account_id,
+                    InstrumentType::Spot,
+                    sym,
+                    &val,
+                ));
+            }
+            if let Ok(val) = pp_tr {
+                trades.extend(parse_hotcoin_trades_array(
+                    q.account_id,
+                    InstrumentType::Perp,
+                    sym,
+                    &val,
+                ));
+            }
+        }
     }
 
-    Ok((positions, orders, Vec::new()))
+    Ok((positions, orders, trades))
 }
 
 #[cfg(test)]

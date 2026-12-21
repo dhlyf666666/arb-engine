@@ -1746,7 +1746,7 @@ impl ArbitrageEngine {
                     let spot_buy_fee_rate = if buy_leg.instrument == InstrumentType::Spot {
                         sys_cfg
                             .exchanges
-                            .taker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+                            .taker_fee_rate_for(buy_leg.exchange, &buy_leg.symbol, InstrumentType::Spot)
                     } else {
                         Decimal::ZERO
                     };

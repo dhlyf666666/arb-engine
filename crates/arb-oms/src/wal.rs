@@ -623,9 +623,9 @@ impl ExecutionCrashWal {
                 .map(|m| {
                     let cfg = m.get_arc();
                     if req.order_type == OrderType::PostOnly {
-                        cfg.exchanges.maker_fee_rate(req.exchange, req.instrument)
+                        cfg.exchanges.maker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
                     } else {
-                        cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
+                        cfg.exchanges.taker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
                     }
                 })
                 .unwrap_or(DEFAULT_SPOT_BUY_FEE_RATE)
@@ -1070,6 +1070,8 @@ mod tests {
                 filled_qty: filled,
                 avg_fill_price: dec!(95000),
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             })
         }
     }
@@ -1433,6 +1435,8 @@ mod tests {
                 filled_qty: dec!(1.0),
                 avg_fill_price: dec!(2000),
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             }),
             leg1_prog: None,
             unwinds_executed: Mutex::new(Vec::new()),

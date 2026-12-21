@@ -33,7 +33,9 @@ use crate::execution::venues::{
     extract_host_from_base_url, normalize_compact_quote_symbol, parse_json_decimal,
 };
 use crate::execution::ExchangeExecutor;
-pub use arb_types::{default_venue_fee_profile, DetectedAccountFeeProfile};
+pub use arb_types::{
+    default_venue_fee_profile, DetectedAccountFeeProfile, FeeRateOrigin, SymbolFeeOverride,
+};
 use crate::types::{
     to_exchange_symbol, ExchangeId, ExchangeSyncedPosition, InstrumentType, OrderRequest,
     OrderType, Side,
@@ -682,27 +684,231 @@ pub fn parse_bybit_fee_rate(val: &Value) -> (Option<Decimal>, Option<Decimal>) {
     (maker, taker)
 }
 
+/// 核心稳定币与三角桥接币对默认监控集（用于自动识别 Binance / Bybit / OKX 0 费率或异构费率币对）。
+const CORE_FEE_WATCH_SYMBOLS: &[&str] = &[
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "USDC/USDT",
+    "FDUSD/USDT",
+    "BTC/USDC",
+    "ETH/USDC",
+    "BTC/FDUSD",
+    "ETH/FDUSD",
+    "ETH/BTC",
+    "BNB/USDT",
+    "BNB/BTC",
+];
+const MAX_BINANCE_PERP_FEE_QUERIES: usize = 8;
+const MAX_OKX_ACTIVE_FEE_QUERIES: usize = 6;
+const MAX_BYBIT_SYMBOL_FEE_OVERRIDES: usize = 32;
+const OKX_FEE_QUERY_SPACING_MS: u64 = 450;
+
+fn build_fee_watch_symbols(hint_symbols: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(hint_symbols.len() + CORE_FEE_WATCH_SYMBOLS.len());
+    for raw in hint_symbols {
+        let up = raw.trim().to_ascii_uppercase();
+        if !up.is_empty() && !out.contains(&up) {
+            out.push(up);
+        }
+    }
+    for core in CORE_FEE_WATCH_SYMBOLS {
+        let up = (*core).to_string();
+        if !out.contains(&up) {
+            out.push(up);
+        }
+    }
+    out
+}
+
+fn push_symbol_override_if_distinct(
+    overrides: &mut Vec<SymbolFeeOverride>,
+    symbol: String,
+    instrument: InstrumentType,
+    maker_bps: Decimal,
+    taker_bps: Decimal,
+    base_maker_bps: Decimal,
+    base_taker_bps: Decimal,
+    now_ms: i64,
+) {
+    if maker_bps == base_maker_bps && taker_bps == base_taker_bps {
+        return;
+    }
+    if overrides
+        .iter()
+        .any(|o| o.instrument == instrument && o.symbol.eq_ignore_ascii_case(&symbol))
+    {
+        return;
+    }
+    overrides.push(SymbolFeeOverride {
+        symbol,
+        instrument,
+        maker_bps,
+        taker_bps,
+        origin: FeeRateOrigin::ExchangeApi,
+        updated_at_ms: now_ms,
+    });
+}
+
+/// 解析 Binance `/api/v3/account/commission?symbol=...` 响应中的现货基准费率与平台币（BNB）抵扣开关。
+pub fn parse_binance_spot_commission(val: &Value) -> (Option<Decimal>, Option<Decimal>, Option<bool>) {
+    let std_comm = val.get("standardCommission");
+    let maker = parse_opt_decimal(std_comm.and_then(|o| o.get("maker"))).map(rate_to_bps);
+    let taker = parse_opt_decimal(std_comm.and_then(|o| o.get("taker"))).map(rate_to_bps);
+    let bnb_discount = val
+        .get("discount")
+        .and_then(|d| d.get("enabledForAccount"))
+        .and_then(Value::as_bool);
+    (maker, taker, bnb_discount)
+}
+
+/// 解析 Binance `/sapi/v1/asset/tradeFee` 全量现货币对费率数组，提取目标监控集内与基准不同的币对覆盖项。
+pub fn parse_binance_trade_fee_list(
+    val: &Value,
+    watch_symbols: &[String],
+    base_maker_bps: Decimal,
+    base_taker_bps: Decimal,
+    now_ms: i64,
+) -> Vec<SymbolFeeOverride> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let raw_to_canonical: HashMap<String, String> = watch_symbols
+        .iter()
+        .map(|sym| (to_exchange_symbol(ExchangeId::Binance, sym, InstrumentType::Spot), sym.clone()))
+        .collect();
+    let mut overrides = Vec::new();
+    for item in items {
+        let Some(raw_sym) = item.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(canonical) = raw_to_canonical.get(raw_sym) else {
+            continue;
+        };
+        let (Some(m), Some(t)) = (
+            parse_opt_decimal(item.get("makerCommission")).map(rate_to_bps),
+            parse_opt_decimal(item.get("takerCommission")).map(rate_to_bps),
+        ) else {
+            continue;
+        };
+        push_symbol_override_if_distinct(
+            &mut overrides,
+            canonical.clone(),
+            InstrumentType::Spot,
+            m,
+            t,
+            base_maker_bps,
+            base_taker_bps,
+            now_ms,
+        );
+    }
+    overrides
+}
+
+/// 解析 Bybit `/v5/account/fee-rate?category=spot|linear` 全量币对列表：
+/// 以 `BTCUSDT`（缺失时取首项）为基准，并为监控集及 0 费率主流稳定币对生成异构覆盖项。
+pub fn parse_bybit_fee_rate_list(
+    val: &Value,
+    instrument: InstrumentType,
+    watch_symbols: &[String],
+    now_ms: i64,
+) -> (Option<(Decimal, Decimal)>, Vec<SymbolFeeOverride>) {
+    let Some(items) = val
+        .get("result")
+        .and_then(|r| r.get("list"))
+        .and_then(Value::as_array)
+    else {
+        return (None, Vec::new());
+    };
+    if items.is_empty() {
+        return (None, Vec::new());
+    }
+    let baseline_row = items
+        .iter()
+        .find(|item| {
+            item.get("symbol")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("BTCUSDT"))
+        })
+        .or_else(|| items.first());
+    let Some(base_item) = baseline_row else {
+        return (None, Vec::new());
+    };
+    let (Some(base_m), Some(base_t)) = (
+        parse_opt_decimal(base_item.get("makerFeeRate")).map(rate_to_bps),
+        parse_opt_decimal(base_item.get("takerFeeRate")).map(rate_to_bps),
+    ) else {
+        return (None, Vec::new());
+    };
+    let raw_to_canonical: HashMap<String, String> = watch_symbols
+        .iter()
+        .map(|sym| (to_exchange_symbol(ExchangeId::Bybit, sym, instrument), sym.clone()))
+        .collect();
+    let mut overrides = Vec::new();
+    for item in items {
+        if overrides.len() >= MAX_BYBIT_SYMBOL_FEE_OVERRIDES {
+            break;
+        }
+        let Some(raw_sym) = item.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        let (Some(m), Some(t)) = (
+            parse_opt_decimal(item.get("makerFeeRate")).map(rate_to_bps),
+            parse_opt_decimal(item.get("takerFeeRate")).map(rate_to_bps),
+        ) else {
+            continue;
+        };
+        let watched = raw_to_canonical.get(raw_sym).cloned();
+        let is_zero_fee_major = m.is_zero()
+            && t.is_zero()
+            && (raw_sym.ends_with("USDT") || raw_sym.ends_with("USDC"));
+        let canonical = match watched {
+            Some(c) => c,
+            None if is_zero_fee_major => normalize_compact_quote_symbol(raw_sym, "USDT"),
+            None => continue,
+        };
+        push_symbol_override_if_distinct(
+            &mut overrides,
+            canonical,
+            instrument,
+            m,
+            t,
+            base_m,
+            base_t,
+            now_ms,
+        );
+    }
+    (Some((base_m, base_t)), overrides)
+}
+
 /// 解析 Hyperliquid `POST /info {"type":"userFees"}` 响应中的现货与永续实际费率。
 pub fn parse_hyperliquid_user_fees(val: &Value) -> DetectedAccountFeeProfile {
     let mut profile = default_venue_fee_profile(ExchangeId::Hyperliquid);
-    let mut live = false;
+    let mut spot_live = false;
+    let mut perp_live = false;
     if let Some(d) = parse_opt_decimal(val.get("userAddRate")) {
         profile.perp_maker_bps = Some(rate_to_bps(d));
-        live = true;
+        perp_live = true;
     }
     if let Some(d) = parse_opt_decimal(val.get("userCrossRate")) {
         profile.perp_taker_bps = Some(rate_to_bps(d));
-        live = true;
+        perp_live = true;
     }
     if let Some(d) = parse_opt_decimal(val.get("userSpotAddRate")) {
         profile.spot_maker_bps = Some(rate_to_bps(d));
-        live = true;
+        spot_live = true;
     }
     if let Some(d) = parse_opt_decimal(val.get("userSpotCrossRate")) {
         profile.spot_taker_bps = Some(rate_to_bps(d));
-        live = true;
+        spot_live = true;
     }
-    if live {
+    if spot_live {
+        profile.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if perp_live {
+        profile.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if spot_live || perp_live {
         profile.source = "exchange_api".to_string();
     }
     profile
@@ -804,20 +1010,33 @@ async fn probe_binance_withdraw_flag(
         .unwrap_or(false)
 }
 
-/// 轻量拉取单个实盘/测试网账户的交易所实时 VIP 档位与四维手续费率（现货/永续 × Maker/Taker，单位 bps）。
+/// 轻量拉取单个实盘/测试网账户的交易所实时 VIP 档位与四维手续费率（不包含额外币对查询）。
 /// 网络超时或鉴权异常时返回 `None`（Fail-Closed 保留上一轮有效费率）。
 pub async fn fetch_exchange_account_fees(
     client: &Client,
     q: &WalletBalanceQuery<'_>,
 ) -> Option<DetectedAccountFeeProfile> {
+    fetch_exchange_account_fees_with_symbols(client, q, &[]).await
+}
+
+/// 结合活跃策略币对列表拉取账户基准费率与币对级精准覆盖项（支持 Binance / Bybit / OKX 异构币对与 0 费率稳定币识别）。
+/// 网络超时或鉴权异常时返回 `None`（Fail-Closed 保留上一轮有效费率）。
+pub async fn fetch_exchange_account_fees_with_symbols(
+    client: &Client,
+    q: &WalletBalanceQuery<'_>,
+    hint_symbols: &[String],
+) -> Option<DetectedAccountFeeProfile> {
     if q.api_key.trim().is_empty() && q.api_secret.trim().is_empty() {
         return None;
     }
+    let watch_symbols = build_fee_watch_symbols(hint_symbols);
     match q.exchange {
-        ExchangeId::Binance => fetch_binance_account_fees(client, q).await,
+        ExchangeId::Binance => {
+            fetch_binance_account_fees(client, q, hint_symbols, &watch_symbols).await
+        }
         ExchangeId::Hyperliquid => fetch_hyperliquid_account_fees(client, q).await,
-        ExchangeId::Okx => fetch_okx_account_fees(client, q).await,
-        ExchangeId::Bybit => fetch_bybit_account_fees(client, q).await,
+        ExchangeId::Okx => fetch_okx_account_fees(client, q, hint_symbols).await,
+        ExchangeId::Bybit => fetch_bybit_account_fees(client, q, &watch_symbols).await,
         ExchangeId::Astralx => fetch_astralx_account_fees(client, q).await,
         ExchangeId::Hotcoin => Some(default_venue_fee_profile(ExchangeId::Hotcoin)),
     }
@@ -826,6 +1045,8 @@ pub async fn fetch_exchange_account_fees(
 async fn fetch_binance_account_fees(
     client: &Client,
     q: &WalletBalanceQuery<'_>,
+    hint_symbols: &[String],
+    watch_symbols: &[String],
 ) -> Option<DetectedAccountFeeProfile> {
     let spot_base = if q.is_testnet {
         "https://testnet.binance.vision"
@@ -837,7 +1058,16 @@ async fn fetch_binance_account_fees(
     } else {
         "https://fapi.binance.com"
     };
-    let (spot_res, comm_res) = tokio::join!(
+    let now_ms = Utc::now().timestamp_millis();
+    let (spot_comm_res, spot_acc_res, perp_comm_res, perp_acc_res, trade_fee_res) = tokio::join!(
+        send_binance_signed_get_with_query(
+            client,
+            spot_base,
+            "/api/v3/account/commission",
+            "symbol=BTCUSDT",
+            q,
+            q.clock_offset_ms,
+        ),
         send_binance_signed_get_with_query(
             client,
             spot_base,
@@ -854,44 +1084,149 @@ async fn fetch_binance_account_fees(
             q,
             q.clock_offset_ms,
         ),
+        send_binance_signed_get(client, perp_base, "/fapi/v2/account", q, q.clock_offset_ms),
+        async {
+            if q.is_testnet {
+                None
+            } else {
+                send_binance_signed_get(
+                    client,
+                    spot_base,
+                    "/sapi/v1/asset/tradeFee",
+                    q,
+                    q.clock_offset_ms,
+                )
+                .await
+                .ok()
+            }
+        }
     );
     let mut fees = default_venue_fee_profile(ExchangeId::Binance);
-    let mut from_api = false;
-    if let Ok((st, body)) = spot_res {
+    let mut spot_from_api = false;
+    let mut perp_from_api = false;
+
+    if let Ok((st, body)) = spot_comm_res {
         if st.is_success() {
             if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                let (sm, st_fee) = parse_binance_spot_fees(&v);
+                let (sm, st_fee, bnb_disc) = parse_binance_spot_commission(&v);
                 if let Some(m) = sm {
                     fees.spot_maker_bps = Some(m);
-                    from_api = true;
+                    spot_from_api = true;
                 }
                 if let Some(tk) = st_fee {
                     fees.spot_taker_bps = Some(tk);
-                    from_api = true;
+                    spot_from_api = true;
+                }
+                if bnb_disc.is_some() {
+                    fees.platform_token_fee_discount = bnb_disc;
                 }
             }
         }
     }
-    if let Ok((st, body)) = comm_res {
+    if !spot_from_api {
+        if let Ok((st, body)) = spot_acc_res {
+            if st.is_success() {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    let (sm, st_fee) = parse_binance_spot_fees(&v);
+                    if let Some(m) = sm {
+                        fees.spot_maker_bps = Some(m);
+                        spot_from_api = true;
+                    }
+                    if let Some(tk) = st_fee {
+                        fees.spot_taker_bps = Some(tk);
+                        spot_from_api = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let perp_acct_json = perp_acc_res
+        .ok()
+        .filter(|(st, _)| st.is_success())
+        .and_then(|(_, b)| serde_json::from_str::<Value>(&b).ok());
+    if let Ok((st, body)) = perp_comm_res {
         if st.is_success() {
             if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                let (tier, pm, pt) = parse_binance_perp_commission(&v, None);
+                let (tier, pm, pt) = parse_binance_perp_commission(&v, perp_acct_json.as_ref());
                 if let Some(t) = tier {
                     fees.vip_tier = Some(t);
-                    from_api = true;
                 }
                 if let Some(m) = pm {
                     fees.perp_maker_bps = Some(m);
-                    from_api = true;
+                    perp_from_api = true;
                 }
                 if let Some(tk) = pt {
                     fees.perp_taker_bps = Some(tk);
-                    from_api = true;
+                    perp_from_api = true;
                 }
             }
         }
     }
-    if from_api {
+
+    if let Some((st, body)) = trade_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                let base_sm = fees.spot_maker_bps.unwrap_or(dec!(10.0));
+                let base_st = fees.spot_taker_bps.unwrap_or(dec!(10.0));
+                let spot_ovs =
+                    parse_binance_trade_fee_list(&v, watch_symbols, base_sm, base_st, now_ms);
+                fees.symbol_overrides.extend(spot_ovs);
+                spot_from_api = true;
+            }
+        }
+    }
+
+    if perp_from_api {
+        let base_pm = fees.perp_maker_bps.unwrap_or(dec!(2.0));
+        let base_pt = fees.perp_taker_bps.unwrap_or(dec!(5.0));
+        let extra_perp_syms: Vec<String> = hint_symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s != "BTC/USDT")
+            .take(MAX_BINANCE_PERP_FEE_QUERIES)
+            .collect();
+        for sym in extra_perp_syms {
+            let raw_sym = to_exchange_symbol(ExchangeId::Binance, &sym, InstrumentType::Perp);
+            let query = format!("symbol={}", raw_sym);
+            if let Ok((st, body)) = send_binance_signed_get_with_query(
+                client,
+                perp_base,
+                "/fapi/v1/commissionRate",
+                &query,
+                q,
+                q.clock_offset_ms,
+            )
+            .await
+            {
+                if st.is_success() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        let (_, pm_opt, pt_opt) = parse_binance_perp_commission(&v, None);
+                        if let (Some(pm), Some(pt)) = (pm_opt, pt_opt) {
+                            push_symbol_override_if_distinct(
+                                &mut fees.symbol_overrides,
+                                sym,
+                                InstrumentType::Perp,
+                                pm,
+                                pt,
+                                base_pm,
+                                base_pt,
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if spot_from_api {
+        fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if perp_from_api {
+        fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if spot_from_api || perp_from_api {
         fees.source = "exchange_api".to_string();
         Some(fees)
     } else {
@@ -934,8 +1269,10 @@ async fn fetch_hyperliquid_account_fees(
 async fn fetch_okx_account_fees(
     client: &Client,
     q: &WalletBalanceQuery<'_>,
+    hint_symbols: &[String],
 ) -> Option<DetectedAccountFeeProfile> {
-    let (spot_fee_res, perp_fee_res) = tokio::join!(
+    let now_ms = Utc::now().timestamp_millis();
+    let (spot_fee_res, perp_fee_res, usdc_fee_res) = tokio::join!(
         send_okx_signed_get(
             client,
             "/api/v5/account/trade-fee?instType=SPOT&instId=BTC-USDT",
@@ -946,24 +1283,30 @@ async fn fetch_okx_account_fees(
             "/api/v5/account/trade-fee?instType=SWAP&instFamily=BTC-USDT",
             q,
         ),
+        send_okx_signed_get(
+            client,
+            "/api/v5/account/trade-fee?instType=SPOT&instId=USDC-USDT",
+            q,
+        ),
     );
     let mut fees = default_venue_fee_profile(ExchangeId::Okx);
-    let mut from_api = false;
+    let mut spot_from_api = false;
+    let mut perp_from_api = false;
     if let Ok((st, b)) = spot_fee_res {
         if st.is_success() {
             if let Ok(v) = serde_json::from_str::<Value>(&b) {
                 let (tier, sm, st_fee) = parse_okx_trade_fee(&v);
                 if let Some(t) = tier {
                     fees.vip_tier = Some(t);
-                    from_api = true;
+                    spot_from_api = true;
                 }
                 if let Some(m) = sm {
                     fees.spot_maker_bps = Some(m);
-                    from_api = true;
+                    spot_from_api = true;
                 }
                 if let Some(tk) = st_fee {
                     fees.spot_taker_bps = Some(tk);
-                    from_api = true;
+                    spot_from_api = true;
                 }
             }
         }
@@ -974,20 +1317,106 @@ async fn fetch_okx_account_fees(
                 let (tier, pm, pt) = parse_okx_trade_fee(&v);
                 if let Some(t) = tier {
                     fees.vip_tier = Some(t);
-                    from_api = true;
+                    perp_from_api = true;
                 }
                 if let Some(m) = pm {
                     fees.perp_maker_bps = Some(m);
-                    from_api = true;
+                    perp_from_api = true;
                 }
                 if let Some(tk) = pt {
                     fees.perp_taker_bps = Some(tk);
-                    from_api = true;
+                    perp_from_api = true;
                 }
             }
         }
     }
-    if from_api {
+    let base_sm = fees.spot_maker_bps.unwrap_or(dec!(8.0));
+    let base_st = fees.spot_taker_bps.unwrap_or(dec!(10.0));
+    let base_pm = fees.perp_maker_bps.unwrap_or(dec!(2.0));
+    let base_pt = fees.perp_taker_bps.unwrap_or(dec!(5.0));
+
+    if let Ok((st, b)) = usdc_fee_res {
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let (_, m_opt, t_opt) = parse_okx_trade_fee(&v);
+                if let (Some(m), Some(t)) = (m_opt, t_opt) {
+                    push_symbol_override_if_distinct(
+                        &mut fees.symbol_overrides,
+                        "USDC/USDT".to_string(),
+                        InstrumentType::Spot,
+                        m,
+                        t,
+                        base_sm,
+                        base_st,
+                        now_ms,
+                    );
+                }
+            }
+        }
+    }
+
+    let extra_syms: Vec<String> = hint_symbols
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s != "BTC/USDT" && s != "USDC/USDT")
+        .take(MAX_OKX_ACTIVE_FEE_QUERIES)
+        .collect();
+    for sym in extra_syms {
+        tokio::time::sleep(std::time::Duration::from_millis(OKX_FEE_QUERY_SPACING_MS)).await;
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, &sym, InstrumentType::Spot);
+        let spot_path = format!("/api/v5/account/trade-fee?instType=SPOT&instId={}", inst_id);
+        let swap_path = format!("/api/v5/account/trade-fee?instType=SWAP&instFamily={}", inst_id);
+        let (sp_res, sw_res) = tokio::join!(
+            send_okx_signed_get(client, &spot_path, q),
+            send_okx_signed_get(client, &swap_path, q),
+        );
+        if let Ok((st, b)) = sp_res {
+            if st.is_success() {
+                if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                    let (_, m_opt, t_opt) = parse_okx_trade_fee(&v);
+                    if let (Some(m), Some(t)) = (m_opt, t_opt) {
+                        push_symbol_override_if_distinct(
+                            &mut fees.symbol_overrides,
+                            sym.clone(),
+                            InstrumentType::Spot,
+                            m,
+                            t,
+                            base_sm,
+                            base_st,
+                            now_ms,
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok((st, b)) = sw_res {
+            if st.is_success() {
+                if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                    let (_, m_opt, t_opt) = parse_okx_trade_fee(&v);
+                    if let (Some(m), Some(t)) = (m_opt, t_opt) {
+                        push_symbol_override_if_distinct(
+                            &mut fees.symbol_overrides,
+                            sym.clone(),
+                            InstrumentType::Perp,
+                            m,
+                            t,
+                            base_pm,
+                            base_pt,
+                            now_ms,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if spot_from_api {
+        fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if perp_from_api {
+        fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if spot_from_api || perp_from_api {
         fees.source = "exchange_api".to_string();
         Some(fees)
     } else {
@@ -998,61 +1427,68 @@ async fn fetch_okx_account_fees(
 async fn fetch_bybit_account_fees(
     client: &Client,
     q: &WalletBalanceQuery<'_>,
+    watch_symbols: &[String],
 ) -> Option<DetectedAccountFeeProfile> {
     let base = if q.is_testnet {
         "https://api-testnet.bybit.com"
     } else {
         "https://api.bybit.com"
     };
+    let now_ms = Utc::now().timestamp_millis();
     let (spot_fee_res, perp_fee_res) = tokio::join!(
         send_bybit_signed_get(
             client,
             base,
             "/v5/account/fee-rate",
-            "category=spot&symbol=BTCUSDT",
+            "category=spot",
             q,
         ),
         send_bybit_signed_get(
             client,
             base,
             "/v5/account/fee-rate",
-            "category=linear&symbol=BTCUSDT",
+            "category=linear",
             q,
         ),
     );
     let mut fees = default_venue_fee_profile(ExchangeId::Bybit);
-    let mut from_api = false;
+    let mut spot_from_api = false;
+    let mut perp_from_api = false;
     if let Ok((st, b)) = spot_fee_res {
         if st.is_success() {
             if let Ok(v) = serde_json::from_str::<Value>(&b) {
-                let (sm, st_fee) = parse_bybit_fee_rate(&v);
-                if let Some(m) = sm {
+                let (base_opt, ovs) =
+                    parse_bybit_fee_rate_list(&v, InstrumentType::Spot, watch_symbols, now_ms);
+                if let Some((m, tk)) = base_opt {
                     fees.spot_maker_bps = Some(m);
-                    from_api = true;
-                }
-                if let Some(tk) = st_fee {
                     fees.spot_taker_bps = Some(tk);
-                    from_api = true;
+                    spot_from_api = true;
                 }
+                fees.symbol_overrides.extend(ovs);
             }
         }
     }
     if let Ok((st, b)) = perp_fee_res {
         if st.is_success() {
             if let Ok(v) = serde_json::from_str::<Value>(&b) {
-                let (pm, pt) = parse_bybit_fee_rate(&v);
-                if let Some(m) = pm {
+                let (base_opt, ovs) =
+                    parse_bybit_fee_rate_list(&v, InstrumentType::Perp, watch_symbols, now_ms);
+                if let Some((m, tk)) = base_opt {
                     fees.perp_maker_bps = Some(m);
-                    from_api = true;
-                }
-                if let Some(tk) = pt {
                     fees.perp_taker_bps = Some(tk);
-                    from_api = true;
+                    perp_from_api = true;
                 }
+                fees.symbol_overrides.extend(ovs);
             }
         }
     }
-    if from_api {
+    if spot_from_api {
+        fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if perp_from_api {
+        fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if spot_from_api || perp_from_api {
         fees.source = "exchange_api".to_string();
         Some(fees)
     } else {
@@ -1086,16 +1522,17 @@ async fn fetch_astralx_account_fees(
     }
     let val = resp.json::<Value>().await.ok()?;
     let mut fees = default_venue_fee_profile(ExchangeId::Astralx);
-    let mut from_api = false;
+    let mut spot_from_api = false;
     if let Some(m) = parse_opt_decimal(val.get("makerCommission")) {
         fees.spot_maker_bps = Some(rate_to_bps(m));
-        from_api = true;
+        spot_from_api = true;
     }
     if let Some(tk) = parse_opt_decimal(val.get("takerCommission")) {
         fees.spot_taker_bps = Some(rate_to_bps(tk));
-        from_api = true;
+        spot_from_api = true;
     }
-    if from_api {
+    if spot_from_api {
+        fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
         fees.source = "exchange_api".to_string();
         Some(fees)
     } else {
@@ -1135,7 +1572,8 @@ async fn verify_binance_credentials(
 
     let mut balances = HashMap::new();
     let mut fees = default_venue_fee_profile(ExchangeId::Binance);
-    let mut fees_from_api = false;
+    let mut spot_fees_from_api = false;
+    let mut perp_fees_from_api = false;
     let spot_is_err = spot_res.is_err();
     let perp_is_err = perp_res.is_err();
     let (spot_ready, spot_note) = match spot_res {
@@ -1145,11 +1583,11 @@ async fn verify_binance_credentials(
                 let (sm, st_fee) = parse_binance_spot_fees(&v);
                 if let Some(m) = sm {
                     fees.spot_maker_bps = Some(m);
-                    fees_from_api = true;
+                    spot_fees_from_api = true;
                 }
                 if let Some(tk) = st_fee {
                     fees.spot_taker_bps = Some(tk);
-                    fees_from_api = true;
+                    spot_fees_from_api = true;
                 }
             }
             (true, "现货权限正常".to_string())
@@ -1184,21 +1622,26 @@ async fn verify_binance_credentials(
                     let (tier, pm, pt) = parse_binance_perp_commission(&v, None);
                     if let Some(t) = tier {
                         fees.vip_tier = Some(t);
-                        fees_from_api = true;
                     }
                     if let Some(m) = pm {
                         fees.perp_maker_bps = Some(m);
-                        fees_from_api = true;
+                        perp_fees_from_api = true;
                     }
                     if let Some(tk) = pt {
                         fees.perp_taker_bps = Some(tk);
-                        fees_from_api = true;
+                        perp_fees_from_api = true;
                     }
                 }
             }
         }
     }
-    if fees_from_api {
+    if spot_fees_from_api {
+        fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if perp_fees_from_api {
+        fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+    }
+    if spot_fees_from_api || perp_fees_from_api {
         fees.source = "exchange_api".to_string();
     }
 
@@ -1421,22 +1864,23 @@ async fn verify_okx_credentials(
                     ),
                 );
                 let mut fees = default_venue_fee_profile(ExchangeId::Okx);
-                let mut fees_from_api = false;
+                let mut spot_fees_from_api = false;
+                let mut perp_fees_from_api = false;
                 if let Ok((st, b)) = spot_fee_res {
                     if st.is_success() {
                         if let Ok(v) = serde_json::from_str::<Value>(&b) {
                             let (tier, sm, st_fee) = parse_okx_trade_fee(&v);
                             if let Some(t) = tier {
                                 fees.vip_tier = Some(t);
-                                fees_from_api = true;
+                                spot_fees_from_api = true;
                             }
                             if let Some(m) = sm {
                                 fees.spot_maker_bps = Some(m);
-                                fees_from_api = true;
+                                spot_fees_from_api = true;
                             }
                             if let Some(tk) = st_fee {
                                 fees.spot_taker_bps = Some(tk);
-                                fees_from_api = true;
+                                spot_fees_from_api = true;
                             }
                         }
                     }
@@ -1447,20 +1891,26 @@ async fn verify_okx_credentials(
                             let (tier, pm, pt) = parse_okx_trade_fee(&v);
                             if let Some(t) = tier {
                                 fees.vip_tier = Some(t);
-                                fees_from_api = true;
+                                perp_fees_from_api = true;
                             }
                             if let Some(m) = pm {
                                 fees.perp_maker_bps = Some(m);
-                                fees_from_api = true;
+                                perp_fees_from_api = true;
                             }
                             if let Some(tk) = pt {
                                 fees.perp_taker_bps = Some(tk);
-                                fees_from_api = true;
+                                perp_fees_from_api = true;
                             }
                         }
                     }
                 }
-                if fees_from_api {
+                if spot_fees_from_api {
+                    fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+                }
+                if perp_fees_from_api {
+                    fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+                }
+                if spot_fees_from_api || perp_fees_from_api {
                     fees.source = "exchange_api".to_string();
                 }
                 let bal_summary = format_verified_balance_summary(&balances);
@@ -1575,18 +2025,19 @@ async fn verify_bybit_credentials(
                     ),
                 );
                 let mut fees = default_venue_fee_profile(ExchangeId::Bybit);
-                let mut fees_from_api = false;
+                let mut spot_fees_from_api = false;
+                let mut perp_fees_from_api = false;
                 if let Ok((st, b)) = spot_fee_res {
                     if st.is_success() {
                         if let Ok(v) = serde_json::from_str::<Value>(&b) {
                             let (sm, st_fee) = parse_bybit_fee_rate(&v);
                             if let Some(m) = sm {
                                 fees.spot_maker_bps = Some(m);
-                                fees_from_api = true;
+                                spot_fees_from_api = true;
                             }
                             if let Some(tk) = st_fee {
                                 fees.spot_taker_bps = Some(tk);
-                                fees_from_api = true;
+                                spot_fees_from_api = true;
                             }
                         }
                     }
@@ -1597,16 +2048,22 @@ async fn verify_bybit_credentials(
                             let (pm, pt) = parse_bybit_fee_rate(&v);
                             if let Some(m) = pm {
                                 fees.perp_maker_bps = Some(m);
-                                fees_from_api = true;
+                                perp_fees_from_api = true;
                             }
                             if let Some(tk) = pt {
                                 fees.perp_taker_bps = Some(tk);
-                                fees_from_api = true;
+                                perp_fees_from_api = true;
                             }
                         }
                     }
                 }
-                if fees_from_api {
+                if spot_fees_from_api {
+                    fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+                }
+                if perp_fees_from_api {
+                    fees.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+                }
+                if spot_fees_from_api || perp_fees_from_api {
                     fees.source = "exchange_api".to_string();
                 }
                 let bal_summary = format_verified_balance_summary(&balances);
@@ -1684,16 +2141,17 @@ async fn verify_astralx_credentials(
         if let Ok(balances) = parse_astralx_balances(&val) {
             if status.is_success() {
                 let mut fees = default_venue_fee_profile(ExchangeId::Astralx);
-                let mut fees_from_api = false;
+                let mut spot_fees_from_api = false;
                 if let Some(m) = parse_opt_decimal(val.get("makerCommission")) {
                     fees.spot_maker_bps = Some(rate_to_bps(m));
-                    fees_from_api = true;
+                    spot_fees_from_api = true;
                 }
                 if let Some(tk) = parse_opt_decimal(val.get("takerCommission")) {
                     fees.spot_taker_bps = Some(rate_to_bps(tk));
-                    fees_from_api = true;
+                    spot_fees_from_api = true;
                 }
-                if fees_from_api {
+                if spot_fees_from_api {
+                    fees.spot_fee_origin = FeeRateOrigin::ExchangeApi;
                     fees.source = "exchange_api".to_string();
                 }
                 let bal_summary = format_verified_balance_summary(&balances);
@@ -2728,20 +3186,20 @@ async fn flatten_hyperliquid_perps(
                 )
                 .await;
             match place_res {
-                Ok((_, filled_qty, _)) if filled_qty > Decimal::ZERO => {
+                Ok(fill) if fill.filled_qty > Decimal::ZERO => {
                     report.hyperliquid_closed += 1;
                     report.closed_orders.push(format!(
                         "Hyperliquid({}) {} {:?} {}",
                         acc.account_id,
                         coin,
                         side,
-                        filled_qty.normalize()
+                        fill.filled_qty.normalize()
                     ));
                 }
-                Ok((oid, _, _)) => {
+                Ok(fill) => {
                     report.errors.push(format!(
                         "Hyperliquid({}) 平仓 {} 零成交未撮合 (oid={})",
-                        acc.account_id, coin, oid
+                        acc.account_id, coin, fill.exchange_order_id
                     ));
                 }
                 Err(e) => {

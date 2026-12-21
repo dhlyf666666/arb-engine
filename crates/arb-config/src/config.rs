@@ -436,6 +436,8 @@ fn default_astralx_endpoint() -> ExchangeEndpointConfig {
         perp_maker_fee_bps: Some(dec!(2.0)),
         taker_fee_bps: dec!(10.0),
         perp_taker_fee_bps: dec!(5.0),
+        spot_symbol_fees: HashMap::new(),
+        perp_symbol_fees: HashMap::new(),
     }
 }
 
@@ -447,10 +449,12 @@ fn default_hotcoin_endpoint() -> ExchangeEndpointConfig {
         perp_ws_url: "wss://wss-ct.hotcoin.fit".to_string(),
         spot_rest_url: "https://api.hotcoinfin.com".to_string(),
         perp_rest_url: "https://api-ct.hotcoin.fit".to_string(),
-        maker_fee_bps: dec!(10.0),
+        maker_fee_bps: dec!(20.0),
         perp_maker_fee_bps: Some(dec!(2.0)),
         taker_fee_bps: dec!(20.0),
         perp_taker_fee_bps: dec!(6.0),
+        spot_symbol_fees: HashMap::new(),
+        perp_symbol_fees: HashMap::new(),
     }
 }
 
@@ -466,6 +470,8 @@ pub fn default_hyperliquid_endpoint() -> ExchangeEndpointConfig {
         perp_maker_fee_bps: Some(dec!(1.5)),
         taker_fee_bps: dec!(7.0),
         perp_taker_fee_bps: dec!(4.5),
+        spot_symbol_fees: HashMap::new(),
+        perp_symbol_fees: HashMap::new(),
     }
 }
 
@@ -535,6 +541,32 @@ impl ExchangesConfig {
         }
     }
 
+    /// 零堆分配单币对精准手续费基点（bps）查询：优先匹配 `spot_symbol_fees` / `perp_symbol_fees`，未命中回退 `fee_bps` 基准。
+    pub fn fee_bps_for(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+        is_maker: bool,
+    ) -> Decimal {
+        let cfg = self.get(exchange);
+        let map = match instrument {
+            InstrumentType::Spot => &cfg.spot_symbol_fees,
+            InstrumentType::Perp => &cfg.perp_symbol_fees,
+        };
+        if !map.is_empty() {
+            let entry = if symbol.bytes().any(|b| b.is_ascii_lowercase()) {
+                map.get(&symbol.to_ascii_uppercase())
+            } else {
+                map.get(symbol)
+            };
+            if let Some(&(maker_bps, taker_bps)) = entry {
+                return if is_maker { maker_bps } else { taker_bps };
+            }
+        }
+        self.fee_bps(exchange, instrument, is_maker)
+    }
+
     pub fn taker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
         self.fee_bps(exchange, instrument, false) / dec!(10000)
     }
@@ -542,6 +574,26 @@ impl ExchangesConfig {
     /// 计算指定交易所与市场类型的被动做市（Post-Only Maker）手续费率（复用 `fee_bps` 单一事实源）。
     pub fn maker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
         self.fee_bps(exchange, instrument, true) / dec!(10000)
+    }
+
+    /// 计算指定交易所、交易对与市场类型的吃单（Taker）手续费率（复用 `fee_bps_for` 单一事实源）。
+    pub fn taker_fee_rate_for(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Decimal {
+        self.fee_bps_for(exchange, symbol, instrument, false) / dec!(10000)
+    }
+
+    /// 计算指定交易所、交易对与市场类型的挂单（Post-Only Maker）手续费率（复用 `fee_bps_for` 单一事实源）。
+    pub fn maker_fee_rate_for(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Decimal {
+        self.fee_bps_for(exchange, symbol, instrument, true) / dec!(10000)
     }
 }
 
@@ -557,6 +609,63 @@ pub struct ExchangeEndpointConfig {
     pub perp_maker_fee_bps: Option<Decimal>,
     pub taker_fee_bps: Decimal,
     pub perp_taker_fee_bps: Decimal,
+    /// 运行期现货单币对精准/成交校准费率映射（大写 `"BASE/QUOTE" -> (maker_bps, taker_bps)`）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub spot_symbol_fees: HashMap<String, (Decimal, Decimal)>,
+    /// 运行期永续单币对精准/成交校准费率映射（大写 `"BASE/QUOTE" -> (maker_bps, taker_bps)`）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub perp_symbol_fees: HashMap<String, (Decimal, Decimal)>,
+}
+
+impl ExchangeEndpointConfig {
+    /// 全量替换当前交易所的运行期币对级精准费率映射表（统一规范化为大写 `"BASE/QUOTE"`）。
+    pub fn set_symbol_overrides(&mut self, overrides: &[crate::types::SymbolFeeOverride]) {
+        self.spot_symbol_fees.clear();
+        self.perp_symbol_fees.clear();
+        for item in overrides {
+            let key = item.symbol.trim().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            let pair = (item.maker_bps, item.taker_bps);
+            match item.instrument {
+                InstrumentType::Spot => {
+                    self.spot_symbol_fees.insert(key, pair);
+                }
+                InstrumentType::Perp => {
+                    self.perp_symbol_fees.insert(key, pair);
+                }
+            }
+        }
+    }
+
+    /// 判断当前运行期币对级费率映射表是否与传入覆盖切片完全一致。
+    pub fn matches_symbol_overrides(&self, overrides: &[crate::types::SymbolFeeOverride]) -> bool {
+        let mut spot_cnt = 0usize;
+        let mut perp_cnt = 0usize;
+        for item in overrides {
+            let key = item.symbol.trim().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            let pair = (item.maker_bps, item.taker_bps);
+            match item.instrument {
+                InstrumentType::Spot => {
+                    spot_cnt += 1;
+                    if self.spot_symbol_fees.get(&key) != Some(&pair) {
+                        return false;
+                    }
+                }
+                InstrumentType::Perp => {
+                    perp_cnt += 1;
+                    if self.perp_symbol_fees.get(&key) != Some(&pair) {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.spot_symbol_fees.len() == spot_cnt && self.perp_symbol_fees.len() == perp_cnt
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

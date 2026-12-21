@@ -1623,7 +1623,10 @@ fn quote_hyperliquid_cascade_leg(
     if !hl_cfg.enabled {
         return None;
     }
-    let hl_fee = hl_cfg.perp_taker_fee_bps.to_f32().unwrap_or(4.5);
+    let hl_fee = exchanges
+        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
+        .to_f32()
+        .unwrap_or(4.5);
     quote_venue_perp_leg_strict(
         ExchangeId::Hyperliquid,
         &s.symbol,
@@ -1672,8 +1675,7 @@ fn select_fx_aware_exec_venue(
         return primary_quote;
     }
     let hl_fee = exchanges
-        .get(ExchangeId::Hyperliquid)
-        .perp_taker_fee_bps
+        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
         .to_f32()
         .unwrap_or(4.5);
     let Some(hl_quote) = quote_venue_perp_leg_strict(
@@ -1717,8 +1719,7 @@ fn quote_hyperliquid_laggard_perp_leg(
         return None;
     }
     let hl_fee = exchanges
-        .get(ExchangeId::Hyperliquid)
-        .perp_taker_fee_bps
+        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
         .to_f32()
         .unwrap_or(4.5);
     quote_venue_perp_leg_strict(
@@ -2183,6 +2184,7 @@ mod tests {
             best_bid: 5.000,
             best_ask: 5.001,
             mid_price_usd: 5.0005,
+            perp_maker_fee_bps: 1.5,
             perp_taker_fee_bps: 4.0,
             spread_bps: 2.0,
             obi_top1: 0.0,
@@ -2282,6 +2284,7 @@ mod tests {
             best_bid: 5.672,
             best_ask: 5.673,
             mid_price_usd: 5.6725,
+            perp_maker_fee_bps: 1.5,
             perp_taker_fee_bps: 4.0,
             spread_bps: 1.8,
             obi_top1: -0.3,

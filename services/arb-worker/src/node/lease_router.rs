@@ -196,17 +196,27 @@ impl WorkerExecutionNode {
         *self.account_fee_overrides.write() = map;
     }
 
-    /// 查询单腿在目标子账户 VIP 覆盖或全局交易所配置下的真实费率（bps）。
+    /// 查询单腿在目标子账户「币对精准覆盖 -> 账户四维基准」或全局交易所「币对精准覆盖 -> 四维基准」下的真实费率（bps）。
     pub fn effective_leg_fee_bps(
         &self,
         account_id: Option<&str>,
         exchange: ExchangeId,
+        symbol: &str,
         instrument: InstrumentType,
         is_maker: bool,
     ) -> Decimal {
         if let Some(acc) = account_id.filter(|s| !s.trim().is_empty()) {
             let key = (acc.trim().to_lowercase(), exchange);
             if let Some(ov) = self.account_fee_overrides.read().get(&key) {
+                if let Some(sym_ov) = ov.symbol_overrides.iter().find(|item| {
+                    item.instrument == instrument && item.symbol.eq_ignore_ascii_case(symbol)
+                }) {
+                    return if is_maker {
+                        sym_ov.maker_bps
+                    } else {
+                        sym_ov.taker_bps
+                    };
+                }
                 let candidate = match (instrument, is_maker) {
                     (InstrumentType::Spot, true) => ov.spot_maker_bps,
                     (InstrumentType::Spot, false) => ov.spot_taker_bps,
@@ -218,12 +228,10 @@ impl WorkerExecutionNode {
                 }
             }
         }
-        let ex_cfg = &self.config_mgr.get_arc().exchanges;
-        if is_maker {
-            ex_cfg.maker_fee_rate(exchange, instrument) * dec!(10000)
-        } else {
-            ex_cfg.taker_fee_rate(exchange, instrument) * dec!(10000)
-        }
+        self.config_mgr
+            .get_arc()
+            .exchanges
+            .fee_bps_for(exchange, symbol, instrument, is_maker)
     }
 
     /// 同步控制面账户池为各策略分配的 `"exchange:symbol" -> "account_id"` 路由映射。

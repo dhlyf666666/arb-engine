@@ -20,7 +20,7 @@ use crate::execution::venues::hyperliquid_signer::{
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_positive_balance, parse_json_decimal, quantize_down_to_step, quantize_price_to_tick,
-    send_order_http, VenueOrderResult, VenuePlaceError,
+    send_order_http, VenueOrderFill, VenueOrderResult, VenuePlaceError,
 };
 use crate::market::store::MarketStore;
 use crate::types::{
@@ -488,7 +488,7 @@ pub async fn place_hyperliquid_order(
                 hyperliquid_order_lifecycle(client, vault, cfg, req, &oid_str, false).await
             {
                 if prog.is_terminal {
-                    return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                    return Ok(VenueOrderFill::from_progress(prog));
                 }
             }
             return Err(VenuePlaceError::ambiguous(anyhow!(
@@ -512,6 +512,7 @@ pub async fn place_hyperliquid_order(
         rounded_px,
         req.order_type == OrderType::PostOnly,
     )
+    .map(|(oid, qty, px)| VenueOrderFill::new(oid, qty, px))
     .map_err(VenuePlaceError::rejected)
 }
 
@@ -571,6 +572,8 @@ pub fn parse_hyperliquid_order_status_progress(
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: cancel_confirmed,
+            reported_fee: None,
+            reported_fee_asset: None,
         };
     }
     let ord_wrap = &resp["order"];
@@ -581,6 +584,8 @@ pub fn parse_hyperliquid_order_status_progress(
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: false,
+            reported_fee: None,
+            reported_fee_asset: None,
         };
     }
 
@@ -627,6 +632,8 @@ pub fn parse_hyperliquid_order_status_progress(
         filled_qty: filled_qty.normalize(),
         avg_fill_price: px,
         is_terminal,
+        reported_fee: None,
+        reported_fee_asset: None,
     }
 }
 
@@ -807,6 +814,8 @@ pub async fn reconcile_hyperliquid_recent_order(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: !within_l1_lag,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         if top == "order" {
@@ -955,6 +964,8 @@ fn summarize_exact_cloid_fills(arr: &[Value], cloid: &str) -> Option<MakerOrderP
         filled_qty: total_sz.normalize(),
         avg_fill_price: avg_px,
         is_terminal: true,
+        reported_fee: None,
+        reported_fee_asset: None,
     })
 }
 

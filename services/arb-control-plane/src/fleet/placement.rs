@@ -1066,6 +1066,7 @@ impl ClusterFleetCoordinator {
                             spot_taker_bps: acc.spot_taker_bps,
                             perp_maker_bps: acc.perp_maker_bps,
                             perp_taker_bps: acc.perp_taker_bps,
+                            symbol_overrides: acc.symbol_fee_overrides,
                         }
                     } else {
                         crate::types::VenueFeeSchedule {
@@ -1074,6 +1075,7 @@ impl ClusterFleetCoordinator {
                             spot_taker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Spot, false),
                             perp_maker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Perp, true),
                             perp_taker_bps: cfg.exchanges.fee_bps(ex, crate::types::InstrumentType::Perp, false),
+                            symbol_overrides: Vec::new(),
                         }
                     }
                 })
@@ -1209,6 +1211,7 @@ impl ClusterFleetCoordinator {
                 spot_taker_bps: Some(acc.spot_taker_bps),
                 perp_maker_bps: Some(acc.perp_maker_bps),
                 perp_taker_bps: Some(acc.perp_taker_bps),
+                symbol_overrides: acc.symbol_fee_overrides.clone(),
             });
 
             let mut spot_map = BTreeMap::new();

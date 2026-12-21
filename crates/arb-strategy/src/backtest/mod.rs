@@ -3044,7 +3044,7 @@ impl<'a> ReplayCostContext<'a> {
         Some(match order_type {
             arb_types::OrderType::PostOnly => sys_cfg
                 .exchanges
-                .maker_fee_rate(leg.exchange, leg.instrument),
+                .maker_fee_rate_for(leg.exchange, &leg.symbol, leg.instrument),
             arb_types::OrderType::IocLimit | arb_types::OrderType::Market => {
                 taker_fee_rate_for_leg(sys_cfg, leg)
             }
@@ -4120,7 +4120,7 @@ fn next_canonical_settlement_ms(ts_ms: i64, cycle_ms: i64) -> i64 {
 fn taker_fee_rate_for_leg(sys_cfg: &SystemConfig, leg: &PlannedLeg) -> Decimal {
     sys_cfg
         .exchanges
-        .taker_fee_rate(leg.exchange, leg.instrument)
+        .taker_fee_rate_for(leg.exchange, &leg.symbol, leg.instrument)
 }
 
 /// 严格故障闭合解析计价币兑美元实时汇率：非 USDT 计价币缺失有效汇率时返回 `None`，严禁静默回退 `1.0`。

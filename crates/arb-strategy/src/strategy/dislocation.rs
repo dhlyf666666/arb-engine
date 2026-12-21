@@ -112,14 +112,12 @@ fn compute_dislocation_round_trip_friction_bps(
     hedge_book: &OrderBookSnapshot,
     lot_rounding_drag_bps: Decimal,
 ) -> Decimal {
-    let target_fee = match ctx.target_inst {
-        InstrumentType::Perp => ctx.exchanges.get(ctx.target_ex).perp_taker_fee_bps,
-        InstrumentType::Spot => ctx.exchanges.get(ctx.target_ex).taker_fee_bps,
-    };
-    let anchor_fee = match hedge_inst {
-        InstrumentType::Perp => ctx.exchanges.get(ctx.primary_anchor).perp_taker_fee_bps,
-        InstrumentType::Spot => ctx.exchanges.get(ctx.primary_anchor).taker_fee_bps,
-    };
+    let target_fee = ctx
+        .exchanges
+        .fee_bps_for(ctx.target_ex, ctx.symbol, ctx.target_inst, false);
+    let anchor_fee = ctx
+        .exchanges
+        .fee_bps_for(ctx.primary_anchor, ctx.symbol, hedge_inst, false);
     let open_and_close_fees = (target_fee + anchor_fee) * dec!(2);
     let target_sp = ctx
         .target_book
@@ -213,7 +211,9 @@ impl DislocationWickSniperStrategy {
         let (hedge_inst, hedge_book, _) = Self::select_anchor_sell_hedge(ctx, probe_buy.base_qty)?;
         let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst)?;
         let anchor_spec = ctx.spec(ctx.primary_anchor, hedge_inst)?;
-        let buy_fee_rate = ctx.exchanges.taker_fee_rate(ctx.target_ex, ctx.target_inst);
+        let buy_fee_rate =
+            ctx.exchanges
+                .taker_fee_rate_for(ctx.target_ex, ctx.symbol, ctx.target_inst);
         let sized = compute_matched_dual_leg_sizing(
             probe_buy.base_qty,
             ctx.target_inst,
@@ -377,7 +377,9 @@ impl DislocationWickSniperStrategy {
         let (buy_inst, hedge_book, _) = Self::select_anchor_buy_hedge(ctx, raw_approx_qty)?;
         let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst)?;
         let anchor_spec = ctx.spec(ctx.primary_anchor, buy_inst)?;
-        let anchor_buy_fee_rate = ctx.exchanges.taker_fee_rate(ctx.primary_anchor, buy_inst);
+        let anchor_buy_fee_rate =
+            ctx.exchanges
+                .taker_fee_rate_for(ctx.primary_anchor, ctx.symbol, buy_inst);
         let sized = compute_matched_dual_leg_sizing(
             raw_approx_qty,
             buy_inst,

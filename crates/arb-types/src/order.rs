@@ -66,6 +66,12 @@ pub struct MakerOrderProgress {
     pub filled_qty: Decimal,
     pub avg_fill_price: Decimal,
     pub is_terminal: bool,
+    /// 交易所订单查询回执携带的真实手续费金额（未知时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_fee: Option<Decimal>,
+    /// 交易所订单查询回执携带的真实手续费扣费币种（未知时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_fee_asset: Option<String>,
 }
 
 /// 发往交易所执行适配器的标准化单腿委托请求（显式区分只减仓 `reduce_only` 与异常回滚 `is_rollback`）。

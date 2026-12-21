@@ -117,6 +117,15 @@ pub struct ExchangeAccount {
     /// 最近一次向交易所成功拉取或确认费率的毫秒时间戳。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_synced_at_ms: Option<i64>,
+    /// 现货费率权威来源分级（接口精准 / 成交回执校准 / VIP0 保守基线 / 本地模拟）。
+    #[serde(default)]
+    pub spot_fee_origin: arb_types::FeeRateOrigin,
+    /// 永续费率权威来源分级（接口精准 / 成交回执校准 / VIP0 保守基线 / 本地模拟）。
+    #[serde(default)]
+    pub perp_fee_origin: arb_types::FeeRateOrigin,
+    /// 币对级精准费率覆盖或成交回执校准列表（仅存储异于基准或由成交回执回收校准的币对）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_fee_overrides: Vec<arb_types::SymbolFeeOverride>,
     pub withdraw_permission_warning: bool,
     #[serde(default)]
     pub recommended_region: String,
@@ -183,6 +192,12 @@ struct PersistedExchangeAccount {
     fee_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_synced_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spot_fee_origin: Option<arb_types::FeeRateOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    perp_fee_origin: Option<arb_types::FeeRateOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    symbol_fee_overrides: Vec<arb_types::SymbolFeeOverride>,
     #[serde(default = "default_account_version")]
     version: u64,
 }
@@ -219,6 +234,9 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
             region_detect_source: a.region_detect_source.clone(),
             fee_source: a.fee_source.clone(),
             fee_synced_at_ms: a.fee_synced_at_ms,
+            spot_fee_origin: Some(a.spot_fee_origin),
+            perp_fee_origin: Some(a.perp_fee_origin),
+            symbol_fee_overrides: a.symbol_fee_overrides.clone(),
             version: a.version.max(1),
         }
     }
@@ -250,13 +268,30 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             last_verify_outcome: None,
             last_verify_error: None,
             fee_source: if !a.fee_source.is_empty() {
-                a.fee_source
+                a.fee_source.clone()
             } else if a.environment == AccountEnvironment::LocalPaper {
                 "paper_custom".to_string()
             } else {
                 "venue_default".to_string()
             },
             fee_synced_at_ms: a.fee_synced_at_ms,
+            spot_fee_origin: a.spot_fee_origin.unwrap_or_else(|| {
+                infer_legacy_fee_origin(
+                    a.exchange,
+                    a.environment,
+                    &a.fee_source,
+                    crate::types::InstrumentType::Spot,
+                )
+            }),
+            perp_fee_origin: a.perp_fee_origin.unwrap_or_else(|| {
+                infer_legacy_fee_origin(
+                    a.exchange,
+                    a.environment,
+                    &a.fee_source,
+                    crate::types::InstrumentType::Perp,
+                )
+            }),
+            symbol_fee_overrides: a.symbol_fee_overrides,
             encrypted_api_key: a.encrypted_api_key,
             encrypted_api_secret: a.encrypted_api_secret,
             encrypted_passphrase: a.encrypted_passphrase,
@@ -272,8 +307,59 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             credential_fingerprint: String::new(),
             version: a.version.max(1),
         };
+        acc.normalize_non_api_vip0_baselines();
         acc.ensure_region_populated();
         acc
+    }
+}
+
+fn infer_legacy_fee_origin(
+    exchange: ExchangeId,
+    env: AccountEnvironment,
+    fee_source: &str,
+    instrument: crate::types::InstrumentType,
+) -> arb_types::FeeRateOrigin {
+    if env == AccountEnvironment::LocalPaper {
+        return arb_types::FeeRateOrigin::PaperCustom;
+    }
+    if fee_source == "exchange_api" {
+        if exchange == ExchangeId::Astralx && instrument == crate::types::InstrumentType::Perp {
+            return arb_types::FeeRateOrigin::Vip0Baseline;
+        }
+        if exchange == ExchangeId::Hotcoin {
+            return arb_types::FeeRateOrigin::Vip0Baseline;
+        }
+        return arb_types::FeeRateOrigin::ExchangeApi;
+    }
+    arb_types::FeeRateOrigin::Vip0Baseline
+}
+
+impl ExchangeAccount {
+    /// 对未开放事前费率接口的市场，将存量遗留的低估/过期默认值归正为权威公开 VIP0 保守基线。
+    pub(super) fn normalize_non_api_vip0_baselines(&mut self) {
+        if self.environment == AccountEnvironment::LocalPaper {
+            return;
+        }
+        let defaults = crate::execution::live::default_venue_fee_profile(self.exchange);
+        if self.exchange == ExchangeId::Hotcoin {
+            if self.spot_fee_origin != arb_types::FeeRateOrigin::FillHarvested {
+                self.spot_fee_origin = arb_types::FeeRateOrigin::Vip0Baseline;
+            }
+            if self.perp_fee_origin != arb_types::FeeRateOrigin::FillHarvested {
+                self.perp_fee_origin = arb_types::FeeRateOrigin::Vip0Baseline;
+            }
+            self.spot_maker_bps = defaults.spot_maker_bps.unwrap_or(dec!(20.0));
+            self.spot_taker_bps = defaults.spot_taker_bps.unwrap_or(dec!(20.0));
+            self.perp_maker_bps = defaults.perp_maker_bps.unwrap_or(dec!(2.0));
+            self.perp_taker_bps = defaults.perp_taker_bps.unwrap_or(dec!(6.0));
+            self.fee_source = "venue_default".to_string();
+        } else if self.exchange == ExchangeId::Astralx {
+            if self.perp_fee_origin != arb_types::FeeRateOrigin::FillHarvested {
+                self.perp_fee_origin = arb_types::FeeRateOrigin::Vip0Baseline;
+            }
+            self.perp_maker_bps = defaults.perp_maker_bps.unwrap_or(dec!(2.0));
+            self.perp_taker_bps = defaults.perp_taker_bps.unwrap_or(dec!(5.0));
+        }
     }
 }
 
@@ -602,6 +688,9 @@ impl AccountRegistry {
             last_verify_error: None,
             fee_source: "paper_custom".to_string(),
             fee_synced_at_ms: None,
+            spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+            perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+            symbol_fee_overrides: Vec::new(),
             withdraw_permission_warning: false,
             recommended_region: "ap-northeast-1".to_string(),
             server_timezone: "Asia/Tokyo".to_string(),
@@ -643,7 +732,7 @@ impl AccountRegistry {
             environment: AccountEnvironment::LocalPaper,
             margin_mode: AccountMarginMode::ClassicSplit,
             vip_tier: "VIP0 (API V1/Perp)".to_string(),
-            spot_maker_bps: dec!(10.00),
+            spot_maker_bps: dec!(20.00),
             spot_taker_bps: dec!(20.00),
             perp_maker_bps: dec!(2.00),
             perp_taker_bps: dec!(6.00),
@@ -666,6 +755,9 @@ impl AccountRegistry {
             last_verify_error: None,
             fee_source: "paper_custom".to_string(),
             fee_synced_at_ms: None,
+            spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+            perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+            symbol_fee_overrides: Vec::new(),
             withdraw_permission_warning: false,
             recommended_region: "ap-southeast-1".to_string(),
             server_timezone: "Asia/Singapore".to_string(),
@@ -731,6 +823,9 @@ impl AccountRegistry {
                 last_verify_error: None,
                 fee_source: "paper_custom".to_string(),
                 fee_synced_at_ms: None,
+                spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                symbol_fee_overrides: Vec::new(),
                 withdraw_permission_warning: false,
                 recommended_region: "ap-northeast-1".to_string(),
                 server_timezone: "Asia/Tokyo".to_string(),
@@ -771,6 +866,9 @@ impl AccountRegistry {
                 last_verify_error: None,
                 fee_source: "paper_custom".to_string(),
                 fee_synced_at_ms: None,
+                spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                symbol_fee_overrides: Vec::new(),
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
@@ -811,6 +909,9 @@ impl AccountRegistry {
                 last_verify_error: None,
                 fee_source: "paper_custom".to_string(),
                 fee_synced_at_ms: None,
+                spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                symbol_fee_overrides: Vec::new(),
                 withdraw_permission_warning: false,
                 recommended_region: "ap-southeast-1".to_string(),
                 server_timezone: "Asia/Singapore".to_string(),
@@ -851,6 +952,9 @@ impl AccountRegistry {
                 last_verify_error: None,
                 fee_source: "paper_custom".to_string(),
                 fee_synced_at_ms: None,
+                spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
+                symbol_fee_overrides: Vec::new(),
                 withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
@@ -1202,9 +1306,9 @@ impl AccountRegistry {
 
         let preserve_synced_fees = payload.environment != AccountEnvironment::LocalPaper
             && credentials_unchanged
-            && existing
-                .as_ref()
-                .is_some_and(|e| e.fee_source == "exchange_api");
+            && existing.as_ref().is_some_and(|e| {
+                e.fee_source == "exchange_api" || !e.symbol_fee_overrides.is_empty()
+            });
         let (
             resolved_vip_tier,
             resolved_spot_maker,
@@ -1213,6 +1317,9 @@ impl AccountRegistry {
             resolved_perp_taker,
             resolved_fee_source,
             resolved_fee_synced_at,
+            resolved_spot_origin,
+            resolved_perp_origin,
+            resolved_symbol_overrides,
         ) = if preserve_synced_fees {
             let prev = existing.as_ref().expect("checked above");
             (
@@ -1223,8 +1330,12 @@ impl AccountRegistry {
                 prev.perp_taker_bps,
                 prev.fee_source.clone(),
                 prev.fee_synced_at_ms,
+                prev.spot_fee_origin,
+                prev.perp_fee_origin,
+                prev.symbol_fee_overrides.clone(),
             )
         } else {
+            let venue_defaults = crate::execution::live::default_venue_fee_profile(payload.exchange);
             let tier = {
                 let trimmed = payload.vip_tier.trim();
                 if !trimmed.is_empty() {
@@ -1235,21 +1346,32 @@ impl AccountRegistry {
                         .map(|e| e.vip_tier.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| {
-                            crate::execution::live::default_venue_fee_profile(payload.exchange)
+                            venue_defaults
                                 .vip_tier
+                                .clone()
                                 .unwrap_or_else(|| "VIP0".to_string())
                         })
                 } else {
-                    crate::execution::live::default_venue_fee_profile(payload.exchange)
+                    venue_defaults
                         .vip_tier
+                        .clone()
                         .unwrap_or_else(|| "VIP0".to_string())
                 }
             };
-            let source = if payload.environment == AccountEnvironment::LocalPaper {
-                "paper_custom".to_string()
-            } else {
-                "venue_default".to_string()
-            };
+            let (source, spot_orig, perp_orig) =
+                if payload.environment == AccountEnvironment::LocalPaper {
+                    (
+                        "paper_custom".to_string(),
+                        arb_types::FeeRateOrigin::PaperCustom,
+                        arb_types::FeeRateOrigin::PaperCustom,
+                    )
+                } else {
+                    (
+                        "venue_default".to_string(),
+                        arb_types::FeeRateOrigin::Vip0Baseline,
+                        arb_types::FeeRateOrigin::Vip0Baseline,
+                    )
+                };
             (
                 tier,
                 payload.spot_maker_bps,
@@ -1258,9 +1380,12 @@ impl AccountRegistry {
                 payload.perp_taker_bps,
                 source,
                 None,
+                spot_orig,
+                perp_orig,
+                Vec::new(),
             )
         };
-        let updated = ExchangeAccount {
+        let mut updated = ExchangeAccount {
             account_id: id.clone(),
             label: payload.label,
             exchange: payload.exchange,
@@ -1291,6 +1416,9 @@ impl AccountRegistry {
             last_verify_error: preserved_error,
             fee_source: resolved_fee_source,
             fee_synced_at_ms: resolved_fee_synced_at,
+            spot_fee_origin: resolved_spot_origin,
+            perp_fee_origin: resolved_perp_origin,
+            symbol_fee_overrides: resolved_symbol_overrides,
             withdraw_permission_warning: preserved_withdraw_warn,
             recommended_region: rec_reg,
             server_timezone: srv_tz,
@@ -1300,6 +1428,7 @@ impl AccountRegistry {
             credential_fingerprint: fingerprint,
             version: next_version,
         };
+        updated.normalize_non_api_vip0_baselines();
 
         self.limiters.lock().insert(
             id.clone(),
@@ -1321,61 +1450,269 @@ impl AccountRegistry {
         self.apply_detected_fees_at(account_id, fees, Utc::now().timestamp_millis())
     }
 
-    /// 按显式同步时间戳写回交易所自动拉取的费率与 VIP 档位；`venue_default` 仅记录同步时间与默认来源，不覆盖已确认的实盘费率。
+    /// 按显式同步时间戳写回交易所自动拉取的账户基准费率、平台币折扣与币对级精准覆盖；
+    /// 无事前费率接口的市场强制维持公开 VIP0 保守基线，并保留已回收的 `FillHarvested` 币对校准项。
     pub fn apply_detected_fees_at(
         &self,
         account_id: &str,
         fees: &crate::execution::live::DetectedAccountFeeProfile,
         synced_at_ms: i64,
     ) -> bool {
+        use arb_types::FeeRateOrigin;
+        use crate::types::InstrumentType;
+
         let updated = {
             let mut guard = self.accounts.write();
             let Some(acc) = guard.get_mut(account_id) else {
                 return false;
             };
-            acc.fee_synced_at_ms = Some(synced_at_ms);
-            if fees.source != "exchange_api" {
-                if acc.fee_source.is_empty() {
-                    acc.fee_source = "venue_default".to_string();
-                }
+            if acc.environment == AccountEnvironment::LocalPaper {
                 return false;
             }
+            acc.fee_synced_at_ms = Some(synced_at_ms);
             let mut changed = false;
-            if acc.fee_source != "exchange_api" {
-                acc.fee_source = "exchange_api".to_string();
+            let defaults = crate::execution::live::default_venue_fee_profile(acc.exchange);
+
+            let spot_is_api = fees.spot_fee_origin == FeeRateOrigin::ExchangeApi
+                || (fees.source == "exchange_api"
+                    && acc.exchange != ExchangeId::Hotcoin
+                    && fees.spot_maker_bps.is_some());
+            let perp_is_api = fees.perp_fee_origin == FeeRateOrigin::ExchangeApi
+                || (fees.source == "exchange_api"
+                    && !matches!(acc.exchange, ExchangeId::Hotcoin | ExchangeId::Astralx)
+                    && fees.perp_maker_bps.is_some());
+
+            if spot_is_api {
+                if acc.spot_fee_origin != FeeRateOrigin::ExchangeApi {
+                    acc.spot_fee_origin = FeeRateOrigin::ExchangeApi;
+                    changed = true;
+                }
+                if let Some(v) = fees.spot_maker_bps {
+                    if acc.spot_maker_bps != v {
+                        acc.spot_maker_bps = v;
+                        changed = true;
+                    }
+                }
+                if let Some(v) = fees.spot_taker_bps {
+                    if acc.spot_taker_bps != v {
+                        acc.spot_taker_bps = v;
+                        changed = true;
+                    }
+                }
+            } else if acc.spot_fee_origin != FeeRateOrigin::FillHarvested {
+                acc.spot_fee_origin = FeeRateOrigin::Vip0Baseline;
+                if let Some(v) = defaults.spot_maker_bps {
+                    if acc.spot_maker_bps != v {
+                        acc.spot_maker_bps = v;
+                        changed = true;
+                    }
+                }
+                if let Some(v) = defaults.spot_taker_bps {
+                    if acc.spot_taker_bps != v {
+                        acc.spot_taker_bps = v;
+                        changed = true;
+                    }
+                }
+            }
+
+            if perp_is_api {
+                if acc.perp_fee_origin != FeeRateOrigin::ExchangeApi {
+                    acc.perp_fee_origin = FeeRateOrigin::ExchangeApi;
+                    changed = true;
+                }
+                if let Some(v) = fees.perp_maker_bps {
+                    if acc.perp_maker_bps != v {
+                        acc.perp_maker_bps = v;
+                        changed = true;
+                    }
+                }
+                if let Some(v) = fees.perp_taker_bps {
+                    if acc.perp_taker_bps != v {
+                        acc.perp_taker_bps = v;
+                        changed = true;
+                    }
+                }
+            } else if acc.perp_fee_origin != FeeRateOrigin::FillHarvested {
+                acc.perp_fee_origin = FeeRateOrigin::Vip0Baseline;
+                if let Some(v) = defaults.perp_maker_bps {
+                    if acc.perp_maker_bps != v {
+                        acc.perp_maker_bps = v;
+                        changed = true;
+                    }
+                }
+                if let Some(v) = defaults.perp_taker_bps {
+                    if acc.perp_taker_bps != v {
+                        acc.perp_taker_bps = v;
+                        changed = true;
+                    }
+                }
+            }
+
+            let target_source = if spot_is_api || perp_is_api {
+                "exchange_api"
+            } else {
+                "venue_default"
+            };
+            if acc.fee_source != target_source {
+                acc.fee_source = target_source.to_string();
                 changed = true;
             }
             if let Some(ref tier) = fees.vip_tier {
-                if !tier.trim().is_empty() && acc.vip_tier != *tier {
+                if !tier.trim().is_empty() && acc.vip_tier != *tier && (spot_is_api || perp_is_api) {
                     acc.vip_tier = tier.clone();
                     changed = true;
                 }
             }
-            if let Some(v) = fees.spot_maker_bps {
-                if acc.spot_maker_bps != v {
-                    acc.spot_maker_bps = v;
+            if let Some(discount_flag) = fees.platform_token_fee_discount {
+                if acc.platform_token_fee_discount != discount_flag {
+                    acc.platform_token_fee_discount = discount_flag;
                     changed = true;
                 }
             }
-            if let Some(v) = fees.spot_taker_bps {
-                if acc.spot_taker_bps != v {
-                    acc.spot_taker_bps = v;
+
+            if spot_is_api || perp_is_api {
+                let mut merged = Vec::with_capacity(
+                    acc.symbol_fee_overrides.len() + fees.symbol_overrides.len(),
+                );
+                for existing in &acc.symbol_fee_overrides {
+                    let covered_by_api = match existing.instrument {
+                        InstrumentType::Spot => spot_is_api,
+                        InstrumentType::Perp => perp_is_api,
+                    };
+                    let keep_harvested = existing.origin == FeeRateOrigin::FillHarvested
+                        && (!covered_by_api || existing.updated_at_ms > synced_at_ms);
+                    if keep_harvested || !covered_by_api {
+                        merged.push(existing.clone());
+                    }
+                }
+                for incoming in &fees.symbol_overrides {
+                    if let Some(pos) = merged.iter().position(|e| {
+                        e.instrument == incoming.instrument
+                            && e.symbol.eq_ignore_ascii_case(&incoming.symbol)
+                    }) {
+                        if merged[pos].origin != FeeRateOrigin::FillHarvested
+                            || merged[pos].updated_at_ms <= synced_at_ms
+                        {
+                            merged[pos] = incoming.clone();
+                        }
+                    } else {
+                        merged.push(incoming.clone());
+                    }
+                }
+                merged.sort_by(|a, b| {
+                    a.symbol
+                        .cmp(&b.symbol)
+                        .then_with(|| a.instrument.as_str().cmp(b.instrument.as_str()))
+                });
+                if acc.symbol_fee_overrides != merged {
+                    acc.symbol_fee_overrides = merged;
                     changed = true;
                 }
             }
-            if let Some(v) = fees.perp_maker_bps {
-                if acc.perp_maker_bps != v {
-                    acc.perp_maker_bps = v;
-                    changed = true;
-                }
+
+            if changed {
+                acc.version = acc.version.max(1).saturating_add(1);
+                Some(acc.clone())
+            } else {
+                None
             }
-            if let Some(v) = fees.perp_taker_bps {
-                if acc.perp_taker_bps != v {
-                    acc.perp_taker_bps = v;
-                    changed = true;
+        };
+        if let Some(acc) = updated {
+            self.persist_account(&acc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 根据真实成交回执反推的实际手续费率（bps）校准对应账户的 `(symbol, instrument, maker/taker)`；
+    /// 无事前费率接口的市场直接升级为 `FillHarvested`，有接口市场仅在成交时间晚于上次同步且偏差 >= 0.05 bps 时临时覆盖。
+    pub fn harvest_symbol_fee_observation(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        instrument: crate::types::InstrumentType,
+        is_maker: bool,
+        realized_fee_bps: Decimal,
+        observed_at_ms: i64,
+    ) -> bool {
+        use arb_types::{FeeRateOrigin, SymbolFeeOverride};
+        use crate::types::InstrumentType;
+
+        if realized_fee_bps < dec!(-5.0) || realized_fee_bps > dec!(100.0) {
+            return false;
+        }
+        let norm_symbol = symbol.trim().to_ascii_uppercase();
+        if norm_symbol.is_empty() {
+            return false;
+        }
+        let rounded_bps = realized_fee_bps.round_dp(2).normalize();
+        let updated = {
+            let mut guard = self.accounts.write();
+            let Some(acc) = guard.get_mut(account_id) else {
+                return false;
+            };
+            if acc.environment == AccountEnvironment::LocalPaper {
+                return false;
+            }
+            let (base_maker, base_taker, market_origin) = match instrument {
+                InstrumentType::Spot => (acc.spot_maker_bps, acc.spot_taker_bps, acc.spot_fee_origin),
+                InstrumentType::Perp => (acc.perp_maker_bps, acc.perp_taker_bps, acc.perp_fee_origin),
+            };
+            let market_has_api = market_origin == FeeRateOrigin::ExchangeApi
+                && acc.exchange != ExchangeId::Hotcoin
+                && !(acc.exchange == ExchangeId::Astralx && instrument == InstrumentType::Perp);
+            if market_has_api && observed_at_ms <= acc.fee_synced_at_ms.unwrap_or(0) {
+                return false;
+            }
+
+            let changed;
+            if let Some(existing) = acc.symbol_fee_overrides.iter_mut().find(|o| {
+                o.instrument == instrument && o.symbol.eq_ignore_ascii_case(&norm_symbol)
+            }) {
+                let current_role_bps = if is_maker {
+                    existing.maker_bps
+                } else {
+                    existing.taker_bps
+                };
+                if (current_role_bps - rounded_bps).abs() < dec!(0.05) {
+                    return false;
                 }
+                if is_maker {
+                    existing.maker_bps = rounded_bps;
+                } else {
+                    existing.taker_bps = rounded_bps;
+                }
+                existing.origin = FeeRateOrigin::FillHarvested;
+                existing.updated_at_ms = observed_at_ms;
+                changed = true;
+            } else {
+                let baseline_role_bps = if is_maker { base_maker } else { base_taker };
+                if (baseline_role_bps - rounded_bps).abs() < dec!(0.05) {
+                    return false;
+                }
+                acc.symbol_fee_overrides.push(SymbolFeeOverride {
+                    symbol: norm_symbol,
+                    instrument,
+                    maker_bps: if is_maker { rounded_bps } else { base_maker },
+                    taker_bps: if is_maker { base_taker } else { rounded_bps },
+                    origin: FeeRateOrigin::FillHarvested,
+                    updated_at_ms: observed_at_ms,
+                });
+                acc.symbol_fee_overrides.sort_by(|a, b| {
+                    a.symbol
+                        .cmp(&b.symbol)
+                        .then_with(|| a.instrument.as_str().cmp(b.instrument.as_str()))
+                });
+                changed = true;
             }
             if changed {
+                if !market_has_api {
+                    match instrument {
+                        InstrumentType::Spot => acc.spot_fee_origin = FeeRateOrigin::FillHarvested,
+                        InstrumentType::Perp => acc.perp_fee_origin = FeeRateOrigin::FillHarvested,
+                    }
+                }
                 acc.version = acc.version.max(1).saturating_add(1);
                 Some(acc.clone())
             } else {

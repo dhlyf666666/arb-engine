@@ -9,6 +9,8 @@ pub mod portfolio;
 pub mod store;
 pub mod subscription;
 
+pub use store::ReportedFillFeeInput;
+
 pub mod market {
     pub use crate::store;
 }

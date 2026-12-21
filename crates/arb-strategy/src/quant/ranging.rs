@@ -588,7 +588,9 @@ pub(crate) fn evaluate_avellaneda_stoikov_quotes(
     let eff_vol_bps = s.realized_vol_5m_bps.clamp(8.0, 38.0);
     let inv_skew_bps = (-inv_ratio as f32) * AS_MM_RISK_AVERSION_GAMMA * eff_vol_bps;
     let reservation_shift_bps = (inv_skew_bps - 1.8 * s.zscore_5m).clamp(-22.0, 22.0);
-    let maker_fee_bps = (ctx.exchanges.maker_fee_rate(venue, InstrumentType::Perp) * dec!(10000))
+    let maker_fee_bps = ctx
+        .exchanges
+        .fee_bps_for(venue, &s.symbol, InstrumentType::Perp, true)
         .to_f32()
         .unwrap_or(2.0);
     let half_spread_bps =
@@ -811,8 +813,12 @@ fn quote_passive_maker_perp_leg_at_offset(
     if spec.is_some_and(|s| !s.meets_min_notional(actual_usd)) {
         return None;
     }
-    let maker_bps_dec = ctx.exchanges.maker_fee_rate(exchange, InstrumentType::Perp) * dec!(10000);
-    let taker_bps_dec = ctx.exchanges.taker_fee_rate(exchange, InstrumentType::Perp) * dec!(10000);
+    let maker_bps_dec = ctx
+        .exchanges
+        .fee_bps_for(exchange, symbol, InstrumentType::Perp, true);
+    let taker_bps_dec = ctx
+        .exchanges
+        .fee_bps_for(exchange, symbol, InstrumentType::Perp, false);
     let tick_drag_bps = ((drag_px / limit_px) * dec!(10000)).to_f32().unwrap_or(0.0);
     let spread_bps = book.spread_bps().and_then(|d| d.to_f32()).unwrap_or(0.0).max(0.0);
 
@@ -868,13 +874,22 @@ fn select_shared_pair_perp_venue(
         if !ex_cfg.enabled {
             continue;
         }
-        let fee_bps = ex_cfg.perp_taker_fee_bps.to_f32().unwrap_or(5.0);
+        let long_fee_bps = ctx
+            .exchanges
+            .fee_bps_for(ex, long_symbol, InstrumentType::Perp, false)
+            .to_f32()
+            .unwrap_or(5.0);
+        let short_fee_bps = ctx
+            .exchanges
+            .fee_bps_for(ex, short_symbol, InstrumentType::Perp, false)
+            .to_f32()
+            .unwrap_or(5.0);
         let Some(lq) = quote_venue_perp_leg_strict(
             ex,
             long_symbol,
             Side::Buy,
             long_notional_usd,
-            fee_bps,
+            long_fee_bps,
             ctx.store,
             ctx.spec_provider,
             ctx.now_ms,
@@ -886,15 +901,16 @@ fn select_shared_pair_perp_venue(
             short_symbol,
             Side::Sell,
             short_notional_usd,
-            fee_bps,
+            short_fee_bps,
             ctx.store,
             ctx.spec_provider,
             ctx.now_ms,
         ) else {
             continue;
         };
-        if fee_bps < best_fee {
-            best_fee = fee_bps;
+        let pair_fee = long_fee_bps + short_fee_bps;
+        if pair_fee < best_fee {
+            best_fee = pair_fee;
             best = Some((ex, lq, sq));
         }
     }
@@ -1023,6 +1039,7 @@ mod tests {
             best_bid: 99.98,
             best_ask: 100.02,
             mid_price_usd: 100.0,
+            perp_maker_fee_bps: 2.0,
             perp_taker_fee_bps: 5.0,
             spread_bps: 4.0,
             obi_top1: 0.12,

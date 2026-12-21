@@ -191,6 +191,10 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
                 max_orders_per_sec: None,
                 rest_weight_per_min: None,
                 source: "exchange_api".to_string(),
+                spot_fee_origin: arb_control_plane::types::FeeRateOrigin::ExchangeApi,
+                perp_fee_origin: arb_control_plane::types::FeeRateOrigin::ExchangeApi,
+                platform_token_fee_discount: None,
+                symbol_overrides: Vec::new(),
             }),
         }],
         trigger_catalog_sync: false,
@@ -235,5 +239,257 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
     assert_eq!(
         engine.config_mgr.get().exchanges.binance.perp_taker_fee_bps,
         dec!(3.6)
+    );
+}
+
+#[tokio::test]
+async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_and_fails_closed() {
+    use arb_control_plane::accounts::{AccountEnvironment, AccountMarginMode, UpsertAccountPayload};
+    use arb_control_plane::types::{ExchangeSyncedTrade, FeeRateOrigin, Side};
+    use rust_decimal::Decimal;
+
+    let cfg = SystemConfig::default();
+    let engine = ArbitrageEngine::new(cfg);
+
+    // 1. 注册一个携带陈旧低估默认值 (10/20/1.5/6) 的 Hotcoin 主网账户，必须自动归正为 VIP0 保守基线 (20/20/2/6)
+    engine
+        .account_registry
+        .upsert(UpsertAccountPayload {
+            account_id: "hotcoin-live-01".to_string(),
+            label: "Hotcoin Live".to_string(),
+            exchange: ExchangeId::Hotcoin,
+            enabled: true,
+            environment: AccountEnvironment::Mainnet,
+            margin_mode: AccountMarginMode::ClassicSplit,
+            vip_tier: "VIP0".to_string(),
+            spot_maker_bps: dec!(10.0),
+            spot_taker_bps: dec!(20.0),
+            perp_maker_bps: dec!(1.5),
+            perp_taker_bps: dec!(6.0),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 10,
+            rest_weight_per_min: 1200,
+            raw_api_key: Some("hc-test-key".to_string()),
+            raw_api_secret: Some("hc-test-secret".to_string()),
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .expect("register hotcoin account");
+
+    let initial_hc = engine
+        .account_registry
+        .get("hotcoin-live-01")
+        .expect("hotcoin-live-01");
+    assert_eq!(initial_hc.spot_maker_bps, dec!(20.0));
+    assert_eq!(initial_hc.spot_taker_bps, dec!(20.0));
+    assert_eq!(initial_hc.perp_maker_bps, dec!(2.0));
+    assert_eq!(initial_hc.perp_taker_bps, dec!(6.0));
+    assert_eq!(initial_hc.spot_fee_origin, FeeRateOrigin::Vip0Baseline);
+    assert_eq!(initial_hc.perp_fee_origin, FeeRateOrigin::Vip0Baseline);
+
+    // 2. 通过对账报告注入三笔成交回执：
+    //    - BTC/USDT 永续 Taker: 名义 $1000，手续费 0.48 USDT -> 精确反推 4.8 bps
+    //    - ETH/USDT 现货买单: 1.0 ETH，基础币手续费 0.0015 ETH -> 无量纲精确反推 15 bps
+    //    - SOL/USDT 现货买单: 第三方未知代币 MYSTERYFEE 扣费且无 FX 盘口 -> Fail-Closed 忽略
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let req = ReconcilerReportRequest {
+        reconciler_id: "reconciler-test-01".to_string(),
+        reported_at_ms: now_ms,
+        active_account_ids: vec!["hotcoin-live-01".to_string()],
+        settlement_scope: Scope::default(),
+        trigger_catalog_sync: false,
+        accounts: vec![ReconcilerAccountPullPayload {
+            pull: AccountLedgerPullResult {
+                account_id: "hotcoin-live-01".to_string(),
+                exchange: ExchangeId::Hotcoin,
+                synced_at_ms: now_ms,
+                sync_ok: true,
+                error_message: None,
+                positions: Vec::new(),
+                orders: Vec::new(),
+                trades: vec![
+                    ExchangeSyncedTrade {
+                        uid: "hc-perp-1".to_string(),
+                        account_id: "hotcoin-live-01".to_string(),
+                        exchange: ExchangeId::Hotcoin,
+                        symbol: "BTC/USDT".to_string(),
+                        instrument: InstrumentType::Perp,
+                        trade_id: "t1".to_string(),
+                        order_id: "o1".to_string(),
+                        side: Side::Buy,
+                        role: "TAKER".to_string(),
+                        price: dec!(50000),
+                        qty: dec!(0.02),
+                        quote_qty_usd: dec!(1000),
+                        fee: dec!(0.48),
+                        fee_asset: "USDT".to_string(),
+                        realized_pnl_usd: Decimal::ZERO,
+                        timestamp_ms: now_ms,
+                    },
+                    ExchangeSyncedTrade {
+                        uid: "hc-spot-1".to_string(),
+                        account_id: "hotcoin-live-01".to_string(),
+                        exchange: ExchangeId::Hotcoin,
+                        symbol: "ETH/USDT".to_string(),
+                        instrument: InstrumentType::Spot,
+                        trade_id: "t2".to_string(),
+                        order_id: "o2".to_string(),
+                        side: Side::Buy,
+                        role: "TAKER".to_string(),
+                        price: dec!(3000),
+                        qty: dec!(1.0),
+                        quote_qty_usd: dec!(3000),
+                        fee: dec!(0.0015),
+                        fee_asset: "ETH".to_string(),
+                        realized_pnl_usd: Decimal::ZERO,
+                        timestamp_ms: now_ms,
+                    },
+                    ExchangeSyncedTrade {
+                        uid: "hc-spot-fx-missing".to_string(),
+                        account_id: "hotcoin-live-01".to_string(),
+                        exchange: ExchangeId::Hotcoin,
+                        symbol: "SOL/USDT".to_string(),
+                        instrument: InstrumentType::Spot,
+                        trade_id: "t3".to_string(),
+                        order_id: "o3".to_string(),
+                        side: Side::Buy,
+                        role: "TAKER".to_string(),
+                        price: dec!(150),
+                        qty: dec!(1.0),
+                        quote_qty_usd: dec!(150),
+                        fee: dec!(0.5),
+                        fee_asset: "MYSTERYFEE".to_string(),
+                        realized_pnl_usd: Decimal::ZERO,
+                        timestamp_ms: now_ms,
+                    },
+                ],
+            },
+            settlement: None,
+            spot_balances: None,
+            detected_fees: None,
+        }],
+    };
+    let ack = engine.ingest_reconciler_report(req).await;
+    assert!(ack.ok);
+
+    let calibrated = engine
+        .account_registry
+        .get("hotcoin-live-01")
+        .expect("hotcoin-live-01");
+    assert_eq!(calibrated.perp_fee_origin, FeeRateOrigin::FillHarvested);
+    assert_eq!(calibrated.spot_fee_origin, FeeRateOrigin::FillHarvested);
+    let btc_ov = calibrated
+        .symbol_fee_overrides
+        .iter()
+        .find(|o| o.symbol == "BTC/USDT" && o.instrument == InstrumentType::Perp)
+        .expect("BTC/USDT perp fill-calibrated override");
+    assert_eq!(btc_ov.origin, FeeRateOrigin::FillHarvested);
+    assert_eq!(btc_ov.taker_bps, dec!(4.8));
+    assert_eq!(btc_ov.maker_bps, dec!(2.0));
+
+    let eth_ov = calibrated
+        .symbol_fee_overrides
+        .iter()
+        .find(|o| o.symbol == "ETH/USDT" && o.instrument == InstrumentType::Spot)
+        .expect("ETH/USDT spot fill-calibrated override");
+    assert_eq!(eth_ov.origin, FeeRateOrigin::FillHarvested);
+    assert_eq!(eth_ov.taker_bps, dec!(15));
+    assert_eq!(eth_ov.maker_bps, dec!(20.0));
+
+    assert!(
+        calibrated
+            .symbol_fee_overrides
+            .iter()
+            .all(|o| o.symbol != "SOL/USDT"),
+        "unknown fee_asset without FX book must Fail-Closed and not pollute overrides"
+    );
+
+    let ex_cfg = &engine.config_mgr.get().exchanges;
+    assert_eq!(
+        ex_cfg.fee_bps_for(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Perp, false),
+        dec!(4.8)
+    );
+    assert_eq!(
+        ex_cfg.fee_bps_for(ExchangeId::Hotcoin, "SOL/USDT", InstrumentType::Perp, false),
+        dec!(6.0),
+        "uncalibrated pair must keep conservative VIP0 baseline"
+    );
+
+    // 3. 验证实时执行回执链路：MarketStore::resolve_reported_fee_usd -> harvest_fees_from_execution_report -> ExchangesConfig 下发
+    //    Hotcoin BTC/USDT 永续 PostOnly Maker 成交 0.02 @ 50000 ($1000)，实扣 0.15 USDT -> 精准校准 Maker 2.0 bps -> 1.5 bps
+    let auth_maker_fee = engine
+        .store
+        .resolve_reported_fee_usd(arb_control_plane::market::store::ReportedFillFeeInput {
+            exchange: ExchangeId::Hotcoin,
+            symbol: "BTC/USDT",
+            filled_qty: dec!(0.02),
+            avg_fill_price: dec!(50000),
+            reported_fee: Some(dec!(0.15)),
+            reported_fee_asset: Some("USDT"),
+            now_ms: now_ms + 1_000,
+        })
+        .expect("native quote fee must resolve authoritative_fee_usd");
+    assert_eq!(auth_maker_fee, dec!(0.15));
+
+    let exec_id = uuid::Uuid::new_v4();
+    let exec_report = arb_types::ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+        execution_id: exec_id,
+        execution_instance_id: None,
+        opportunity_id: exec_id,
+        round_trip_id: exec_id,
+        execution_role: arb_types::ExecutionRole::Atomic,
+        cost_model_version: None,
+        strategy: arb_types::StrategyKind::Spatial,
+        summary: "Hotcoin BTC/USDT maker fill calibration".to_string(),
+        status: arb_types::ExecutionStatus::Filled,
+        notional_usd: dec!(1000),
+        calibrated_ev_usd: None,
+        realized_pnl_usd: Decimal::ZERO,
+        total_fees_usd: auth_maker_fee,
+        leg_results: vec![arb_types::LegExecutionResult {
+            leg_index: 0,
+            exchange: ExchangeId::Hotcoin,
+            account_id: Some("hotcoin-live-01".to_string()),
+            symbol: "BTC/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            requested_qty: dec!(0.02),
+            filled_qty: dec!(0.02),
+            avg_fill_price: dec!(50000),
+            fee_usd: dec!(0.20),
+            authoritative_fee_usd: Some(auth_maker_fee),
+            fee_in_base_qty: Decimal::ZERO,
+            quote_to_usd_fx: Some(Decimal::ONE),
+            success: true,
+            is_rollback: false,
+            certainty: arb_types::OrderDeliveryCertainty::Confirmed,
+            exchange_order_id: Some("hc-maker-1".to_string()),
+            error: None,
+            latency_us: 100,
+            execution_microstructure: Some(arb_types::LegExecutionMicrostructure {
+                order_type: arb_types::OrderType::PostOnly,
+                decision_expected_price: dec!(50000),
+                decision_best_bid: dec!(49999),
+                decision_best_ask: dec!(50001),
+                book_vwap_price: dec!(50000),
+                fill_best_bid: Some(dec!(49999)),
+                fill_best_ask: Some(dec!(50001)),
+            }),
+        }],
+        rollback_results: Vec::new(),
+        total_latency_us: 100,
+        timestamp_ms: now_ms + 1_000,
+        notes: "test maker fill harvest".to_string(),
+    };
+    assert!(engine.harvest_fees_from_execution_report(&exec_report));
+    assert!(engine.sync_account_fees_to_runtime_and_workers());
+    assert_eq!(
+        engine
+            .config_mgr
+            .get()
+            .exchanges
+            .fee_bps_for(ExchangeId::Hotcoin, "BTC/USDT", InstrumentType::Perp, true),
+        dec!(1.5)
     );
 }

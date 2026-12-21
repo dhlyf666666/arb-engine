@@ -418,6 +418,7 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
                 slot.taker_fee_bps = vf.spot_taker_bps;
                 slot.perp_maker_fee_bps = Some(vf.perp_maker_bps);
                 slot.perp_taker_fee_bps = vf.perp_taker_bps;
+                slot.set_symbol_overrides(&vf.symbol_overrides);
             }
         } else {
             if let Some(sp) = leased_spatial_spread_override {

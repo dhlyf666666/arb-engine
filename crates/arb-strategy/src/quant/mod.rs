@@ -163,6 +163,7 @@ pub struct SymbolFeatureSnapshot {
     pub best_bid: f64,
     pub best_ask: f64,
     pub mid_price_usd: f32,
+    pub perp_maker_fee_bps: f32,
     pub perp_taker_fee_bps: f32,
     pub spread_bps: f32,
     pub obi_top1: f32,
@@ -1034,8 +1035,11 @@ impl RollingFeatureTracker {
         if has_hl_bn_basis {
             availability_mask |= FEAT_HAS_HL_BN_BASIS;
         }
+        let perp_maker_fee_bps = exchanges
+            .fee_bps_for(primary_ex, symbol, InstrumentType::Perp, true)
+            .to_f32()?;
         let perp_fee_bps = exchanges
-            .fee_bps(primary_ex, InstrumentType::Perp, false)
+            .fee_bps_for(primary_ex, symbol, InstrumentType::Perp, false)
             .to_f32()?;
 
         Some(SymbolFeatureSnapshot {
@@ -1046,6 +1050,7 @@ impl RollingFeatureTracker {
             best_bid: bid,
             best_ask: ask,
             mid_price_usd: mid_usd as f32,
+            perp_maker_fee_bps,
             perp_taker_fee_bps: perp_fee_bps,
             spread_bps,
             obi_top1: micro.obi1,

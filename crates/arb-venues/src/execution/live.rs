@@ -40,9 +40,9 @@ use crate::user_stream::{
 
 pub use crate::execution::venues::account_ops::{
     default_venue_fee_profile, extract_exchange_api_error, fetch_exchange_account_fees,
-    fetch_exchange_wallet_balances, format_verified_balance_summary, verify_exchange_credentials,
-    CredentialVerifyOutcome, CredentialVerifyReport, DetectedAccountFeeProfile, LiveFlattenReport,
-    WalletBalanceQuery,
+    fetch_exchange_account_fees_with_symbols, fetch_exchange_wallet_balances,
+    format_verified_balance_summary, verify_exchange_credentials, CredentialVerifyOutcome,
+    CredentialVerifyReport, DetectedAccountFeeProfile, LiveFlattenReport, WalletBalanceQuery,
 };
 pub use crate::execution::venues::astralx::{
     astralx_perp_contract_multiplier, parse_astralx_balances, sign_astralx_query,
@@ -374,11 +374,11 @@ impl LiveRestExecutor {
             if is_buy_maker {
                 sys_cfg
                     .exchanges
-                    .maker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+                    .maker_fee_rate_for(buy_leg.exchange, &buy_leg.symbol, InstrumentType::Spot)
             } else {
                 sys_cfg
                     .exchanges
-                    .taker_fee_rate(buy_leg.exchange, InstrumentType::Spot)
+                    .taker_fee_rate_for(buy_leg.exchange, &buy_leg.symbol, InstrumentType::Spot)
             }
         } else {
             Decimal::ZERO
@@ -600,9 +600,13 @@ impl LiveRestExecutor {
     ) -> (Decimal, Decimal) {
         let sys_cfg = self.config_mgr.get_arc();
         let fee_rate = if req.order_type == OrderType::PostOnly {
-            sys_cfg.exchanges.maker_fee_rate(req.exchange, req.instrument)
+            sys_cfg
+                .exchanges
+                .maker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
         } else {
-            sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
+            sys_cfg
+                .exchanges
+                .taker_fee_rate_for(req.exchange, &req.symbol, req.instrument)
         };
         let Some(fill_px) = self.resolve_degraded_fill_price(req, raw_fill_px) else {
             warn!(
@@ -722,7 +726,7 @@ impl LiveRestExecutor {
                 .config_mgr
                 .get_arc()
                 .exchanges
-                .taker_fee_rate(*exchange, *instrument);
+                .taker_fee_rate_for(*exchange, symbol, *instrument);
             let effective_fee_usd = if *fee_usd > Decimal::ZERO {
                 *fee_usd
             } else {
@@ -770,7 +774,10 @@ impl ExchangeExecutor for LiveRestExecutor {
         let latency_us = start.elapsed().as_micros() as u64;
 
         match outcome {
-            Ok((order_id, filled_qty, raw_avg_px)) => {
+            Ok(fill) => {
+                let order_id = fill.exchange_order_id;
+                let filled_qty = fill.filled_qty;
+                let raw_avg_px = fill.avg_fill_price;
                 // 非 PostOnly 的吃单（Market / IocLimit）若确认终态零成交，必须标记为失败零敞口，严禁伪装成 success=true！
                 if req.order_type != OrderType::PostOnly && filled_qty <= Decimal::ZERO {
                     return LegExecutionResult {
@@ -828,13 +835,10 @@ impl ExchangeExecutor for LiveRestExecutor {
                 let (fee_usd, fee_in_base_qty) =
                     self.settle_monotonic_order_fill(&req, &order_id, filled_qty, fill_px);
 
+                let now_ms = Utc::now().timestamp_millis();
                 let quote_to_usd_fx = self
                     .store
-                    .try_venue_quote_to_usdt_rate_at(
-                        req.exchange,
-                        &req.symbol,
-                        Utc::now().timestamp_millis(),
-                    )
+                    .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, now_ms)
                     .filter(|r| *r > Decimal::ZERO);
                 if filled_qty > Decimal::ZERO && quote_to_usd_fx.is_none() {
                     tracing::error!(
@@ -844,6 +848,17 @@ impl ExchangeExecutor for LiveRestExecutor {
                         "Fail-closed: live filled leg missing verified quote_to_usd_fx; canonical round-trip will be quarantined as Ambiguous"
                     );
                 }
+                let authoritative_fee_usd = self.store.resolve_reported_fee_usd(
+                    crate::market::store::ReportedFillFeeInput {
+                        exchange: req.exchange,
+                        symbol: &req.symbol,
+                        filled_qty,
+                        avg_fill_price: fill_px,
+                        reported_fee: fill.reported_fee,
+                        reported_fee_asset: fill.reported_fee_asset.as_deref(),
+                        now_ms,
+                    },
+                );
 
                 LegExecutionResult {
                     leg_index,
@@ -856,7 +871,7 @@ impl ExchangeExecutor for LiveRestExecutor {
                     filled_qty: filled_qty.normalize(),
                     avg_fill_price: fill_px.normalize(),
                     fee_usd,
-                    authoritative_fee_usd: None,
+                    authoritative_fee_usd,
                     fee_in_base_qty,
                     quote_to_usd_fx,
                     success: true,

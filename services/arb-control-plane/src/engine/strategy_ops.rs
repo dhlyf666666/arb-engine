@@ -1687,8 +1687,8 @@ impl ArbitrageEngine {
             && lv.archetype == crate::rules::StrategyArchetype::QuantMtfTrendTrailing
         {
             Some((
-                "1h 多日大盘多头共振策略：需 BTC 30d 涨幅 > 0、72h Z ≥ 1.15、168h Z ≥ 0.50 且个币 12h 突破 Z ∈ [2.0, 2.55]，大盘下行或震荡期自动空仓等待".to_string(),
-                "1h multi-day macro bull CTA: waits flat until BTC 30d return > 0, 72h Z >= 1.15, 168h Z >= 0.50, and coin 12h Z in [2.0, 2.55]".to_string(),
+                "1h 全天候双态波段策略：牛市需 BTC 30d > 0 且 72h/168h 多头共振 + 个币 12h 突破 Z ∈ [2.0, 2.55]；熊市需 BTC 30d < 0 且急跌 + 个币 12h 超跌 Z ∈ [-3.5, -2.0] + 8h 资金费 ≤ -2.5bps 空头拥挤才出手，其余震荡期自动空仓等待".to_string(),
+                "1h all-weather dual-regime CTA: enters on macro bull breakout (BTC 30d > 0, z72 >= 1.15, z168 >= 0.50, coin z12 in [2.0, 2.55]) or bear negative-funding washout rebound (BTC 30d < 0, z72 <= -1.15, z168 <= -0.50, coin z12 in [-3.5, -2.0], 8h funding <= -2.5bps); waits flat otherwise".to_string(),
             ))
         } else {
             None

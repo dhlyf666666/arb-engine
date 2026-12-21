@@ -20,7 +20,8 @@ use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_signed_balance, base_qty_to_contracts, parse_json_decimal,
     quantize_base_order_with_catalog, quantize_perp_limit_price, sanitize_okx_cl_ord_id,
-    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderResult, VenuePlaceError,
+    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult,
+    VenuePlaceError,
 };
 use crate::execution::ws_trade::{WsPlaceOutcome, WsTradeGateway};
 use crate::types::{
@@ -94,10 +95,10 @@ pub async fn place_okx_order(
                 order_id,
                 filled_qty,
                 avg_price,
-            } => return Ok((order_id, filled_qty, avg_price)),
+            } => return Ok(VenueOrderFill::new(order_id, filled_qty, avg_price)),
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 if req.order_type == OrderType::PostOnly {
-                    return Ok((
+                    return Ok(VenueOrderFill::new(
                         order_id,
                         Decimal::ZERO,
                         aligned_limit_px.unwrap_or(Decimal::ZERO),
@@ -117,11 +118,7 @@ pub async fn place_okx_order(
                     if prog.filled_qty > Decimal::ZERO
                         || (req.order_type == OrderType::PostOnly && !prog.is_terminal)
                     {
-                        return Ok((
-                            prog.exchange_order_id,
-                            prog.filled_qty,
-                            prog.avg_fill_price,
-                        ));
+                        return Ok(VenueOrderFill::from_progress(prog));
                     }
                 }
                 return Err(VenuePlaceError::ambiguous(ws_err));
@@ -138,7 +135,7 @@ pub async fn place_okx_order(
     )
     .await?;
     if req.order_type == OrderType::PostOnly {
-        return Ok((
+        return Ok(VenueOrderFill::new(
             ord_id,
             Decimal::ZERO,
             aligned_limit_px.unwrap_or(Decimal::ZERO),
@@ -286,14 +283,14 @@ async fn await_okx_taker_settlement(
             okx_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, false).await
         {
             if prog.is_terminal {
-                return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                return Ok(VenueOrderFill::from_progress(prog));
             }
         }
     }
     if let Ok(prog) = okx_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, true).await
     {
         if prog.is_terminal {
-            return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+            return Ok(VenueOrderFill::from_progress(prog));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
@@ -316,6 +313,8 @@ fn parse_okx_order_query_progress(
             filled_qty: Decimal::ZERO,
             avg_fill_price: Decimal::ZERO,
             is_terminal: true,
+            reported_fee: None,
+            reported_fee_asset: None,
         });
     }
     if code != "0" {
@@ -329,6 +328,8 @@ fn parse_okx_order_query_progress(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         anyhow::bail!("OKX order query returned empty data for {}", fallback_id);
@@ -362,11 +363,23 @@ fn parse_okx_order_query_progress(
         })
         .unwrap_or(Decimal::ZERO);
     let state = item["state"].as_str().unwrap_or_default();
+    let raw_fee = item
+        .get("fee")
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO || (filled_qty > Decimal::ZERO && item.get("fee").is_some()));
+    let fee_asset = raw_fee.and_then(|_| {
+        item.get("feeCcy")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+    });
     Ok(MakerOrderProgress {
         exchange_order_id: ord_id,
         filled_qty,
         avg_fill_price: avg_px,
         is_terminal: matches!(state, "filled" | "canceled" | "mmp_canceled"),
+        reported_fee: raw_fee,
+        reported_fee_asset: fee_asset,
     })
 }
 

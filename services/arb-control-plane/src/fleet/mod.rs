@@ -913,6 +913,9 @@ impl ClusterFleetCoordinator {
             }
 
             if exec.status == ExecutionStatus::Filled {
+                if engine.harvest_fees_from_execution_report(&exec) {
+                    let _ = engine.sync_account_fees_to_runtime_and_workers();
+                }
                 let is_unwind =
                     !exec.leg_results.is_empty() && exec.leg_results.iter().all(|l| l.is_rollback);
                 if is_unwind

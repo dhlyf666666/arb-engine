@@ -276,6 +276,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                     spot_taker_bps: dec!(7.5),
                     perp_maker_bps: dec!(-0.5),
                     perp_taker_bps: dec!(4.0),
+                    symbol_overrides: Vec::new(),
                 },
                 arb_worker::types::VenueFeeSchedule {
                     exchange: ExchangeId::Okx,
@@ -283,6 +284,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                     spot_taker_bps: dec!(8.0),
                     perp_maker_bps: dec!(1.5),
                     perp_taker_bps: dec!(4.5),
+                    symbol_overrides: Vec::new(),
                 },
                 arb_worker::types::VenueFeeSchedule {
                     exchange: ExchangeId::Bybit,
@@ -290,6 +292,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                     spot_taker_bps: dec!(8.0),
                     perp_maker_bps: dec!(1.5),
                     perp_taker_bps: dec!(5.0),
+                    symbol_overrides: Vec::new(),
                 },
                 arb_worker::types::VenueFeeSchedule {
                     exchange: ExchangeId::Astralx,
@@ -297,6 +300,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                     spot_taker_bps: dec!(9.5),
                     perp_maker_bps: dec!(1.0),
                     perp_taker_bps: dec!(4.5),
+                    symbol_overrides: Vec::new(),
                 },
             ],
             account_fee_overrides: vec![arb_worker::types::AccountFeeOverride {
@@ -306,6 +310,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                 spot_taker_bps: Some(dec!(6.0)),
                 perp_maker_bps: Some(dec!(-0.8)),
                 perp_taker_bps: Some(dec!(3.5)),
+                symbol_overrides: Vec::new(),
             }],
             isolated_venues: vec![ExchangeId::Okx, ExchangeId::Astralx],
             wallet_overrides: vec![arb_worker::types::AssetWalletStatus {
@@ -338,11 +343,23 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
     );
     assert_eq!(updated.exchanges.binance.perp_taker_fee_bps, dec!(4.0));
     assert_eq!(
-        node.effective_leg_fee_bps(Some("bn-vip"), ExchangeId::Binance, InstrumentType::Perp, true),
+        node.effective_leg_fee_bps(
+            Some("bn-vip"),
+            ExchangeId::Binance,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            true
+        ),
         dec!(-0.8)
     );
     assert_eq!(
-        node.effective_leg_fee_bps(None, ExchangeId::Binance, InstrumentType::Perp, true),
+        node.effective_leg_fee_bps(
+            None,
+            ExchangeId::Binance,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            true
+        ),
         dec!(-0.5)
     );
     assert_eq!(updated.risk.max_order_notional_usd, dec!(12500));
@@ -1399,6 +1416,8 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
                 filled_qty: self.partial_fill_on_cancel,
                 avg_fill_price: req.limit_price.unwrap_or(dec!(1.0)),
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             })
         }
     }

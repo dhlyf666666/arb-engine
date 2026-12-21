@@ -18,8 +18,8 @@ use crate::config::ExchangeEndpointConfig;
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_positive_balance, parse_json_decimal, quantize_down_to_step,
-    quantize_price_to_tick, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderResult,
-    VenuePlaceError,
+    quantize_price_to_tick, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill,
+    VenueOrderResult, VenuePlaceError,
 };
 use crate::execution::ws_trade::{WsPlaceOutcome, WsTradeGateway};
 use crate::types::{
@@ -210,10 +210,10 @@ pub async fn place_binance_order(
                 order_id,
                 filled_qty,
                 avg_price,
-            } => return Ok((order_id, filled_qty, avg_price)),
+            } => return Ok(VenueOrderFill::new(order_id, filled_qty, avg_price)),
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 if req.order_type == OrderType::PostOnly {
-                    return Ok((
+                    return Ok(VenueOrderFill::new(
                         order_id,
                         Decimal::ZERO,
                         req.limit_price.unwrap_or(Decimal::ZERO),
@@ -230,11 +230,7 @@ pub async fn place_binance_order(
                     if prog.filled_qty > Decimal::ZERO
                         || (req.order_type == OrderType::PostOnly && !prog.is_terminal)
                     {
-                        return Ok((
-                            prog.exchange_order_id,
-                            prog.filled_qty,
-                            prog.avg_fill_price,
-                        ));
+                        return Ok(VenueOrderFill::from_progress(prog));
                     }
                 }
                 return Err(VenuePlaceError::ambiguous(ws_err));
@@ -270,7 +266,14 @@ pub async fn place_binance_order(
     if req.order_type != OrderType::PostOnly && !is_sync_settled {
         return await_binance_taker_settlement(client, vault, cfg, ws_trade, (&req, &ord_id)).await;
     }
-    Ok((ord_id, exec_qty, avg_px))
+    let (reported_fee, reported_fee_asset) = extract_binance_fills_reported_fee(&resp);
+    Ok(VenueOrderFill {
+        exchange_order_id: ord_id,
+        filled_qty: exec_qty,
+        avg_fill_price: avg_px,
+        reported_fee,
+        reported_fee_asset,
+    })
 }
 
 async fn await_binance_taker_settlement(
@@ -287,7 +290,7 @@ async fn await_binance_taker_settlement(
             binance_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, false).await
         {
             if is_settled_taker_progress(&prog) {
-                return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+                return Ok(VenueOrderFill::from_progress(prog));
             }
         }
     }
@@ -295,7 +298,7 @@ async fn await_binance_taker_settlement(
         binance_order_lifecycle(client, vault, cfg, ws_trade, req, order_id, true).await
     {
         if is_settled_taker_progress(&prog) {
-            return Ok((prog.exchange_order_id, prog.filled_qty, prog.avg_fill_price));
+            return Ok(VenueOrderFill::from_progress(prog));
         }
     }
     Err(VenuePlaceError::ambiguous(anyhow!(
@@ -402,6 +405,42 @@ pub(crate) fn extract_binance_authoritative_fill_price(
     Decimal::ZERO
 }
 
+/// 从 Binance 现货/合约同步成交 `fills` 数组中聚合单一扣费币种手续费；
+/// 若各笔成交扣费币种不一致则严格 Fail-Closed 返回 `(None, None)`，避免跨币种错误相加。
+fn extract_binance_fills_reported_fee(resp: &Value) -> (Option<Decimal>, Option<String>) {
+    let Some(fills) = resp.get("fills").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    let mut total_fee = Decimal::ZERO;
+    let mut common_asset: Option<String> = None;
+    for fill in fills {
+        let fee = parse_json_decimal(fill.get("commission")).abs();
+        let asset = fill
+            .get("commissionAsset")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        if fee <= Decimal::ZERO && asset.is_none() {
+            continue;
+        }
+        let Some(asset_code) = asset else {
+            return (None, None);
+        };
+        if let Some(ref existing) = common_asset {
+            if existing != &asset_code {
+                return (None, None);
+            }
+        } else {
+            common_asset = Some(asset_code);
+        }
+        total_fee += fee;
+    }
+    match common_asset {
+        Some(asset) if total_fee > Decimal::ZERO => (Some(total_fee), Some(asset)),
+        _ => (None, None),
+    }
+}
+
 fn parse_binance_place_response(
     req: &OrderRequest,
     resp: &Value,
@@ -456,6 +495,8 @@ fn parse_binance_order_progress(
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
                 is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
             });
         }
         anyhow::bail!("Binance query error [{}]: {}", code, resp);
@@ -480,6 +521,8 @@ fn parse_binance_order_progress(
         filled_qty: filled,
         avg_fill_price: avg_px,
         is_terminal,
+        reported_fee: None,
+        reported_fee_asset: None,
     })
 }
 

@@ -981,6 +981,7 @@ impl WorkerExecutionNode {
                     (self.effective_leg_fee_bps(
                         buy_acc,
                         opp.legs[buy_idx].exchange,
+                        &opp.legs[buy_idx].symbol,
                         InstrumentType::Spot,
                         buy_is_passive_maker,
                     ) / dec!(10000))
@@ -1045,10 +1046,20 @@ impl WorkerExecutionNode {
             };
             let is_passive_maker = idx == 0 && (is_maker_first_algo || is_single_passive_maker);
             let leg_acc = scoped_accounts.get(&leg.exchange).map(String::as_str);
-            let leg_entry_fee =
-                self.effective_leg_fee_bps(leg_acc, leg.exchange, leg.instrument, is_passive_maker);
-            let leg_exit_fee =
-                self.effective_leg_fee_bps(leg_acc, leg.exchange, leg.instrument, false);
+            let leg_entry_fee = self.effective_leg_fee_bps(
+                leg_acc,
+                leg.exchange,
+                &leg.symbol,
+                leg.instrument,
+                is_passive_maker,
+            );
+            let leg_exit_fee = self.effective_leg_fee_bps(
+                leg_acc,
+                leg.exchange,
+                &leg.symbol,
+                leg.instrument,
+                false,
+            );
             fresh_entry_fee_bps += leg_entry_fee;
             fresh_exit_fee_bps += leg_exit_fee;
             if let Some(sp) = book.spread_bps().filter(|v| *v > Decimal::ZERO) {
