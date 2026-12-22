@@ -363,6 +363,7 @@ impl ArbitrageEngine {
             portfolio.clone(),
         )
         .with_catalog(catalog.clone());
+        let kline_live_executor = live_executor.clone();
         let dynamic_exec: Arc<dyn ExchangeExecutor> = Arc::new(DynamicModeExecutor::new(
             config_mgr.clone(),
             paper_executor.clone(),
@@ -530,6 +531,14 @@ impl ArbitrageEngine {
         engine.restore_risk_governance_state();
         engine.sync_registry_credentials_to_vault();
         engine.sync_account_fees_to_runtime_and_workers();
+        engine.kline_trials.attach_live_deps(crate::kline_lab::KlineLiveExecutionDeps {
+            live_executor: kline_live_executor,
+            credential_vault: engine.credential_vault.clone(),
+            account_registry: engine.account_registry.clone(),
+            risk_engine: engine.risk_engine.clone(),
+            catalog: engine.catalog.clone(),
+            audit_store: engine.audit_store.clone(),
+        });
         let _ = engine.kline_trials.ensure_verified_24_seeded();
         let _ = engine.reconcile_subscriptions();
         engine

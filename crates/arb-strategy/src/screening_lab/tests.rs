@@ -278,4 +278,34 @@ fn screening_run_config_and_full_grid_json_contracts_roundtrip() {
         let decoded: KlineStrategyCandidate = serde_json::from_str(&encoded).expect("candidate should deserialize");
         assert_eq!(decoded, cand);
     }
+
+    // 校验 36 个家族 as_key() 与 serde_json snake_case 键 100% 严格一致（杜绝前端出现 40 个重复家族）
+    for fam in LabStrategyFamily::ALL {
+        let ser = serde_json::to_string(&fam).expect("family should serialize");
+        assert_eq!(ser, format!("\"{}\"", fam.as_key()), "as_key mismatch for {:?}", fam);
+    }
+
+    // 校验周期序列化为标准 15m/1h/4h 并兼容历史别名 h4
+    assert_eq!(serde_json::to_string(&KlineTimeframe::H4).unwrap(), "\"4h\"");
+    assert_eq!(serde_json::from_str::<KlineTimeframe>("\"h4\"").unwrap(), KlineTimeframe::H4);
+    assert_eq!(serde_json::from_str::<KlineTimeframe>("\"4h\"").unwrap(), KlineTimeframe::H4);
+
+    // 校验实盘账本 JSON 往返与旧版模拟账本缺省字段反序列化
+    let cand = verified_24_paper_trial_specs().into_iter().next().unwrap().0;
+    let live = KlineTrialLedgerState::new_live_ledger(
+        cand,
+        ExchangeId::Binance,
+        "bn-main".to_string(),
+        "Binance Main".to_string(),
+        dec!(200),
+        dec!(15),
+        dec!(4.5),
+        true,
+        1_700_000_000_000,
+    );
+    assert_eq!(live.execution_mode, super::KlineExecutionMode::Live);
+    assert!(live.strategy_id.starts_with("live::bn-main::"));
+    let live_json = serde_json::to_string(&live).unwrap();
+    let live_rt: KlineTrialLedgerState = serde_json::from_str(&live_json).unwrap();
+    assert_eq!(live_rt, live);
 }

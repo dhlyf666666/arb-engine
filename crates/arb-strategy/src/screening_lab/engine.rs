@@ -1115,6 +1115,7 @@ fn record_closed_trial_trade(ledger: &mut KlineTrialLedgerState, pos: TrialVirtu
             opened_at_ms: pos.opened_at_ms,
             closed_at_ms: now_ms,
             exit_reason: reason.to_string(),
+            exchange_order_id: None,
         },
     );
     ledger.recent_trades.truncate(MAX_RECENT_TRADES);

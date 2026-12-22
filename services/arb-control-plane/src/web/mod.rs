@@ -580,6 +580,14 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
             post(enterprise::promote_kline_candidate_api),
         )
         .route(
+            "/api/admin/kline-lab/live/deploy",
+            post(enterprise::deploy_kline_live_api),
+        )
+        .route(
+            "/api/admin/kline-lab/live/:id",
+            axum::routing::delete(enterprise::delete_kline_live_api),
+        )
+        .route(
             "/api/admin/kline-lab/trials/:id/toggle",
             post(enterprise::toggle_kline_trial_api),
         )

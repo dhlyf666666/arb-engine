@@ -21,10 +21,20 @@ use crate::types::{to_exchange_symbol, ExchangeId, InstrumentType};
 
 const BINANCE_FAPI_BASE: &str = "https://fapi.binance.com";
 const HYPERLIQUID_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
+const OKX_API_BASE: &str = "https://www.okx.com";
+const BYBIT_API_BASE: &str = "https://api.bybit.com";
 const BINANCE_KLINE_PAGE_LIMIT: usize = 1_500;
 const BINANCE_FUNDING_PAGE_LIMIT: usize = 1_000;
 const MAX_PAGINATION_ROUNDS: usize = 20;
 const CACHE_TTL_MS: i64 = 15 * 60 * 1_000;
+
+/// 判断给定交易所是否支持公开永续 K 线信号与资金费率抓取（Binance / Hyperliquid / OKX / Bybit）。
+pub const fn is_supported_kline_venue(ex: ExchangeId) -> bool {
+    matches!(
+        ex,
+        ExchangeId::Binance | ExchangeId::Hyperliquid | ExchangeId::Okx | ExchangeId::Bybit
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DiskCacheBundle {
@@ -62,7 +72,7 @@ impl PublicKlineFeedClient {
         }
     }
 
-    /// 获取指定交易所最新已闭合 K 线与实时价（用于 20 秒前向模拟试跑轮询，不走长缓存）。
+    /// 获取指定交易所最新已闭合 K 线与实时价（用于前向模拟与实盘轮询，不走长缓存）。
     pub async fn fetch_recent_closed_candles(
         &self,
         venue: ExchangeId,
@@ -82,6 +92,8 @@ impl PublicKlineFeedClient {
                     .collect();
                 Ok((closed, live_px))
             }
+            ExchangeId::Okx => self.fetch_okx_recent_closed_candles(symbol, tf, limit, now_ms).await,
+            ExchangeId::Bybit => self.fetch_bybit_recent_closed_candles(symbol, tf, limit, now_ms).await,
             _ => {
                 let ex_sym = to_exchange_symbol(ExchangeId::Binance, symbol, InstrumentType::Perp);
                 let capped = limit.clamp(50, BINANCE_KLINE_PAGE_LIMIT);
@@ -126,6 +138,8 @@ impl PublicKlineFeedClient {
             ExchangeId::Hyperliquid => {
                 self.fetch_hyperliquid_funding(symbol, start_ms).await
             }
+            ExchangeId::Okx => self.fetch_okx_funding(symbol, start_ms).await,
+            ExchangeId::Bybit => self.fetch_bybit_funding(symbol, start_ms, now_ms).await,
             _ => self.fetch_binance_funding(symbol, start_ms, now_ms).await,
         }
     }
@@ -371,6 +385,163 @@ impl PublicKlineFeedClient {
                     timestamp_ms: ts,
                     hourly_rate: rate,
                 });
+            }
+        }
+        out.sort_by_key(|s| s.timestamp_ms);
+        out.dedup_by_key(|s| s.timestamp_ms);
+        Ok(out)
+    }
+
+    async fn fetch_okx_recent_closed_candles(
+        &self,
+        symbol: &str,
+        tf: KlineTimeframe,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<(Vec<OhlcvCandle>, Option<Decimal>)> {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, symbol, InstrumentType::Perp);
+        let bar = match tf {
+            KlineTimeframe::M15 => "15m",
+            KlineTimeframe::H1 => "1H",
+            KlineTimeframe::H4 => "4H",
+        };
+        let capped = limit.clamp(50, 300);
+        let url = format!("{OKX_API_BASE}/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={capped}");
+        let resp: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("okx recent candles failed")?
+            .json()
+            .await
+            .context("okx recent candles invalid JSON")?;
+        let mut closed = Vec::new();
+        let mut live_px = None;
+        if let Some(rows) = resp.get("data").and_then(Value::as_array) {
+            for row in rows {
+                let Some(arr) = row.as_array() else { continue; };
+                if arr.len() < 9 { continue; }
+                let open_ts_ms = arr[0].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let close_ts_ms = open_ts_ms.saturating_add(tf.duration_ms()).saturating_sub(1);
+                let close = parse_dec_value(Some(&arr[4]));
+                if close <= Decimal::ZERO || open_ts_ms <= 0 { continue; }
+                if live_px.is_none() {
+                    live_px = Some(close);
+                }
+                let confirmed = arr[8].as_str() == Some("1");
+                if confirmed && close_ts_ms < now_ms {
+                    closed.push(OhlcvCandle {
+                        open_ts_ms,
+                        close_ts_ms,
+                        open: parse_dec_value(Some(&arr[1])),
+                        high: parse_dec_value(Some(&arr[2])),
+                        low: parse_dec_value(Some(&arr[3])),
+                        close,
+                        volume_base: parse_dec_value(Some(&arr[5])),
+                        volume_quote: parse_dec_value(Some(&arr[7])),
+                    });
+                }
+            }
+        }
+        closed.sort_by_key(|c| c.open_ts_ms);
+        closed.dedup_by_key(|c| c.open_ts_ms);
+        Ok((closed, live_px))
+    }
+
+    async fn fetch_okx_funding(&self, symbol: &str, start_ms: i64) -> Result<Vec<HourlyFundingSample>> {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, symbol, InstrumentType::Perp);
+        let url = format!("{OKX_API_BASE}/api/v5/public/funding-rate-history?instId={inst_id}&limit=100");
+        let resp: Value = self.http.get(&url).send().await?.json().await?;
+        let mut out = Vec::new();
+        if let Some(rows) = resp.get("data").and_then(Value::as_array) {
+            for row in rows {
+                let ts = row.get("fundingTime").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let rate = parse_dec_value(row.get("fundingRate"));
+                if ts >= start_ms {
+                    out.push(HourlyFundingSample {
+                        timestamp_ms: ts,
+                        hourly_rate: (rate / dec!(8)).round_dp(10),
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|s| s.timestamp_ms);
+        out.dedup_by_key(|s| s.timestamp_ms);
+        Ok(out)
+    }
+
+    async fn fetch_bybit_recent_closed_candles(
+        &self,
+        symbol: &str,
+        tf: KlineTimeframe,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<(Vec<OhlcvCandle>, Option<Decimal>)> {
+        let ex_sym = to_exchange_symbol(ExchangeId::Bybit, symbol, InstrumentType::Perp);
+        let interval = match tf {
+            KlineTimeframe::M15 => "15",
+            KlineTimeframe::H1 => "60",
+            KlineTimeframe::H4 => "240",
+        };
+        let capped = limit.clamp(50, 1_000);
+        let url = format!("{BYBIT_API_BASE}/v5/market/kline?category=linear&symbol={ex_sym}&interval={interval}&limit={capped}");
+        let resp: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("bybit recent klines failed")?
+            .json()
+            .await
+            .context("bybit recent klines invalid JSON")?;
+        let mut closed = Vec::new();
+        let mut live_px = None;
+        if let Some(rows) = resp.pointer("/result/list").and_then(Value::as_array) {
+            for row in rows {
+                let Some(arr) = row.as_array() else { continue; };
+                if arr.len() < 7 { continue; }
+                let open_ts_ms = arr[0].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let close_ts_ms = open_ts_ms.saturating_add(tf.duration_ms()).saturating_sub(1);
+                let close = parse_dec_value(Some(&arr[4]));
+                if close <= Decimal::ZERO || open_ts_ms <= 0 { continue; }
+                if live_px.is_none() {
+                    live_px = Some(close);
+                }
+                if close_ts_ms < now_ms {
+                    closed.push(OhlcvCandle {
+                        open_ts_ms,
+                        close_ts_ms,
+                        open: parse_dec_value(Some(&arr[1])),
+                        high: parse_dec_value(Some(&arr[2])),
+                        low: parse_dec_value(Some(&arr[3])),
+                        close,
+                        volume_base: parse_dec_value(Some(&arr[5])),
+                        volume_quote: parse_dec_value(Some(&arr[6])),
+                    });
+                }
+            }
+        }
+        closed.sort_by_key(|c| c.open_ts_ms);
+        closed.dedup_by_key(|c| c.open_ts_ms);
+        Ok((closed, live_px))
+    }
+
+    async fn fetch_bybit_funding(&self, symbol: &str, start_ms: i64, end_ms: i64) -> Result<Vec<HourlyFundingSample>> {
+        let ex_sym = to_exchange_symbol(ExchangeId::Bybit, symbol, InstrumentType::Perp);
+        let url = format!("{BYBIT_API_BASE}/v5/market/funding/history?category=linear&symbol={ex_sym}&startTime={start_ms}&endTime={end_ms}&limit=200");
+        let resp: Value = self.http.get(&url).send().await?.json().await?;
+        let mut out = Vec::new();
+        if let Some(rows) = resp.pointer("/result/list").and_then(Value::as_array) {
+            for row in rows {
+                let ts = row.get("fundingRateTimestamp").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let rate = parse_dec_value(row.get("fundingRate"));
+                if ts > 0 {
+                    out.push(HourlyFundingSample {
+                        timestamp_ms: ts,
+                        hourly_rate: (rate / dec!(8)).round_dp(10),
+                    });
+                }
             }
         }
         out.sort_by_key(|s| s.timestamp_ms);

@@ -23,21 +23,21 @@ use super::models::{
 #[derive(Debug, Clone)]
 pub struct BarSignalDecision {
     /// `+1` 开多 / 反手多，`-1` 开空 / 反手空，`0` 无新入场。
-    pub(crate) entry_dir: i8,
+    pub entry_dir: i8,
     /// `true` 表示当前仓位应按信号主动平仓。
-    pub(crate) force_exit: bool,
+    pub force_exit: bool,
     /// 建议杠杆仓位比例（`0.1..=1.0`，用于反波动率控仓）。
-    pub(crate) leverage_frac: Decimal,
+    pub leverage_frac: Decimal,
     /// 硬止损参考价（基于收盘时刻 `ATR`）。
-    pub(crate) stop_price: Option<Decimal>,
+    pub stop_price: Option<Decimal>,
     /// 限价止盈参考价。
-    pub(crate) take_profit_price: Option<Decimal>,
+    pub take_profit_price: Option<Decimal>,
     /// 移动止损 ATR 倍数（非空时随有利极值单向棘轮推进）。
-    pub(crate) trailing_atr_mult: Option<Decimal>,
+    pub trailing_atr_mult: Option<Decimal>,
     /// 信号触发时的 `ATR` 绝对值（用于多档铺单间距与精确移动止损）。
-    pub(crate) atr_val: Decimal,
+    pub atr_val: Decimal,
     /// 面向监控台展示的中文实时指标摘要。
-    pub(crate) indicator_summary: String,
+    pub indicator_summary: String,
 }
 
 impl BarSignalDecision {

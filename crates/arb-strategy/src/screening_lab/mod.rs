@@ -15,8 +15,9 @@ pub use catalog::{generate_full_candidate_grid, verified_24_paper_trial_specs};
 pub use engine::{ForwardTrialMarketContext, KlineScreeningEngine};
 pub use models::{
     CandidateScreeningResult, EquityCurvePoint, FamilyScreeningSummary, FundingMomentumMode,
-    GateThresholds, HourlyFundingSample, KlineStrategyCandidate, KlineTimeframe,
-    KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle, ScreeningLabReport,
-    ScreeningRunConfig, Signal1TpMode, StrategyParamSpec, TrialTradeRecord, TrialVirtualPosition,
+    GateThresholds, HourlyFundingSample, KlineExecutionMode, KlineLiveOrderRecord,
+    KlineStrategyCandidate, KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle,
+    ScreeningLabReport, ScreeningRunConfig, Signal1TpMode, StrategyParamSpec, TrialTradeRecord,
+    TrialVirtualPosition,
 };
 pub use pine::export_pine_script_v5;

@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::ExchangeId;
 
-/// K线周期枚举（统一支撑 15m / 1h / 4h）。
+/// K线周期枚举（统一支撑 15m / 1h / 4h；序列化为标准 `"15m"/"1h"/"4h"` 并兼容历史别名 `"m15"/"h1"/"h4"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum KlineTimeframe {
+    #[serde(rename = "15m", alias = "m15")]
     M15,
+    #[serde(rename = "1h", alias = "h1")]
     H1,
+    #[serde(rename = "4h", alias = "h4")]
     H4,
 }
 
@@ -250,14 +252,14 @@ impl LabStrategyFamily {
             Self::FundingMomentum => "funding_momentum",
             Self::CrossSectionalPair => "cross_sectional_pair",
             Self::SqueezeBreakout => "squeeze_breakout",
-            Self::SupertrendAtr1x => "supertrend_atr_1x",
+            Self::SupertrendAtr1x => "supertrend_atr1x",
             Self::RangeGrid => "range_grid",
             Self::Signal1OscillationLadder => "signal1_oscillation_ladder",
             Self::Signal2SqueezeTrend => "signal2_squeeze_trend",
             Self::Signal3DivergenceSniper => "signal3_divergence_sniper",
             Self::SupertrendAtrHalf => "supertrend_atr_half",
             Self::FundingExtremeRevert => "funding_extreme_revert",
-            Self::MtfResonance4h1h => "mtf_resonance_4h_1h",
+            Self::MtfResonance4h1h => "mtf_resonance4h1h",
             Self::RollingVwapBand => "rolling_vwap_band",
             Self::KeltnerBreakout => "keltner_breakout",
             Self::MultiAssetRotation => "multi_asset_rotation",
@@ -271,10 +273,10 @@ impl LabStrategyFamily {
             Self::ChandelierAtrTrail => "chandelier_atr_trail",
             Self::ParabolicSarAdx => "parabolic_sar_adx",
             Self::KamaAdaptiveTrend => "kama_adaptive_trend",
-            Self::HalfTrendAtr => "halftrend_atr",
+            Self::HalfTrendAtr => "half_trend_atr",
             Self::MfiVolumeRevert => "mfi_volume_revert",
             Self::CmfVwapTrend => "cmf_vwap_trend",
-            Self::ZScoreMeanRevert => "zscore_mean_revert",
+            Self::ZScoreMeanRevert => "z_score_mean_revert",
             Self::ConnorsRsi2Pullback => "connors_rsi2_pullback",
             Self::AroonTrendBreakout => "aroon_trend_breakout",
             Self::VortexTrendCross => "vortex_trend_cross",
@@ -850,7 +852,34 @@ pub struct TrialVirtualPosition {
     pub unrealized_pnl_usd: Decimal,
 }
 
-/// 单笔模拟试跑成交审计记录。
+/// K线信号策略执行模式（默认 `Paper` 保障存量账本无损兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KlineExecutionMode {
+    #[default]
+    Paper,
+    Live,
+}
+
+/// 实盘委托执行审计记录（包含三态确定性与交易所真实订单号）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KlineLiveOrderRecord {
+    pub timestamp_ms: i64,
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+    pub symbol: String,
+    pub side: String,
+    pub reduce_only: bool,
+    pub requested_qty: Decimal,
+    pub filled_qty: Decimal,
+    pub avg_fill_price: Decimal,
+    pub fee_usd: Decimal,
+    pub certainty: String,
+    pub reason: String,
+    pub error: Option<String>,
+}
+
+/// 单笔试跑或实盘平仓成交审计记录。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrialTradeRecord {
     pub trade_id: String,
@@ -866,9 +895,11 @@ pub struct TrialTradeRecord {
     pub opened_at_ms: i64,
     pub closed_at_ms: i64,
     pub exit_reason: String,
+    #[serde(default)]
+    pub exchange_order_id: Option<String>,
 }
 
-/// 单组前向模拟试跑独立账本（100 USDT 起步，回撤 `>= 15%` 自动强平并熔断冻结）。
+/// 单组模拟试跑或实盘自动交易独立账本（回撤 `>= max_drawdown_circuit_breaker_pct` 自动强平并熔断冻结）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KlineTrialLedgerState {
     pub strategy_id: String,
@@ -877,8 +908,20 @@ pub struct KlineTrialLedgerState {
     pub venue: ExchangeId,
     pub symbols: Vec<String>,
     pub timeframe: KlineTimeframe,
-    /// `"passed_6_gates"` / `"passed_5_gates"` / `"promoted"`。
+    /// `"passed_6_gates"` / `"passed_5_gates"` / `"promoted"` / `"live"`。
     pub gate_tier: String,
+    #[serde(default)]
+    pub execution_mode: KlineExecutionMode,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub ambiguous_quarantined: bool,
+    #[serde(default)]
+    pub last_live_error: Option<String>,
+    #[serde(default)]
+    pub recent_live_orders: Vec<KlineLiveOrderRecord>,
     pub enabled: bool,
     pub circuit_broken: bool,
     pub circuit_break_reason: Option<String>,
@@ -924,6 +967,12 @@ impl KlineTrialLedgerState {
             symbols: candidate.symbols.clone(),
             timeframe: candidate.timeframe,
             gate_tier: gate_tier.to_string(),
+            execution_mode: KlineExecutionMode::Paper,
+            account_id: None,
+            account_label: None,
+            ambiguous_quarantined: false,
+            last_live_error: None,
+            recent_live_orders: Vec::new(),
             enabled: true,
             circuit_broken: false,
             circuit_break_reason: None,
@@ -946,6 +995,65 @@ impl KlineTrialLedgerState {
             last_synced_at_ms: now_ms,
             deployed_at_ms: now_ms,
             latest_indicator_summary: "等待 Binance K 线预热...".to_string(),
+            positions: Vec::new(),
+            recent_trades: Vec::new(),
+            param_summary_zh,
+            candidate,
+        }
+    }
+
+    /// 基于策略候选规格与真实交易所账户创建独立的实盘执行账本（主键使用 `live::{account_id}::{template_id}` 避免与模拟试跑冲突）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_live_ledger(
+        candidate: KlineStrategyCandidate,
+        venue: ExchangeId,
+        account_id: String,
+        account_label: String,
+        allocated_capital_usd: Decimal,
+        max_drawdown_circuit_breaker_pct: Decimal,
+        taker_fee_bps: Decimal,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Self {
+        let param_summary_zh = candidate.param_summary_zh();
+        let cap = allocated_capital_usd.max(Decimal::ZERO).round_dp(4);
+        let live_id = format!("live::{account_id}::{}", candidate.strategy_id);
+        Self {
+            strategy_id: live_id,
+            title_zh: candidate.title_zh.clone(),
+            family: candidate.family,
+            venue,
+            symbols: candidate.symbols.clone(),
+            timeframe: candidate.timeframe,
+            gate_tier: "live".to_string(),
+            execution_mode: KlineExecutionMode::Live,
+            account_id: Some(account_id),
+            account_label: Some(account_label),
+            ambiguous_quarantined: false,
+            last_live_error: None,
+            recent_live_orders: Vec::new(),
+            enabled,
+            circuit_broken: false,
+            circuit_break_reason: None,
+            circuit_broken_at_ms: None,
+            initial_capital_usd: cap,
+            taker_fee_bps: taker_fee_bps.max(Decimal::ZERO),
+            max_drawdown_circuit_breaker_pct: max_drawdown_circuit_breaker_pct.clamp(dec!(1.0), dec!(80.0)),
+            realized_pnl_usd: Decimal::ZERO,
+            fees_paid_usd: Decimal::ZERO,
+            funding_net_usd: Decimal::ZERO,
+            unrealized_pnl_usd: Decimal::ZERO,
+            equity_usd: cap,
+            peak_equity_usd: cap,
+            current_drawdown_pct: Decimal::ZERO,
+            max_drawdown_pct: Decimal::ZERO,
+            trades_count: 0,
+            winning_trades_count: 0,
+            last_evaluated_bar_close_ms: 0,
+            last_funding_accrued_ms: now_ms,
+            last_synced_at_ms: now_ms,
+            deployed_at_ms: now_ms,
+            latest_indicator_summary: format!("等待 {} K线预热（实盘锚定）...", venue.as_str().to_uppercase()),
             positions: Vec::new(),
             recent_trades: Vec::new(),
             param_summary_zh,
