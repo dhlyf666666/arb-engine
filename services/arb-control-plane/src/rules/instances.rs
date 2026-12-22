@@ -89,6 +89,12 @@ pub struct KlineInstanceProfile {
     /// 当前在途持仓英文摘要（无持仓时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_position_summary_en: Option<String>,
+    /// 若本条为已升级到主 OMS 的 K 线实盘实例，关联原模拟盘 `strategy_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_paper_strategy_id: Option<String>,
+    /// 若本条为 K 线模拟盘策略且当前存在活跃主 OMS 实盘实例，指向该实盘 `instance_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_live_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<arb_strategy::screening_lab::KlineStrategyCandidate>,
 }
@@ -180,6 +186,9 @@ pub struct StrategyInstance {
     /// T4 已绑定校准模型的到期时间戳（UTC 毫秒，到期后自动阻断新开仓）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_expires_at_ms: Option<i64>,
+    /// K 线信号策略升级至主 OMS 实盘时携带的服务端 HMAC 签封准入封条。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_live_seal: Option<arb_types::KlineLiveAdmissionSeal>,
     /// K 线信号策略专用附加档案（套利与微观量化策略为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kline_profile: Option<KlineInstanceProfile>,
@@ -228,6 +237,7 @@ impl Default for StrategyInstance {
             approved_cost_model_version: None,
             validation_report_id: None,
             model_expires_at_ms: None,
+            kline_live_seal: None,
             kline_profile: None,
         }
     }
@@ -910,6 +920,9 @@ impl RuleAndInstanceEngine {
         );
         if !is_live_stage {
             return None;
+        }
+        if inst.kline_live_seal.is_some() {
+            return self.verify_instance_kline_live_seal(&inst, now_ms).err();
         }
         let Some(ref model_hash) = inst.approved_model_hash else {
             return Some((

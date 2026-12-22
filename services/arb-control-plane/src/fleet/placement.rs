@@ -306,6 +306,7 @@ impl ClusterFleetCoordinator {
                     pause_new_orders: inst.pause_new_orders,
                     approved_model_hash: inst.approved_model_hash.clone(),
                     approved_cost_model_version: inst.approved_cost_model_version.clone(),
+                    kline_live_seal: inst.kline_live_seal.clone(),
                     claimed_accounts: std::collections::BTreeMap::new(),
                     symbol_routing_rules: Vec::new(),
                 });
@@ -315,6 +316,7 @@ impl ClusterFleetCoordinator {
             entry.strategy_name = inst.name.clone();
             entry.approved_model_hash = inst.approved_model_hash.clone();
             entry.approved_cost_model_version = inst.approved_cost_model_version.clone();
+            entry.kline_live_seal = inst.kline_live_seal.clone();
             entry.archetype_key = arch_str;
             entry.stage_key = stage_str;
             entry.primary_venue_affinity = affinity;

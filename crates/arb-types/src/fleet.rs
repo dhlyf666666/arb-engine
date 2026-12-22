@@ -270,6 +270,60 @@ pub struct WorkerControlCommandAck {
     pub completed_at_ms: i64,
 }
 
+/// K 线实盘 OMS 策略机会路由统一前缀（与高频微观量化策略机会物理正交隔离）。
+pub const KLINE_OMS_ROUTE_PREFIX: &str = "kline_oms:";
+/// K 线实盘 OMS 策略实例 ID 统一前缀（与 `kline_trials` 模拟账本命名空间隔离）。
+pub const KLINE_OMS_INSTANCE_PREFIX: &str = "oms-kline-";
+
+/// 服务端 CSPRNG 私钥签封的 K 线闭环前向实盘准入封条（绑定代码指纹、参数指纹、OOS 过关等级、名义上限与起始 K 线锚点）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KlineLiveAdmissionSeal {
+    pub source_strategy_id: String,
+    pub family_key: String,
+    pub timeframe: String,
+    pub venue: ExchangeId,
+    pub symbol: String,
+    pub candidate_json: String,
+    pub kline_code_sha256: String,
+    pub kline_params_sha256: String,
+    pub screening_run_id: String,
+    pub gates_passed: u8,
+    pub passed_all_six: bool,
+    pub oos_net_return_pct: Decimal,
+    pub oos_max_drawdown_pct: Decimal,
+    pub oos_sharpe: Decimal,
+    pub oos_trades: u32,
+    pub max_notional_usd: Decimal,
+    pub anchor_bar_close_ms: i64,
+    pub sealed_at_ms: i64,
+    pub valid_until_ms: i64,
+    pub server_seal_hmac: String,
+}
+
+impl KlineLiveAdmissionSeal {
+    /// 生成供服务端 HMAC-SHA256 签章与验签的规范化载荷（全部 `Decimal` 归一化）。
+    pub fn seal_signing_payload(&self, instance_id: &str) -> String {
+        format!(
+            "arb_kline_live_seal_v1:{instance_id}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            self.source_strategy_id,
+            self.family_key,
+            self.timeframe,
+            self.venue.as_str(),
+            self.symbol.trim().to_ascii_uppercase(),
+            self.kline_code_sha256,
+            self.kline_params_sha256,
+            self.screening_run_id,
+            self.gates_passed,
+            self.passed_all_six,
+            self.oos_net_return_pct.normalize(),
+            self.oos_max_drawdown_pct.normalize(),
+            self.oos_sharpe.normalize(),
+            self.max_notional_usd.normalize(),
+            self.anchor_bar_close_ms,
+        )
+    }
+}
+
 /// Fencing-leased strategy assignment binding a `StrategyInstance` to an `arb-worker` node.
 /// Monotonically increasing `lease_epoch` prevents split-brain duplicate execution during network partitions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +377,9 @@ pub struct StrategyAssignmentLease {
     /// 该租约已核准绑定的真实成本模型版本标识（`None` 时实盘新开仓总闸一律拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_cost_model_version: Option<String>,
+    /// K 线信号策略升级到主 OMS 实盘时携带的服务端签封准入封条（存在时仅匹配本实例专属 `kline_oms:<instance_id>:` 机会）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_live_seal: Option<KlineLiveAdmissionSeal>,
 }
 
 /// 控制面向执行节点下发的单个实盘子账户执行凭据包（按 `account_id` 独立路由签名）。
@@ -442,6 +499,16 @@ impl StrategyAssignmentLease {
         use crate::strategy::{AlgorithmId, StrategyKind};
 
         if !self.enabled || (self.pause_new_orders && !opp.is_reduce_only_exit()) {
+            return false;
+        }
+        // K 线闭环实盘机会与常规微观量化机会物理正交隔离，严禁跨类型误配。
+        let is_kline_opp = opp.route_key.starts_with(KLINE_OMS_ROUTE_PREFIX);
+        if self.kline_live_seal.is_some() {
+            let expected_prefix = format!("{}{}:", KLINE_OMS_ROUTE_PREFIX, self.instance_id);
+            if !opp.route_key.starts_with(&expected_prefix) {
+                return false;
+            }
+        } else if is_kline_opp {
             return false;
         }
         let Some(lease_algo) = AlgorithmId::from_archetype_key(&self.archetype_key) else {

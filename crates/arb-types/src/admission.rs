@@ -1471,6 +1471,7 @@ mod tests {
             claimed_accounts: BTreeMap::new(),
             approved_model_hash: model_hash.map(str::to_string),
             approved_cost_model_version: cost_ver.map(str::to_string),
+            kline_live_seal: None,
         }
     }
 

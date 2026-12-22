@@ -286,6 +286,7 @@ async fn main() -> Result<()> {
     });
     let runtime_handle = node.spawn_runtime_loop(shutdown_rx.clone());
     let warmup_handle = spawn_hourly_kline_warmup(node.clone(), shutdown_rx.clone());
+    let kline_live_handle = arb_worker::kline_live::spawn_kline_live_runner(node.clone(), shutdown_rx.clone());
     let exec_daemon_handles = node.spawn_execution_daemons(shutdown_rx.clone());
     let agent_handle = spawn_worker_control_agent(
         WorkerAgentConfig {
@@ -352,6 +353,7 @@ async fn main() -> Result<()> {
     let _ = agent_handle.await;
     let _ = runtime_handle.await;
     let _ = warmup_handle.await;
+    let _ = kline_live_handle.await;
     let _ = cat_handle.await;
     for h in exec_daemon_handles {
         let _ = h.await;

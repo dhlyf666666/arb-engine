@@ -250,6 +250,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             pause_new_orders: false,
             approved_model_hash: None,
             approved_cost_model_version: None,
+            kline_live_seal: None,
             claimed_accounts: std::collections::BTreeMap::new(),
         }],
         pending_sim_scenarios: Vec::new(),
@@ -465,6 +466,7 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
             pause_new_orders: false,
             approved_model_hash: None,
             approved_cost_model_version: None,
+            kline_live_seal: None,
             claimed_accounts: std::collections::BTreeMap::new(),
         }],
         pending_sim_scenarios: vec![],
@@ -852,6 +854,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
         pause_new_orders: false,
         approved_model_hash: None,
         approved_cost_model_version: None,
+        kline_live_seal: None,
         claimed_accounts: std::collections::BTreeMap::new(),
     };
     let perp_opp = spatial_opps
@@ -3723,6 +3726,7 @@ fn test_worker_audit_remediations_lease_fencing_breaker_vwap_and_outbox() {
         pause_new_orders: false,
         approved_model_hash: None,
         approved_cost_model_version: None,
+        kline_live_seal: None,
         claimed_accounts: std::collections::BTreeMap::new(),
     };
 
@@ -4046,6 +4050,7 @@ fn test_phase0_3_live_strict_zero_paper_balance_hydration_and_perp_exclusivity()
         pause_new_orders: false,
         approved_model_hash: None,
         approved_cost_model_version: None,
+        kline_live_seal: None,
         claimed_accounts: BTreeMap::from([("binance:ETH/USDT".to_string(), "bn-sub-a".to_string())]),
     };
 
@@ -4174,6 +4179,7 @@ async fn test_phase0_3_all18_quota_clamp_vwap_verification_and_bounded_64_queue_
         pause_new_orders: false,
         approved_model_hash: None,
         approved_cost_model_version: None,
+        kline_live_seal: None,
         claimed_accounts: BTreeMap::new(),
     };
     let sync = WorkerCommandSyncResponse {
@@ -4588,6 +4594,7 @@ async fn test_worker_audit_p0_1_p0_7_p0_9_lifecycle_flip_exit_and_post_risk_dedu
         pause_new_orders: false,
         approved_model_hash: None,
         approved_cost_model_version: None,
+        kline_live_seal: None,
         claimed_accounts: Default::default(),
     };
     let mk_sync = |lease: StrategyAssignmentLease| arb_worker::types::WorkerCommandSyncResponse {

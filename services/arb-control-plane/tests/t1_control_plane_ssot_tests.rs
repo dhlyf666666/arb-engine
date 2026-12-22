@@ -2263,6 +2263,7 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         claimed_accounts: Default::default(),
         approved_model_hash: Some("sha256:prior_model_01".into()),
         approved_cost_model_version: Some("prior_sol_v1".into()),
+        kline_live_seal: None,
     };
     let canary_lease = mk_lease("canary_live");
     let prod_lease = mk_lease("production_live");
@@ -2702,6 +2703,7 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
             claimed_accounts: Default::default(),
             approved_model_hash: Some(model_hash.into()),
             approved_cost_model_version: Some(cost_ver.into()),
+            kline_live_seal: None,
         };
         (opp, books, lease)
     };
@@ -4814,4 +4816,319 @@ async fn audit_20261222_concurrent_live_upsert_exclusivity_lock() {
         preset_err_body["error"].as_str().unwrap_or("").contains("交易所"),
         "expected account role validation error message, got: {preset_err_body}"
     );
+}
+
+#[tokio::test]
+async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_check() {
+    use arb_control_plane::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use arb_control_plane::web::build_router;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let dir_path = std::env::temp_dir().join(format!("arb_kline_live_promo_{}", Uuid::new_v4()));
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = arb_config::ExecutionMode::Paper;
+    let engine = ArbitrageEngine::new_with_persistence(
+        ConfigManager::new_in_memory(cfg),
+        Some(dir_path.as_path()),
+    );
+    // 播种 24 组已验证模拟试跑策略
+    let seeded = engine.kline_trials.ensure_verified_24_seeded();
+    assert!(seeded >= 1);
+
+    // 构造一个已启用且有凭据的 Binance Mainnet 账户和一个 local_paper 账户
+    engine
+        .account_registry
+        .upsert_cas(
+            arb_control_plane::accounts::UpsertAccountPayload {
+                account_id: "bn-live-kline".into(),
+                label: "Binance Kline Live".into(),
+                exchange: ExchangeId::Binance,
+                enabled: true,
+                environment: arb_control_plane::accounts::AccountEnvironment::Mainnet,
+                margin_mode: arb_control_plane::accounts::AccountMarginMode::ClassicSplit,
+                vip_tier: String::new(),
+                spot_maker_bps: dec!(10),
+                spot_taker_bps: dec!(10),
+                perp_maker_bps: dec!(2),
+                perp_taker_bps: dec!(4.5),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 10,
+                rest_weight_per_min: 1200,
+                raw_api_key: Some("test-api-key-123456".into()),
+                raw_api_secret: Some("test-api-secret-123456".into()),
+                raw_passphrase: None,
+                clear_credentials: false,
+            },
+            None,
+        )
+        .expect("create bn-live-kline");
+    engine
+        .account_registry
+        .upsert_cas(
+            arb_control_plane::accounts::UpsertAccountPayload {
+                account_id: "bn-local-paper".into(),
+                label: "Binance Local Paper".into(),
+                exchange: ExchangeId::Binance,
+                enabled: true,
+                environment: arb_control_plane::accounts::AccountEnvironment::LocalPaper,
+                margin_mode: arb_control_plane::accounts::AccountMarginMode::ClassicSplit,
+                vip_tier: String::new(),
+                spot_maker_bps: dec!(10),
+                spot_taker_bps: dec!(10),
+                perp_maker_bps: dec!(2),
+                perp_taker_bps: dec!(4.5),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 10,
+                rest_weight_per_min: 1200,
+                raw_api_key: Some("paper-key".into()),
+                raw_api_secret: Some("paper-secret".into()),
+                raw_passphrase: None,
+                clear_credentials: false,
+            },
+            None,
+        )
+        .expect("create bn-local-paper");
+
+    engine
+        .rbac
+        .upsert_user(
+            "sa_kl".into(),
+            "Super Admin".into(),
+            arb_control_plane::security::UserRole::SuperAdmin,
+            Some("StrongKlinePass#2026".into()),
+            true,
+        )
+        .expect("create sa_kl");
+
+    let app = build_router(engine.clone());
+    let login_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "username": "sa_kl", "password": "StrongKlinePass#2026" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let login_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(login_res.into_body(), 32768).await.unwrap()).unwrap();
+    let bearer = if login_body["totp_required"].as_bool() == Some(true) {
+        let step = chrono::Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+        let otp = generate_totp_code_for_step(login_body["secret_base32"].as_str().unwrap(), step).unwrap();
+        let v_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "challenge_token": login_body["challenge_token"],
+                            "totp_code": otp
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_res.into_body(), 32768).await.unwrap()).unwrap();
+        format!("Bearer {}", v_body["session"]["token"].as_str().unwrap())
+    } else {
+        format!("Bearer {}", login_body["session"]["token"].as_str().unwrap())
+    };
+
+    let post_json = |uri: &'static str, body: serde_json::Value| {
+        let app_c = app.clone();
+        let auth = bearer.clone();
+        async move {
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("authorization", auth)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. local_paper 账户必须被拒绝
+    let bad_acc = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_138",
+            "account_id": "bn-local-paper",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50"
+        }),
+    )
+    .await;
+    assert_eq!(bad_acc.status(), StatusCode::BAD_REQUEST);
+
+    // 2. 直接跳过 CanaryLive 升 ProductionLive 必须被拒绝
+    let skip_canary = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_138",
+            "account_id": "bn-live-kline",
+            "stage": "production_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50"
+        }),
+    )
+    .await;
+    assert_eq!(skip_canary.status(), StatusCode::BAD_REQUEST);
+
+    // 3. 合法升级 BTC_4h_sig1_138 至 CanaryLive 成功并生成合法 HMAC 封条
+    let ok_promo = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_138",
+            "account_id": "bn-live-kline",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50",
+            "keep_paper_running": true
+        }),
+    )
+    .await;
+    assert_eq!(ok_promo.status(), StatusCode::OK);
+    let live_inst = engine
+        .rule_engine
+        .get_instance("oms-kline-BTC_4h_sig1_138")
+        .expect("oms-kline-BTC_4h_sig1_138 exists");
+    assert_eq!(live_inst.stage, InstanceLifecycleStage::CanaryLive);
+    assert!(live_inst.kline_live_seal.is_some());
+    assert!(engine
+        .rule_engine
+        .verify_instance_kline_live_seal(&live_inst, chrono::Utc::now().timestamp_millis())
+        .is_ok());
+
+    // 4. 篡改参数指纹或过期封条必须验签失败（Fail-Closed）
+    let mut tampered = live_inst.clone();
+    tampered.kline_live_seal.as_mut().unwrap().kline_params_sha256 =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000".into();
+    assert!(engine
+        .rule_engine
+        .verify_instance_kline_live_seal(&tampered, chrono::Utc::now().timestamp_millis())
+        .is_err());
+
+    let mut expired = live_inst.clone();
+    expired.kline_live_seal.as_mut().unwrap().valid_until_ms = 1_000;
+    assert!(engine
+        .rule_engine
+        .verify_instance_kline_live_seal(&expired, chrono::Utc::now().timestamp_millis())
+        .is_err());
+
+    // 5. 同账户同币对独占拦截第二个 BTC/USDT 策略（BTC_4h_sig1_141）
+    let dup_sym = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_141",
+            "account_id": "bn-live-kline",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50"
+        }),
+    )
+    .await;
+    assert_eq!(dup_sym.status(), StatusCode::CONFLICT);
+
+    // 6. 通过权威成交记录接口写入完整开平仓往返（真实净盈亏 = (53490 - 50000) * 0.001 - 0.04 = +3.45 USD）
+    let rt_id = Uuid::new_v4();
+    let now_ts = chrono::Utc::now().timestamp_millis();
+    let real_entry = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+        execution_id: rt_id,
+        execution_instance_id: Some("oms-kline-BTC_4h_sig1_138".into()),
+        opportunity_id: rt_id,
+        round_trip_id: rt_id,
+        execution_role: ExecutionRole::Entry,
+        cost_model_version: None,
+        strategy: StrategyKind::Dislocation,
+        summary: "kline live entry".into(),
+        status: ExecutionStatus::Filled,
+        notional_usd: dec!(50),
+        calibrated_ev_usd: None,
+        realized_pnl_usd: dec!(-0.02),
+        total_fees_usd: dec!(0.02),
+        leg_results: vec![make_leg("BTC/USDT", Side::Buy, dec!(0.001), dec!(50000), dec!(0.02))],
+        rollback_results: Vec::new(),
+        total_latency_us: 100,
+        timestamp_ms: now_ts - 1_000,
+        notes: "entry".into(),
+    };
+    let real_exit = ExecutionReport {
+        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+        execution_id: Uuid::new_v4(),
+        execution_instance_id: Some("oms-kline-BTC_4h_sig1_138".into()),
+        opportunity_id: rt_id,
+        round_trip_id: rt_id,
+        execution_role: ExecutionRole::Exit,
+        cost_model_version: None,
+        strategy: StrategyKind::Dislocation,
+        summary: "kline live exit".into(),
+        status: ExecutionStatus::Filled,
+        notional_usd: dec!(53.49),
+        calibrated_ev_usd: None,
+        realized_pnl_usd: dec!(3.47),
+        total_fees_usd: dec!(0.02),
+        leg_results: vec![make_leg("BTC/USDT", Side::Sell, dec!(0.001), dec!(53490), dec!(0.02))],
+        rollback_results: Vec::new(),
+        total_latency_us: 100,
+        timestamp_ms: now_ts,
+        notes: format!("[CLOSE_DIRECTIONAL:{rt_id}:TP]"),
+    };
+    engine
+        .rule_engine
+        .record_instance_execution("oms-kline-BTC_4h_sig1_138", &real_entry, true);
+    engine
+        .rule_engine
+        .record_instance_execution("oms-kline-BTC_4h_sig1_138", &real_exit, true);
+    let recorded_before = engine
+        .rule_engine
+        .get_instance("oms-kline-BTC_4h_sig1_138")
+        .unwrap();
+    assert_eq!(recorded_before.realized_pnl_usd, dec!(3.45));
+    assert_eq!(recorded_before.trades_count, 2);
+
+    let demote_ok = post_json(
+        "/api/admin/kline-lab/demote-paper",
+        serde_json::json!({
+            "instance_id": "oms-kline-BTC_4h_sig1_138",
+            "unwind_open_positions": false
+        }),
+    )
+    .await;
+    assert_eq!(demote_ok.status(), StatusCode::OK);
+    let after = engine
+        .rule_engine
+        .get_instance("oms-kline-BTC_4h_sig1_138")
+        .unwrap();
+    assert_eq!(after.stage, InstanceLifecycleStage::ShadowPaper);
+    assert!(!after.enabled);
+    assert_eq!(after.realized_pnl_usd, dec!(3.45));
+    assert_eq!(after.trades_count, recorded_before.trades_count);
+    assert!(engine
+        .kline_trials
+        .get_ledger("BTC_4h_sig1_138")
+        .unwrap()
+        .enabled);
+
+    let _ = std::fs::remove_dir_all(&dir_path);
 }

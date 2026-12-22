@@ -71,6 +71,7 @@ fn make_live_lease(
         pause_new_orders,
         approved_model_hash: approved_model_hash.map(str::to_string),
         approved_cost_model_version: approved_cost_model_version.map(str::to_string),
+        kline_live_seal: None,
         claimed_accounts: BTreeMap::new(),
         symbol_routing_rules: Vec::new(),
     }

@@ -273,6 +273,43 @@ pub async fn upsert_instance(
         )
             .into_response();
     }
+    if inst.instance_id.starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+        || inst.kline_live_seal.is_some()
+    {
+        let existing = engine.rule_engine.get_instance(&inst.instance_id);
+        let was_live = existing.as_ref().is_some_and(|e| {
+            matches!(
+                e.stage,
+                InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+            )
+        });
+        let next_live = matches!(
+            inst.stage,
+            InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+        );
+        if was_live && !next_live {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "K 线实盘策略降级请使用 /api/admin/kline-lab/demote-paper 以执行强制平仓确认" })),
+            )
+                .into_response();
+        }
+        if next_live {
+            if inst.kline_live_seal.is_none() {
+                inst.kline_live_seal = existing.and_then(|e| e.kline_live_seal);
+            }
+            if let Err(((zh, _), _)) = engine
+                .rule_engine
+                .verify_instance_kline_live_seal(&inst, chrono::Utc::now().timestamp_millis())
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": zh })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let saved = {
         let _excl_guard = engine.lock_live_exclusivity();
         if let Err(excl_err) = engine.validate_live_instance_exclusivity(&inst) {

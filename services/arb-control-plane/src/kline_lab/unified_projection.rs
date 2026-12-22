@@ -129,6 +129,8 @@ pub fn build_kline_profile(ledger: &KlineTrialLedgerState) -> KlineInstanceProfi
         open_positions_count: ledger.positions.len(),
         open_position_summary_zh,
         open_position_summary_en,
+        source_paper_strategy_id: None,
+        promoted_live_instance_id: None,
         candidate: Some(ledger.candidate.clone()),
     }
 }
@@ -191,6 +193,7 @@ pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInst
         approved_cost_model_version: None,
         validation_report_id: None,
         model_expires_at_ms: None,
+        kline_live_seal: None,
         kline_profile: Some(build_kline_profile(ledger)),
     }
 }
@@ -974,10 +977,101 @@ impl KlineTrialCoordinator {
 }
 
 impl ArbitrageEngine {
-    /// 返回合并套利/微观量化实例与全部 K 线信号策略（实盘 + 模拟试跑）的统一策略列表。
+    /// 返回合并套利/微观量化实例、已升级 K 线主 OMS 实盘实例与全部 K 线模拟试跑策略的统一策略列表。
     pub fn unified_instances(&self) -> Vec<StrategyInstance> {
-        let mut out = self.rule_engine.list_instances();
-        out.extend(self.kline_trials.project_instances());
+        let mut active_live_by_source = std::collections::HashMap::<String, String>::new();
+        let mut out = Vec::new();
+        for mut inst in self.rule_engine.list_instances() {
+            if let Some(ref seal) = inst.kline_live_seal {
+                let is_active_live = matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                );
+                if is_active_live {
+                    active_live_by_source
+                        .insert(seal.source_strategy_id.clone(), inst.instance_id.clone());
+                } else if !inst.enabled && inst.trades_count == 0 && inst.realized_pnl_usd == Decimal::ZERO {
+                    // 已降级且无任何真实成交历史的旧空壳实例不重复占位，保持列表清爽。
+                    continue;
+                }
+                let paper_ledger = self.kline_trials.get_ledger(&seal.source_strategy_id);
+                let cand = serde_json::from_str::<arb_strategy::screening_lab::KlineStrategyCandidate>(
+                    &seal.candidate_json,
+                )
+                .ok();
+                let (family_label_zh, family_label_en, param_summary_zh) = if let Some(ref c) = cand {
+                    (
+                        c.family.label_zh().to_string(),
+                        c.family.label_en().to_string(),
+                        c.param_summary_zh(),
+                    )
+                } else if let Some(ref l) = paper_ledger {
+                    (
+                        l.family.label_zh().to_string(),
+                        l.family.label_en().to_string(),
+                        l.param_summary_zh.clone(),
+                    )
+                } else {
+                    (seal.family_key.clone(), seal.family_key.clone(), String::new())
+                };
+                let latest_ind = paper_ledger
+                    .as_ref()
+                    .map(|l| l.latest_indicator_summary.clone())
+                    .unwrap_or_else(|| "由 worker 按最新已闭合 K 线实时评估".to_string());
+                let acc_label = inst
+                    .account_ids
+                    .first()
+                    .and_then(|aid| self.account_registry.get(aid))
+                    .map(|a| a.label.clone());
+                let gate_tier = if seal.passed_all_six {
+                    "passed_6_gates"
+                } else {
+                    "passed_5_gates"
+                };
+                let real_equity = (inst.allocated_capital_usd + inst.realized_pnl_usd).round_dp(4);
+                inst.kline_profile = Some(KlineInstanceProfile {
+                    family: seal.family_key.clone(),
+                    family_label_zh,
+                    family_label_en,
+                    timeframe: seal.timeframe.clone(),
+                    venue: seal.venue,
+                    execution_mode: "oms_live".to_string(),
+                    gate_tier: gate_tier.to_string(),
+                    account_label: acc_label,
+                    param_summary_zh,
+                    latest_indicator_summary: latest_ind,
+                    equity_usd: real_equity,
+                    net_pnl_usd: inst.realized_pnl_usd.round_dp(4),
+                    unrealized_pnl_usd: Decimal::ZERO,
+                    total_net_pnl_usd: inst.realized_pnl_usd.round_dp(4),
+                    fees_paid_usd: Decimal::ZERO,
+                    funding_net_usd: Decimal::ZERO,
+                    current_drawdown_pct: Decimal::ZERO,
+                    max_drawdown_circuit_breaker_pct: inst.max_drawdown_demotion_pct,
+                    circuit_broken: inst.loss_guard_tripped,
+                    circuit_break_reason: inst.loss_guard_reason.clone(),
+                    ambiguous_quarantined: false,
+                    last_live_error: None,
+                    ledger_trades_count: inst.trades_count,
+                    open_positions_count: 0,
+                    open_position_summary_zh: None,
+                    open_position_summary_en: None,
+                    source_paper_strategy_id: Some(seal.source_strategy_id.clone()),
+                    promoted_live_instance_id: None,
+                    candidate: cand,
+                });
+            }
+            out.push(inst);
+        }
+        let mut projected = self.kline_trials.project_instances();
+        for p in &mut projected {
+            if let Some(ref mut kp) = p.kline_profile {
+                if kp.execution_mode == "paper" {
+                    kp.promoted_live_instance_id = active_live_by_source.get(&p.instance_id).cloned();
+                }
+            }
+        }
+        out.extend(projected);
         out
     }
 

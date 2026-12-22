@@ -587,6 +587,31 @@ pub struct KlineStrategyCandidate {
 }
 
 impl KlineStrategyCandidate {
+    /// 计算候选策略的确定性参数指纹（`sha256:<64-hex>`），绑定家族、周期、规范化排序币对与全部参数 JSON。
+    pub fn compute_params_sha256(&self) -> String {
+        let mut syms: Vec<String> = self
+            .symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        syms.sort();
+        syms.dedup();
+        let params_bytes = serde_json::to_vec(&self.params).unwrap_or_default();
+        arb_types::compute_sha256_digest(
+            b"arb_kline_params_v1:",
+            &[
+                self.family.as_key().as_bytes(),
+                b"|",
+                self.timeframe.as_str().as_bytes(),
+                b"|",
+                syms.join(",").as_bytes(),
+                b"|",
+                &params_bytes,
+            ],
+        )
+    }
+
     /// 生成简明的中文参数摘要。
     pub fn param_summary_zh(&self) -> String {
         match &self.params {

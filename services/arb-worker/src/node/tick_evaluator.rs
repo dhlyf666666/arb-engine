@@ -322,6 +322,123 @@ impl WorkerExecutionNode {
         );
     }
 
+    /// 评估单笔来自冷平面 K 线实盘调度器的闭环开仓机会（完整走租约缩放、封条准入、`RiskEngine` 预扣与 64 槽常驻 Actor）。
+    pub async fn dispatch_kline_live_entry_opportunity(&self, mut opp: ArbitrageOpportunity) {
+        let _ = self.ensure_resident_actor_pool();
+        let Some(resident_tx) = self.ensure_resident_actor_pool() else {
+            return;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let active_leases_arc = self.leased_instances.load_full();
+        let Ok(matched_lease) =
+            self.resolve_live_lease_and_scale(&mut opp, active_leases_arc.as_deref())
+        else {
+            return;
+        };
+        if self
+            .prepare_and_admit_live_entry(&mut opp, active_leases_arc.as_deref(), now_ms)
+            .is_err()
+        {
+            return;
+        }
+        let live_tag = matched_lease
+            .as_ref()
+            .map(|m| m.instance_id.as_str())
+            .unwrap_or("unleased");
+        let is_lifecycle_pos = Self::is_lifecycle_opportunity(&opp);
+        let Some((risk_guard, pf_guard)) = self.validate_and_reserve_fast_memory_gates(
+            &opp,
+            live_tag,
+            matched_lease.as_ref(),
+            is_lifecycle_pos,
+            now_ms,
+        ) else {
+            return;
+        };
+        let Some(dispatcher_guard) = self.exec_dispatcher.try_reserve(&opp) else {
+            return;
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        let plan = PreparedExecutionPlan {
+            opp,
+            matched_lease,
+            is_lifecycle_pos,
+            _dispatcher_guard: dispatcher_guard,
+            _risk_inflight_guard: risk_guard,
+            _portfolio_inflight_guard: pf_guard,
+            done_tx: Some(done_tx),
+        };
+        if resident_tx.try_send(plan).is_ok() {
+            let _ = done_rx.await;
+        }
+    }
+
+    /// 校验 K 线闭环实盘租约的服务端 HMAC 封条、代码指纹、参数指纹、单腿标的匹配、名义金额与阶段门禁。
+    pub(crate) fn verify_kline_live_lease_admission(
+        &self,
+        opp: &ArbitrageOpportunity,
+        lease: &StrategyAssignmentLease,
+        data_health: &arb_types::DataHealth,
+        now_ms: i64,
+    ) -> Result<arb_types::KlineLiveAdmissionSeal, arb_types::DenyReason> {
+        use arb_types::{DenyReason, OpportunityIntentKind};
+        if opp.intent_kind != OpportunityIntentKind::Entry {
+            return Err(DenyReason::NotAnEntryIntent);
+        }
+        if !lease.enabled || lease.pause_new_orders {
+            return Err(DenyReason::PausedNewOrders);
+        }
+        if !matches!(lease.stage_key.as_str(), "canary_live" | "production_live") {
+            return Err(DenyReason::StageNotPermitted);
+        }
+        if !data_health.all_books_fresh
+            || !data_health.fx_rates_valid
+            || data_health.max_observed_book_age_ms > data_health.max_allowed_book_age_ms
+        {
+            return Err(DenyReason::StaleData);
+        }
+        let seal = lease
+            .kline_live_seal
+            .as_ref()
+            .ok_or(DenyReason::NoCalibration)?;
+        let sig_ok = seal.server_seal_hmac.starts_with("hmac-sha256:")
+            && seal.server_seal_hmac.len() == 76
+            && seal.server_seal_hmac[12..].bytes().all(|b| b.is_ascii_hexdigit());
+        if !sig_ok {
+            return Err(DenyReason::NoCalibration);
+        }
+        if seal.valid_until_ms <= now_ms {
+            return Err(DenyReason::StaleModel);
+        }
+        if seal.kline_code_sha256 != arb_strategy::screening_lab::kline_screening_code_fingerprint()
+        {
+            return Err(DenyReason::ModelMismatch);
+        }
+        let cand: arb_strategy::screening_lab::KlineStrategyCandidate =
+            serde_json::from_str(&seal.candidate_json).map_err(|_| DenyReason::ModelMismatch)?;
+        if cand.compute_params_sha256() != seal.kline_params_sha256 {
+            return Err(DenyReason::ModelMismatch);
+        }
+        if opp.legs.len() != 1
+            || opp.legs[0].exchange != seal.venue
+            || !opp.legs[0].symbol.eq_ignore_ascii_case(&seal.symbol)
+            || opp.legs[0].instrument != InstrumentType::Perp
+        {
+            return Err(DenyReason::TargetMismatch);
+        }
+        if lease.stage_key == "canary_live" {
+            if seal.gates_passed < 5 || opp.notional_usd <= Decimal::ZERO || opp.notional_usd > dec!(250) {
+                return Err(DenyReason::NotionalOutOfCalibration);
+            }
+        } else if !seal.passed_all_six {
+            return Err(DenyReason::StageNotPermitted);
+        }
+        if opp.notional_usd <= Decimal::ZERO || opp.notional_usd > seal.max_notional_usd {
+            return Err(DenyReason::NotionalOutOfCalibration);
+        }
+        Ok(seal.clone())
+    }
+
     /// 当前置异步准备耗时超过 25ms 时，在报文发出前最后一微秒基于本地实时盘口零跳复测剩余净边际；盘口缺失或净边际衰减时严格 Fail-Closed 拦截！
     pub fn verify_preflight_edge_survival(
         &self,
@@ -329,6 +446,43 @@ impl WorkerExecutionNode {
         live_tag: &str,
         now_ms: i64,
     ) -> bool {
+        if opp.route_key.starts_with(arb_types::KLINE_OMS_ROUTE_PREFIX) && opp.legs.len() == 1 {
+            let leg = &opp.legs[0];
+            let max_age_ms = self.config_mgr.get_arc().risk.max_book_staleness_ms.max(1_000) as i64;
+            let Some(book) = self.store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
+                self.record_instance_gate_notice(
+                    live_tag,
+                    "preflight_book_missing",
+                    format!("{} 发单前 K 线目标盘口缺失，Fail-Closed 拦截", opp.route_key),
+                    now_ms,
+                );
+                return false;
+            };
+            if now_ms.saturating_sub(book.timestamp_ms) > max_age_ms {
+                return false;
+            }
+            let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
+                return false;
+            };
+            if bid.price <= Decimal::ZERO || ask.price < bid.price {
+                return false;
+            }
+            let mid = (bid.price + ask.price) / dec!(2);
+            let spread_bps = (ask.price - bid.price) / mid * dec!(10_000);
+            let fill_px = match leg.side {
+                arb_types::Side::Buy => ask.price,
+                arb_types::Side::Sell => bid.price,
+            };
+            let adverse_drift_bps = if leg.expected_price > Decimal::ZERO {
+                match leg.side {
+                    arb_types::Side::Buy => (fill_px - leg.expected_price) / leg.expected_price * dec!(10_000),
+                    arb_types::Side::Sell => (leg.expected_price - fill_px) / leg.expected_price * dec!(10_000),
+                }
+            } else {
+                Decimal::ZERO
+            };
+            return spread_bps <= dec!(25) && adverse_drift_bps <= dec!(30);
+        }
         let Some(live_net_bps) = measure_opportunity_current_net_bps(&self.store, opp) else {
             self.record_instance_gate_notice(
                 live_tag,
@@ -629,6 +783,32 @@ impl WorkerExecutionNode {
         let max_age_ms = cfg.risk.max_book_staleness_ms.max(1_000) as i64;
         let (data_health, book_hash_inputs) =
             self.build_entry_data_health(opp, now_ms, max_age_ms);
+        if eff_lease.kline_live_seal.is_some() {
+            return match self.verify_kline_live_lease_admission(opp, &eff_lease, &data_health, now_ms) {
+                Ok(_) => Ok(None),
+                Err(reason) => {
+                    if self
+                        .admission_rejections
+                        .lock()
+                        .record(&lease.instance_id, reason, &opp.route_key, now_ms)
+                    {
+                        warn!(
+                            instance = %lease.instance_id,
+                            route = %opp.route_key,
+                            reason = %reason,
+                            "K 线实盘封条准入拒绝新开仓"
+                        );
+                    }
+                    self.record_instance_gate_notice(
+                        &lease.instance_id,
+                        reason.code(),
+                        format!("{} K线实盘准入拒绝: {}", opp.route_key, reason.code()),
+                        now_ms,
+                    );
+                    Err(reason)
+                }
+            };
+        }
         let validation_store = self.validation_store.load();
         if opp.edge_estimate.is_none() && data_health.all_books_fresh {
             if let Some((edge_est, cost_est)) = arb_types::CalibratedEdgeProducer::produce_edge_and_cost(
@@ -833,7 +1013,14 @@ impl WorkerExecutionNode {
             opp.notional_usd
         };
 
-        let target_usd = self.apply_live_notional_micro_jitter(lease, opp, base_target_usd);
+        let target_usd = if opp.route_key.starts_with(arb_types::KLINE_OMS_ROUTE_PREFIX)
+            && opp.notional_usd > Decimal::ZERO
+            && opp.notional_usd < base_target_usd
+        {
+            opp.notional_usd
+        } else {
+            self.apply_live_notional_micro_jitter(lease, opp, base_target_usd)
+        };
         if target_usd <= Decimal::ZERO {
             self.record_instance_gate_notice(
                 &lease.instance_id,

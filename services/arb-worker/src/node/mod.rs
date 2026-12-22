@@ -664,6 +664,47 @@ impl WorkerExecutionNode {
         }
     }
 
+    /// 返回当前已挂载策略实例租约快照，供后台冷平面执行器只读遍历。
+    pub(crate) fn leased_instances_snapshot(&self) -> Option<Arc<Vec<StrategyAssignmentLease>>> {
+        self.leased_instances.load_full()
+    }
+
+    /// 针对 K 线实盘信号触发的出场或反手，按单腿 `reduceOnly` 平仓并统一回写成交、风控亏损预算与发件箱。
+    ///
+    /// 返回仍未确认清零的同实例同币对方向型持仓数量。
+    pub(crate) async fn close_kline_live_directional_position(
+        &self,
+        instance_id: &str,
+        venue: ExchangeId,
+        symbol: &str,
+    ) -> usize {
+        let (fallback_scoped, _) = self.resolve_exclusive_unwind_scopes(
+            Some(instance_id),
+            None,
+            Some(venue),
+            Some(symbol),
+        );
+        let dyn_exec: Arc<dyn ExchangeExecutor> = Arc::new(self.dynamic_executor());
+        let (dir_reports, remaining_dir) = self
+            .position_mgr
+            .force_close_directional_positions_with_vault(
+                Some(instance_id),
+                Some(venue),
+                Some(symbol),
+                (true, false),
+                &self.store,
+                dyn_exec,
+                Some(&self.credential_vault),
+                &fallback_scoped,
+                "KLINE_SIGNAL_EXIT",
+            )
+            .await;
+        for rep in dir_reports {
+            self.record_closed_directional_outcome(rep);
+        }
+        remaining_dir
+    }
+
     /// 为强制平仓解析策略关联的子账户映射以及可安全执行交易所级直连撤单/清仓的独占 `(交易所, 子账户, 币对列表)` 作用域。
     fn resolve_exclusive_unwind_scopes(
         &self,

@@ -684,15 +684,21 @@ impl RuleAndInstanceEngine {
                 {
                     continue;
                 }
-                let ok = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key())
-                    .is_some_and(|algo| {
-                        let cur_rt_cfg = self.current_runtime_strategy_cfg_sha256(algo);
-                        inst.approved_model_hash.as_deref().is_some_and(|mh| {
-                            vs.get_model(mh).is_some_and(|m| {
-                                !m.revoked && m.runtime_strategy_cfg_sha256 == cur_rt_cfg
+                let ok = if inst.kline_live_seal.is_some() {
+                    self.verify_instance_kline_live_seal(inst, chrono::Utc::now().timestamp_millis())
+                        .is_ok()
+                } else {
+                    arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key()).is_some_and(
+                        |algo| {
+                            let cur_rt_cfg = self.current_runtime_strategy_cfg_sha256(algo);
+                            inst.approved_model_hash.as_deref().is_some_and(|mh| {
+                                vs.get_model(mh).is_some_and(|m| {
+                                    !m.revoked && m.runtime_strategy_cfg_sha256 == cur_rt_cfg
+                                })
                             })
-                        })
-                    });
+                        },
+                    )
+                };
                 if !ok {
                     inst.pause_new_orders = true;
                     inst.pause_new_orders_cause =
@@ -1209,9 +1215,17 @@ impl RuleAndInstanceEngine {
                         InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
                     ) && !inst.pause_new_orders
                     {
-                        let valid = match inst.approved_model_hash.as_deref() {
-                            Some(mh) => vs.get_model(mh).is_some_and(|m| !m.revoked),
-                            None => !is_live_runtime,
+                        let valid = if inst.kline_live_seal.is_some() {
+                            self.verify_instance_kline_live_seal(
+                                inst,
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                            .is_ok()
+                        } else {
+                            match inst.approved_model_hash.as_deref() {
+                                Some(mh) => vs.get_model(mh).is_some_and(|m| !m.revoked),
+                                None => !is_live_runtime,
+                            }
                         };
                         if !valid {
                             inst.pause_new_orders = true;
@@ -1314,6 +1328,113 @@ impl RuleAndInstanceEngine {
             .and_then(|v| vs.get_cost_table(v))
             .is_some_and(|t| t.origin() == arb_types::CostTableOrigin::ConservativePublicPrior);
         model_prior || cost_prior
+    }
+
+    /// 使用服务端 CSPRNG 私钥为 K 线实盘准入封条签发 HMAC-SHA256 封条。
+    pub fn sign_kline_live_admission_seal(
+        &self,
+        instance_id: &str,
+        mut seal: arb_types::KlineLiveAdmissionSeal,
+    ) -> anyhow::Result<arb_types::KlineLiveAdmissionSeal> {
+        let key = self.require_report_seal_key()?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(seal.seal_signing_payload(instance_id).as_bytes());
+        seal.server_seal_hmac = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        Ok(seal)
+    }
+
+    /// 校验 K 线实盘 OMS 实例的 HMAC 准入封条、代码指纹、参数指纹、有效期与阶段/名义金额硬约束。
+    pub fn verify_instance_kline_live_seal(
+        &self,
+        inst: &StrategyInstance,
+        now_ms: i64,
+    ) -> Result<(), ((String, String), (String, String))> {
+        let fail = |zh: &str, en: &str, fix_zh: &str, fix_en: &str| {
+            Err((
+                (zh.to_string(), en.to_string()),
+                (fix_zh.to_string(), fix_en.to_string()),
+            ))
+        };
+        let Some(ref seal) = inst.kline_live_seal else {
+            return fail(
+                "缺少服务端签封的 K 线实盘准入封条",
+                "Missing server-sealed KlineLiveAdmissionSeal",
+                "请通过「升级为实盘」重新生成准入封条",
+                "Re-promote via 'Promote to Live' to mint a fresh seal",
+            );
+        };
+        let Ok(key) = self.require_report_seal_key() else {
+            return fail(
+                "服务端封签私钥不可用（Fail-Closed）",
+                "Server seal key unavailable (fail-closed)",
+                "请检查控制面密钥状态",
+                "Check control-plane seal key health",
+            );
+        };
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(seal.seal_signing_payload(&inst.instance_id).as_bytes());
+        let expected = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        if seal.server_seal_hmac != expected {
+            return fail(
+                "K 线实盘准入封条 HMAC 验签失败",
+                "KlineLiveAdmissionSeal HMAC verification failed",
+                "封条已被篡改或与当前实例不匹配，请降级并重新升级",
+                "Seal mismatch/tampered; demote and re-promote",
+            );
+        }
+        if seal.valid_until_ms <= now_ms {
+            return fail(
+                "K 线实盘准入封条已过期",
+                "KlineLiveAdmissionSeal has expired",
+                "请重新运行 OOS 筛选并升级刷新封条",
+                "Re-run OOS screening and re-promote to refresh seal",
+            );
+        }
+        if seal.kline_code_sha256 != arb_strategy::screening_lab::kline_screening_code_fingerprint() {
+            return fail(
+                "K 线策略源码指纹已变化，旧封条自动失效",
+                "Kline strategy code fingerprint drifted; seal invalidated",
+                "请重新通过「升级为实盘」校验最新代码并重签封条",
+                "Re-promote after running screening on latest code",
+            );
+        }
+        let Ok(cand) = serde_json::from_str::<arb_strategy::screening_lab::KlineStrategyCandidate>(
+            &seal.candidate_json,
+        ) else {
+            return fail(
+                "K 线实盘封条候选规格损坏",
+                "Invalid candidate_json in KlineLiveAdmissionSeal",
+                "请降级为模拟盘后重新升级",
+                "Demote to paper and re-promote",
+            );
+        };
+        if cand.compute_params_sha256() != seal.kline_params_sha256 {
+            return fail(
+                "K 线实盘封条参数指纹失配",
+                "Kline params SHA-256 mismatch",
+                "请降级为模拟盘后重新升级",
+                "Demote to paper and re-promote",
+            );
+        }
+        if inst.stage == InstanceLifecycleStage::CanaryLive
+            && (seal.gates_passed < 5 || inst.order_notional_usd > dec!(250))
+        {
+            return fail(
+                "金丝雀实盘要求至少通过 5 关且单笔 ≤ $250",
+                "CanaryLive requires >= 5 gates and order notional <= $250",
+                "请调整单笔金额 ≤ $250 或更换过关策略",
+                "Set order notional <= $250 or choose a qualifying strategy",
+            );
+        }
+        if inst.stage == InstanceLifecycleStage::ProductionLive && !seal.passed_all_six {
+            return fail(
+                "正式实盘要求通过全部 6 关初筛（含单笔集中度 ≤ 60%）",
+                "ProductionLive requires all 6 OOS gates passed",
+                "请保持在小额金丝雀阶段或选择 6 关全过策略",
+                "Keep in CanaryLive or select a 6-gate strategy",
+            );
+        }
+        Ok(())
     }
 
     /// 使用服务端 CSPRNG 私钥为验证报告计算 HMAC-SHA256 不可伪造封条（`hmac-sha256:<64-hex>`）。

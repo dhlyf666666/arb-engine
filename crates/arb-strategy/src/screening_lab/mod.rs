@@ -21,3 +21,17 @@ pub use models::{
     TrialVirtualPosition,
 };
 pub use pine::export_pine_script_v5;
+pub use signals::BarSignalDecision;
+
+/// 计算 K 线信号筛选引擎源码 SHA-256 指纹（用于验证实盘准入封条与运行中策略代码一致）。
+pub fn kline_screening_code_fingerprint() -> String {
+    arb_types::compute_sha256_digest(
+        b"arb_kline_code_v1:",
+        &[
+            include_bytes!("models.rs"),
+            include_bytes!("indicators.rs"),
+            include_bytes!("signals.rs"),
+            include_bytes!("engine.rs"),
+        ],
+    )
+}

@@ -11,5 +11,6 @@ pub use arb_venues::{catalog, market};
 
 pub mod agent;
 pub mod http_probe;
+pub mod kline_live;
 pub mod node;
 pub mod observability;

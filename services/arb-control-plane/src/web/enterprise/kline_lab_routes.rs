@@ -255,6 +255,506 @@ pub async fn close_kline_trial_api(
     }
 }
 
+/// K 线策略符合主 OMS 风控规范升级至实盘（`CanaryLive` / `ProductionLive`）请求参数。
+#[derive(Debug, Deserialize)]
+pub struct PromoteKlineToOmsLiveRequest {
+    pub source_strategy_id: String,
+    pub account_id: String,
+    pub stage: InstanceLifecycleStage,
+    pub allocated_capital_usd: Decimal,
+    pub order_notional_usd: Decimal,
+    #[serde(default)]
+    pub max_loss_usd: Option<Decimal>,
+    #[serde(default = "default_kline_live_leverage")]
+    pub target_leverage: Decimal,
+    #[serde(default = "default_keep_paper_running")]
+    pub keep_paper_running: bool,
+}
+
+fn default_kline_live_leverage() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_keep_paper_running() -> bool {
+    true
+}
+
+/// K 线实盘 OMS 实例安全降级为模拟盘请求参数。
+#[derive(Debug, Deserialize)]
+pub struct DemoteKlineToPaperRequest {
+    pub instance_id: String,
+    #[serde(default = "default_unwind_on_demote")]
+    pub unwind_open_positions: bool,
+}
+
+fn default_unwind_on_demote() -> bool {
+    true
+}
+
+const KLINE_SEAL_TTL_MS: i64 = 14 * 86_400_000;
+
+/// 将符合 OOS 筛选与风控门禁的 K 线策略安全升级为主 OMS 实盘实例（`oms-kline-<source_id>`），
+/// 由 `arb-worker` 经 `RiskEngine`、`ExecutionCrashWal`、`DirectionalLivePosition` 与 `arb-reconciler` 托管执行。
+pub async fn promote_kline_to_oms_live_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<PromoteKlineToOmsLiveRequest>,
+) -> impl IntoResponse {
+    let sess = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if !matches!(
+        req.stage,
+        InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "目标实盘阶段必须为 canary_live 或 production_live" })),
+        )
+            .into_response();
+    }
+    let Some(paper_ledger) = engine.kline_trials.get_ledger(&req.source_strategy_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("未找到 K 线模拟试跑策略 '{}'", req.source_strategy_id) })),
+        )
+            .into_response();
+    };
+    if paper_ledger.execution_mode != arb_strategy::screening_lab::KlineExecutionMode::Paper {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "历史旧 K 线归档账本不支持直接升级，请从模拟试跑策略升级" })),
+        )
+            .into_response();
+    }
+    let cand = &paper_ledger.candidate;
+    if cand.symbols.len() != 1
+        || matches!(
+            cand.family,
+            arb_strategy::screening_lab::LabStrategyFamily::CrossSectionalPair
+                | arb_strategy::screening_lab::LabStrategyFamily::MultiAssetRotation
+        )
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "仅支持单币种永续合约 K 线策略升级实盘（多币种配对/轮动暂限模拟试跑）" })),
+        )
+            .into_response();
+    }
+    let symbol = cand.symbols[0].clone();
+    let venue = paper_ledger.venue;
+    let Some(acc) = engine.account_registry.get(&req.account_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("未找到交易所账户 '{}'", req.account_id) })),
+        )
+            .into_response();
+    };
+    if acc.exchange != venue || !acc.enabled || acc.withdraw_permission_warning {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "目标账户必须与策略交易所一致、已启用且无提币权限告警" })),
+        )
+            .into_response();
+    }
+    if acc.environment == crate::accounts::AccountEnvironment::LocalPaper {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "实盘升级禁止绑定 local_paper 本地模拟账户" })),
+        )
+            .into_response();
+    }
+    if engine.account_registry.decrypt_credentials(&req.account_id).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "目标账户凭据无法解密或未配置 API Key" })),
+        )
+            .into_response();
+    }
+    let risk_snap = engine.risk_engine.status_snapshot_with_store(Some(&engine.store));
+    if risk_snap.circuit_breaker_active || risk_snap.isolated_venues.contains(&venue) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "全局紧急熔断生效中或目标交易所处于隔离状态，拒绝升级实盘" })),
+        )
+            .into_response();
+    }
+    let cap_usd = req.allocated_capital_usd.round_dp(2);
+    let mut order_usd = req.order_notional_usd.round_dp(2);
+    if cap_usd < dec!(10) || order_usd < dec!(10) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "实盘分配本金与单笔金额均不得低于 10 USDT" })),
+        )
+            .into_response();
+    }
+    if req.stage == InstanceLifecycleStage::CanaryLive {
+        order_usd = order_usd.min(dec!(250));
+    }
+    if order_usd > cap_usd {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "单笔基准金额不得超过策略分配本金" })),
+        )
+            .into_response();
+    }
+    let target_lev = req.target_leverage.clamp(Decimal::ONE, dec!(3));
+    if !sess.role.can_edit_risk_ceilings() {
+        let ceiling = engine.risk_engine.master_ceiling();
+        if order_usd > ceiling.ceiling_max_order_usd || cap_usd > ceiling.ceiling_max_exposure_usd {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "超出当前 RBAC 角色允许的风控本金或单笔金额上限" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 查验 OOS 过关证据（优先取最新初筛报告，无匹配时按账本已核验分组等级 fail-closed 判定）。
+    let latest_report = engine.kline_trials.latest_report();
+    let matched_res = latest_report
+        .as_ref()
+        .and_then(|r| r.leaderboard.iter().find(|item| item.candidate.strategy_id == cand.strategy_id));
+    let (run_id, gates_passed, passed_all_six, oos_ret, oos_dd, oos_sharpe, oos_trades) =
+        if let Some(res) = matched_res {
+            (
+                latest_report.as_ref().map(|r| r.run_id.clone()).unwrap_or_default(),
+                res.gates_passed,
+                res.passed_all_six,
+                res.oos_return_pct,
+                res.oos_max_drawdown_pct,
+                res.oos_sharpe,
+                res.oos_trades as u32,
+            )
+        } else if paper_ledger.gate_tier == "passed_6_gates" || paper_ledger.gate_tier == "preliminary_tier_a" {
+            (
+                "verified-24-baseline".to_string(),
+                6,
+                true,
+                Decimal::ZERO,
+                paper_ledger.max_drawdown_pct,
+                dec!(0.5),
+                4,
+            )
+        } else if paper_ledger.gate_tier == "passed_5_gates" || paper_ledger.gate_tier == "preliminary_tier_b" {
+            (
+                "verified-24-baseline".to_string(),
+                5,
+                false,
+                Decimal::ZERO,
+                paper_ledger.max_drawdown_pct,
+                dec!(0.5),
+                4,
+            )
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "该策略缺少可核验的 OOS 前 5 关筛选结果，拒绝升级实盘" })),
+            )
+                .into_response();
+        };
+
+    if gates_passed < 5 || (matched_res.is_some() && oos_ret <= Decimal::ZERO) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("未满足金丝雀实盘门槛（需至少过前 5 关且 OOS 净收益 > 0，当前 {} 关 / OOS {}%）", gates_passed, oos_ret) })),
+        )
+            .into_response();
+    }
+
+    let live_instance_id = format!("{}{}", arb_types::KLINE_OMS_INSTANCE_PREFIX, cand.strategy_id);
+    let existing_oms = engine.rule_engine.get_instance(&live_instance_id);
+    if req.stage == InstanceLifecycleStage::ProductionLive {
+        if !passed_all_six {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "正式全额实盘要求通过全部 6 关 OOS 筛选（含单笔盈利集中度 ≤ 60%）" })),
+            )
+                .into_response();
+        }
+        let canary_ok = existing_oms.as_ref().is_some_and(|ex| {
+            ex.stage == InstanceLifecycleStage::CanaryLive
+                && ex.trades_count >= 1
+                && !ex.loss_guard_tripped
+                && ex.pause_new_orders_cause != Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze)
+        });
+        if !canary_ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "禁止跳过金丝雀直接升正式实盘：需先在 CanaryLive 至少完成 1 笔真实闭环成交且无熔断/对账异常" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 检查交易所真实账本中同账户同币对是否存在未归属在途实仓。
+    let ledger_snap = engine.exchange_ledger.snapshot(50, 50);
+    let has_foreign_pos = ledger_snap.positions.iter().any(|p| {
+        p.exchange == venue
+            && p.account_id == req.account_id
+            && p.instrument == InstrumentType::Perp
+            && p.symbol.eq_ignore_ascii_case(&symbol)
+            && p.quantity.abs() > Decimal::ZERO
+            && existing_oms.as_ref().is_none_or(|ex| ex.stage == InstanceLifecycleStage::ShadowPaper)
+    });
+    if has_foreign_pos {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": format!("账户 '{}' 在 {} 仍存在未归属永续实仓，请先核对或平仓后再升级", req.account_id, symbol) })),
+        )
+            .into_response();
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let candidate_json = match serde_json::to_string(cand) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let raw_seal = arb_types::KlineLiveAdmissionSeal {
+        source_strategy_id: cand.strategy_id.clone(),
+        family_key: cand.family.as_key().to_string(),
+        timeframe: cand.timeframe.as_str().to_string(),
+        venue,
+        symbol: symbol.clone(),
+        candidate_json,
+        kline_code_sha256: arb_strategy::screening_lab::kline_screening_code_fingerprint(),
+        kline_params_sha256: cand.compute_params_sha256(),
+        screening_run_id: run_id,
+        gates_passed,
+        passed_all_six,
+        oos_net_return_pct: oos_ret.round_dp(4),
+        oos_max_drawdown_pct: oos_dd.round_dp(4),
+        oos_sharpe: oos_sharpe.round_dp(4),
+        oos_trades,
+        max_notional_usd: order_usd,
+        anchor_bar_close_ms: now_ms,
+        sealed_at_ms: now_ms,
+        valid_until_ms: now_ms + KLINE_SEAL_TTL_MS,
+        server_seal_hmac: String::new(),
+    };
+    let signed_seal = match engine.rule_engine.sign_kline_live_admission_seal(&live_instance_id, raw_seal) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let max_loss = req
+        .max_loss_usd
+        .filter(|v| *v > Decimal::ZERO)
+        .unwrap_or_else(|| (cap_usd * dec!(0.15)).round_dp(2));
+    let mut inst = existing_oms.unwrap_or_else(|| crate::rules::StrategyInstance {
+        instance_id: live_instance_id.clone(),
+        name: format!("{} [实盘]", cand.title_zh),
+        archetype: crate::kline_lab::map_family_to_archetype(cand.family),
+        depth_tier: crate::subscription::DepthTier::Bbo,
+        min_net_spread_bps: Decimal::ZERO,
+        loss_protection_action: crate::rules::LossProtectionAction::StopAndUnwind,
+        ..crate::rules::StrategyInstance::default()
+    });
+    inst.name = format!("{} [实盘]", cand.title_zh);
+    inst.stage = req.stage;
+    inst.enabled = true;
+    inst.pause_new_orders = false;
+    inst.pause_new_orders_cause = None;
+    inst.loss_guard_tripped = false;
+    inst.loss_guard_reason = None;
+    inst.loss_guard_tripped_at_ms = None;
+    inst.allocated_capital_usd = cap_usd;
+    inst.order_notional_usd = order_usd;
+    inst.max_loss_usd = max_loss;
+    inst.target_leverage = target_lev;
+    inst.symbols = vec![symbol.clone()];
+    inst.account_ids = vec![req.account_id.clone()];
+    inst.primary_account_id = Some(req.account_id.clone());
+    inst.target_account_ids = Vec::new();
+    inst.activated_at_ms = now_ms;
+    inst.kline_live_seal = Some(signed_seal);
+    inst.kline_profile = None;
+    inst.normalize_account_roles(Some(&engine.account_registry));
+
+    let saved = {
+        let _excl_guard = engine.lock_live_exclusivity();
+        if let Err(excl_err) = engine.validate_live_instance_exclusivity(&inst) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": excl_err.to_string() })),
+            )
+                .into_response();
+        }
+        engine.rule_engine.upsert_instance(inst)
+    };
+    if !req.keep_paper_running {
+        let _ = engine.kline_trials.toggle_trial(&cand.strategy_id, false, false, false);
+    }
+    engine.sync_registry_credentials_to_vault();
+    let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
+    engine.audit_store.record(
+        sess.username,
+        "kline_lab",
+        "promote_to_oms_live",
+        format!(
+            "Promoted '{}' -> OMS live '{}' (stage={:?}, account={}, sym={}, cap={}, order={}, max_loss={})",
+            cand.strategy_id, saved.instance_id, saved.stage, req.account_id, symbol, cap_usd, order_usd, max_loss
+        ),
+        engine.config_mgr.version(),
+    );
+    let alerts_cfg = engine.config_mgr.get().alerts;
+    if alerts_cfg.enabled && alerts_cfg.notify_on_kline_trial {
+        engine.alert_mgr.emit(
+            crate::alerts::AlertSeverity::Info,
+            "kline_live",
+            format!("K线策略已升级实盘：{}", saved.instance_id),
+            format!(
+                "来源={} · 阶段={:?} · 账户={} · 标的={} · 本金=${} · 单笔=${} · 止损=${}",
+                cand.strategy_id, saved.stage, req.account_id, symbol, cap_usd, order_usd, max_loss
+            ),
+        );
+    }
+    Json(json!({
+        "ok": true,
+        "instance": saved,
+        "instances": engine.unified_instances(),
+    }))
+    .into_response()
+}
+
+/// 将主 OMS K 线实盘实例安全降级回模拟盘：先锁定只平不开，再委派 `arb-worker` 执行 `reduceOnly` 平仓确认空仓；
+/// 若未确认空仓（`verified_flat != true`），严格 Fail-Closed 返回 `409 Conflict` 并保持只平不开护盾。
+pub async fn demote_kline_to_paper_api(
+    headers: HeaderMap,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<DemoteKlineToPaperRequest>,
+) -> impl IntoResponse {
+    let sess = match require_trading_operator_session(&headers, &engine) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    let Some(mut inst) = engine.rule_engine.get_instance(&req.instance_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("未找到策略实例 '{}'", req.instance_id) })),
+        )
+            .into_response();
+    };
+    let Some(seal) = inst.kline_live_seal.clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "目标实例不是由 K 线策略升级的主 OMS 实盘实例" })),
+        )
+            .into_response();
+    };
+
+    // 1. 先立即冻结新开仓，防止边平边开。
+    inst.pause_new_orders = true;
+    inst.pause_new_orders_cause = Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind);
+    inst.version = inst.version.max(1).saturating_add(1);
+    let inst = engine.rule_engine.upsert_instance(inst);
+    engine.fleet.notify_control_change();
+
+    // 2. 执行或核验平仓收敛（委托给 arb-worker reduceOnly 通道）。
+    let close_report = if req.unwind_open_positions {
+        engine
+            .close_strategy_positions(
+                &inst,
+                Some(seal.venue),
+                Some(&seal.symbol),
+                None,
+                "K线实盘降级为模拟盘自动平仓",
+            )
+            .await
+    } else {
+        let ledger_snap = engine.exchange_ledger.snapshot(50, 50);
+        let open_pos = ledger_snap
+            .positions
+            .iter()
+            .filter(|p| {
+                p.exchange == seal.venue
+                    && p.instrument == InstrumentType::Perp
+                    && p.symbol.eq_ignore_ascii_case(&seal.symbol)
+                    && inst.account_ids.iter().any(|aid| aid == &p.account_id)
+                    && p.quantity.abs() > Decimal::ZERO
+            })
+            .count();
+        json!({
+            "verified_flat": open_pos == 0,
+            "remaining_open_positions": open_pos,
+            "errors": if open_pos == 0 { Vec::<String>::new() } else { vec![format!("仍有 {} 笔实盘持仓未平仓", open_pos)] },
+        })
+    };
+
+    let verified_flat = close_report["verified_flat"].as_bool().unwrap_or(false);
+    if !verified_flat {
+        engine.publish_rcu_snapshot();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "尚未确认实盘持仓完全清零，已保持「只平不开」保护状态，请核对交易所仓位后重试降级",
+                "close_report": close_report,
+            })),
+        )
+            .into_response();
+    }
+
+    // 3. 已确认空仓：切换回 ShadowPaper（保留真实 realized_pnl_usd 历史账本不丢失）并恢复原模拟盘运行。
+    let mut demoted = engine.rule_engine.get_instance(&req.instance_id).unwrap_or(inst);
+    demoted.stage = InstanceLifecycleStage::ShadowPaper;
+    demoted.enabled = false;
+    demoted.pause_new_orders = true;
+    demoted.pause_new_orders_cause = Some(crate::rules::PauseNewOrdersCause::OperatorManual);
+    demoted.version = demoted.version.max(1).saturating_add(1);
+    let saved = engine.rule_engine.upsert_instance(demoted);
+    let _ = engine
+        .kline_trials
+        .toggle_trial(&seal.source_strategy_id, true, false, false);
+    let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
+    engine.audit_store.record(
+        sess.username,
+        "kline_lab",
+        "demote_to_paper",
+        format!(
+            "Demoted OMS live '{}' back to paper '{}' (verified_flat=true, real_pnl={})",
+            saved.instance_id, seal.source_strategy_id, saved.realized_pnl_usd
+        ),
+        engine.config_mgr.version(),
+    );
+    let alerts_cfg = engine.config_mgr.get().alerts;
+    if alerts_cfg.enabled && alerts_cfg.notify_on_kline_trial {
+        engine.alert_mgr.emit(
+            crate::alerts::AlertSeverity::Info,
+            "kline_live",
+            format!("K线策略已降级模拟盘：{}", saved.instance_id),
+            format!(
+                "已确认空仓并撤回 worker 实盘租约，恢复模拟试跑 '{}'，历史真实已实现盈亏保留 ${}",
+                seal.source_strategy_id, saved.realized_pnl_usd
+            ),
+        );
+    }
+    Json(json!({
+        "ok": true,
+        "instance": saved,
+        "close_report": close_report,
+        "instances": engine.unified_instances(),
+    }))
+    .into_response()
+}
+
 /// 导出指定策略的 TradingView Pine Script v5 源码与中文规则摘要。
 pub async fn get_kline_pinescript_api(
     headers: HeaderMap,

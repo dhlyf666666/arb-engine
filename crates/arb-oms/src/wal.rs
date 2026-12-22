@@ -33,6 +33,8 @@ const EXEC_WAL_TABLE: TableDefinition<&str, &str> = TableDefinition::new("arb_wo
 const HEDGED_POS_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("arb_worker_hedged_pos_v7");
 const DIR_POS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("arb_worker_dir_pos_v7");
+const KLINE_BAR_CURSOR_TABLE: TableDefinition<&str, i64> =
+    TableDefinition::new("arb_worker_kline_cursor_v7");
 const RESIDUAL_DELTA_EPSILON: Decimal = dec!(0.0000001);
 /// 崩溃恢复紧急平仓限价保护领口（`±150 bps`），防止空盘口裸市价单无限滑点穿仓。
 const WAL_FLATTEN_COLLAR_BPS: Decimal = dec!(150.0);
@@ -215,6 +217,7 @@ impl PositionPersistHook for RedbWorkerPositionHook {
 pub struct ExecutionCrashWal {
     db: Option<Arc<Database>>,
     mem_mirror: Arc<Mutex<BTreeMap<String, InFlightDualLegWalRecord>>>,
+    kline_cursor_mirror: Arc<Mutex<BTreeMap<String, i64>>>,
     catalog: Arc<RwLock<Option<InstrumentCatalog>>>,
     store: Arc<RwLock<Option<MarketStore>>>,
     config_mgr: Arc<RwLock<Option<ConfigManager>>>,
@@ -232,6 +235,7 @@ impl ExecutionCrashWal {
         Self {
             db: None,
             mem_mirror: Arc::new(Mutex::new(BTreeMap::new())),
+            kline_cursor_mirror: Arc::new(Mutex::new(BTreeMap::new())),
             catalog: Arc::new(RwLock::new(None)),
             store: Arc::new(RwLock::new(None)),
             config_mgr: Arc::new(RwLock::new(None)),
@@ -254,9 +258,11 @@ impl ExecutionCrashWal {
             let _ = write_txn.open_table(EXEC_WAL_TABLE)?;
             let _ = write_txn.open_table(HEDGED_POS_TABLE)?;
             let _ = write_txn.open_table(DIR_POS_TABLE)?;
+            let _ = write_txn.open_table(KLINE_BAR_CURSOR_TABLE)?;
             write_txn.commit()?;
         }
         let mut hydrated = BTreeMap::new();
+        let mut hydrated_cursors = BTreeMap::new();
         {
             let read_txn = db.begin_read()?;
             let tbl = read_txn.open_table(EXEC_WAL_TABLE)?;
@@ -265,14 +271,48 @@ impl ExecutionCrashWal {
                 let rec = serde_json::from_str::<InFlightDualLegWalRecord>(v.value())?;
                 hydrated.insert(k.value().to_string(), rec);
             }
+            if let Ok(ctbl) = read_txn.open_table(KLINE_BAR_CURSOR_TABLE) {
+                for item in ctbl.iter()? {
+                    let (k, v) = item?;
+                    hydrated_cursors.insert(k.value().to_string(), v.value());
+                }
+            }
         }
         Ok(Self {
             db: Some(Arc::new(db)),
             mem_mirror: Arc::new(Mutex::new(hydrated)),
+            kline_cursor_mirror: Arc::new(Mutex::new(hydrated_cursors)),
             catalog: Arc::new(RwLock::new(None)),
             store: Arc::new(RwLock::new(None)),
             config_mgr: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// 读取指定 K 线实盘游标键最近已持久化的已闭合 Bar 收盘时间戳（毫秒）。
+    pub fn load_kline_bar_cursor(&self, cursor_key: &str) -> Option<i64> {
+        self.kline_cursor_mirror.lock().get(cursor_key).copied()
+    }
+
+    /// 在发出任何 K 线实盘开/平仓委托前将已闭合 Bar 游标原子落盘至 `redb`，防止重启重复触发同一根 K 线信号。
+    pub fn save_kline_bar_cursor(&self, cursor_key: &str, bar_close_ms: i64) -> Result<()> {
+        if let Some(ref db) = self.db {
+            let write_txn = db.begin_write()?;
+            {
+                let mut tbl = write_txn.open_table(KLINE_BAR_CURSOR_TABLE)?;
+                let next_val = tbl
+                    .get(cursor_key)?
+                    .map(|g| g.value().max(bar_close_ms))
+                    .unwrap_or(bar_close_ms);
+                tbl.insert(cursor_key, next_val)?;
+            }
+            write_txn.commit()?;
+        }
+        let mut mem = self.kline_cursor_mirror.lock();
+        let entry = mem.entry(cursor_key.to_string()).or_insert(bar_close_ms);
+        if bar_close_ms > *entry {
+            *entry = bar_close_ms;
+        }
+        Ok(())
     }
 
     /// 判断当前 WAL 是否绑定了持久化磁盘 `redb` 实例。
@@ -1448,5 +1488,25 @@ mod tests {
             WalIntentPhase::ManualInterventionRequired
         );
         assert!(exec.unwinds_executed.lock().is_empty());
+    }
+
+    #[test]
+    fn kline_bar_cursor_persists_monotonically_across_redb_restart() {
+        let dir = std::env::temp_dir().join(format!("arb_kline_cursor_{}", Uuid::new_v4()));
+        let wal_path = dir.join("worker.redb");
+        let key = "oms-kline-BTC_4h_sig1_138:binance:BTC/USDT:4h";
+        {
+            let wal = ExecutionCrashWal::open(Some(&wal_path)).expect("open wal");
+            assert_eq!(wal.load_kline_bar_cursor(key), None);
+            wal.save_kline_bar_cursor(key, 1_700_000_000_000).unwrap();
+            // 倒退时间戳不得覆盖更高游标
+            wal.save_kline_bar_cursor(key, 1_699_999_000_000).unwrap();
+            assert_eq!(wal.load_kline_bar_cursor(key), Some(1_700_000_000_000));
+        }
+        {
+            let reopened = ExecutionCrashWal::open(Some(&wal_path)).expect("reopen wal");
+            assert_eq!(reopened.load_kline_bar_cursor(key), Some(1_700_000_000_000));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
