@@ -2,7 +2,7 @@
 name = "arb-strategy"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure functional arbitrage & quantitative AI alpha engine (18 strategies, 50-col Snappy Parquet feature store, GBDT auto-trainer, and latency-decay backtester) — compile-time isolated from network clients and credentials."
 
 [dependencies]

@@ -2,7 +2,7 @@
 name = "arb-config"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Strongly-typed runtime configuration, secret masking, and RCU TOML version rollback manager for ArbitrageOS."
 
 [dependencies]

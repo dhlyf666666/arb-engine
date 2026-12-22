@@ -2,7 +2,7 @@
 name = "arb-ledger"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-SQL six-venue live cash/derivatives ledger synchronization, realized cashflow attribution, and reconciled snapshot store."
 
 [dependencies]

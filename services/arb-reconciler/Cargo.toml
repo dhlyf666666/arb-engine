@@ -2,7 +2,7 @@
 name = "arb-reconciler"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "ArbitrageOS Fault-Isolated Background Exchange Ledger, Catalog & HLP Reconciler Daemon (:9092)"
 
 [lib]

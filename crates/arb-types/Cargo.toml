@@ -2,7 +2,7 @@
 name = "arb-types"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Core zero-loss financial domain primitives, strongly-typed 18-algorithm identifiers, tri-state OMS execution contracts, and zero-cleartext cluster authentication primitives for ArbitrageOS v5.0."
 
 [dependencies]

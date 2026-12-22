@@ -2,7 +2,7 @@
 name = "arb-runtime"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "High-scale partitioned shard scheduler, O(1) inverted symbol dispatch index, latest-tick conflation backpressure mailbox, catch_unwind strategy fault sandbox, async write-behind WAL batcher, and RCU broadcast plane for ArbitrageOS v2.0."
 
 [dependencies]

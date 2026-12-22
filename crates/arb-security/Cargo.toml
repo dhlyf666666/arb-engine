@@ -2,7 +2,7 @@
 name = "arb-security"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-SQL security kernel: AES-256-GCM SecretCipher, HKDF subkeys, bounded spawn_blocking PBKDF2, RFC6238 TOTP, ES256 WebAuthn Passkeys, SSRF URL guards, and RBAC session manager."
 
 [dependencies]

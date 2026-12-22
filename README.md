@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/rust-2021_edition-ea580c)
 ![TLS](https://img.shields.io/badge/TLS-pure--Rust_rustls-0f766e)
 ![Storage](https://img.shields.io/badge/storage-PostgreSQL_%2B_redb_%2B_Arrow%2FParquet-4f46e5)
-![License](https://img.shields.io/badge/license-MIT-15803d)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626)](./LICENSE)
 
 **English** · **[简体中文](./README.zh-CN.md)** · **[Frontend Console (`arb-console`)](https://github.com/dhlyf666666/arb-console)**
 
@@ -437,4 +437,4 @@ Contributions are welcome, subject to strict adherence to the workspace's archit
 3. **Single Source of Truth**: Never duplicate fee tables, lot quantization, exit barriers, or deduplication logic across crates.
 4. **Property & Chaos Verification**: Accompany behavioral changes with invariant or fault-injection tests (never static hand-crafted positive-PnL tapes).
 
-Licensed under the **MIT License** (see `[workspace.package]` in [`Cargo.toml`](Cargo.toml)).
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) — permissive MIT-style terms for everyone except Anthropic, PBC, its affiliates, crawlers, training/evaluation pipelines, and Claude models/products (see [`LICENSE`](./LICENSE) and `[workspace.package]` in [`Cargo.toml`](Cargo.toml)).

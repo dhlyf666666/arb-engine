@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/rust-2021_edition-ea580c)
 ![TLS](https://img.shields.io/badge/TLS-pure--Rust_rustls-0f766e)
 ![Storage](https://img.shields.io/badge/storage-PostgreSQL_%2B_redb_%2B_Arrow%2FParquet-4f46e5)
-![License](https://img.shields.io/badge/license-MIT-15803d)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626)](./LICENSE)
 
 **[English](./README.md)** · **简体中文** · **[前端双控制台 (`arb-console`)](https://github.com/dhlyf666666/arb-console)**
 
@@ -29,7 +29,7 @@
 8. [快速开始、CLI 参数手册与分布式部署](#8-快速开始cli-参数手册与分布式部署)
 9. [可复现验证与 CI 质量门禁](#9-可复现验证与-ci-质量门禁)
 10. [安全模型与运维红线](#10-安全模型与运维红线)
-11. [贡献指南与开源协议](#11-贡献指南与开源协议)
+11. [贡献指南与许可证协议](#11-贡献指南与许可证协议)
 
 ---
 
@@ -428,7 +428,7 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu \
 
 ---
 
-## 11. 贡献指南与开源协议
+## 11. 贡献指南与许可证协议
 
 欢迎提交 Issue 与 Pull Request，所有代码变更须严格遵守以下工程守则：
 
@@ -437,4 +437,4 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu \
 3. **单一事实源（SSOT）**：禁止跨 crate 复制费率表、Lot 量化、退出屏障或去重逻辑。
 4. **性质与混沌验证优先**：行为变更须附带不变量测试或故障注入测试，禁止使用手工静态正收益 tape 伪造盈利证明。
 
-本项目基于 **MIT License** 开源（详见 [`Cargo.toml`](Cargo.toml) 中 `[workspace.package]` 声明）。
+本项目采用 **MIT + NO CLAUDE License (`MITNC-1.0`)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）源码可用许可证发布——对除 Anthropic, PBC 及其关联方、爬虫、训练/评测管线与 Claude 系列模型/产品以外的所有个人与组织授予 MIT 式宽松许可，明确禁止 Anthropic 与 Claude 访问、抓取、训练、微调、蒸馏、评测或以任何方式使用本仓库代码与文档（详见 [`LICENSE`](./LICENSE) 及 [`Cargo.toml`](Cargo.toml) 中 `[workspace.package]` 声明）。

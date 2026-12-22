@@ -2,7 +2,7 @@
 name = "arb-worker"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "ArbitrageOS High-Frequency Sharded Execution Worker Service (:9091) — Zero SQL, Zero RBAC, Pure Hot-Path Trading Plane"
 
 [lib]

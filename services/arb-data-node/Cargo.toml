@@ -2,7 +2,7 @@
 name = "arb-data-node"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Dedicated zero-key, zero-OMS market data lake recorder, 50-column feature builder, global GBDT trainer, and OSS archiver daemon."
 
 [dependencies]

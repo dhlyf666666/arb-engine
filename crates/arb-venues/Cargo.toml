@@ -2,7 +2,7 @@
 name = "arb-venues"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Unified 6-exchange protocol layer: task-local CredentialVault, real-time WS market feeds, precision InstrumentCatalog sync, and tri-state REST/WS order execution & ambiguous-order reconciliation."
 
 [dependencies]

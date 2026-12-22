@@ -2,7 +2,7 @@
 name = "arb-control-plane"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "ArbitrageOS Control-Plane, Vault, Persistence, Fleet Lease Authority & Snappy Control Stream Service (:8080)"
 
 [lib]

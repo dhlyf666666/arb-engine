@@ -2,7 +2,7 @@
 name = "arb-state"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure in-memory quantitative state plane: monotonic L2/BBO MarketStore, AccountPortfolio, InventoryRebalancer, and SubscriptionGovernor (zero network or SQL dependencies)."
 
 [dependencies]

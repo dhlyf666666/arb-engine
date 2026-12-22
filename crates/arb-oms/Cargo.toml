@@ -2,7 +2,7 @@
 name = "arb-oms"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pre-trade risk shields, sub-lot dust OMS, hedged position lifecycle, and tri-state idempotent dual-leg execution coordinator with asymmetric partial-fill delta neutralizer."
 
 [dependencies]
