@@ -385,8 +385,7 @@ impl ArbitrageEngine {
         }
 
         let instances_by_id: HashMap<String, StrategyInstance> = self
-            .rule_engine
-            .list_instances()
+            .unified_instances()
             .into_iter()
             .map(|inst| (inst.instance_id.clone(), inst))
             .collect();
@@ -531,7 +530,7 @@ impl ArbitrageEngine {
             false,
         );
         let risk_snap = self.risk_engine.status_snapshot_with_store(Some(&self.store));
-        views.extend(self.kline_trials.project_live_monitor_views(&risk_snap, false));
+        views.extend(self.kline_trials.project_live_monitor_views(&risk_snap, true));
         let (mut executions, _) = self.record_activity(&views);
         if executions.len() > limit {
             executions.truncate(limit);

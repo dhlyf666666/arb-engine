@@ -122,6 +122,9 @@ fn account_ineligible_reason(acc: &ExchangeAccount, has_creds: bool) -> Option<S
     if !is_supported_kline_venue(acc.exchange) {
         return Some(format!("暂不支持 {} 公开 K 线源（支持 Binance / Hyperliquid / OKX / Bybit）", acc.exchange));
     }
+    if acc.environment == AccountEnvironment::LocalPaper {
+        return Some("本地模拟账户不支持实盘发单，请选择主网或测试网 API 账户".to_string());
+    }
     if !acc.enabled {
         return Some("账户已停用".to_string());
     }

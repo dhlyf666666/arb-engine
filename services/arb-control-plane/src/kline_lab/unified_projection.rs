@@ -743,20 +743,20 @@ impl KlineTrialCoordinator {
         out
     }
 
-    /// 向统一 `strategy-records` 载荷追加 K 线策略的持仓、平仓历史、委托与成交（按既有实盘订单号去重）。
+    /// 向统一 `strategy-records` 载荷追加实盘 K 线策略的平仓历史、委托与成交（按既有实盘订单号去重）。
+    ///
+    /// 当前持仓一律以交易所权威 `exchange_ledger` 为唯一事实源；模拟试跑（Paper）账本及其虚拟持仓、
+    /// 虚拟成交绝不混入实盘监控交易明细，仅在各模拟策略自身的详情页内展示。
     pub fn collect_records_supplement(
         &self,
         existing_order_ids: &HashSet<String>,
         limit: usize,
     ) -> (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) {
-        let mut positions = Vec::new();
+        let positions = Vec::new();
         let mut history = Vec::new();
         let mut orders = Vec::new();
         let mut trades = Vec::new();
-        for ledger in self.list_all_ledgers() {
-            for pos in &ledger.positions {
-                positions.push(kline_position_to_json(&ledger, pos));
-            }
+        for ledger in self.list_live_ledgers() {
             for tr in &ledger.recent_trades {
                 history.push(kline_trade_to_history_json(&ledger, tr));
                 let already_real = tr
@@ -767,19 +767,16 @@ impl KlineTrialCoordinator {
                     trades.push(kline_trade_to_fill_json(&ledger, tr));
                 }
             }
-            if ledger.execution_mode == KlineExecutionMode::Live {
-                for ord in &ledger.recent_live_orders {
-                    let already_real = ord
-                        .exchange_order_id
-                        .as_deref()
-                        .is_some_and(|oid| !oid.is_empty() && existing_order_ids.contains(oid));
-                    if !already_real {
-                        orders.push(kline_live_order_to_json(&ledger, ord));
-                    }
+            for ord in &ledger.recent_live_orders {
+                let already_real = ord
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(|oid| !oid.is_empty() && existing_order_ids.contains(oid));
+                if !already_real {
+                    orders.push(kline_live_order_to_json(&ledger, ord));
                 }
             }
         }
-        positions.truncate(limit);
         history.truncate(limit);
         orders.truncate(limit);
         trades.truncate(limit);
@@ -823,11 +820,34 @@ impl ArbitrageEngine {
         let risk_snap = self.risk_engine.status_snapshot_with_store(Some(&self.store));
         let inst = project_kline_to_instance(&ledger);
         let detail = project_kline_to_monitor_view(&ledger, &risk_snap);
-        let open_perp_positions: Vec<Value> = ledger
-            .positions
-            .iter()
-            .map(|p| kline_position_to_json(&ledger, p))
-            .collect();
+        let ledger_snap = self.exchange_ledger.snapshot(
+            crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
+            crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
+        );
+        // 实盘 K 线策略的持仓以交易所权威账本为准；模拟试跑策略仅在自身详情页展示虚拟持仓。
+        let open_perp_positions: Vec<Value> = if ledger.execution_mode == KlineExecutionMode::Live {
+            ledger_snap
+                .positions
+                .iter()
+                .filter(|p| {
+                    p.exchange == ledger.venue
+                        && p.instrument == InstrumentType::Perp
+                        && ledger.account_id.as_deref().is_some_and(|aid| aid == p.account_id)
+                        && ledger.symbols.iter().any(|s| s.eq_ignore_ascii_case(&p.symbol))
+                })
+                .map(|p| {
+                    let mut row = json!(p);
+                    row["strategy_ids"] = json!([ledger.strategy_id]);
+                    row
+                })
+                .collect()
+        } else {
+            ledger
+                .positions
+                .iter()
+                .map(|p| kline_position_to_json(&ledger, p))
+                .collect()
+        };
         let position_history: Vec<Value> = ledger
             .recent_trades
             .iter()
@@ -868,10 +888,7 @@ impl ArbitrageEngine {
             },
             "wallets": self.portfolio.snapshot_wallets(&self.store),
             "positions": self.position_mgr.all_positions(),
-            "exchange_ledger": self.exchange_ledger.snapshot(
-                crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
-                crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
-            ),
+            "exchange_ledger": ledger_snap,
         }))
     }
 }
@@ -964,5 +981,85 @@ mod tests {
         let desk_profile = desk_inst.kline_profile.expect("desk profile");
         assert!(desk_profile.account_label.is_none());
         assert!(desk_profile.candidate.is_none());
+    }
+
+    #[test]
+    fn paper_trials_never_leak_into_live_records_supplement() {
+        use arb_strategy::screening_lab::TrialVirtualPosition;
+
+        let mut paper = KlineTrialLedgerState::new_paper_ledger(
+            sample_candidate("BTC_4h_sig1_paper"),
+            "passed_6_gates",
+            ExchangeId::Binance,
+            1_700_000_000_000,
+        );
+        paper.positions.push(TrialVirtualPosition {
+            symbol: "BTC/USDT".to_string(),
+            direction: 1,
+            quantity: dec!(0.002),
+            entry_price: dec!(50000),
+            last_price: dec!(50500),
+            notional_usd: dec!(100),
+            stop_price: Some(dec!(48000)),
+            take_profit_price: Some(dec!(52000)),
+            trailing_atr_mult: None,
+            entry_atr: dec!(500),
+            peak_fav_price: dec!(50500),
+            opened_at_ms: 1_700_000_000_000,
+            opened_bar_close_ms: 1_700_000_000_000,
+            ladder_filled_rungs: 1,
+            unrealized_pnl_usd: dec!(1),
+        });
+        paper.recent_trades.push(TrialTradeRecord {
+            trade_id: "paper-tr-1".to_string(),
+            symbol: "BTC/USDT".to_string(),
+            direction: 1,
+            entry_price: dec!(50000),
+            exit_price: dec!(50500),
+            quantity: dec!(0.002),
+            notional_usd: dec!(101),
+            gross_pnl_usd: dec!(1),
+            fee_usd: dec!(0.09),
+            net_pnl_usd: dec!(0.91),
+            opened_at_ms: 1_700_000_000_000,
+            closed_at_ms: 1_700_000_100_000,
+            exit_reason: "tp".to_string(),
+            exchange_order_id: None,
+        });
+
+        let db = crate::persistence::RelationalStore::default();
+        let _ = db.upsert_kline_trial_ledger(&paper);
+        let coord = KlineTrialCoordinator::new(db, None);
+
+        let (positions, history, orders, trades) =
+            coord.collect_records_supplement(&HashSet::new(), 100);
+        assert!(positions.is_empty(), "paper positions must never leak into strategy-records");
+        assert!(history.is_empty(), "paper history must never leak into strategy-records");
+        assert!(orders.is_empty(), "paper orders must never leak into strategy-records");
+        assert!(trades.is_empty(), "paper trades must never leak into strategy-records");
+
+        let risk_snap = RiskStatusSnapshot {
+            circuit_breaker_active: false,
+            circuit_breaker_reason: None,
+            consecutive_failures: 0,
+            max_consecutive_failures: 5,
+            max_order_notional_usd: dec!(1000),
+            max_total_exposure_usd: dec!(10000),
+            max_book_staleness_ms: 5000,
+            cooldown_ms_per_route: 1000,
+            simulated_leg_failure_rate: 0.0,
+            master_ceiling: Default::default(),
+            isolated_venues: Vec::new(),
+            stablecoin_peg_healthy: true,
+            usdc_usdt_peg: dec!(1),
+            fdusd_usdt_peg: dec!(1),
+            current_volatility_bps_per_sec: Decimal::ZERO,
+            total_rejected_count: 0,
+            recent_rejections: Vec::new(),
+        };
+        assert!(
+            coord.project_live_monitor_views(&risk_snap, true).is_empty(),
+            "live_only=true monitor views must exclude paper trials"
+        );
     }
 }
