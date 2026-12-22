@@ -136,6 +136,7 @@ pub struct KlineTrialCoordinator {
     last_persisted_ms: Arc<RwLock<HashMap<String, i64>>>,
     revision: Arc<AtomicU64>,
     rcu_dirty: Arc<RwLock<Option<Arc<AtomicBool>>>>,
+    alert_sink: Arc<RwLock<Option<(crate::persistence::ConfigManager, crate::alerts::AlertManager)>>>,
     screening_run_lock: Arc<tokio::sync::Mutex<()>>,
     screening_running: Arc<AtomicBool>,
     last_screening_attempt_ms: Arc<AtomicI64>,
@@ -168,6 +169,7 @@ impl KlineTrialCoordinator {
             last_persisted_ms: Arc::new(RwLock::new(HashMap::new())),
             revision: Arc::new(AtomicU64::new(1)),
             rcu_dirty: Arc::new(RwLock::new(None)),
+            alert_sink: Arc::new(RwLock::new(None)),
             screening_run_lock: Arc::new(tokio::sync::Mutex::new(())),
             screening_running: Arc::new(AtomicBool::new(false)),
             last_screening_attempt_ms: Arc::new(AtomicI64::new(0)),
@@ -178,6 +180,15 @@ impl KlineTrialCoordinator {
     /// 绑定控制面 RCU 脏标记，在 K 线账本发生状态变更时自动触发快照合并刷新。
     pub fn attach_rcu_dirty_flag(&self, dirty: Arc<AtomicBool>) {
         *self.rcu_dirty.write() = Some(dirty);
+    }
+
+    /// 绑定告警推送渠道（`ConfigManager` + `AlertManager`），用于 K 线模拟开平仓/熔断与整点初筛摘要推送。
+    pub fn attach_alert_dispatcher(
+        &self,
+        config_mgr: crate::persistence::ConfigManager,
+        alert_mgr: crate::alerts::AlertManager,
+    ) {
+        *self.alert_sink.write() = Some((config_mgr, alert_mgr));
     }
 
     /// 递增账本修订号并通知 RCU 快照置脏。
@@ -215,7 +226,13 @@ impl KlineTrialCoordinator {
             }
         }
         live.sort_by(|a, b| b.deployed_at_ms.cmp(&a.deployed_at_ms).then_with(|| a.strategy_id.cmp(&b.strategy_id)));
-        paper.sort_by(|a, b| tier_rank(&a.gate_tier).cmp(&tier_rank(&b.gate_tier)).then_with(|| a.strategy_id.cmp(&b.strategy_id)));
+        paper.sort_by(|a, b| {
+            tier_rank(&a.gate_tier)
+                .cmp(&tier_rank(&b.gate_tier))
+                .then_with(|| b.positions.len().min(1).cmp(&a.positions.len().min(1)))
+                .then_with(|| (b.equity_usd - b.initial_capital_usd).cmp(&(a.equity_usd - a.initial_capital_usd)))
+                .then_with(|| a.strategy_id.cmp(&b.strategy_id))
+        });
         live.extend(paper);
         live
     }
@@ -312,10 +329,12 @@ impl KlineTrialCoordinator {
             live_prices: &live_prices,
             now_ms,
         };
-        let dirty_batch: Vec<KlineTrialLedgerState> = {
+        let (dirty_batch, trial_events, has_breaker): (Vec<KlineTrialLedgerState>, Vec<String>, bool) = {
             let mut guard = self.ledgers.write();
             let mut p_guard = self.last_persisted_ms.write();
             let mut dirty = Vec::new();
+            let mut events = Vec::new();
+            let mut breaker_hit = false;
             for ledger in guard.values_mut() {
                 if ledger.execution_mode != KlineExecutionMode::Paper {
                     continue;
@@ -326,7 +345,17 @@ impl KlineTrialCoordinator {
                 let prev_cb = ledger.circuit_broken;
                 let prev_enabled = ledger.enabled;
                 let prev_funding = ledger.funding_net_usd;
+                let prev_pos_keys = snapshot_pos_keys(ledger);
                 KlineScreeningEngine::step_forward_trial_on_closed_bar(ledger, &bn_ctx);
+                collect_ledger_step_events(
+                    ledger,
+                    prev_bar,
+                    prev_trades,
+                    prev_cb,
+                    &prev_pos_keys,
+                    &mut events,
+                    &mut breaker_hit,
+                );
                 let state_changed = ledger.last_evaluated_bar_close_ms != prev_bar
                     || ledger.trades_count != prev_trades
                     || ledger.positions.len() != prev_pos_len
@@ -341,12 +370,15 @@ impl KlineTrialCoordinator {
                     dirty.push(ledger.clone());
                 }
             }
-            dirty
+            (dirty, events, breaker_hit)
         };
 
         *self.last_live_prices.write() = live_prices;
         self.last_sync_ms.store(now_ms, Ordering::Relaxed);
         let summary = self.portfolio_summary();
+        if !trial_events.is_empty() {
+            self.emit_kline_trial_events(&trial_events, has_breaker);
+        }
         if !dirty_batch.is_empty() {
             let _ = self.db.upsert_kline_trial_ledgers_batch(&dirty_batch);
             self.bump_revision();
@@ -361,12 +393,23 @@ impl KlineTrialCoordinator {
         Ok(summary)
     }
 
-    /// 运行完整 36 家族 591+ 组研究初筛回测并持久化结果（单飞互斥，避免手动与定时任务并发打爆限频）。
+    /// 运行完整 36 家族 591+ 组研究初筛回测并持久化结果（手动入口，单飞互斥）。
     pub async fn run_screening_lab(
         &self,
         venue: ExchangeId,
         lookback_days: u32,
         cfg: ScreeningRunConfig,
+    ) -> Result<ScreeningLabReport> {
+        self.run_screening_lab_with_mode(venue, lookback_days, cfg, false).await
+    }
+
+    /// 运行完整 36 家族研究初筛回测并在完成后推送汇总摘要（`is_auto` 区分整点自动/手动）。
+    pub async fn run_screening_lab_with_mode(
+        &self,
+        venue: ExchangeId,
+        lookback_days: u32,
+        cfg: ScreeningRunConfig,
+        is_auto: bool,
     ) -> Result<ScreeningLabReport> {
         let _run_guard = self.screening_run_lock.lock().await;
         let _flag = RunningFlagGuard::enter(self.screening_running.clone());
@@ -378,6 +421,7 @@ impl KlineTrialCoordinator {
                 *self.latest_report.write() = Some(report.clone());
                 let _ = self.db.save_kline_lab_run(&report);
                 self.bump_revision();
+                self.emit_kline_screening_summary(&report, is_auto);
                 Ok(report)
             }
             Err(err) => {
@@ -462,7 +506,7 @@ impl KlineTrialCoordinator {
                             None => (ExchangeId::Binance, DEFAULT_SCREENING_LOOKBACK_DAYS, ScreeningRunConfig::default()),
                         };
                         cfg.split_timestamp_ms = None;
-                        match this.run_screening_lab(venue, days, cfg).await {
+                        match this.run_screening_lab_with_mode(venue, days, cfg, true).await {
                             Ok(report) => info!(
                                 run_id = %report.run_id,
                                 venue = venue.as_str(),
@@ -653,7 +697,7 @@ impl KlineTrialCoordinator {
             .get(strategy_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
-        let (updated, closed_count) = if snapshot.execution_mode == KlineExecutionMode::Live {
+        let (updated, closed_count, close_events) = if snapshot.execution_mode == KlineExecutionMode::Live {
             bail!(
                 "历史 K 线实盘账本已禁止旁路下单；若交易所仍有真实持仓，请在交易所或主 OMS 核验并执行 reduceOnly 平仓"
             );
@@ -662,6 +706,10 @@ impl KlineTrialCoordinator {
             let ledger = guard
                 .get_mut(strategy_id)
                 .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
+            let prev_bar = ledger.last_evaluated_bar_close_ms.max(1);
+            let prev_trades = ledger.trades_count;
+            let prev_cb = ledger.circuit_broken;
+            let prev_pos_keys = snapshot_pos_keys(ledger);
             let before = ledger.positions.len();
             if let Some(sym) = symbol.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) {
                 let target_positions: Vec<_> = ledger
@@ -684,10 +732,26 @@ impl KlineTrialCoordinator {
                 KlineScreeningEngine::force_flatten_trial(ledger, &prices, now_ms, "管理员手动平仓");
             }
             let closed = before.saturating_sub(ledger.positions.len());
-            (ledger.clone(), closed)
+            let mut events = Vec::new();
+            let mut breaker_hit = false;
+            if closed > 0 {
+                collect_ledger_step_events(
+                    ledger,
+                    prev_bar,
+                    prev_trades,
+                    prev_cb,
+                    &prev_pos_keys,
+                    &mut events,
+                    &mut breaker_hit,
+                );
+            }
+            (ledger.clone(), closed, (events, breaker_hit))
         };
         self.db.upsert_kline_trial_ledger(&updated)?;
         self.bump_revision();
+        if !close_events.0.is_empty() {
+            self.emit_kline_trial_events(&close_events.0, close_events.1);
+        }
         Ok((updated, closed_count))
     }
 
@@ -700,7 +764,13 @@ impl KlineTrialCoordinator {
             .filter(|l| l.execution_mode == KlineExecutionMode::Paper)
             .cloned()
             .collect();
-        list.sort_by(|a, b| tier_rank(&a.gate_tier).cmp(&tier_rank(&b.gate_tier)).then_with(|| a.strategy_id.cmp(&b.strategy_id)));
+        list.sort_by(|a, b| {
+            tier_rank(&a.gate_tier)
+                .cmp(&tier_rank(&b.gate_tier))
+                .then_with(|| b.positions.len().min(1).cmp(&a.positions.len().min(1)))
+                .then_with(|| (b.equity_usd - b.initial_capital_usd).cmp(&(a.equity_usd - a.initial_capital_usd)))
+                .then_with(|| a.strategy_id.cmp(&b.strategy_id))
+        });
         list
     }
 
@@ -790,6 +860,140 @@ fn tier_rank(tier: &str) -> u8 {
     }
 }
 
+fn snapshot_pos_keys(ledger: &KlineTrialLedgerState) -> Vec<(String, i8, i64, u8)> {
+    ledger
+        .positions
+        .iter()
+        .map(|p| (p.symbol.clone(), p.direction, p.opened_at_ms, p.ladder_filled_rungs))
+        .collect()
+}
+
+fn collect_ledger_step_events(
+    ledger: &KlineTrialLedgerState,
+    prev_bar: i64,
+    prev_trades: u64,
+    prev_cb: bool,
+    prev_pos_keys: &[(String, i8, i64, u8)],
+    out_events: &mut Vec<String>,
+    has_breaker: &mut bool,
+) {
+    if prev_bar == 0 {
+        return;
+    }
+    if !prev_cb && ledger.circuit_broken {
+        *has_breaker = true;
+        out_events.push(format!(
+            "[回撤熔断] {} 回撤 {:.2}% 触发强平熔断 | 权益 ${:.2}",
+            ledger.strategy_id, ledger.current_drawdown_pct, ledger.equity_usd
+        ));
+    }
+    let closed_delta = ledger.trades_count.saturating_sub(prev_trades) as usize;
+    if closed_delta > 0 {
+        for tr in ledger.recent_trades.iter().take(closed_delta).rev() {
+            let dir_zh = if tr.direction > 0 { "多" } else { "空" };
+            out_events.push(format!(
+                "[模拟平{}] {} {} {:.4}->{:.4} | 净盈亏 {:+.4}U ({}) | 权益 ${:.2}",
+                dir_zh,
+                ledger.strategy_id,
+                tr.symbol,
+                tr.entry_price,
+                tr.exit_price,
+                tr.net_pnl_usd,
+                tr.exit_reason,
+                ledger.equity_usd
+            ));
+        }
+    }
+    for pos in &ledger.positions {
+        let key = (pos.symbol.clone(), pos.direction, pos.opened_at_ms, pos.ladder_filled_rungs);
+        if prev_pos_keys.iter().any(|k| k == &key) {
+            continue;
+        }
+        let dir_zh = if pos.direction > 0 { "多" } else { "空" };
+        out_events.push(format!(
+            "[模拟开{}] {} {} @ {:.4} (名义 ${:.2}, 第{}档) | 权益 ${:.2}",
+            dir_zh,
+            ledger.strategy_id,
+            pos.symbol,
+            pos.entry_price,
+            pos.notional_usd,
+            pos.ladder_filled_rungs,
+            ledger.equity_usd
+        ));
+    }
+}
+
+impl KlineTrialCoordinator {
+    fn emit_kline_trial_events(&self, events: &[String], has_breaker: bool) {
+        if events.is_empty() {
+            return;
+        }
+        let sink = self.alert_sink.read().clone();
+        let Some((cfg_mgr, alert_mgr)) = sink else {
+            return;
+        };
+        let alerts_cfg = cfg_mgr.get().alerts;
+        if !alerts_cfg.enabled || !alerts_cfg.notify_on_kline_trial {
+            return;
+        }
+        let severity = if has_breaker {
+            crate::alerts::AlertSeverity::Warning
+        } else {
+            crate::alerts::AlertSeverity::Info
+        };
+        let title = if has_breaker {
+            format!("K线模拟试跑触发回撤熔断（{} 条事件）", events.len())
+        } else {
+            format!("K线模拟试跑成交动态（{} 条）", events.len())
+        };
+        alert_mgr.emit(severity, "kline_trial", title, events.join("\n"));
+    }
+
+    fn emit_kline_screening_summary(&self, report: &ScreeningLabReport, is_auto: bool) {
+        let sink = self.alert_sink.read().clone();
+        let Some((cfg_mgr, alert_mgr)) = sink else {
+            return;
+        };
+        let alerts_cfg = cfg_mgr.get().alerts;
+        if !alerts_cfg.enabled || !alerts_cfg.notify_on_kline_screening {
+            return;
+        }
+        let mode_zh = if is_auto { "整点自动" } else { "手动触发" };
+        let passed_6 = report.funnel_counts[6];
+        let passed_5 = report.funnel_counts[5];
+        let mut top_rows: Vec<_> = report.leaderboard.iter().filter(|r| r.passed_all_six).collect();
+        if top_rows.is_empty() {
+            top_rows = report.leaderboard.iter().collect();
+        }
+        let top_text = if top_rows.is_empty() {
+            "暂无候选".to_string()
+        } else {
+            top_rows
+                .into_iter()
+                .take(3)
+                .map(|r| {
+                    format!(
+                        "{} (OOS {:+.2}%, IS {:+.2}%, {}关)",
+                        r.strategy_id, r.oos_return_pct, r.is_return_pct, r.gates_passed
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let title = format!(
+            "36家族研究初筛完成（{} · {} {}d）",
+            mode_zh,
+            report.venue.as_str().to_uppercase(),
+            report.lookback_days
+        );
+        let msg = format!(
+            "总候选 {} 组，过 5 关 {} 组，6 关全过 {} 组；Top3：{}",
+            report.total_candidates, passed_5, passed_6, top_text
+        );
+        alert_mgr.emit(crate::alerts::AlertSeverity::Info, "kline_screening", title, msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +1055,104 @@ mod tests {
         assert_eq!(db.kline_lab_runs_count(), 24);
         let latest = db.latest_kline_lab_run().expect("query latest").expect("some");
         assert_eq!(latest.run_id, "run_29");
+    }
+
+    #[test]
+    fn kline_trial_and_screening_alerts_respect_config_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "arb_kline_alerts_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_mgr = crate::persistence::ConfigManager::new(
+            crate::config::SystemConfig::default(),
+            Some(&dir),
+        );
+        let engine = crate::engine::ArbitrageEngine::try_new_with_persistence(
+            cfg_mgr.clone(),
+            Some(&dir),
+        )
+        .expect("engine");
+        engine.kline_trials.emit_kline_trial_events(
+            &["[模拟开多] BTC_4h_sig1_138 BTC/USDT @ 90000.0000".to_string()],
+            false,
+        );
+        engine
+            .kline_trials
+            .emit_kline_screening_summary(&sample_report("run_alert", 1_760_000_000_000), true);
+        let cats: Vec<String> = engine
+            .alert_mgr
+            .recent_alerts()
+            .into_iter()
+            .map(|a| a.category)
+            .collect();
+        assert!(cats.contains(&"kline_trial".to_string()));
+        assert!(cats.contains(&"kline_screening".to_string()));
+
+        // 关闭两个开关后不应再生成新告警
+        let before_count = engine.alert_mgr.recent_alerts().len();
+        cfg_mgr
+            .update_with(false, |cfg| {
+                cfg.alerts.notify_on_kline_trial = false;
+                cfg.alerts.notify_on_kline_screening = false;
+                Ok(())
+            })
+            .expect("disable kline alerts");
+        engine
+            .kline_trials
+            .emit_kline_trial_events(&["[模拟平多] BTC_4h_sig1_138".to_string()], false);
+        engine
+            .kline_trials
+            .emit_kline_screening_summary(&sample_report("run_alert_2", 1_760_000_005_000), true);
+        assert_eq!(engine.alert_mgr.recent_alerts().len(), before_count);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_vault_persists_chat_id_and_refuses_empty_overwrite_on_unrelated_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "arb_alert_vault_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            let mut init_cfg = crate::config::SystemConfig::default();
+            init_cfg.alerts.telegram_bot_token = "123456:TEST_TOKEN_SECRET_XYZ".to_string();
+            init_cfg.alerts.telegram_chat_id = "9876543210".to_string();
+            init_cfg.alerts.notify_on_kline_trial = false;
+            let cfg_mgr = crate::persistence::ConfigManager::new(init_cfg, Some(&dir));
+            let engine = crate::engine::ArbitrageEngine::try_new_with_persistence(
+                cfg_mgr.clone(),
+                Some(&dir),
+            )
+            .expect("engine1");
+            engine.persist_alert_channels_vault_explicit();
+            engine.persist_sanitized_runtime_config_atomic().expect("persist1");
+
+            // 模拟无关配置路径下内存告警字段为空，不得覆盖金库
+            cfg_mgr
+                .update_with(false, |cfg| {
+                    cfg.alerts.telegram_bot_token.clear();
+                    cfg.alerts.telegram_chat_id.clear();
+                    Ok(())
+                })
+                .expect("clear mem");
+            engine.persist_sanitized_runtime_config_atomic().expect("persist2");
+        }
+        {
+            let (cfg_mgr2, _) =
+                crate::persistence::ConfigManager::load_with_runtime_persistence(None, Some(&dir))
+                    .expect("reload");
+            let engine2 =
+                crate::engine::ArbitrageEngine::try_new_with_persistence(cfg_mgr2, Some(&dir))
+                    .expect("engine2");
+            let al = engine2.config_mgr.get().alerts;
+            assert_eq!(al.telegram_bot_token, "123456:TEST_TOKEN_SECRET_XYZ");
+            assert_eq!(al.telegram_chat_id, "9876543210");
+            assert!(!al.notify_on_kline_trial);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -604,6 +604,7 @@ pub async fn update_alerts_config(
         },
     ) {
         Ok((ver, updated)) => {
+            engine.persist_alert_channels_vault_explicit();
             let _ = engine.persist_sanitized_runtime_config_atomic();
             engine.audit_store.record(
                 sess.username,
@@ -718,6 +719,7 @@ pub async fn send_test_alert(
                 )
                     .into_response();
             }
+            engine.persist_alert_channels_vault_explicit();
             let _ = engine.persist_sanitized_runtime_config_atomic();
             draft
         }

@@ -171,6 +171,8 @@ telegram_chat_id = ""
 notify_on_rollback = true
 notify_on_circuit_breaker = true
 notify_on_skew = true
+notify_on_kline_trial = true
+notify_on_kline_screening = true
 
 [paper]
 initial_usdt = "0"

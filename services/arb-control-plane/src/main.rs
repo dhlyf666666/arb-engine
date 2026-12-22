@@ -73,6 +73,10 @@ struct CliArgs {
     /// One-shot pruning of flat uncalibrated legacy CanaryLive/ProductionLive strategy instances
     #[arg(long, default_value_t = false)]
     prune_uncalibrated_live_instances: bool,
+
+    /// One-shot recovery of the latest unmasked historical alert channel config and live test push
+    #[arg(long, default_value_t = false)]
+    restore_historical_alerts_and_test: bool,
 }
 
 /// 启动控制面异步网关，固定分配 6 个 Tokio 工作线程以保障 2 核云主机上高并发内部遥测与外部管理请求互不饥饿。
@@ -88,9 +92,10 @@ async fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
-    let (config_mgr, default_data_dir) =
-        ConfigManager::load_with_runtime_persistence(args.config.as_deref())?;
-    let data_dir = args.data_dir.unwrap_or(default_data_dir);
+    let (config_mgr, data_dir) = ConfigManager::load_with_runtime_persistence(
+        args.config.as_deref(),
+        args.data_dir.as_deref(),
+    )?;
     config_mgr.update_with(false, |cfg| {
         cfg.server.host = args.host.clone();
         cfg.server.port = args.port;
@@ -117,6 +122,12 @@ async fn main() -> Result<()> {
     }
     if args.prune_uncalibrated_live_instances {
         let report = engine.prune_uncalibrated_flat_live_instances();
+        engine.db.flush_pending_writes_async().await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.restore_historical_alerts_and_test {
+        let report = engine.restore_historical_alert_channels_and_test().await?;
         engine.db.flush_pending_writes_async().await;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());

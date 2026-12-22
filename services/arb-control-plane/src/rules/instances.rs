@@ -65,6 +65,12 @@ pub struct KlineInstanceProfile {
     pub latest_indicator_summary: String,
     pub equity_usd: Decimal,
     pub net_pnl_usd: Decimal,
+    /// 当前模拟/归档持仓的未实现盈亏（USD）。
+    #[serde(default)]
+    pub unrealized_pnl_usd: Decimal,
+    /// 相对初始本金的账户总净盈亏（`equity_usd - initial_capital_usd`，含未实现盈亏与已扣手续费/资金费）。
+    #[serde(default)]
+    pub total_net_pnl_usd: Decimal,
     pub fees_paid_usd: Decimal,
     pub funding_net_usd: Decimal,
     pub current_drawdown_pct: Decimal,
@@ -77,6 +83,12 @@ pub struct KlineInstanceProfile {
     pub last_live_error: Option<String>,
     pub ledger_trades_count: u64,
     pub open_positions_count: usize,
+    /// 当前在途持仓中文摘要（无持仓时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_position_summary_zh: Option<String>,
+    /// 当前在途持仓英文摘要（无持仓时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_position_summary_en: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<arb_strategy::screening_lab::KlineStrategyCandidate>,
 }

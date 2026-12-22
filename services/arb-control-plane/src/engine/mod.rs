@@ -535,6 +535,9 @@ impl ArbitrageEngine {
         engine.sync_registry_credentials_to_vault();
         engine.sync_account_fees_to_runtime_and_workers();
         engine.kline_trials.attach_rcu_dirty_flag(engine.rcu_dirty.clone());
+        engine
+            .kline_trials
+            .attach_alert_dispatcher(engine.config_mgr.clone(), engine.alert_mgr.clone());
         let _ = engine.reconcile_subscriptions();
         engine
     }
@@ -1036,10 +1039,12 @@ impl ArbitrageEngine {
         self.config_mgr.get().execution_mode == ExecutionMode::Live || self.is_worker_lease_mode()
     }
 
-    /// 以 `0600` 权限临时文件 + `sync_all` + 原子 `rename` 方式持久化已脱敏的 `runtime_config.toml`（磁盘零明文密钥），
-    /// 并将非空告警通道密钥经 `SecretCipher` (`enc:v2:`) 加密存入治理存储，兼顾磁盘零明文与冷重启自动恢复。
+    /// 以 `0600` 权限临时文件 + `sync_all` + 原子 `rename` 方式持久化已脱敏的 `runtime_config.toml`（磁盘零明文密钥）。
+    /// 仅当内存中存在任意非空告警通道配置时顺带同步加密金库，防止无关参数热更新用空值覆盖既有告警凭据。
     pub fn persist_sanitized_runtime_config_atomic(&self) -> anyhow::Result<()> {
-        self.persist_encrypted_alert_secrets();
+        if has_any_alert_channel(&self.config_mgr.get().alerts) {
+            self.persist_alert_channels_vault_explicit();
+        }
         let Some(target_path) = self.config_mgr.runtime_file_path() else {
             return Ok(());
         };
@@ -1050,8 +1055,8 @@ impl ArbitrageEngine {
         )
     }
 
-    /// 将当前告警 Webhook 与 Telegram Bot Token 经 AES-256-GCM (`enc:v2:`) 加密写入治理状态表。
-    fn persist_encrypted_alert_secrets(&self) {
+    /// 显式将当前告警通道凭据（含 `telegram_chat_id`）及告警开关加密写入治理状态金库。
+    pub fn persist_alert_channels_vault_explicit(&self) {
         let alerts = self.config_mgr.get().alerts;
         let cipher = SecretCipher::from_env();
         let enc_field = |raw: &str| -> String {
@@ -1063,9 +1068,16 @@ impl ArbitrageEngine {
             }
         };
         let vault_json = serde_json::json!({
+            "enabled": alerts.enabled,
             "feishu_webhook_url": enc_field(&alerts.feishu_webhook_url),
             "slack_webhook_url": enc_field(&alerts.slack_webhook_url),
             "telegram_bot_token": enc_field(&alerts.telegram_bot_token),
+            "telegram_chat_id": enc_field(&alerts.telegram_chat_id),
+            "notify_on_rollback": alerts.notify_on_rollback,
+            "notify_on_circuit_breaker": alerts.notify_on_circuit_breaker,
+            "notify_on_skew": alerts.notify_on_skew,
+            "notify_on_kline_trial": alerts.notify_on_kline_trial,
+            "notify_on_kline_screening": alerts.notify_on_kline_screening,
         });
         if let Ok(raw) = serde_json::to_string(&vault_json) {
             let _ = self.db.upsert_governance_state_json(
@@ -1076,7 +1088,7 @@ impl ArbitrageEngine {
         }
     }
 
-    /// 冷启动从治理状态表解密恢复告警通道密钥（当脱敏 `runtime_config.toml` 中的对应字段为空或含 `****` 掩码时注入内存）。
+    /// 冷启动从治理状态表解密恢复告警通道密钥、Chat ID 与开关状态。
     fn restore_encrypted_alert_secrets(&self) {
         let Ok(Some(raw)) = self.db.load_governance_state_json("alerts_secrets_vault") else {
             return;
@@ -1086,39 +1098,96 @@ impl ArbitrageEngine {
         };
         let cipher = SecretCipher::from_env();
         let dec_field = |key: &str| -> Option<String> {
-            let enc = val.get(key)?.as_str()?.trim();
-            if enc.is_empty() {
+            let raw_val = val.get(key)?.as_str()?.trim();
+            if raw_val.is_empty() {
                 return None;
             }
-            cipher.decrypt(enc).ok().filter(|s| !s.trim().is_empty())
+            if let Ok(plain) = cipher.decrypt(raw_val) {
+                let trimmed = plain.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            (!raw_val.starts_with("enc:") && !raw_val.contains("****"))
+                .then(|| raw_val.to_string())
         };
         let feishu = dec_field("feishu_webhook_url");
         let slack = dec_field("slack_webhook_url");
         let tg_tok = dec_field("telegram_bot_token");
-        if feishu.is_none() && slack.is_none() && tg_tok.is_none() {
-            return;
-        }
+        let tg_chat = dec_field("telegram_chat_id");
         let _ = self.config_mgr.update_with(false, |cfg| {
-            if (cfg.alerts.feishu_webhook_url.is_empty()
-                || cfg.alerts.feishu_webhook_url.contains("****"))
-                && feishu.is_some()
-            {
-                cfg.alerts.feishu_webhook_url = feishu.unwrap_or_default();
-            }
-            if (cfg.alerts.slack_webhook_url.is_empty()
-                || cfg.alerts.slack_webhook_url.contains("****"))
-                && slack.is_some()
-            {
-                cfg.alerts.slack_webhook_url = slack.unwrap_or_default();
-            }
-            if (cfg.alerts.telegram_bot_token.is_empty()
-                || cfg.alerts.telegram_bot_token.contains("****"))
-                && tg_tok.is_some()
-            {
-                cfg.alerts.telegram_bot_token = tg_tok.unwrap_or_default();
-            }
+            apply_restored_alert_field(&mut cfg.alerts.feishu_webhook_url, feishu.as_deref());
+            apply_restored_alert_field(&mut cfg.alerts.slack_webhook_url, slack.as_deref());
+            apply_restored_alert_field(&mut cfg.alerts.telegram_bot_token, tg_tok.as_deref());
+            apply_restored_alert_field(&mut cfg.alerts.telegram_chat_id, tg_chat.as_deref());
+            apply_restored_bool(&mut cfg.alerts.enabled, &val, "enabled");
+            apply_restored_bool(&mut cfg.alerts.notify_on_rollback, &val, "notify_on_rollback");
+            apply_restored_bool(
+                &mut cfg.alerts.notify_on_circuit_breaker,
+                &val,
+                "notify_on_circuit_breaker",
+            );
+            apply_restored_bool(&mut cfg.alerts.notify_on_skew, &val, "notify_on_skew");
+            apply_restored_bool(
+                &mut cfg.alerts.notify_on_kline_trial,
+                &val,
+                "notify_on_kline_trial",
+            );
+            apply_restored_bool(
+                &mut cfg.alerts.notify_on_kline_screening,
+                &val,
+                "notify_on_kline_screening",
+            );
             Ok(())
         });
+    }
+
+    /// 一次性从历史 `config_versions` 恢复最近一条含未脱敏告警通道凭据的配置，写入加密金库并发送连通性测试消息。
+    /// 返回结果绝不包含任何 Token、Chat ID 或 Webhook URL 原文。
+    pub async fn restore_historical_alert_channels_and_test(
+        &self,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut versions = self.db.load_config_versions(256)?;
+        versions.sort_by(|a, b| b.version.cmp(&a.version));
+        let mut recovered: Option<(u64, crate::config::AlertsConfig)> = None;
+        for rec in &versions {
+            let Ok(parsed) = toml::from_str::<crate::config::SystemConfig>(&rec.toml_snapshot)
+            else {
+                continue;
+            };
+            if has_valid_unmasked_alert_channel(&parsed.alerts) {
+                recovered = Some((rec.version, parsed.alerts));
+                break;
+            }
+        }
+        let Some((src_ver, hist_alerts)) = recovered else {
+            anyhow::bail!("No historical config version with unmasked alert channels was found");
+        };
+        self.config_mgr.update_with_note(
+            false,
+            "system",
+            &format!("Restored alert channel configuration from historical v{src_ver}"),
+            |cfg| {
+                cfg.alerts.enabled = true;
+                cfg.alerts.feishu_webhook_url = hist_alerts.feishu_webhook_url.clone();
+                cfg.alerts.slack_webhook_url = hist_alerts.slack_webhook_url.clone();
+                cfg.alerts.telegram_bot_token = hist_alerts.telegram_bot_token.clone();
+                cfg.alerts.telegram_chat_id = hist_alerts.telegram_chat_id.clone();
+                cfg.alerts.notify_on_kline_trial = true;
+                cfg.alerts.notify_on_kline_screening = true;
+                Ok(())
+            },
+        )?;
+        self.persist_alert_channels_vault_explicit();
+        self.persist_sanitized_runtime_config_atomic()?;
+        let delivered = self
+            .alert_mgr
+            .verify_channels_and_emit_test(&self.config_mgr.get().alerts)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "restored_from_config_version": src_ver,
+            "delivered_channels": delivered,
+        }))
     }
 
     pub async fn close_hedged_position(
@@ -2383,5 +2452,34 @@ impl ArbitrageEngine {
             .quant_engine
             .paper_verification_snapshot(&self.store, now_ms);
         self.feature_collector.status_snapshot(tracked, paper_stats)
+    }
+}
+
+fn has_any_alert_channel(alerts: &crate::config::AlertsConfig) -> bool {
+    !alerts.feishu_webhook_url.trim().is_empty()
+        || !alerts.slack_webhook_url.trim().is_empty()
+        || !alerts.telegram_bot_token.trim().is_empty()
+        || !alerts.telegram_chat_id.trim().is_empty()
+}
+
+fn has_valid_unmasked_alert_channel(alerts: &crate::config::AlertsConfig) -> bool {
+    let feishu = alerts.feishu_webhook_url.trim();
+    let slack = alerts.slack_webhook_url.trim();
+    let tg_tok = alerts.telegram_bot_token.trim();
+    let tg_chat = alerts.telegram_chat_id.trim();
+    (!feishu.is_empty() && !feishu.contains("****"))
+        || (!slack.is_empty() && !slack.contains("****"))
+        || (!tg_tok.is_empty() && !tg_tok.contains("****") && !tg_chat.is_empty())
+}
+
+fn apply_restored_alert_field(target: &mut String, restored: Option<&str>) {
+    if (target.trim().is_empty() || target.contains("****")) && restored.is_some() {
+        *target = restored.unwrap_or_default().to_string();
+    }
+}
+
+fn apply_restored_bool(target: &mut bool, val: &serde_json::Value, key: &str) {
+    if let Some(b) = val.get(key).and_then(serde_json::Value::as_bool) {
+        *target = b;
     }
 }

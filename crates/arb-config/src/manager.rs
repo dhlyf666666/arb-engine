@@ -168,14 +168,16 @@ impl ConfigManager {
         *self.persist_hook.write() = Some(hook);
     }
 
-    /// 从显式 TOML 路径或 `ARB_DATA_DIR/runtime_config.toml` 加载管控面配置。
+    /// 从显式 TOML 路径或优先 `explicit_data_dir` / `ARB_DATA_DIR` 下的 `runtime_config.toml` 加载管控面配置。
     pub fn load_with_runtime_persistence(
         explicit_config: Option<&Path>,
+        explicit_data_dir: Option<&Path>,
     ) -> Result<(Self, PathBuf)> {
         let _ = dotenvy::dotenv();
-        let data_dir = env::var("ARB_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("data"));
+        let data_dir = explicit_data_dir
+            .map(Path::to_path_buf)
+            .or_else(|| env::var("ARB_DATA_DIR").ok().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("data"));
         let _ = fs::create_dir_all(&data_dir);
 
         let runtime_toml = data_dir.join("runtime_config.toml");
@@ -457,5 +459,25 @@ mod tests {
             mgr.get().alerts.feishu_webhook_url,
             "https://open.feishu.cn/open-apis/bot/v2/hook/real-secret-token-999"
         );
+    }
+
+    #[test]
+    fn test_load_with_runtime_persistence_prefers_explicit_data_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "arb_cfg_explicit_dir_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mgr, resolved) =
+            ConfigManager::load_with_runtime_persistence(None, Some(&dir)).unwrap();
+        assert_eq!(resolved, dir);
+        assert_eq!(
+            mgr.runtime_file_path().as_deref(),
+            Some(dir.join("runtime_config.toml").to_string_lossy().as_ref())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

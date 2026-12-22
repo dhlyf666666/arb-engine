@@ -929,6 +929,10 @@ pub struct RiskConfig {
     pub max_per_trade_risk_pct: Decimal,
 }
 
+fn default_alert_switch_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertsConfig {
     pub enabled: bool,
@@ -939,6 +943,12 @@ pub struct AlertsConfig {
     pub notify_on_rollback: bool,
     pub notify_on_circuit_breaker: bool,
     pub notify_on_skew: bool,
+    /// K线模拟试跑出现虚拟开/平仓或 15% 回撤熔断时推送。
+    #[serde(default = "default_alert_switch_true")]
+    pub notify_on_kline_trial: bool,
+    /// 每小时 36 家族研究初筛完成时推送汇总摘要。
+    #[serde(default = "default_alert_switch_true")]
+    pub notify_on_kline_screening: bool,
 }
 
 impl Default for AlertsConfig {
@@ -952,6 +962,8 @@ impl Default for AlertsConfig {
             notify_on_rollback: true,
             notify_on_circuit_breaker: true,
             notify_on_skew: true,
+            notify_on_kline_trial: true,
+            notify_on_kline_screening: true,
         }
     }
 }
