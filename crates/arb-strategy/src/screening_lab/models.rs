@@ -746,6 +746,8 @@ pub struct ScreeningRunConfig {
     pub maker_fee_bps: Decimal,
     pub slippage_bps: Decimal,
     pub min_notional_usd: Decimal,
+    /// 回测与前向模拟试跑统一硬回撤熔断阈值（默认 `15.0%`，达到后按收盘不利价强平并永久停用）。
+    pub max_drawdown_circuit_breaker_pct: Decimal,
     pub split_timestamp_ms: Option<i64>,
     pub gates: GateThresholds,
 }
@@ -755,13 +757,39 @@ impl Default for ScreeningRunConfig {
         Self {
             venue: ExchangeId::Binance,
             initial_capital_usd: dec!(100.0),
-            taker_fee_bps: dec!(4.5),
+            taker_fee_bps: dec!(5.0),
             maker_fee_bps: dec!(2.0),
             slippage_bps: dec!(3.0),
             min_notional_usd: dec!(10.0),
+            max_drawdown_circuit_breaker_pct: dec!(15.0),
             split_timestamp_ms: None,
             gates: GateThresholds::default(),
         }
+    }
+}
+
+impl ScreeningRunConfig {
+    /// 强制执行研究初筛防作弊下限：禁止外部传入 0 手续费、0 滑点、关闭回撤熔断或放宽初筛门槛制造假通过。
+    pub fn enforce_anti_gaming_floors(&mut self) {
+        self.taker_fee_bps = self.taker_fee_bps.max(dec!(5.0));
+        self.maker_fee_bps = self.maker_fee_bps.max(dec!(2.0));
+        self.slippage_bps = self.slippage_bps.max(dec!(2.0));
+        self.min_notional_usd = self.min_notional_usd.max(dec!(10.0));
+        self.initial_capital_usd = self.initial_capital_usd.max(dec!(10.0));
+        self.max_drawdown_circuit_breaker_pct =
+            if self.max_drawdown_circuit_breaker_pct <= Decimal::ZERO {
+                dec!(15.0)
+            } else {
+                self.max_drawdown_circuit_breaker_pct.min(dec!(15.0))
+            };
+        self.gates.is_ratio_pct = self.gates.is_ratio_pct.clamp(60, 80);
+        self.gates.min_full_trades = self.gates.min_full_trades.max(12);
+        self.gates.min_oos_trades = self.gates.min_oos_trades.max(4);
+        self.gates.min_oos_sharpe = self.gates.min_oos_sharpe.max(dec!(0.5));
+        self.gates.max_oos_drawdown_pct = self.gates.max_oos_drawdown_pct.min(dec!(15.0));
+        self.gates.max_full_drawdown_pct = self.gates.max_full_drawdown_pct.min(dec!(25.0));
+        self.gates.max_oos_single_win_share_pct =
+            self.gates.max_oos_single_win_share_pct.min(dec!(60.0));
     }
 }
 
@@ -773,7 +801,7 @@ pub struct EquityCurvePoint {
     pub benchmark_usd: Decimal,
 }
 
-/// 单个候选策略完成 6 关检验后的结果明细。
+/// 单个候选策略完成研究初筛门槛检验后的结果明细。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateScreeningResult {
     pub strategy_id: String,
@@ -814,7 +842,7 @@ pub struct FamilyScreeningSummary {
     pub median_oos_return_pct: Decimal,
 }
 
-/// 完整 36 家族 6 关回测筛选实验室报告。
+/// 完整 36 家族研究初筛实验室报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreeningLabReport {
     pub run_id: String,
@@ -827,6 +855,19 @@ pub struct ScreeningLabReport {
     pub family_summaries: Vec<FamilyScreeningSummary>,
     pub leaderboard: Vec<CandidateScreeningResult>,
     pub config: ScreeningRunConfig,
+    /// 初筛分级标签（固定为 `"preliminary_research_only"`，不可作为实盘准入依据）。
+    #[serde(default = "default_screening_tier")]
+    pub screening_tier: String,
+    /// 本轮多重检验搜索候选总数。
+    #[serde(default)]
+    pub multiple_testing_trials: usize,
+    /// 基于候选总数计算的 Bonferroni/极限夏普参考门槛 `sqrt(2 * ln(N))`。
+    #[serde(default)]
+    pub bonferroni_min_oos_sharpe: Decimal,
+}
+
+fn default_screening_tier() -> String {
+    "preliminary_research_only".to_string()
 }
 
 /// 模拟试跑中的虚拟持仓腿。
@@ -849,6 +890,9 @@ pub struct TrialVirtualPosition {
     pub opened_at_ms: i64,
     pub opened_bar_close_ms: i64,
     pub ladder_filled_rungs: u8,
+    /// 待成交的阶梯补仓挂单队列 `(trigger_price, quantity)`，与回测 `SimBook` 同源。
+    #[serde(default)]
+    pub ladder_pending: Vec<(Decimal, Decimal)>,
     pub unrealized_pnl_usd: Decimal,
 }
 
@@ -899,7 +943,30 @@ pub struct TrialTradeRecord {
     pub exchange_order_id: Option<String>,
 }
 
-/// 单组模拟试跑或实盘自动交易独立账本（回撤 `>= max_drawdown_circuit_breaker_pct` 自动强平并熔断冻结）。
+fn default_trial_maker_fee_bps() -> Decimal {
+    dec!(2.0)
+}
+
+fn default_trial_slippage_bps() -> Decimal {
+    dec!(3.0)
+}
+
+fn default_trial_min_notional_usd() -> Decimal {
+    dec!(10.0)
+}
+
+/// 待在下一根已闭合 K 线开盘价执行的挂起开仓意图（与回测 `pending_entry` 严格同源）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingTrialEntry {
+    pub entry_dir: i8,
+    pub leverage_frac: Decimal,
+    pub stop_price: Option<Decimal>,
+    pub take_profit_price: Option<Decimal>,
+    pub trailing_atr_mult: Option<Decimal>,
+    pub atr_val: Decimal,
+}
+
+/// 单组模拟试跑或只读历史实盘独立账本（回撤 `>= max_drawdown_circuit_breaker_pct` 自动强平并熔断冻结）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KlineTrialLedgerState {
     pub strategy_id: String,
@@ -908,7 +975,7 @@ pub struct KlineTrialLedgerState {
     pub venue: ExchangeId,
     pub symbols: Vec<String>,
     pub timeframe: KlineTimeframe,
-    /// `"passed_6_gates"` / `"passed_5_gates"` / `"promoted"` / `"live"`。
+    /// `"preliminary_tier_a"` / `"preliminary_tier_b"` / `"promoted"`（历史数据可能含 `"passed_6_gates"` / `"passed_5_gates"` / `"live"`）。
     pub gate_tier: String,
     #[serde(default)]
     pub execution_mode: KlineExecutionMode,
@@ -937,6 +1004,12 @@ pub struct KlineTrialLedgerState {
     pub circuit_broken_at_ms: Option<i64>,
     pub initial_capital_usd: Decimal,
     pub taker_fee_bps: Decimal,
+    #[serde(default = "default_trial_maker_fee_bps")]
+    pub maker_fee_bps: Decimal,
+    #[serde(default = "default_trial_slippage_bps")]
+    pub slippage_bps: Decimal,
+    #[serde(default = "default_trial_min_notional_usd")]
+    pub min_notional_usd: Decimal,
     pub max_drawdown_circuit_breaker_pct: Decimal,
     pub realized_pnl_usd: Decimal,
     pub fees_paid_usd: Decimal,
@@ -957,6 +1030,21 @@ pub struct KlineTrialLedgerState {
     pub recent_trades: Vec<TrialTradeRecord>,
     pub param_summary_zh: String,
     pub candidate: KlineStrategyCandidate,
+    /// `t` 收盘产生的挂起平仓意图，在下一根 `t+1` 开盘价成交（与回测严格同源）。
+    #[serde(default)]
+    pub pending_exit: bool,
+    /// `t` 收盘产生的挂起开仓意图，在下一根 `t+1` 开盘价成交（与回测严格同源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_entry: Option<PendingTrialEntry>,
+    /// 跨币种强弱配对挂起调仓目标 `(long_symbol, short_symbol)`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_pair_rebalance: Option<(String, String)>,
+    /// 多币种动态轮动挂起调仓目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation_target: Option<Option<String>>,
+    /// 已处理的闭合 K 线计数（用于跨周期调仓节奏与回测对齐）。
+    #[serde(default)]
+    pub bars_processed_count: usize,
 }
 
 impl KlineTrialLedgerState {
@@ -990,7 +1078,10 @@ impl KlineTrialLedgerState {
             circuit_break_reason: None,
             circuit_broken_at_ms: None,
             initial_capital_usd: dec!(100),
-            taker_fee_bps: dec!(4.5),
+            taker_fee_bps: dec!(5.0),
+            maker_fee_bps: default_trial_maker_fee_bps(),
+            slippage_bps: default_trial_slippage_bps(),
+            min_notional_usd: default_trial_min_notional_usd(),
             max_drawdown_circuit_breaker_pct: dec!(15.0),
             realized_pnl_usd: Decimal::ZERO,
             fees_paid_usd: Decimal::ZERO,
@@ -1011,69 +1102,26 @@ impl KlineTrialLedgerState {
             recent_trades: Vec::new(),
             param_summary_zh,
             candidate,
+            pending_exit: false,
+            pending_entry: None,
+            pending_pair_rebalance: None,
+            pending_rotation_target: None,
+            bars_processed_count: 0,
         }
     }
 
-    /// 基于策略候选规格与真实交易所账户创建独立的实盘执行账本（主键使用 `live::{account_id}::{template_id}` 避免与模拟试跑冲突）。
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_live_ledger(
-        candidate: KlineStrategyCandidate,
-        venue: ExchangeId,
-        account_id: String,
-        account_label: String,
-        allocated_capital_usd: Decimal,
-        max_drawdown_circuit_breaker_pct: Decimal,
-        taker_fee_bps: Decimal,
-        enabled: bool,
-        now_ms: i64,
-    ) -> Self {
-        let param_summary_zh = candidate.param_summary_zh();
-        let cap = allocated_capital_usd.max(Decimal::ZERO).round_dp(4);
-        let live_id = format!("live::{account_id}::{}", candidate.strategy_id);
-        Self {
-            strategy_id: live_id,
-            title_zh: candidate.title_zh.clone(),
-            family: candidate.family,
-            venue,
-            symbols: candidate.symbols.clone(),
-            timeframe: candidate.timeframe,
-            gate_tier: "live".to_string(),
-            execution_mode: KlineExecutionMode::Live,
-            account_id: Some(account_id),
-            account_label: Some(account_label),
-            ambiguous_quarantined: false,
-            last_live_error: None,
-            recent_live_orders: Vec::new(),
-            custom_name: None,
-            pause_new_orders: false,
-            is_production_stage: cap > dec!(250),
-            enabled,
-            circuit_broken: false,
-            circuit_break_reason: None,
-            circuit_broken_at_ms: None,
-            initial_capital_usd: cap,
-            taker_fee_bps: taker_fee_bps.max(Decimal::ZERO),
-            max_drawdown_circuit_breaker_pct: max_drawdown_circuit_breaker_pct.clamp(dec!(1.0), dec!(80.0)),
-            realized_pnl_usd: Decimal::ZERO,
-            fees_paid_usd: Decimal::ZERO,
-            funding_net_usd: Decimal::ZERO,
-            unrealized_pnl_usd: Decimal::ZERO,
-            equity_usd: cap,
-            peak_equity_usd: cap,
-            current_drawdown_pct: Decimal::ZERO,
-            max_drawdown_pct: Decimal::ZERO,
-            trades_count: 0,
-            winning_trades_count: 0,
-            last_evaluated_bar_close_ms: 0,
-            last_funding_accrued_ms: now_ms,
-            last_synced_at_ms: now_ms,
-            deployed_at_ms: now_ms,
-            latest_indicator_summary: format!("等待 {} K线预热（实盘锚定）...", venue.as_str().to_uppercase()),
-            positions: Vec::new(),
-            recent_trades: Vec::new(),
-            param_summary_zh,
-            candidate,
-        }
+    /// 强制执行模拟试跑与回测一致的防作弊成本底线与回撤硬熔断上限（taker >= 5.0bps、maker >= 2.0bps、滑点 >= 2.0bps、min_notional >= 10 USDT、回撤熔断 <= 15%）。
+    pub fn enforce_paper_cost_floors(&mut self) {
+        self.taker_fee_bps = self.taker_fee_bps.max(dec!(5.0));
+        self.maker_fee_bps = self.maker_fee_bps.max(dec!(2.0));
+        self.slippage_bps = self.slippage_bps.max(dec!(2.0));
+        self.min_notional_usd = self.min_notional_usd.max(dec!(10.0));
+        self.max_drawdown_circuit_breaker_pct =
+            if self.max_drawdown_circuit_breaker_pct <= Decimal::ZERO {
+                dec!(15.0)
+            } else {
+                self.max_drawdown_circuit_breaker_pct.min(dec!(15.0))
+            };
     }
 
     /// 返回扣除显式手续费与资金费率后的净已实现盈亏（保留 4 位小数）。
@@ -1088,26 +1136,26 @@ impl KlineTrialLedgerState {
         }
         match self.execution_mode {
             KlineExecutionMode::Live => {
-                format!("{} [实盘 · {}]", self.title_zh, self.venue.as_str().to_uppercase())
+                format!("{} [历史旧 K 线账本 · 只读归档]", self.title_zh)
             }
             KlineExecutionMode::Paper => format!("{} [模拟试跑]", self.title_zh),
         }
     }
 
-    /// 严格复式记账恒等式刷新账户权益与回撤指标。
+    /// 严格复式记账恒等式刷新账户权益与回撤指标（与回测 `SimBook` 统一 8 位小数精度）。
     pub fn recompute_equity_and_drawdown(&mut self) {
         self.unrealized_pnl_usd = self
             .positions
             .iter()
             .map(|p| p.unrealized_pnl_usd)
             .fold(Decimal::ZERO, |acc, v| acc + v)
-            .round_dp(6);
+            .round_dp(8);
         let raw_equity = self.initial_capital_usd
             + self.realized_pnl_usd
             - self.fees_paid_usd
             + self.funding_net_usd
             + self.unrealized_pnl_usd;
-        self.equity_usd = raw_equity.max(Decimal::ZERO).round_dp(6);
+        self.equity_usd = raw_equity.max(Decimal::ZERO).round_dp(8);
         if self.equity_usd > self.peak_equity_usd {
             self.peak_equity_usd = self.equity_usd;
         }

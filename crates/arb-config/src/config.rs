@@ -677,6 +677,120 @@ pub struct StrategiesConfig {
     pub dislocation: DislocationStrategyConfig,
 }
 
+impl StrategiesConfig {
+    /// 计算指定 `AlgorithmId` 对应的运行期策略决策配置 SHA-256 指纹（`sha256:<64-hex>`）：
+    /// 任一影响机会筛选/触发/规模的阈值变更均自动使旧验证报告与模型失效。
+    pub fn runtime_decision_fingerprint(&self, algo: arb_types::AlgorithmId) -> String {
+        use arb_types::{compute_sha256_digest, AlgorithmId};
+        let norm_dec = |d: Decimal| d.normalize().to_string();
+        let canon_syms = |syms: &[String]| -> String {
+            let mut list: Vec<String> = syms
+                .iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            list.sort();
+            list.dedup();
+            list.join(",")
+        };
+        match algo {
+            AlgorithmId::SpatialTakerTaker
+            | AlgorithmId::SpatialMakerTaker
+            | AlgorithmId::PerpSpatialTaker
+            | AlgorithmId::PerpBasisMeanReversion
+            | AlgorithmId::LeadLagMakerBasisMr
+            | AlgorithmId::VipVolumeRebalanceAssist => {
+                let s = &self.spatial;
+                let payload = format!(
+                    "spatial|en={}|min={}|n={}|slip={}|depth={}|skew={}|syms={}",
+                    s.enabled,
+                    norm_dec(s.min_net_spread_bps),
+                    norm_dec(s.target_notional_usd),
+                    norm_dec(s.slippage_buffer_bps),
+                    norm_dec(s.min_depth_coverage_ratio),
+                    norm_dec(s.inventory_skew_bias_bps),
+                    canon_syms(&s.symbols),
+                );
+                compute_sha256_digest(b"arb_runtime_strategy_cfg_v2:", &[payload.as_bytes()])
+            }
+            AlgorithmId::DerivativesFundingLifecycle | AlgorithmId::CrossPerpFundingArb => {
+                let f = &self.funding;
+                let payload = format!(
+                    "funding|en={}|min_fr={}|min_apr={}|exit_apr={}|basis={}|n={}|max_pos={}|syms={}",
+                    f.enabled,
+                    norm_dec(f.min_funding_rate_bps),
+                    norm_dec(f.min_annualized_yield_pct),
+                    norm_dec(f.auto_exit_annualized_yield_pct),
+                    norm_dec(f.max_adverse_basis_bps),
+                    norm_dec(f.target_notional_usd),
+                    f.max_open_positions,
+                    canon_syms(&f.symbols),
+                );
+                compute_sha256_digest(b"arb_runtime_strategy_cfg_v2:", &[payload.as_bytes()])
+            }
+            AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
+                let t = &self.triangular;
+                let mut cycles: Vec<String> = t
+                    .cycles
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}:{}>{}>{}:{}/{}/{}",
+                            c.name.trim(),
+                            c.quote_asset.trim().to_ascii_uppercase(),
+                            c.intermediate_a.trim().to_ascii_uppercase(),
+                            c.intermediate_b.trim().to_ascii_uppercase(),
+                            c.leg1_symbol.trim().to_ascii_uppercase(),
+                            c.leg2_symbol.trim().to_ascii_uppercase(),
+                            c.leg3_symbol.trim().to_ascii_uppercase(),
+                        )
+                    })
+                    .collect();
+                cycles.sort();
+                let payload = format!(
+                    "triangular|en={}|min={}|n={}|cycles={}",
+                    t.enabled,
+                    norm_dec(t.min_net_profit_bps),
+                    norm_dec(t.target_notional_usd),
+                    cycles.join(";"),
+                );
+                compute_sha256_digest(b"arb_runtime_strategy_cfg_v2:", &[payload.as_bytes()])
+            }
+            AlgorithmId::DislocationWickSniper => {
+                let d = &self.dislocation;
+                let payload = format!(
+                    "dislocation|en={}|anchor={}|min={}|max={}|n={}|hedge={}|syms={}",
+                    d.enabled,
+                    norm_dec(d.max_anchor_divergence_bps),
+                    norm_dec(d.min_dislocation_bps),
+                    norm_dec(d.max_dislocation_bps),
+                    norm_dec(d.target_notional_usd),
+                    d.hedge_with_anchor_perp,
+                    canon_syms(&d.symbols),
+                );
+                compute_sha256_digest(b"arb_runtime_strategy_cfg_v2:", &[payload.as_bytes()])
+            }
+            AlgorithmId::QuantMlGbdt
+            | AlgorithmId::QuantMtfTrendTrailing
+            | AlgorithmId::QuantOiFundingSqueeze
+            | AlgorithmId::QuantCvdAbsorptionDivergence
+            | AlgorithmId::QuantVolBreakout
+            | AlgorithmId::QuantXsMomentum
+            | AlgorithmId::QuantHlCascade
+            | AlgorithmId::QuantFundingSnapback
+            | AlgorithmId::QuantObiReversal
+            | AlgorithmId::QuantOfiLeadLag
+            | AlgorithmId::QuantAdaptiveGrid
+            | AlgorithmId::QuantPairMeanReversion
+            | AlgorithmId::QuantBollingerLimitFade
+            | AlgorithmId::QuantAsMarketMaker => compute_sha256_digest(
+                b"arb_runtime_strategy_cfg_v2:",
+                &[b"quant_code_governed_v1:", algo.archetype_key().as_bytes()],
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DislocationStrategyConfig {
     pub enabled: bool,

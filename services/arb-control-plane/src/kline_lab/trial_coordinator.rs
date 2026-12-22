@@ -1,6 +1,7 @@
-//! K线信号策略前向模拟试跑（24+ 组 Binance 100U）、实盘自动交易（绑定真实 `ExchangeAccount`）与 36 家族 6 关回测筛选编排器。
+//! K线信号策略前向模拟试跑（Binance 100U 纸面账本）与 36 家族研究初筛编排器。
+//! K线策略实盘下单路径已物理移除；历史 `live` 账本仅作只读归档保留。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,16 +19,12 @@ use tracing::{info, warn};
 use arb_strategy::screening_lab::{
     export_pine_script_v5, generate_full_candidate_grid, verified_24_paper_trial_specs,
     ForwardTrialMarketContext, HourlyFundingSample, KlineExecutionMode, KlineScreeningEngine,
-    KlineStrategyCandidate, KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle,
+    KlineStrategyCandidate, KlineTimeframe, KlineTrialLedgerState, OhlcvCandle,
     ScreeningLabReport, ScreeningRunConfig,
 };
 
 use super::feed_client::PublicKlineFeedClient;
-use super::live_runner::{
-    flatten_live_positions_scoped, list_eligible_accounts as build_eligible_accounts,
-    step_live_ledger_on_tick, validate_live_account_and_exclusivity, DeployKlineLiveInput,
-    KlineEligibleAccountView, KlineLiveExecutionDeps, KlineLivePortfolioSummary,
-};
+use super::live_runner::{KlineLivePortfolioSummary, KLINE_LIVE_BYPASS_BLOCKED_REASON};
 use crate::persistence::RelationalStore;
 use crate::types::ExchangeId;
 
@@ -52,7 +49,7 @@ pub struct KlineTrialPortfolioSummary {
     pub last_binance_sync_ms: i64,
 }
 
-/// 编排模拟试跑账本、实盘自动交易账本与 36 家族 6 关回测筛选报告的统一控制面门面。
+/// 编排模拟试跑账本、历史只读 `live` 归档账本与 36 家族研究初筛报告的统一控制面门面。
 #[derive(Clone)]
 pub struct KlineTrialCoordinator {
     db: RelationalStore,
@@ -62,17 +59,22 @@ pub struct KlineTrialCoordinator {
     last_sync_ms: Arc<AtomicI64>,
     last_live_prices: Arc<RwLock<HashMap<String, Decimal>>>,
     last_persisted_ms: Arc<RwLock<HashMap<String, i64>>>,
-    live_deps: Arc<RwLock<Option<KlineLiveExecutionDeps>>>,
     revision: Arc<AtomicU64>,
     rcu_dirty: Arc<RwLock<Option<Arc<AtomicBool>>>>,
 }
 
 impl KlineTrialCoordinator {
-    /// 基于持久化仓储与可选 K 线缓存目录构造编排器，并从存储水合既有账本与最近一次回测报告。
+    /// 基于持久化仓储与可选 K 线缓存目录构造编排器；历史 `Live` 账本水合时一律在内存强制锁定为停用/只减仓。
     pub fn new(db: RelationalStore, cache_dir: Option<PathBuf>) -> Self {
         let mut map = HashMap::new();
         if let Ok(rows) = db.list_kline_trial_ledgers() {
-            for r in rows {
+            for mut r in rows {
+                if r.execution_mode == KlineExecutionMode::Live {
+                    r.enabled = false;
+                    r.pause_new_orders = true;
+                } else {
+                    r.enforce_paper_cost_floors();
+                }
                 map.insert(r.strategy_id.clone(), r);
             }
         }
@@ -85,7 +87,6 @@ impl KlineTrialCoordinator {
             last_sync_ms: Arc::new(AtomicI64::new(0)),
             last_live_prices: Arc::new(RwLock::new(HashMap::new())),
             last_persisted_ms: Arc::new(RwLock::new(HashMap::new())),
-            live_deps: Arc::new(RwLock::new(None)),
             revision: Arc::new(AtomicU64::new(1)),
             rcu_dirty: Arc::new(RwLock::new(None)),
         }
@@ -136,19 +137,6 @@ impl KlineTrialCoordinator {
         live
     }
 
-    /// 注入实盘下单执行依赖（`LiveRestExecutor`、`CredentialVault`、`AccountRegistry` 等）。
-    pub fn attach_live_deps(&self, deps: KlineLiveExecutionDeps) {
-        *self.live_deps.write() = Some(deps);
-    }
-
-    /// 列出全部可用于部署 K 线实盘策略的交易所账户。
-    pub fn list_eligible_accounts(&self) -> Vec<KlineEligibleAccountView> {
-        let Some(deps) = self.live_deps.read().clone() else {
-            return Vec::new();
-        };
-        build_eligible_accounts(&deps.account_registry)
-    }
-
     /// 幂等补齐全部 24 组已验证模拟试跑策略（保留既有账本盈亏与持仓，绝不覆写历史状态）。
     pub fn ensure_verified_24_seeded(&self) -> usize {
         let now_ms = Utc::now().timestamp_millis();
@@ -175,34 +163,13 @@ impl KlineTrialCoordinator {
         inserted.len()
     }
 
-    /// 启动后台常驻监控协程（每 20 秒同步已闭合 K 线与资金费率，驱动模拟试跑与已启用实盘策略）。
+    /// 启动后台常驻监控协程（仅在已有显式播种的模拟试跑账本时每 20 秒同步已闭合 K 线与资金费率，零自动播种、零实盘发单）。
     pub fn spawn_binance_trial_supervisor(&self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
-            if this.ledgers.read().is_empty() {
-                let seeded = this.ensure_verified_24_seeded();
-                if seeded > 0 {
-                    this.bump_revision();
-                    info!(seeded_count = seeded, "数据库为空，已自动播种 24 组 Binance 100U 前向模拟试跑策略");
-                }
-            }
-            if let Err(err) = this.sync_binance_once().await {
-                warn!(error = %err, "启动期首次 Binance K线模拟试跑同步异常");
-            }
-            let needs_screening = this
-                .latest_report()
-                .is_none_or(|rep| rep.family_summaries.len() < LabStrategyFamily::ALL.len());
-            if needs_screening {
-                match this.run_screening_lab(ExchangeId::Binance, 190, ScreeningRunConfig::default()).await {
-                    Ok(rep) => {
-                        info!(
-                            families = rep.family_summaries.len(),
-                            candidates = rep.total_candidates,
-                            passed_all_6 = rep.funnel_counts[6],
-                            "启动期全量 36 家族 6 关历史回测筛选报告生成并落库完成"
-                        );
-                    }
-                    Err(err) => warn!(error = %err, "启动期 36 家族 6 关回测筛选异常"),
+            if !this.list_ledgers().is_empty() {
+                if let Err(err) = this.sync_binance_once().await {
+                    warn!(error = %err, "启动期首次 Binance K线模拟试跑同步异常");
                 }
             }
             let mut ticker = tokio::time::interval(Duration::from_secs(TRIAL_SUPERVISOR_INTERVAL_SECS));
@@ -211,8 +178,11 @@ impl KlineTrialCoordinator {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = ticker.tick() => {
+                        if this.list_ledgers().is_empty() {
+                            continue;
+                        }
                         if let Err(err) = this.sync_binance_once().await {
-                            warn!(error = %err, "周期 K线信号模拟与实盘同步异常");
+                            warn!(error = %err, "周期 K线模拟试跑同步异常");
                         }
                     }
                 }
@@ -259,7 +229,7 @@ impl KlineTrialCoordinator {
             live_prices: &live_prices,
             now_ms,
         };
-        let mut dirty_batch: Vec<KlineTrialLedgerState> = {
+        let dirty_batch: Vec<KlineTrialLedgerState> = {
             let mut guard = self.ledgers.write();
             let mut p_guard = self.last_persisted_ms.write();
             let mut dirty = Vec::new();
@@ -291,63 +261,6 @@ impl KlineTrialCoordinator {
             dirty
         };
 
-        // 推进真实实盘账本（在锁外执行交易所网络请求，避免阻塞读写接口）
-        let live_deps_opt = self.live_deps.read().clone();
-        if let Some(deps) = live_deps_opt {
-            let live_ids: Vec<(String, ExchangeId, Vec<String>)> = self
-                .ledgers
-                .read()
-                .values()
-                .filter(|l| l.execution_mode == KlineExecutionMode::Live)
-                .map(|l| (l.strategy_id.clone(), l.venue, l.symbols.clone()))
-                .collect();
-
-            if !live_ids.is_empty() {
-                let mut extra_cache: HashMap<
-                    ExchangeId,
-                    (
-                        HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
-                        HashMap<String, Vec<HourlyFundingSample>>,
-                        HashMap<String, Decimal>,
-                    ),
-                > = HashMap::new();
-                let mut needed_venues: HashMap<ExchangeId, HashSet<String>> = HashMap::new();
-                for (_, venue, syms) in &live_ids {
-                    if *venue != ExchangeId::Binance {
-                        needed_venues.entry(*venue).or_default().extend(syms.iter().cloned());
-                    }
-                }
-                for (venue, sym_set) in needed_venues {
-                    let sym_vec: Vec<String> = sym_set.into_iter().collect();
-                    match self.fetch_venue_market_snapshot(venue, &sym_vec).await {
-                        Ok(snap) => { extra_cache.insert(venue, snap); }
-                        Err(err) => warn!(venue = %venue, error = %err, "实盘 K 线抓取失败"),
-                    }
-                }
-                for (id, venue, _) in live_ids {
-                    let Some(mut snap_ledger) = self.ledgers.read().get(&id).cloned() else { continue; };
-                    let changed = if venue == ExchangeId::Binance {
-                        step_live_ledger_on_tick(&mut snap_ledger, &deps, &bn_ctx).await
-                    } else if let Some((ck, fs, lp)) = extra_cache.get(&venue) {
-                        let ctx = ForwardTrialMarketContext {
-                            candles_by_key: ck,
-                            funding_by_symbol: fs,
-                            live_prices: lp,
-                            now_ms,
-                        };
-                        step_live_ledger_on_tick(&mut snap_ledger, &deps, &ctx).await
-                    } else {
-                        false
-                    };
-                    if changed {
-                        self.ledgers.write().insert(id.clone(), snap_ledger.clone());
-                        self.last_persisted_ms.write().insert(id, now_ms);
-                        dirty_batch.push(snap_ledger);
-                    }
-                }
-            }
-        }
-
         *self.last_live_prices.write() = live_prices;
         self.last_sync_ms.store(now_ms, Ordering::Relaxed);
         let summary = self.portfolio_summary();
@@ -359,13 +272,13 @@ impl KlineTrialCoordinator {
                 active = summary.active_count,
                 open_pos = summary.open_positions_count,
                 flushed = dirty_batch.len(),
-                "K线信号模拟与实盘账本批量同步完成"
+                "K线信号模拟试跑账本批量同步完成"
             );
         }
         Ok(summary)
     }
 
-    /// 运行完整 36 家族 591+ 组 6 关历史回测筛选并持久化结果。
+    /// 运行完整 36 家族 591+ 组研究初筛回测并持久化结果。
     pub async fn run_screening_lab(
         &self,
         venue: ExchangeId,
@@ -407,54 +320,7 @@ impl KlineTrialCoordinator {
         Ok(ledger)
     }
 
-    /// 将任意候选策略部署到真实交易所账户（强制执行密钥校验与同账户同币种独占性）。
-    pub fn deploy_live_candidate(&self, req: DeployKlineLiveInput) -> Result<KlineTrialLedgerState> {
-        if matches!(
-            req.candidate.family,
-            LabStrategyFamily::CrossSectionalPair | LabStrategyFamily::MultiAssetRotation
-        ) {
-            bail!("组合配对/动态轮动家族暂仅开放模拟试跑，实盘请先选择单币种信号策略");
-        }
-        let deps = self
-            .live_deps
-            .read()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
-        let now_ms = Utc::now().timestamp_millis();
-        let ledger = {
-            let mut guard = self.ledgers.write();
-            let live_id = format!("live::{}::{}", req.account_id, req.candidate.strategy_id);
-            if guard.contains_key(&live_id) {
-                bail!("策略 '{}' 已部署至账户 '{}'，请勿重复创建", req.candidate.strategy_id, req.account_id);
-            }
-            let acc = validate_live_account_and_exclusivity(
-                &deps.account_registry,
-                &guard,
-                &req.account_id,
-                &req.candidate.symbols,
-                Some(&live_id),
-                req.allocated_capital_usd,
-            )?;
-            let ledger = KlineTrialLedgerState::new_live_ledger(
-                req.candidate,
-                acc.exchange,
-                acc.account_id,
-                acc.label,
-                req.allocated_capital_usd,
-                req.max_drawdown_circuit_breaker_pct,
-                acc.perp_taker_bps.max(Decimal::ZERO),
-                req.enabled,
-                now_ms,
-            );
-            guard.insert(ledger.strategy_id.clone(), ledger.clone());
-            ledger
-        };
-        self.db.upsert_kline_trial_ledger(&ledger)?;
-        self.bump_revision();
-        Ok(ledger)
-    }
-
-    /// 移除指定 K 线策略账本（实盘策略须确认空仓后才能删除；模拟试跑策略可直接删除）。
+    /// 移除指定 K 线策略账本（历史实盘账本须确认空仓后才能删除；模拟试跑策略可直接删除）。
     pub fn delete_ledger(&self, strategy_id: &str) -> Result<bool> {
         {
             let mut guard = self.ledgers.write();
@@ -462,7 +328,7 @@ impl KlineTrialCoordinator {
                 return Ok(false);
             };
             if ledger.execution_mode == KlineExecutionMode::Live && !ledger.positions.is_empty() {
-                bail!("该实盘策略仍有未平仓头寸，请先执行实盘平仓后再移除");
+                bail!("该历史实盘账本仍有记录持仓，请先人工核对平仓后再移除");
             }
             guard.remove(strategy_id);
         }
@@ -471,34 +337,21 @@ impl KlineTrialCoordinator {
         Ok(true)
     }
 
-    /// 移除指定已空仓的实盘 K 线策略账本（模拟试跑账本不允许通过此旧入口删除）。
-    pub fn delete_live_ledger(&self, strategy_id: &str) -> Result<()> {
-        {
-            let mut guard = self.ledgers.write();
-            let Some(ledger) = guard.get(strategy_id) else {
-                bail!("strategy '{}' not found", strategy_id);
-            };
-            if ledger.execution_mode != KlineExecutionMode::Live {
-                bail!("仅支持移除实盘策略账本");
-            }
-            if !ledger.positions.is_empty() {
-                bail!("该实盘策略仍有未平仓头寸，请先执行实盘平仓后再移除");
-            }
-            guard.remove(strategy_id);
-        }
-        let _ = self.db.delete_kline_trial_ledger(strategy_id)?;
-        self.bump_revision();
-        Ok(())
-    }
-
-    /// 切换指定 K 线策略的「只平不开收敛模式」。
+    /// 切换指定 K 线模拟试跑策略的「只平不开收敛模式」（历史只读 `live` 账本禁止解除暂停）。
     pub fn set_pause_new_orders(&self, strategy_id: &str, pause: bool) -> Result<KlineTrialLedgerState> {
         let updated = {
             let mut guard = self.ledgers.write();
             let ledger = guard
                 .get_mut(strategy_id)
                 .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
-            ledger.pause_new_orders = pause;
+            if ledger.execution_mode == KlineExecutionMode::Live && !pause {
+                bail!("{KLINE_LIVE_BYPASS_BLOCKED_REASON}");
+            }
+            ledger.pause_new_orders = if ledger.execution_mode == KlineExecutionMode::Live {
+                true
+            } else {
+                pause
+            };
             ledger.clone()
         };
         self.db.upsert_kline_trial_ledger(&updated)?;
@@ -517,7 +370,6 @@ impl KlineTrialCoordinator {
         is_production_stage: bool,
         enabled: bool,
     ) -> Result<KlineTrialLedgerState> {
-        let deps_opt = self.live_deps.read().clone();
         let updated = {
             let mut guard = self.ledgers.write();
             let existing = guard
@@ -525,19 +377,7 @@ impl KlineTrialCoordinator {
                 .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?
                 .clone();
             if enabled && existing.execution_mode == KlineExecutionMode::Live {
-                let deps = deps_opt.ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
-                let acc_id = existing
-                    .account_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("实盘策略未绑定账户"))?;
-                validate_live_account_and_exclusivity(
-                    &deps.account_registry,
-                    &guard,
-                    acc_id,
-                    &existing.symbols,
-                    Some(strategy_id),
-                    allocated_capital_usd.max(Decimal::from(20)),
-                )?;
+                bail!("{KLINE_LIVE_BYPASS_BLOCKED_REASON}");
             }
             let ledger = guard.get_mut(strategy_id).unwrap();
             if let Some(name) = custom_name {
@@ -564,9 +404,14 @@ impl KlineTrialCoordinator {
             if enabled && ledger.circuit_broken {
                 bail!("策略处于回撤熔断态，请先重置熔断锁后再启用");
             }
-            ledger.enabled = enabled;
-            if !enabled {
-                ledger.pause_new_orders = false;
+            if ledger.execution_mode == KlineExecutionMode::Live {
+                ledger.enabled = false;
+                ledger.pause_new_orders = true;
+            } else {
+                ledger.enabled = enabled;
+                if !enabled {
+                    ledger.pause_new_orders = false;
+                }
             }
             ledger.recompute_equity_and_drawdown();
             ledger.clone()
@@ -584,7 +429,6 @@ impl KlineTrialCoordinator {
         reset_circuit_breaker: bool,
         clear_quarantine: bool,
     ) -> Result<KlineTrialLedgerState> {
-        let deps_opt = self.live_deps.read().clone();
         let updated = {
             let mut guard = self.ledgers.write();
             let existing = guard
@@ -592,19 +436,7 @@ impl KlineTrialCoordinator {
                 .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?
                 .clone();
             if enabled && existing.execution_mode == KlineExecutionMode::Live {
-                let deps = deps_opt.ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
-                let acc_id = existing
-                    .account_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("实盘策略未绑定账户"))?;
-                validate_live_account_and_exclusivity(
-                    &deps.account_registry,
-                    &guard,
-                    acc_id,
-                    &existing.symbols,
-                    Some(strategy_id),
-                    existing.initial_capital_usd.max(Decimal::from(20)),
-                )?;
+                bail!("{KLINE_LIVE_BYPASS_BLOCKED_REASON}");
             }
             let ledger = guard.get_mut(strategy_id).unwrap();
             if clear_quarantine {
@@ -653,15 +485,9 @@ impl KlineTrialCoordinator {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
         let (updated, closed_count) = if snapshot.execution_mode == KlineExecutionMode::Live {
-            let deps = self
-                .live_deps
-                .read()
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
-            let mut ledger = snapshot;
-            let closed = flatten_live_positions_scoped(&mut ledger, &deps, &prices, symbol, now_ms, "管理员手动实盘平仓").await;
-            self.ledgers.write().insert(strategy_id.to_string(), ledger.clone());
-            (ledger, closed)
+            bail!(
+                "历史 K 线实盘账本已禁止旁路下单；若交易所仍有真实持仓，请在交易所或主 OMS 核验并执行 reduceOnly 平仓"
+            );
         } else {
             let mut guard = self.ledgers.write();
             let ledger = guard
@@ -696,7 +522,7 @@ impl KlineTrialCoordinator {
         Ok((updated, closed_count))
     }
 
-    /// 列出全部模拟试跑账本（优先 6 关全过 -> 过前 5 关 -> 其他，按 `strategy_id` 稳定排序）。
+    /// 列出全部模拟试跑账本（优先初筛 A 组 -> 初筛 B 组 -> 其他，按 `strategy_id` 稳定排序）。
     pub fn list_ledgers(&self) -> Vec<KlineTrialLedgerState> {
         let mut list: Vec<KlineTrialLedgerState> = self
             .ledgers
@@ -709,7 +535,7 @@ impl KlineTrialCoordinator {
         list
     }
 
-    /// 列出全部实盘 K 线信号策略账本。
+    /// 列出全部历史只读 `live` K 线归档账本。
     pub fn list_live_ledgers(&self) -> Vec<KlineTrialLedgerState> {
         let mut list: Vec<KlineTrialLedgerState> = self
             .ledgers
@@ -732,8 +558,8 @@ impl KlineTrialCoordinator {
         for l in guard.values().filter(|l| l.execution_mode == KlineExecutionMode::Paper) {
             sum.total_strategies += 1;
             match l.gate_tier.as_str() {
-                "passed_6_gates" => sum.passed_6_count += 1,
-                "passed_5_gates" => sum.passed_5_count += 1,
+                "preliminary_tier_a" | "passed_6_gates" => sum.passed_6_count += 1,
+                "preliminary_tier_b" | "passed_5_gates" => sum.passed_5_count += 1,
                 _ => {}
             }
             if l.enabled && !l.circuit_broken { sum.active_count += 1; }
@@ -748,7 +574,7 @@ impl KlineTrialCoordinator {
         sum
     }
 
-    /// 计算当前全部实盘 K 线信号策略汇总指标。
+    /// 计算全部历史只读 `live` K 线归档账本汇总指标。
     pub fn live_portfolio_summary(&self) -> KlineLivePortfolioSummary {
         let guard = self.ledgers.read();
         let mut sum = KlineLivePortfolioSummary::default();
@@ -767,7 +593,7 @@ impl KlineTrialCoordinator {
         sum
     }
 
-    /// 获取最近一次已完成的 6 关回测筛选报告。
+    /// 获取最近一次已完成的研究初筛报告。
     pub fn latest_report(&self) -> Option<ScreeningLabReport> {
         self.latest_report.read().clone()
     }
@@ -789,8 +615,8 @@ impl KlineTrialCoordinator {
 
 fn tier_rank(tier: &str) -> u8 {
     match tier {
-        "passed_6_gates" => 0,
-        "passed_5_gates" => 1,
+        "preliminary_tier_a" | "passed_6_gates" => 0,
+        "preliminary_tier_b" | "passed_5_gates" => 1,
         _ => 2,
     }
 }

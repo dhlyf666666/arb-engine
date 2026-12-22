@@ -343,12 +343,18 @@ struct HourlyStatBar {
     funding_bps: f32,
 }
 
-/// 基于严格已闭合 `1h` 桶计算的大盘双周期 BTC 趋势确认与个币 12h 波动率归一化动量快照。
+/// 基于严格已闭合 `1h` 桶计算的大盘与个币双周期趋势确认及个币 12h 波动率归一化动量快照。
 #[derive(Debug, Clone, Copy)]
 pub struct HourlyMtfBreakoutStats {
     pub btc_ret720_bps: f64,
     pub btc_z72: f64,
     pub btc_z168: f64,
+    /// 个币自身 30d（720h）对数收益率（bps）；历史桶不足 721 根时为 `NaN`（Fail-Closed）。
+    pub coin_ret720_bps: f64,
+    /// 个币自身 72h 波动率归一化趋势 Z-Score；历史桶不足 73 根时为 `NaN`（Fail-Closed）。
+    pub coin_z72: f64,
+    /// 个币自身 168h 波动率归一化趋势 Z-Score；历史桶不足 169 根时为 `NaN`（Fail-Closed）。
+    pub coin_z168: f64,
     pub coin_z12: f64,
     pub coin_vol24_bps: f64,
     pub avg_vol24_usd: f64,
@@ -604,22 +610,20 @@ impl RollingFeatureTracker {
         }
         let btc_vol24_bps = compute_hourly_log_ret_std_bps(&btc_closed, 24).max(1.0);
         let coin_vol24_bps = compute_hourly_log_ret_std_bps(&coin_closed, 24).max(4.0);
-        let bn = btc_closed.len();
         let cn = coin_closed.len();
-        let btc_ret720_bps = (last_btc.log_price - btc_closed[bn - 721].log_price) * 10_000.0;
-        let btc_ret72_bps = (last_btc.log_price - btc_closed[bn - 73].log_price) * 10_000.0;
-        let btc_ret168_bps = (last_btc.log_price - btc_closed[bn - 169].log_price) * 10_000.0;
-        let coin_ret12_bps = (last_coin.log_price - coin_closed[cn - 13].log_price) * 10_000.0;
         let avg_vol24_usd = coin_closed[cn - 24..]
             .iter()
             .map(|b| b.quote_vol_usd)
             .sum::<f64>()
             / 24.0;
         Some(HourlyMtfBreakoutStats {
-            btc_ret720_bps,
-            btc_z72: btc_ret72_bps / (btc_vol24_bps * 72.0_f64.sqrt()),
-            btc_z168: btc_ret168_bps / (btc_vol24_bps * 168.0_f64.sqrt()),
-            coin_z12: coin_ret12_bps / (coin_vol24_bps * 12.0_f64.sqrt()),
+            btc_ret720_bps: compute_hourly_horizon_ret_bps(&btc_closed, 720),
+            btc_z72: compute_hourly_horizon_zscore(&btc_closed, 72, btc_vol24_bps),
+            btc_z168: compute_hourly_horizon_zscore(&btc_closed, 168, btc_vol24_bps),
+            coin_ret720_bps: compute_hourly_horizon_ret_bps(&coin_closed, 720),
+            coin_z72: compute_hourly_horizon_zscore(&coin_closed, 72, coin_vol24_bps),
+            coin_z168: compute_hourly_horizon_zscore(&coin_closed, 168, coin_vol24_bps),
+            coin_z12: compute_hourly_horizon_zscore(&coin_closed, 12, coin_vol24_bps),
             coin_vol24_bps,
             avg_vol24_usd,
             completed_hour_bucket_ms: last_coin.bucket_ms,
@@ -1715,6 +1719,27 @@ fn assign_cross_sectional_ranks(snaps: &mut [SymbolFeatureSnapshot]) {
     for (rank, (orig_idx, _)) in scored.into_iter().enumerate() {
         snaps[orig_idx].xs_momentum_rank = (rank as f32) / denom;
     }
+}
+
+/// 计算指定小时跨度 `horizon_hours` 的对数收益率（bps）。
+/// 入参为按时间升序排列的已闭合 `1h` 桶切片与回看小时数；历史不足时严格返回 `NaN`（Fail-Closed），绝不静默填 `0.0`。
+fn compute_hourly_horizon_ret_bps(closed: &[&HourlyStatBar], horizon_hours: usize) -> f64 {
+    if closed.len() <= horizon_hours || horizon_hours == 0 {
+        return f64::NAN;
+    }
+    let last_idx = closed.len() - 1;
+    (closed[last_idx].log_price - closed[last_idx - horizon_hours].log_price) * 10_000.0
+}
+
+/// 计算指定小时跨度 `horizon_hours` 的波动率归一化 Z-Score。
+/// 入参为已闭合 `1h` 桶切片、回看小时数与 `24h` 收益率标准差（bps）；样本不足或标准差非法时自然传播 `NaN`。
+fn compute_hourly_horizon_zscore(
+    closed: &[&HourlyStatBar],
+    horizon_hours: usize,
+    vol24_bps: f64,
+) -> f64 {
+    let ret_bps = compute_hourly_horizon_ret_bps(closed, horizon_hours);
+    ret_bps / (vol24_bps * (horizon_hours as f64).sqrt())
 }
 
 /// 计算最近 `window_len` 个已闭合 `1h` 对数收益率（bps）的样本标准差。

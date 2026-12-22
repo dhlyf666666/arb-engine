@@ -170,9 +170,24 @@ fn make_opp_for_algo(
 }
 
 fn valid_estimate(now_ms: i64, lower_bps: Decimal) -> EdgeEstimate {
+    let algo = AlgorithmId::QuantMtfTrendTrailing;
+    let code_hash = arb_strategy::strategy_code_fingerprint(algo);
+    let rt_cfg_hash = SystemConfig::paper_sandbox_default()
+        .strategies
+        .runtime_decision_fingerprint(algo);
+    let params_hash = arb_types::compute_strategy_params_hash(algo, dec!(-100));
+    let config_hash = arb_types::compute_strategy_config_hash(
+        algo,
+        &["SOL/USDT".to_string()],
+        &[ExchangeId::Binance],
+        dec!(25),
+        dec!(150),
+        300_000,
+        &rt_cfg_hash,
+    );
     EdgeEstimate {
         opportunity_id: Uuid::new_v4(),
-        algorithm: AlgorithmId::QuantMtfTrendTrailing,
+        algorithm: algo,
         symbol: "SOL/USDT".into(),
         venues: vec![ExchangeId::Binance],
         min_notional_usd: dec!(25),
@@ -181,6 +196,9 @@ fn valid_estimate(now_ms: i64, lower_bps: Decimal) -> EdgeEstimate {
         feature_snapshot_hash: "snap:sha256:t0_test".into(),
         model_id: "oos_cal_v1".into(),
         model_hash: "sha256:approved_model_v1".into(),
+        strategy_code_sha256: code_hash,
+        strategy_params_hash: params_hash,
+        strategy_config_hash: config_hash,
         cost_model_version: "vip0_bbo_v1".into(),
         data_fidelity: DataFidelity::RawL2,
         created_at_ms: now_ms - 5_000,
@@ -276,6 +294,22 @@ fn t0_rejects_expired_model_hash_mismatch_stale_cost_stale_data_and_non_positive
             model_id: "oos_cal_v1".into(),
             model_hash: "sha256:approved_model_v1".into(),
             algorithm: algo,
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(algo),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(algo, dec!(-100)),
+            strategy_config_hash: arb_types::compute_strategy_config_hash(
+                algo,
+                &["SOL/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(25),
+                dec!(150),
+                300_000,
+                &SystemConfig::paper_sandbox_default()
+                    .strategies
+                    .runtime_decision_fingerprint(algo),
+            ),
+            runtime_strategy_cfg_sha256: SystemConfig::paper_sandbox_default()
+                .strategies
+                .runtime_decision_fingerprint(algo),
             cost_model_version: "vip0_bbo_v1".into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: DataFidelity::RawL2,
@@ -376,6 +410,22 @@ fn t0_rejects_expired_model_hash_mismatch_stale_cost_stale_data_and_non_positive
             model_id: "oos_cal_v1".into(),
             model_hash: "sha256:approved_model_v1".into(),
             algorithm: algo,
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(algo),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(algo, dec!(-100)),
+            strategy_config_hash: arb_types::compute_strategy_config_hash(
+                algo,
+                &["SOL/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(25),
+                dec!(150),
+                300_000,
+                &SystemConfig::paper_sandbox_default()
+                    .strategies
+                    .runtime_decision_fingerprint(algo),
+            ),
+            runtime_strategy_cfg_sha256: SystemConfig::paper_sandbox_default()
+                .strategies
+                .runtime_decision_fingerprint(algo),
             cost_model_version: "vip0_bbo_v1".into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: DataFidelity::RawL2,
@@ -415,6 +465,22 @@ fn t0_rejects_expired_model_hash_mismatch_stale_cost_stale_data_and_non_positive
             model_id: "oos_cal_v1".into(),
             model_hash: "sha256:approved_model_v1".into(),
             algorithm: algo,
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(algo),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(algo, dec!(-100)),
+            strategy_config_hash: arb_types::compute_strategy_config_hash(
+                algo,
+                &["SOL/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(25),
+                dec!(150),
+                300_000,
+                &SystemConfig::paper_sandbox_default()
+                    .strategies
+                    .runtime_decision_fingerprint(algo),
+            ),
+            runtime_strategy_cfg_sha256: SystemConfig::paper_sandbox_default()
+                .strategies
+                .runtime_decision_fingerprint(algo),
             cost_model_version: "vip0_bbo_v1".into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: DataFidelity::RawL2,
@@ -454,6 +520,22 @@ fn t0_rejects_expired_model_hash_mismatch_stale_cost_stale_data_and_non_positive
             model_id: "oos_cal_v1".into(),
             model_hash: "sha256:approved_model_v1".into(),
             algorithm: algo,
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(algo),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(algo, dec!(-100)),
+            strategy_config_hash: arb_types::compute_strategy_config_hash(
+                algo,
+                &["SOL/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(25),
+                dec!(150),
+                300_000,
+                &SystemConfig::paper_sandbox_default()
+                    .strategies
+                    .runtime_decision_fingerprint(algo),
+            ),
+            runtime_strategy_cfg_sha256: SystemConfig::paper_sandbox_default()
+                .strategies
+                .runtime_decision_fingerprint(algo),
             cost_model_version: "vip0_bbo_v1".into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: DataFidelity::RawL2,
@@ -521,6 +603,22 @@ fn p1_g_edge_estimate_rejects_target_notional_horizon_causality_and_post_scale_o
             model_id: "oos_cal_v1".into(),
             model_hash: "sha256:approved_model_v1".into(),
             algorithm: algo,
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(algo),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(algo, dec!(-100)),
+            strategy_config_hash: arb_types::compute_strategy_config_hash(
+                algo,
+                &["SOL/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(25),
+                dec!(150),
+                300_000,
+                &SystemConfig::paper_sandbox_default()
+                    .strategies
+                    .runtime_decision_fingerprint(algo),
+            ),
+            runtime_strategy_cfg_sha256: SystemConfig::paper_sandbox_default()
+                .strategies
+                .runtime_decision_fingerprint(algo),
             cost_model_version: "vip0_bbo_v1".into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: DataFidelity::RawL2,

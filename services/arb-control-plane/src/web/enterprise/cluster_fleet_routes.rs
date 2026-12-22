@@ -986,6 +986,73 @@ fn trim_process_heap() {
     }
 }
 
+/// 构建并核验待绑定 `CanaryLive` 策略实例的账户角色与跨模块 `(account_id, symbol)` 独占性（仅做内存预检，不落库）。
+fn build_prospective_canary_instance(
+    engine: &ArbitrageEngine,
+    rule_engine: &crate::rules::RuleAndInstanceEngine,
+    req: &InternalCanaryCalibrationRequest,
+    inst_id: &str,
+    allowed_symbols: &[String],
+) -> anyhow::Result<crate::rules::StrategyInstance> {
+    let mut inst = match rule_engine.get_instance(inst_id) {
+        Some(existing) => existing,
+        None => {
+            let arch: crate::rules::StrategyArchetype =
+                serde_json::from_value(json!(req.algorithm.archetype_key()))?;
+            crate::rules::StrategyInstance {
+                instance_id: inst_id.to_string(),
+                name: format!(
+                    "金丝雀实盘-东京 {} (${}/笔)",
+                    req.algorithm.archetype_key(),
+                    req.order_notional_usd
+                        .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
+                ),
+                archetype: arch,
+                symbols: allowed_symbols.iter().take(40).cloned().collect(),
+                ..crate::rules::StrategyInstance::default()
+            }
+        }
+    };
+    inst.stage = crate::rules::InstanceLifecycleStage::CanaryLive;
+    inst.min_net_spread_bps = req.min_net_spread_bps;
+    inst.order_notional_usd = req
+        .order_notional_usd
+        .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
+    inst.allocated_capital_usd = inst.allocated_capital_usd.clamp(dec!(50), dec!(100));
+    inst.max_loss_usd = if inst.max_loss_usd > Decimal::ZERO {
+        inst.max_loss_usd.min(dec!(10))
+    } else {
+        dec!(8)
+    };
+    inst.target_leverage = if inst.target_leverage >= Decimal::ONE {
+        inst.target_leverage.min(dec!(3))
+    } else {
+        dec!(3)
+    };
+    let filtered_symbols: Vec<String> = inst
+        .symbols
+        .iter()
+        .filter(|s| allowed_symbols.iter().any(|a| a.eq_ignore_ascii_case(s)))
+        .cloned()
+        .collect();
+    inst.symbols = if filtered_symbols.is_empty() {
+        allowed_symbols.iter().take(40).cloned().collect()
+    } else {
+        filtered_symbols
+    };
+    if !req.bind_account_ids.is_empty() {
+        inst.account_ids = req.bind_account_ids.clone();
+    }
+    inst.enabled = true;
+    inst.pause_new_orders = false;
+    inst.pause_new_orders_cause = None;
+    inst.normalize_account_roles(Some(&engine.account_registry));
+    inst.validate_account_roles(&engine.account_registry)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    engine.validate_live_instance_exclusivity(&inst)?;
+    Ok(inst)
+}
+
 fn execute_internal_canary_calibration(
     engine: &ArbitrageEngine,
     rule_engine: &crate::rules::RuleAndInstanceEngine,
@@ -993,6 +1060,26 @@ fn execute_internal_canary_calibration(
     req: InternalCanaryCalibrationRequest,
     now_ms: i64,
 ) -> anyhow::Result<serde_json::Value> {
+    let bind_inst_id = req
+        .bind_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // 前置预检：在写入任何成本表、验证报告、模型或实例之前，先校验账户角色与跨模块独占性，冲突时零状态副作用。
+    if !req.preview_only {
+        if let Some(ref inst_id) = bind_inst_id {
+            let pre_symbols = if !req.symbol.trim().is_empty() {
+                vec![req.symbol.trim().to_ascii_uppercase()]
+            } else {
+                rule_engine
+                    .peek_controlled_dataset_symbols(&req.dataset_name)
+                    .unwrap_or_default()
+            };
+            build_prospective_canary_instance(engine, rule_engine, &req, inst_id, &pre_symbols)?;
+        }
+    }
+
     let cost_ver = req.cost_model_version.trim().to_string();
     let need_cost = rule_engine
         .validation_store_snapshot()
@@ -1033,6 +1120,20 @@ fn execute_internal_canary_calibration(
     }
 
     let report = rule_engine.execute_and_seal_validation_run(val_req, now_ms)?;
+    // 在独占串行锁内完成最终角色/独占复核、模型登记、实例 upsert 与绑定，消除 TOCTOU 竞态窗口。
+    let _excl_guard = engine.lock_live_exclusivity();
+    let prospective_inst = if let Some(ref inst_id) = bind_inst_id {
+        Some(build_prospective_canary_instance(
+            engine,
+            rule_engine,
+            &req,
+            inst_id,
+            &report.allowed_symbols,
+        )?)
+    } else {
+        None
+    };
+
     let cost_exp = rule_engine
         .validation_store_snapshot()
         .cost_version_valid_until(&cost_ver)
@@ -1043,6 +1144,10 @@ fn execute_internal_canary_calibration(
         model_id: model_id.clone(),
         model_hash: model_hash.clone(),
         algorithm: report.algorithm,
+        strategy_code_sha256: report.provenance.strategy_code_sha256.clone(),
+        strategy_params_hash: report.provenance.strategy_params_hash.clone(),
+        strategy_config_hash: report.provenance.strategy_config_hash.clone(),
+        runtime_strategy_cfg_sha256: report.provenance.runtime_strategy_cfg_sha256.clone(),
         cost_model_version: report.cost_model_version.clone(),
         cost_table_origin: report.cost_table_origin,
         data_fidelity: report.data_fidelity,
@@ -1069,89 +1174,15 @@ fn execute_internal_canary_calibration(
     };
     let registered = rule_engine.register_validation_model(rec, now_ms)?;
     let mut bound_instance = None;
-    if let Some(inst_id) = req.bind_instance_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        // 释放未校准且暂停新单的历史占位实盘实例，避免占用同一批永续账户池触发 pool_conflicts。
-        for mut other in rule_engine.list_instances() {
-            let is_live_stage = matches!(
-                other.stage,
-                crate::rules::InstanceLifecycleStage::CanaryLive
-                    | crate::rules::InstanceLifecycleStage::ProductionLive
-            );
-            if other.instance_id != inst_id
-                && is_live_stage
-                && other.enabled
-                && other.pause_new_orders
-                && other.approved_model_hash.is_none()
-            {
-                other.enabled = false;
-                rule_engine.upsert_instance(other);
-            }
-        }
-
-        let mut inst = match rule_engine.get_instance(inst_id) {
-            Some(existing) => existing,
-            None => {
-                let arch: crate::rules::StrategyArchetype =
-                    serde_json::from_value(json!(req.algorithm.archetype_key()))?;
-                crate::rules::StrategyInstance {
-                    instance_id: inst_id.to_string(),
-                    name: format!(
-                        "金丝雀实盘-东京 {} (${}/笔)",
-                        req.algorithm.archetype_key(),
-                        req.order_notional_usd
-                            .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
-                    ),
-                    archetype: arch,
-                    symbols: report.allowed_symbols.iter().take(40).cloned().collect(),
-                    ..crate::rules::StrategyInstance::default()
-                }
-            }
-        };
-        inst.stage = crate::rules::InstanceLifecycleStage::CanaryLive;
-        inst.min_net_spread_bps = req.min_net_spread_bps;
-        inst.order_notional_usd = req
-            .order_notional_usd
-            .min(arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
-        inst.allocated_capital_usd = inst.allocated_capital_usd.clamp(dec!(50), dec!(100));
-        inst.max_loss_usd = if inst.max_loss_usd > Decimal::ZERO {
-            inst.max_loss_usd.min(dec!(10))
-        } else {
-            dec!(8)
-        };
-        inst.target_leverage = if inst.target_leverage >= Decimal::ONE {
-            inst.target_leverage.min(dec!(3))
-        } else {
-            dec!(3)
-        };
-        let filtered_symbols: Vec<String> = inst
-            .symbols
-            .iter()
-            .filter(|s| {
-                report
-                    .allowed_symbols
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(s))
-            })
-            .cloned()
-            .collect();
-        inst.symbols = if filtered_symbols.is_empty() {
-            report.allowed_symbols.iter().take(40).cloned().collect()
-        } else {
-            filtered_symbols
-        };
-        if !req.bind_account_ids.is_empty() {
-            inst.account_ids = req.bind_account_ids.clone();
-        }
-        inst.enabled = true;
-        inst.pause_new_orders = false;
-        inst.pause_new_orders_cause = None;
+    if let Some(inst) = prospective_inst {
+        let inst_id = inst.instance_id.clone();
         rule_engine.upsert_instance(inst);
         let bound =
-            rule_engine.bind_instance_calibration(inst_id, &model_hash, &cost_ver, now_ms)?;
+            rule_engine.bind_instance_calibration(&inst_id, &model_hash, &cost_ver, now_ms)?;
         if let Some(pin_node) = req.pinned_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = engine.fleet.assign_strategy(
                 arb_types::AssignStrategyNodeRequest {
-                    instance_id: inst_id.to_string(),
+                    instance_id: inst_id.clone(),
                     placement_policy: crate::types::PlacementPolicy::ManualPin,
                     target_node_id: Some(pin_node.to_string()),
                 },

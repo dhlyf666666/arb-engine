@@ -1061,6 +1061,30 @@ impl RuleAndInstanceEngine {
                 inst.pause_new_orders = true;
                 inst.pause_new_orders_cause = Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
             }
+            if matches!(
+                inst.stage,
+                InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+            ) {
+                if let Some(ref mh) = inst.approved_model_hash {
+                    let vs = self.validation_store.read();
+                    let params_match = vs.get_model(mh).is_some_and(|m| {
+                        let Some(algo) = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key()) else {
+                            return false;
+                        };
+                        !m.revoked
+                            && m.strategy_code_sha256 == arb_strategy::strategy_code_fingerprint(algo)
+                            && m.runtime_strategy_cfg_sha256
+                                == self.current_runtime_strategy_cfg_sha256(algo)
+                            && m.strategy_params_hash
+                                == arb_types::compute_strategy_params_hash(algo, inst.min_net_spread_bps)
+                    });
+                    if !params_match {
+                        inst.pause_new_orders = true;
+                        inst.pause_new_orders_cause =
+                            Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
+                    }
+                }
+            }
             inst.version = next_ver;
             guard.insert(inst.instance_id.clone(), inst.clone());
         }

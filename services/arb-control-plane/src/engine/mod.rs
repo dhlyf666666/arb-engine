@@ -222,6 +222,8 @@ pub struct ArbitrageEngine {
     pub fleet: ClusterFleetCoordinator,
     pub data_lake: crate::fleet::DataLakeCoordinator,
     pub kline_trials: crate::kline_lab::KlineTrialCoordinator,
+    /// 序列化跨模块实盘独占性检查与实例写入，消除 TOCTOU 并发竞争窗口。
+    live_exclusivity_lock: Arc<parking_lot::Mutex<()>>,
     pub store: MarketStore,
     pub sim_controller: SimulationController,
     pub quant_engine: QuantAlphaEngine,
@@ -308,8 +310,9 @@ impl ArbitrageEngine {
         );
         let catalog = InstrumentCatalog::new_with_db(Some(db.clone()));
         let sub_governor = SubscriptionGovernor::default();
-        let rule_engine = RuleAndInstanceEngine::new_with_db_and_seed(
+        let rule_engine = RuleAndInstanceEngine::new_with_db_config_and_seed(
             Some(db.clone()),
+            Some(config_mgr.clone()),
             initial_cfg.seed_demo_data,
         );
         let oms = OmsAccountingEngine::new();
@@ -363,7 +366,6 @@ impl ArbitrageEngine {
             portfolio.clone(),
         )
         .with_catalog(catalog.clone());
-        let kline_live_executor = live_executor.clone();
         let dynamic_exec: Arc<dyn ExchangeExecutor> = Arc::new(DynamicModeExecutor::new(
             config_mgr.clone(),
             paper_executor.clone(),
@@ -481,6 +483,7 @@ impl ArbitrageEngine {
                     .exists()
                     .then(|| std::path::PathBuf::from("/opt/arbitrage/system/data/kline_cache")),
             ),
+            live_exclusivity_lock: Arc::new(parking_lot::Mutex::new(())),
             store,
             sim_controller,
             quant_engine,
@@ -532,19 +535,123 @@ impl ArbitrageEngine {
         engine.sync_registry_credentials_to_vault();
         engine.sync_account_fees_to_runtime_and_workers();
         engine.kline_trials.attach_rcu_dirty_flag(engine.rcu_dirty.clone());
-        engine.kline_trials.attach_live_deps(crate::kline_lab::KlineLiveExecutionDeps {
-            live_executor: kline_live_executor,
-            credential_vault: engine.credential_vault.clone(),
-            account_registry: engine.account_registry.clone(),
-            risk_engine: engine.risk_engine.clone(),
-            catalog: engine.catalog.clone(),
-            audit_store: engine.audit_store.clone(),
-        });
-        if engine.kline_trials.list_all_ledgers().is_empty() {
-            let _ = engine.kline_trials.ensure_verified_24_seeded();
-        }
         let _ = engine.reconcile_subscriptions();
         engine
+    }
+
+    /// 校验策略实例在启用且处于实盘/灰度阶段时的跨模块 `(account_id, symbol)` 独占性。
+    /// 获取跨模块实盘独占校验与实例写入的串行锁。
+    pub fn lock_live_exclusivity(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.live_exclusivity_lock.lock()
+    }
+
+    pub fn validate_live_instance_exclusivity(&self, inst: &StrategyInstance) -> anyhow::Result<()> {
+        if !inst.enabled
+            || !matches!(
+                inst.stage,
+                InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+            )
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.kline_trials.has_ledger(&inst.instance_id)
+                && !inst.instance_id.trim().starts_with("live::"),
+            "主 OMS 实例 ID '{}' 不得与历史 K 线账本命名空间冲突",
+            inst.instance_id
+        );
+        for acc_id in &inst.account_ids {
+            let ex = self
+                .account_registry
+                .get(acc_id)
+                .map(|a| a.exchange)
+                .unwrap_or(ExchangeId::Binance);
+            self.validate_account_symbol_exclusivity(
+                acc_id,
+                ex,
+                &inst.symbols,
+                Some(&inst.instance_id),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 跨模块校验目标 `(account_id, exchange, symbol)` 独占性，同时覆盖主 OMS 实例与 K 线历史账本。
+    pub fn validate_account_symbol_exclusivity(
+        &self,
+        account_id: &str,
+        exchange: ExchangeId,
+        symbols: &[String],
+        self_instance_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let acc_trimmed = account_id.trim();
+        anyhow::ensure!(!acc_trimmed.is_empty(), "account_id must be non-empty");
+        for inst in self.rule_engine.list_instances() {
+            if self_instance_id == Some(inst.instance_id.as_str()) {
+                continue;
+            }
+            if !inst.enabled
+                || !matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                )
+            {
+                continue;
+            }
+            if !inst.account_ids.iter().any(|a| a == acc_trimmed) {
+                continue;
+            }
+            for sym in symbols {
+                if inst.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
+                    anyhow::bail!(
+                        "同账户同币种独占拦截：账户 '{}' ({}) 已有主 OMS 实例 '{}' 占用 {}",
+                        acc_trimmed,
+                        exchange,
+                        inst.instance_id,
+                        sym
+                    );
+                }
+            }
+        }
+        for ledger in self.kline_trials.list_all_ledgers() {
+            if ledger.execution_mode != arb_strategy::screening_lab::KlineExecutionMode::Live {
+                continue;
+            }
+            if ledger.account_id.as_deref() != Some(acc_trimmed) {
+                continue;
+            }
+            if !ledger.enabled && ledger.positions.is_empty() {
+                continue;
+            }
+            for sym in symbols {
+                if ledger.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
+                    anyhow::bail!(
+                        "同账户同币种独占拦截：账户 '{}' ({}) 已有历史 K 线实盘账本 '{}' 占用 {}",
+                        acc_trimmed,
+                        exchange,
+                        ledger.strategy_id,
+                        sym
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 统一收尾运行期配置变更：原子落盘脱敏配置、立即撤销失配模型并暂停关联实盘/灰度实例、通知集群节点并记录审计日志。
+    pub fn finalize_runtime_config_mutation(
+        &self,
+        actor: impl Into<String>,
+        category: &str,
+        action: &str,
+        detail: impl Into<String>,
+        version: u64,
+    ) {
+        let _ = self.persist_sanitized_runtime_config_atomic();
+        self.rule_engine.quarantine_instances_on_runtime_config_drift();
+        self.fleet.notify_control_change();
+        self.audit_store
+            .record(actor.into(), category, action, detail.into(), version);
     }
 
     /// 将当前全局风控硬上限（`MasterRiskCeiling`）、场馆黑天鹅隔离名单、全局紧急熔断与集群暂停状态持久化至 `arb_v7_governance_state`，确保管控面重启绝不自动解封故障场馆或解除紧急停机。
@@ -1709,6 +1816,14 @@ impl ArbitrageEngine {
                             }),
                             active_regime: crate::types::classify_live_book_regime(&hash_inputs),
                             expected_snapshot_hash,
+                            active_strategy_code_sha256: Some(
+                                arb_strategy::strategy_code_fingerprint(opp.resolved_algorithm()),
+                            ),
+                            active_runtime_strategy_cfg_sha256: Some(
+                                sys_cfg
+                                    .strategies
+                                    .runtime_decision_fingerprint(opp.resolved_algorithm()),
+                            ),
                         };
                         let vstore = self.rule_engine.validation_store_snapshot();
                         if crate::types::entry_admission(&opp, now_ms, &synth_lease, &vstore, &health)
@@ -2169,10 +2284,6 @@ impl ArbitrageEngine {
         let mut capped_opps = tel.recent_opportunities;
         capped_opps.truncate(WS_SNAPSHOT_OPPORTUNITIES_CAP);
         let mut capped_execs = tel.recent_executions;
-        capped_execs.extend(
-            self.kline_trials
-                .collect_live_execution_reports(WS_SNAPSHOT_EXECUTIONS_CAP),
-        );
         capped_execs.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
         capped_execs.truncate(WS_SNAPSHOT_EXECUTIONS_CAP);
         let mut capped_pnl_curve = tel.pnl_curve;

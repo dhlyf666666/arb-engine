@@ -8048,6 +8048,10 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let cfg_mgr = ConfigManager::new(SystemConfig::paper_sandbox_default(), Some(&tmp_dir));
     let engine = ArbitrageEngine::try_new_with_persistence(cfg_mgr, Some(&tmp_dir)).unwrap();
+    // 清理默认演示实例，避免与本用例的 (bn-main, SOL/USDT) 实盘独占校验冲突
+    for existing in engine.rule_engine.list_instances() {
+        engine.rule_engine.delete_instance(&existing.instance_id);
+    }
     let now = Utc::now().timestamp_millis();
 
     for (ex, sym, px) in [
@@ -8170,7 +8174,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                     leg_index: 0,
                     exchange: ExchangeId::Binance,
                     symbol: "SOL/USDT".into(),
-                    instrument: InstrumentType::Spot,
+                    instrument: InstrumentType::Perp,
                     side: arb_control_plane::types::Side::Buy,
                     requested_qty: Decimal::ONE,
                     filled_qty: Decimal::ONE,
@@ -8178,7 +8182,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                     fee_usd: Decimal::ZERO,
                     authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
-                    account_id: None,
+                    account_id: Some("bn-main".into()),
                     quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,
@@ -8190,9 +8194,9 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                 },
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 1,
-                    exchange: ExchangeId::Okx,
+                    exchange: ExchangeId::Bybit,
                     symbol: "SOL/USDT".into(),
-                    instrument: InstrumentType::Spot,
+                    instrument: InstrumentType::Perp,
                     side: arb_control_plane::types::Side::Sell,
                     requested_qty: Decimal::ONE,
                     filled_qty: Decimal::ONE,
@@ -8200,7 +8204,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                     fee_usd: Decimal::ZERO,
                     authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
-                    account_id: None,
+                    account_id: Some("bybit-uta-01".into()),
                     quote_to_usd_fx: Some(Decimal::ONE),
                     success: true,
                     is_rollback: false,

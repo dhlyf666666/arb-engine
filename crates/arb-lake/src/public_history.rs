@@ -18,8 +18,6 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
-use rust_decimal::prelude::FromPrimitive;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zip::ZipArchive;
@@ -35,7 +33,6 @@ pub const DEFAULT_HARVEST_COINS: [&str; 16] = [
 
 const ONE_MIN_MS: i64 = 60_000;
 const FIVE_MIN_MS: i64 = 300_000;
-const ONE_HOUR_MS: i64 = 3_600_000;
 const SCALE_1E8: f64 = 100_000_000.0;
 
 /// 多交易所历史归档拉取任务配置。
@@ -102,43 +99,6 @@ struct DepthSnapshot {
     ask_cum_depth: [f64; 6],
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct WirePriceLevel {
-    price: String,
-    quantity: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct WireHistoricalTick {
-    timestamp_ms: i64,
-    symbol: String,
-    buy_exchange: &'static str,
-    buy_instrument: &'static str,
-    buy_bid: String,
-    buy_ask: String,
-    sell_exchange: &'static str,
-    sell_instrument: &'static str,
-    sell_bid: String,
-    sell_ask: String,
-    funding_rate_bps: String,
-    buy_bid_qty: String,
-    buy_ask_qty: String,
-    sell_bid_qty: String,
-    sell_ask_qty: String,
-    buy_funding_rate_bps: Option<String>,
-    next_funding_time_ms: Option<i64>,
-    open_interest_base: Option<String>,
-    hl_oracle_premium_bps: Option<String>,
-    hl_impact_spread_bps: Option<String>,
-    hl_hourly_funding_bps: Option<String>,
-    taker_buy_notional_usd: Option<String>,
-    taker_sell_notional_usd: Option<String>,
-    buy_bids_l2: Vec<WirePriceLevel>,
-    buy_asks_l2: Vec<WirePriceLevel>,
-    sell_bids_l2: Vec<WirePriceLevel>,
-    sell_asks_l2: Vec<WirePriceLevel>,
-}
-
 /// 专职公开历史行情拉取、列式 Parquet 转换与 OSS 上传校验器。
 pub struct PublicHistoryHarvester {
     oss: OssClient,
@@ -156,20 +116,13 @@ impl PublicHistoryHarvester {
         Ok(Self { oss, http, cfg })
     }
 
-    /// 执行多交易所历史数据拉取、Parquet 归档、OSS 上传及受控 `bn_hl_90d_archive` 验证数据集生成。
+    /// 执行多交易所真实公开历史数据拉取、Parquet 归档与 OSS 上传（禁止用 K 线/聚合深度合成验证盘口）。
     pub async fn run_full_harvest(&self) -> Result<HistoryHarvestReport> {
         let mut report = HistoryHarvestReport {
             days: self.cfg.days,
             ..Default::default()
         };
-        let ds_dir = self
-            .cfg
-            .work_dir
-            .join("validation_datasets")
-            .join(&self.cfg.out_dataset_name);
-        fs::create_dir_all(&ds_dir)?;
-        let meta_path = ds_dir.join("dataset_meta.json");
-        fs::write(&meta_path, br#"{"data_fidelity":"verified_exchange_archive"}"#)?;
+        fs::create_dir_all(&self.cfg.work_dir)?;
 
         let today = Utc::now().date_naive();
         let start_date = today - chrono::Duration::days(i64::from(self.cfg.days));
@@ -186,7 +139,7 @@ impl PublicHistoryHarvester {
 
         for coin in &self.cfg.coins {
             if let Err(err) = self
-                .harvest_coin_bundle(coin, start_date, today, start_ms, end_ms, &ds_dir, &mut report)
+                .harvest_coin_bundle(coin, start_date, today, start_ms, end_ms, &mut report)
                 .await
             {
                 let msg = format!("coin {coin} failed: {err}");
@@ -212,19 +165,8 @@ impl PublicHistoryHarvester {
             }
         }
 
-        self.upload_file_if_enabled(
-            &meta_path,
-            &format!(
-                "v1/dataset=validation_datasets/{}/dataset_meta.json",
-                self.cfg.out_dataset_name
-            ),
-            &mut report,
-        )
-        .await?;
-
         info!(
             coins = report.coins_processed,
-            val_ticks = report.validation_ticks_written,
             oss_objs = report.oss_objects_uploaded,
             oss_bytes = report.oss_bytes_uploaded,
             "多交易所公开历史行情拉取与 OSS 归档全部完成"
@@ -240,7 +182,6 @@ impl PublicHistoryHarvester {
         end_date: NaiveDate,
         start_ms: i64,
         end_ms: i64,
-        ds_dir: &Path,
         report: &mut HistoryHarvestReport,
     ) -> Result<()> {
         let sym_pair = format!("{coin}USDT");
@@ -314,35 +255,6 @@ impl PublicHistoryHarvester {
         if !hl_funding.is_empty() {
             self.archive_funding_parquet("hyperliquid", coin, &tag, &hl_funding, &hl_premiums, report)
                 .await?;
-        }
-
-        if bn_perp.len() >= 100 {
-            let shard_name = format!("{coin}_USDT.jsonl.gz");
-            let shard_path = ds_dir.join(&shard_name);
-            let ticks_n = self.write_validation_shard(
-                coin,
-                &shard_path,
-                &bn_perp,
-                &bn_funding,
-                &bn_metrics,
-                &bn_depth,
-                &hl_candles,
-                &hl_funding,
-                &hl_premiums,
-            )?;
-            if ticks_n > 0 {
-                report.validation_shards_written += 1;
-                report.validation_ticks_written += ticks_n;
-                self.upload_file_if_enabled(
-                    &shard_path,
-                    &format!(
-                        "v1/dataset=validation_datasets/{}/{shard_name}",
-                        self.cfg.out_dataset_name
-                    ),
-                    report,
-                )
-                .await?;
-            }
         }
         Ok(())
     }
@@ -782,107 +694,6 @@ impl PublicHistoryHarvester {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_validation_shard(
-        &self,
-        coin: &str,
-        out_path: &Path,
-        bn_perp: &BTreeMap<i64, KlineBar>,
-        bn_funding: &BTreeMap<i64, f64>,
-        bn_metrics: &BTreeMap<i64, f64>,
-        bn_depth: &BTreeMap<i64, DepthSnapshot>,
-        hl_candles: &BTreeMap<i64, KlineBar>,
-        hl_funding: &BTreeMap<i64, f64>,
-        hl_premiums: &BTreeMap<i64, f64>,
-    ) -> Result<u64> {
-        let step_ms = i64::from(self.cfg.sample_interval_minutes.max(1)) * ONE_MIN_MS;
-        let symbol = format!("{coin}/USDT");
-        let file = File::create(out_path)?;
-        let gz = GzEncoder::new(BufWriter::new(file), Compression::fast());
-        let mut writer = BufWriter::new(gz);
-        let mut written = 0u64;
-        let mut last_bucket = i64::MIN;
-
-        for (&ts, bar) in bn_perp {
-            let bucket = ts.div_euclid(step_ms);
-            if bucket == last_bucket || bar.close <= 0.0 {
-                continue;
-            }
-            last_bucket = bucket;
-
-            let bn_mid = bar.close;
-            let half_spr = (bn_mid * 0.0001).max(bn_mid * 0.00005);
-            let bn_bid = bn_mid - half_spr;
-            let bn_ask = bn_mid + half_spr;
-            // 仅在 1 分钟因果对齐容差内使用 Hyperliquid K 线，避免陈旧 15m K 线制造虚假跨所价差。
-            let hl_mid = hl_candles
-                .range(..=ts)
-                .next_back()
-                .filter(|(_, c)| ts.saturating_sub(c.close_ts_ms) < step_ms)
-                .map(|(_, c)| c.close)
-                .unwrap_or(bn_mid);
-            let hl_half_spr = (hl_mid * 0.00015).max(hl_mid * 0.00005);
-            let hl_bid = hl_mid - hl_half_spr;
-            let hl_ask = hl_mid + hl_half_spr;
-
-            let depth_opt = bn_depth.range(..=ts).next_back().map(|(_, d)| d);
-            let (bn_bids_l2, bn_asks_l2, top_bid_qty, top_ask_qty) =
-                build_depth_ladder(bn_bid, bn_ask, depth_opt);
-            let (hl_bids_l2, hl_asks_l2, hl_bid_qty, hl_ask_qty) =
-                build_depth_ladder(hl_bid, hl_ask, depth_opt);
-
-            let bn_fr_bps = bn_funding
-                .range(..=ts)
-                .next_back()
-                .map(|(_, r)| r * 10_000.0)
-                .unwrap_or(0.0);
-            let hl_fr_bps = hl_funding
-                .range(..=ts)
-                .next_back()
-                .map(|(_, r)| r * 10_000.0);
-            let hl_prem = hl_premiums.range(..=ts).next_back().map(|(_, p)| *p);
-            let oi = bn_metrics.range(..=ts).next_back().map(|(_, v)| *v);
-            let taker_buy = bar.taker_buy_quote_vol.max(0.0);
-            let taker_sell = (bar.quote_vol - taker_buy).max(0.0);
-            let next_funding_ms = ((ts / (8 * ONE_HOUR_MS)) + 1) * (8 * ONE_HOUR_MS);
-
-            let tick = WireHistoricalTick {
-                timestamp_ms: ts,
-                symbol: symbol.clone(),
-                buy_exchange: "hyperliquid",
-                buy_instrument: "perp",
-                buy_bid: fmt_dec8(hl_bid),
-                buy_ask: fmt_dec8(hl_ask),
-                sell_exchange: "binance",
-                sell_instrument: "perp",
-                sell_bid: fmt_dec8(bn_bid),
-                sell_ask: fmt_dec8(bn_ask),
-                funding_rate_bps: fmt_dec4(bn_fr_bps),
-                buy_bid_qty: fmt_dec4(hl_bid_qty),
-                buy_ask_qty: fmt_dec4(hl_ask_qty),
-                sell_bid_qty: fmt_dec4(top_bid_qty),
-                sell_ask_qty: fmt_dec4(top_ask_qty),
-                buy_funding_rate_bps: hl_fr_bps.map(fmt_dec4),
-                next_funding_time_ms: Some(next_funding_ms),
-                open_interest_base: oi.map(fmt_dec4),
-                hl_oracle_premium_bps: hl_prem.map(fmt_dec4),
-                hl_impact_spread_bps: Some("2.0000".to_string()),
-                hl_hourly_funding_bps: hl_fr_bps.map(fmt_dec4),
-                taker_buy_notional_usd: (taker_buy > 0.0).then(|| fmt_dec4(taker_buy)),
-                taker_sell_notional_usd: (taker_sell > 0.0).then(|| fmt_dec4(taker_sell)),
-                buy_bids_l2: hl_bids_l2,
-                buy_asks_l2: hl_asks_l2,
-                sell_bids_l2: bn_bids_l2,
-                sell_asks_l2: bn_asks_l2,
-            };
-            serde_json::to_writer(&mut writer, &tick)?;
-            writer.write_all(b"\n")?;
-            written += 1;
-        }
-        writer.flush()?;
-        Ok(written)
-    }
-
     async fn archive_kline_parquet(
         &self,
         exchange: &str,
@@ -1136,52 +947,6 @@ fn parse_binance_book_depth_csv(csv: &str, out: &mut BTreeMap<i64, DepthSnapshot
     }
 }
 
-fn build_depth_ladder(
-    best_bid: f64,
-    best_ask: f64,
-    depth_opt: Option<&DepthSnapshot>,
-) -> (Vec<WirePriceLevel>, Vec<WirePriceLevel>, f64, f64) {
-    let pcts = [0.002, 0.01, 0.02, 0.03, 0.04, 0.05];
-    let mut bids = Vec::with_capacity(6);
-    let mut asks = Vec::with_capacity(6);
-    if let Some(d) = depth_opt {
-        let mut prev_b = 0.0;
-        let mut prev_a = 0.0;
-        for i in 0..6 {
-            let b_px = (best_bid * (1.0 - if i == 0 { 0.0 } else { pcts[i] })).max(1e-8);
-            let a_px = best_ask * (1.0 + if i == 0 { 0.0 } else { pcts[i] });
-            let b_qty = (d.bid_cum_depth[i] - prev_b).max(1.0);
-            let a_qty = (d.ask_cum_depth[i] - prev_a).max(1.0);
-            prev_b = d.bid_cum_depth[i].max(prev_b);
-            prev_a = d.ask_cum_depth[i].max(prev_a);
-            bids.push(WirePriceLevel {
-                price: fmt_dec8(b_px),
-                quantity: fmt_dec4(b_qty),
-            });
-            asks.push(WirePriceLevel {
-                price: fmt_dec8(a_px),
-                quantity: fmt_dec4(a_qty),
-            });
-        }
-    } else {
-        for i in 0..6 {
-            let b_px = (best_bid * (1.0 - (i as f64) * 0.0002)).max(1e-8);
-            let a_px = best_ask * (1.0 + (i as f64) * 0.0002);
-            bids.push(WirePriceLevel {
-                price: fmt_dec8(b_px),
-                quantity: "50.0000".to_string(),
-            });
-            asks.push(WirePriceLevel {
-                price: fmt_dec8(a_px),
-                quantity: "50.0000".to_string(),
-            });
-        }
-    }
-    let top_b = bids[0].quantity.parse::<f64>().unwrap_or(50.0);
-    let top_a = asks[0].quantity.parse::<f64>().unwrap_or(50.0);
-    (bids, asks, top_b, top_a)
-}
-
 fn resample_bybit_ob200_zip_to_1s(zip_path: &Path, out_gz_path: &Path) -> Result<u64> {
     use std::io::{BufRead, BufReader};
     let file = File::open(zip_path)?;
@@ -1219,21 +984,6 @@ fn resample_bybit_ob200_zip_to_1s(zip_path: &Path, out_gz_path: &Path) -> Result
     Ok(written)
 }
 
-fn fmt_dec8(val: f64) -> String {
-    Decimal::from_f64(val)
-        .unwrap_or(Decimal::ONE)
-        .round_dp(8)
-        .normalize()
-        .to_string()
-}
-
-fn fmt_dec4(val: f64) -> String {
-    Decimal::from_f64(val)
-        .unwrap_or(Decimal::ZERO)
-        .round_dp(4)
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,10 +1007,9 @@ mod tests {
         parse_binance_book_depth_csv(depth_csv, &mut depths);
         assert_eq!(depths.len(), 1);
         let snap = depths.values().next().unwrap();
-        let (bids, asks, _, _) = build_depth_ladder(100.0, 100.02, Some(snap));
-        assert_eq!(bids.len(), 6);
-        assert_eq!(asks.len(), 6);
-        assert!(bids[0].price.parse::<f64>().unwrap() < asks[0].price.parse::<f64>().unwrap());
-        assert!(bids[1].quantity.parse::<f64>().unwrap() > 100.0);
+        assert!((snap.bid_cum_depth[0] - 50.0).abs() < 1e-9);
+        assert!((snap.bid_cum_depth[1] - 200.0).abs() < 1e-9);
+        assert!((snap.ask_cum_depth[0] - 40.0).abs() < 1e-9);
+        assert!((snap.ask_cum_depth[1] - 180.0).abs() < 1e-9);
     }
 }

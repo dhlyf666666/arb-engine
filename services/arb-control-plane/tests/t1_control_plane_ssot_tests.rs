@@ -1291,6 +1291,100 @@ async fn p0_1_real_position_manager_exit_captures_microstructure_and_harvests_ro
     assert!(rt_est.spread_impact_p90_bps > Decimal::ZERO);
 }
 
+fn build_test_live_ws_pair(
+    seq: u64,
+    ts_ms: i64,
+    symbol: &str,
+    buy_bid: Decimal,
+    buy_ask: Decimal,
+    sell_bid: Decimal,
+    sell_ask: Decimal,
+) -> (
+    arb_control_plane::rules::CapturedLiveWsDepthFrame,
+    arb_control_plane::rules::CapturedLiveWsDepthFrame,
+) {
+    let mk_frame = |exchange: ExchangeId,
+                    channel: &str,
+                    bid0: Decimal,
+                    ask0: Decimal,
+                    b_qtys: [Decimal; 5],
+                    a_qtys: [Decimal; 5]| {
+        let bids = vec![
+            arb_types::PriceLevel::new(bid0, b_qtys[0]),
+            arb_types::PriceLevel::new(bid0 - dec!(0.01), b_qtys[1]),
+            arb_types::PriceLevel::new(bid0 - dec!(0.02), b_qtys[2]),
+            arb_types::PriceLevel::new(bid0 - dec!(0.04), b_qtys[3]),
+            arb_types::PriceLevel::new(bid0 - dec!(0.07), b_qtys[4]),
+        ];
+        let asks = vec![
+            arb_types::PriceLevel::new(ask0, a_qtys[0]),
+            arb_types::PriceLevel::new(ask0 + dec!(0.01), a_qtys[1]),
+            arb_types::PriceLevel::new(ask0 + dec!(0.02), a_qtys[2]),
+            arb_types::PriceLevel::new(ask0 + dec!(0.04), a_qtys[3]),
+            arb_types::PriceLevel::new(ask0 + dec!(0.07), a_qtys[4]),
+        ];
+        let wire_bids: Vec<[String; 2]> = bids
+            .iter()
+            .map(|l| [l.price.normalize().to_string(), l.quantity.normalize().to_string()])
+            .collect();
+        let wire_asks: Vec<[String; 2]> = asks
+            .iter()
+            .map(|l| [l.price.normalize().to_string(), l.quantity.normalize().to_string()])
+            .collect();
+        let wire_json = if exchange == ExchangeId::Okx {
+            serde_json::json!({
+                "arg": { "channel": channel, "instId": symbol.replace('/', "-") },
+                "data": [{
+                    "bids": wire_bids,
+                    "asks": wire_asks,
+                    "seqId": seq,
+                    "ts": ts_ms.to_string(),
+                }]
+            })
+        } else {
+            serde_json::json!({
+                "lastUpdateId": seq,
+                "bids": wire_bids,
+                "asks": wire_asks,
+            })
+        };
+        let snapshot = arb_types::OrderBookSnapshot {
+            exchange,
+            symbol: symbol.to_string(),
+            instrument: InstrumentType::Spot,
+            bids,
+            asks,
+            timestamp_ms: ts_ms,
+            sequence: seq,
+            source: arb_types::FeedSource::LiveWs,
+        };
+        arb_control_plane::rules::CapturedLiveWsDepthFrame {
+            snapshot,
+            ws_channel: channel.to_string(),
+            recv_ts_us: ts_ms * 1_000 + 850,
+            raw_ws_payload: serde_json::to_vec(&wire_json).unwrap(),
+        }
+    };
+    (
+        mk_frame(
+            ExchangeId::Okx,
+            "books5",
+            buy_bid,
+            buy_ask,
+            [dec!(108.4), dec!(92.6), dec!(115.2), dec!(84.8), dec!(121.0)],
+            [dec!(104.1), dec!(96.9), dec!(118.0), dec!(88.5), dec!(112.5)],
+        ),
+        mk_frame(
+            ExchangeId::Binance,
+            "depth5@100ms",
+            sell_bid,
+            sell_ask,
+            [dec!(111.3), dec!(89.7), dec!(119.0), dec!(86.2), dec!(114.8)],
+            [dec!(102.6), dec!(98.4), dec!(121.0), dec!(87.1), dec!(110.9)],
+        ),
+    )
+}
+
 #[test]
 fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation() {
     let dir_path = std::env::temp_dir().join(format!("arb_t4_vs_test_{}", Uuid::new_v4()));
@@ -1305,10 +1399,9 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
 
     // 生成真实多档 L2 JSONL 分片：跨 45 天（900 帧 × 4_320_000ms），含高/中/低波动分布，使各折夏普位于有限非截断区间且 IS/OOS 排序一致
     let t_start = now_ms - 46 * 86_400_000i64;
-    let mut jsonl = String::new();
+    let mut paired_frames = Vec::with_capacity(900);
     for i in 0..900i64 {
         let fold_idx = i / 180;
-        // 含不同幅度的正收益样本，使每折夏普处于有限区间且随时间略有上升（IS/OOS 排名一致）
         let spread_offset = match i % 5 {
             0 => dec!(0.14) + Decimal::from(fold_idx) * dec!(0.02),
             1 => dec!(0.22) + Decimal::from(fold_idx) * dec!(0.03),
@@ -1316,28 +1409,21 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             3 => dec!(0.85) + Decimal::from(fold_idx) * dec!(0.08),
             _ => dec!(1.40) + Decimal::from(fold_idx) * dec!(0.12),
         };
-        let tick = arb_strategy::backtest::HistoricalMarketTick {
-            timestamp_ms: t_start + i * 4_320_000,
-            symbol: "SOL/USDT".to_string(),
-            buy_exchange: ExchangeId::Okx,
-            buy_instrument: InstrumentType::Spot,
-            buy_bid: dec!(99.98),
-            buy_ask: dec!(100.00),
-            sell_exchange: ExchangeId::Binance,
-            sell_instrument: InstrumentType::Spot,
-            sell_bid: dec!(100.00) + spread_offset,
-            sell_ask: dec!(100.02) + spread_offset,
-            ..Default::default()
-        }
-        .with_explicit_five_level_l2();
-        jsonl.push_str(&serde_json::to_string(&tick).unwrap());
-        jsonl.push('\n');
+        paired_frames.push(build_test_live_ws_pair(
+            (i + 1) as u64,
+            t_start + i * 4_320_000,
+            "SOL/USDT",
+            dec!(99.98),
+            dec!(100.00),
+            dec!(100.00) + spread_offset,
+            dec!(100.02) + spread_offset,
+        ));
     }
-    std::fs::write(ds_dir.join("shard_001.jsonl"), jsonl).expect("write RawL2 shard");
+    let _ = ds_dir;
 
     let saved_report_sha: String;
 
-    // 1. 首次启动：登记经验成本表 -> 服务端受控执行 RawL2 验证并签发不可伪造 HMAC 封条 -> 登记模型 -> 绑定实例
+    // 1. 首次启动：登记经验成本表 -> 服务端受控采集并封签 RawL2 -> 执行验证并签发 HMAC 封条 -> 登记模型 -> 绑定实例
     {
         let cfg = SystemConfig::paper_sandbox_default();
         let engine = ArbitrageEngine::new_with_persistence(
@@ -1347,6 +1433,16 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
         engine
             .rule_engine
             .set_raw_l2_datasets_root(datasets_root.clone());
+        engine
+            .rule_engine
+            .ingest_live_ws_raw_l2_dataset(
+                "sol_spatial_l2_v1",
+                "sess-t4-001",
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                &paired_frames,
+                now_ms,
+            )
+            .expect("ingest sol_spatial_l2_v1");
 
         let mut inst = StrategyInstance::default();
         inst.instance_id = "live-t4-spatial-01".into();
@@ -1601,6 +1697,10 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             model_id: "forged-model".into(),
             model_hash: "sha256:forged_model".into(),
             algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+            strategy_code_sha256: String::new(),
+            strategy_params_hash: String::new(),
+            strategy_config_hash: String::new(),
+            runtime_strategy_cfg_sha256: String::new(),
             cost_model_version: cost_ver.into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: arb_types::DataFidelity::RawL2,
@@ -1638,6 +1738,10 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             model_id: "spatial-v1".into(),
             model_hash: model_hash.into(),
             algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+            strategy_code_sha256: String::new(),
+            strategy_params_hash: String::new(),
+            strategy_config_hash: String::new(),
+            runtime_strategy_cfg_sha256: String::new(),
             cost_model_version: cost_ver.into(),
             cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
             data_fidelity: arb_types::DataFidelity::RawL2,
@@ -1719,6 +1823,7 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
     }
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
 
 #[test]
 fn t5_zero_legacy_source_tree_gate() {
@@ -1805,32 +1910,24 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
     let total_ticks = 600usize;
     // 50 天总跨度，扣除首折训练期与 20% final holdout 后 OOS 跨度严格 >= 28 天
     let step_ms = 50 * 86_400_000i64 / (total_ticks as i64);
-    let mut jsonl = String::new();
+    let mut paired_frames = Vec::with_capacity(total_ticks);
     for i in 0..total_ticks {
-        // 按 30 帧平滑切换两个信号强度分桶（~1.40% 与 ~1.70%），避免相邻帧剧烈跳价放大先验逆向滑点
         let sell_bid = if (i / 30) % 2 == 0 {
             dec!(101.40)
         } else {
             dec!(101.70)
         };
-        let tick = arb_strategy::backtest::HistoricalMarketTick {
-            timestamp_ms: start_ms + (i as i64) * step_ms,
-            symbol: "SOL/USDT".into(),
-            buy_exchange: ExchangeId::Okx,
-            buy_instrument: InstrumentType::Spot,
-            buy_bid: dec!(99.98),
-            buy_ask: dec!(100.00),
-            sell_exchange: ExchangeId::Binance,
-            sell_instrument: InstrumentType::Spot,
+        paired_frames.push(build_test_live_ws_pair(
+            (i + 1) as u64,
+            start_ms + (i as i64) * step_ms,
+            "SOL/USDT",
+            dec!(99.98),
+            dec!(100.00),
             sell_bid,
-            sell_ask: sell_bid + dec!(0.02),
-            ..Default::default()
-        }
-        .with_explicit_five_level_l2();
-        jsonl.push_str(&serde_json::to_string(&tick).unwrap());
-        jsonl.push('\n');
+            sell_bid + dec!(0.02),
+        ));
     }
-    std::fs::write(ds_dir.join("part-000.jsonl"), jsonl).expect("write raw l2 shard");
+    let _ = ds_dir;
 
     let now_ms = start_ms + 52 * 86_400_000;
     let cfg = SystemConfig::paper_sandbox_default();
@@ -1839,8 +1936,16 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         Some(dir_path.as_path()),
     );
     engine.rule_engine.set_raw_l2_datasets_root(datasets_root);
-
-    // 1. 零成交冷启动态：拒绝低于 1.5x 乘数或超过 7 天 TTL 的先验请求
+    engine
+        .rule_engine
+        .ingest_live_ws_raw_l2_dataset(
+            "sol_canary_prior_v1",
+            "sess-p0b-001",
+            "live_ws_l2://okx+binance/sol_usdt_depth5",
+            &paired_frames,
+            now_ms,
+        )
+        .expect("ingest sol_canary_prior_v1");
     assert!(
         engine
             .rule_engine
@@ -1973,6 +2078,10 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         model_id: "spatial-prior-v1".into(),
         model_hash: "sha256:prior_model_01".into(),
         algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+        strategy_code_sha256: String::new(),
+        strategy_params_hash: String::new(),
+        strategy_config_hash: String::new(),
+        runtime_strategy_cfg_sha256: String::new(),
         cost_model_version: "prior_sol_v1".into(),
         cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest, // 故意伪造，服务端必须覆写为 ConservativePublicPrior
         data_fidelity: arb_types::DataFidelity::RawL2,
@@ -2187,6 +2296,14 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         fx_rates_valid: true,
         active_regime: arb_types::classify_live_book_regime(&books),
         expected_snapshot_hash: Some(arb_types::compute_opportunity_snapshot_hash(&opp, &books)),
+        active_strategy_code_sha256: Some(arb_strategy::strategy_code_fingerprint(
+            arb_types::AlgorithmId::SpatialTakerTaker,
+        )),
+        active_runtime_strategy_cfg_sha256: Some(
+            engine
+                .rule_engine
+                .current_runtime_strategy_cfg_sha256(arb_types::AlgorithmId::SpatialTakerTaker),
+        ),
     };
     assert!(arb_types::entry_admission(&opp, now_ms, &canary_lease, &vs, &health).is_ok());
     // 即使强行携带该 EdgeEstimate 切换到 ProductionLive 租约，entry_admission 仍硬性拒绝 StageNotPermitted
@@ -2298,6 +2415,10 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
                 model_id: "spatial-live-v1".into(),
                 model_hash: "sha256:live_model_01".into(),
                 algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                strategy_code_sha256: String::new(),
+                strategy_params_hash: String::new(),
+                strategy_config_hash: String::new(),
+                runtime_strategy_cfg_sha256: String::new(),
                 cost_model_version: "live_harvest_sol_v1".into(),
                 cost_table_origin: arb_types::CostTableOrigin::LiveExecutionHarvest,
                 data_fidelity: arb_types::DataFidelity::RawL2,
@@ -2337,6 +2458,7 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
 
 #[test]
 fn seal_key_corruption_or_decrypt_failure_fails_closed_without_overwriting_db() {
@@ -2414,6 +2536,7 @@ fn seal_key_corruption_or_decrypt_failure_fails_closed_without_overwriting_db() 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
 
+
 #[test]
 fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key_or_tampered_db_records()
 {
@@ -2432,7 +2555,7 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
         } else {
             dec!(101.70)
         };
-        let tick = arb_strategy::backtest::HistoricalMarketTick {
+        let mut tick = arb_strategy::backtest::HistoricalMarketTick {
             timestamp_ms: start_ms + (i as i64) * step_ms,
             symbol: "SOL/USDT".into(),
             buy_exchange: ExchangeId::Okx,
@@ -2444,8 +2567,35 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
             sell_bid,
             sell_ask: sell_bid + dec!(0.02),
             ..Default::default()
-        }
-        .with_explicit_five_level_l2();
+        };
+        tick.buy_bids_l2 = vec![
+            arb_types::PriceLevel::new(tick.buy_bid, dec!(108.4)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.01), dec!(92.6)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.02), dec!(115.2)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.04), dec!(84.8)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.07), dec!(121.0)),
+        ];
+        tick.buy_asks_l2 = vec![
+            arb_types::PriceLevel::new(tick.buy_ask, dec!(104.1)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.01), dec!(96.9)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.02), dec!(118.0)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.04), dec!(88.5)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.07), dec!(112.5)),
+        ];
+        tick.sell_bids_l2 = vec![
+            arb_types::PriceLevel::new(tick.sell_bid, dec!(111.3)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.01), dec!(89.7)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.02), dec!(119.0)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.04), dec!(86.2)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.07), dec!(114.8)),
+        ];
+        tick.sell_asks_l2 = vec![
+            arb_types::PriceLevel::new(tick.sell_ask, dec!(102.6)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.01), dec!(98.4)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.02), dec!(121.0)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.04), dec!(87.1)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.07), dec!(110.9)),
+        ];
         jsonl.push_str(&serde_json::to_string(&tick).unwrap());
         jsonl.push('\n');
     }
@@ -2567,6 +2717,30 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
             Some(dir_path.as_path()),
         );
         engine.rule_engine.set_raw_l2_datasets_root(datasets_root);
+        let paired_frames: Vec<_> = (0..600usize)
+            .map(|i| {
+                let sell_bid = if (i / 30) % 2 == 0 { dec!(101.40) } else { dec!(101.70) };
+                build_test_live_ws_pair(
+                    (i + 1) as u64,
+                    start_ms + (i as i64) * step_ms,
+                    "SOL/USDT",
+                    dec!(99.98),
+                    dec!(100.00),
+                    sell_bid,
+                    sell_bid + dec!(0.02),
+                )
+            })
+            .collect();
+        engine
+            .rule_engine
+            .ingest_live_ws_raw_l2_dataset(
+                "sol_reload_v1",
+                "sess-reload-001",
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                &paired_frames,
+                now_ms,
+            )
+            .expect("ingest sol_reload_v1");
         let prior_ttl = now_ms + 3 * 86_400_000;
         saved_cost_table = engine
             .rule_engine
@@ -2608,6 +2782,10 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
                     model_id: "reload-m1".into(),
                     model_hash: model_hash.into(),
                     algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    strategy_code_sha256: String::new(),
+                    strategy_params_hash: String::new(),
+                    strategy_config_hash: String::new(),
+                    runtime_strategy_cfg_sha256: String::new(),
                     cost_model_version: cost_ver.into(),
                     cost_table_origin: arb_types::CostTableOrigin::ConservativePublicPrior,
                     data_fidelity: arb_types::DataFidelity::RawL2,
@@ -2686,6 +2864,13 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
             fx_rates_valid: true,
             active_regime: arb_types::classify_live_book_regime(&books),
             expected_snapshot_hash: Some(arb_types::compute_opportunity_snapshot_hash(&opp, &books)),
+            active_strategy_code_sha256: Some(arb_strategy::strategy_code_fingerprint(
+                arb_types::AlgorithmId::SpatialTakerTaker,
+            )),
+            active_runtime_strategy_cfg_sha256: Some(
+                cfg.strategies
+                    .runtime_decision_fingerprint(arb_types::AlgorithmId::SpatialTakerTaker),
+            ),
         };
         assert!(arb_types::entry_admission(&opp, now_ms, &lease, &vs, &health).is_ok());
     }
@@ -2738,6 +2923,13 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
             fx_rates_valid: true,
             active_regime: arb_types::classify_live_book_regime(&books),
             expected_snapshot_hash: Some(arb_types::compute_opportunity_snapshot_hash(&opp, &books)),
+            active_strategy_code_sha256: Some(arb_strategy::strategy_code_fingerprint(
+                arb_types::AlgorithmId::SpatialTakerTaker,
+            )),
+            active_runtime_strategy_cfg_sha256: Some(
+                cfg.strategies
+                    .runtime_decision_fingerprint(arb_types::AlgorithmId::SpatialTakerTaker),
+            ),
         };
         assert_eq!(
             arb_types::entry_admission(&opp, now_ms, &lease, &vs, &health),
@@ -2809,4 +3001,1817 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
     }
 
     let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+
+#[test]
+fn audit_20261222_negative_regressions_block_fake_l2_kline_bypass_and_anti_gaming_floors() {
+    let dir_path = std::env::temp_dir().join(format!("arb_audit_neg_{}", Uuid::new_v4()));
+    let datasets_root = dir_path.join("raw_l2_datasets");
+    let ds_dir = datasets_root.join("unsealed_ds");
+    std::fs::create_dir_all(&ds_dir).expect("create unsealed dir");
+    let now_ms = 1_780_000_000_000i64;
+    let tick = arb_strategy::backtest::HistoricalMarketTick {
+        timestamp_ms: now_ms,
+        symbol: "SOL/USDT".into(),
+        buy_exchange: ExchangeId::Okx,
+        buy_instrument: InstrumentType::Spot,
+        buy_bid: dec!(99.98),
+        buy_ask: dec!(100.00),
+        sell_exchange: ExchangeId::Binance,
+        sell_instrument: InstrumentType::Spot,
+        sell_bid: dec!(100.50),
+        sell_ask: dec!(100.52),
+        ..Default::default()
+    }
+    .with_explicit_five_level_l2();
+    std::fs::write(
+        ds_dir.join("part-000.jsonl"),
+        format!("{}\n", serde_json::to_string(&tick).unwrap()),
+    )
+    .expect("write shard");
+
+    let cfg = SystemConfig::paper_sandbox_default();
+    let engine = ArbitrageEngine::new_with_persistence(
+        ConfigManager::new_in_memory(cfg.clone()),
+        Some(dir_path.as_path()),
+    );
+    engine.rule_engine.set_raw_l2_datasets_root(datasets_root.clone());
+
+    // B-01: Missing dataset_meta.json MUST fail closed (never default to RawL2)
+    let err = engine
+        .rule_engine
+        .bootstrap_public_prior_cost_table(
+            arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                version: "prior_unsealed".into(),
+                dataset_name: "unsealed_ds".into(),
+                valid_until_ms: now_ms + 86_400_000,
+                conservative_multiplier: dec!(1.5),
+            },
+            &cfg,
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("missing sealed dataset_meta.json"));
+
+    // B-01: Even if sealed by server as VerifiedExchangeArchive, cost/validation sealing MUST reject it
+    engine
+        .rule_engine
+        .seal_controlled_dataset_manifest(
+            "unsealed_ds",
+            arb_types::DataFidelity::VerifiedExchangeArchive,
+            "synthetic_archive",
+            now_ms,
+        )
+        .expect("seal archive meta");
+    let err_arch = engine
+        .rule_engine
+        .bootstrap_public_prior_cost_table(
+            arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                version: "prior_arch".into(),
+                dataset_name: "unsealed_ds".into(),
+                valid_until_ms: now_ms + 86_400_000,
+                conservative_multiplier: dec!(1.5),
+            },
+            &cfg,
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(err_arch.to_string().contains("non-RawL2"));
+
+    // B-01: Free-text / non-live_ws_l2 source_origin MUST be rejected for RawL2
+    let bad_src_err = engine
+        .rule_engine
+        .seal_controlled_dataset_manifest(
+            "unsealed_ds",
+            arb_types::DataFidelity::RawL2,
+            "recorded_live_l2_ws",
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(bad_src_err.to_string().contains("live_ws_l2://"));
+
+    // B-01: synthetic_l2=true (with_explicit_five_level_l2) MUST be rejected when sealing as RawL2
+    let syn_err = engine
+        .rule_engine
+        .seal_controlled_dataset_manifest(
+            "unsealed_ds",
+            arb_types::DataFidelity::RawL2,
+            "live_ws_l2://okx+binance/sol_usdt_depth5",
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(syn_err.to_string().contains("synthetic_l2=true"));
+
+    // B-01: Stripping synthetic_l2=false from JSON still fails structural uniform BBO-subdivided ladder check
+    let mut stripped_json = serde_json::to_value(&tick).unwrap();
+    stripped_json["synthetic_l2"] = serde_json::json!(false);
+    let stripped_dir = datasets_root.join("stripped_synthetic_ds");
+    std::fs::create_dir_all(&stripped_dir).unwrap();
+    std::fs::write(
+        stripped_dir.join("part-000.jsonl"),
+        format!("{}\n", serde_json::to_string(&stripped_json).unwrap()),
+    )
+    .unwrap();
+    let stripped_err = engine
+        .rule_engine
+        .seal_controlled_dataset_manifest(
+            "stripped_synthetic_ds",
+            arb_types::DataFidelity::RawL2,
+            "live_ws_l2://okx+binance/sol_usdt_depth5",
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(stripped_err.to_string().contains("uniform BBO-subdivided synthetic L2 ladder"));
+
+    // B-01: Hand-crafted non-uniform 5-level ladder without server live-WS provenance chain MUST be rejected
+    let mut forged_tick = tick.clone();
+    forged_tick.synthetic_l2 = false;
+    forged_tick.raw_l2_provenance = None;
+    forged_tick.buy_bids_l2 = vec![
+        arb_types::PriceLevel::new(forged_tick.buy_bid, dec!(108.4)),
+        arb_types::PriceLevel::new(forged_tick.buy_bid - dec!(0.01), dec!(92.6)),
+        arb_types::PriceLevel::new(forged_tick.buy_bid - dec!(0.02), dec!(115.2)),
+        arb_types::PriceLevel::new(forged_tick.buy_bid - dec!(0.04), dec!(84.8)),
+        arb_types::PriceLevel::new(forged_tick.buy_bid - dec!(0.07), dec!(121.0)),
+    ];
+    forged_tick.buy_asks_l2 = vec![
+        arb_types::PriceLevel::new(forged_tick.buy_ask, dec!(104.1)),
+        arb_types::PriceLevel::new(forged_tick.buy_ask + dec!(0.01), dec!(96.9)),
+        arb_types::PriceLevel::new(forged_tick.buy_ask + dec!(0.02), dec!(118.0)),
+        arb_types::PriceLevel::new(forged_tick.buy_ask + dec!(0.04), dec!(88.5)),
+        arb_types::PriceLevel::new(forged_tick.buy_ask + dec!(0.07), dec!(112.5)),
+    ];
+    forged_tick.sell_bids_l2 = vec![
+        arb_types::PriceLevel::new(forged_tick.sell_bid, dec!(111.3)),
+        arb_types::PriceLevel::new(forged_tick.sell_bid - dec!(0.01), dec!(89.7)),
+        arb_types::PriceLevel::new(forged_tick.sell_bid - dec!(0.02), dec!(119.0)),
+        arb_types::PriceLevel::new(forged_tick.sell_bid - dec!(0.04), dec!(86.2)),
+        arb_types::PriceLevel::new(forged_tick.sell_bid - dec!(0.07), dec!(114.8)),
+    ];
+    forged_tick.sell_asks_l2 = vec![
+        arb_types::PriceLevel::new(forged_tick.sell_ask, dec!(102.6)),
+        arb_types::PriceLevel::new(forged_tick.sell_ask + dec!(0.01), dec!(98.4)),
+        arb_types::PriceLevel::new(forged_tick.sell_ask + dec!(0.02), dec!(121.0)),
+        arb_types::PriceLevel::new(forged_tick.sell_ask + dec!(0.04), dec!(87.1)),
+        arb_types::PriceLevel::new(forged_tick.sell_ask + dec!(0.07), dec!(110.9)),
+    ];
+    let forged_dir = datasets_root.join("forged_non_uniform_ds");
+    std::fs::create_dir_all(&forged_dir).unwrap();
+    std::fs::write(
+        forged_dir.join("part-000.jsonl"),
+        format!("{}\n", serde_json::to_string(&forged_tick).unwrap()),
+    )
+    .unwrap();
+    let forged_err = engine
+        .rule_engine
+        .seal_controlled_dataset_manifest(
+            "forged_non_uniform_ds",
+            arb_types::DataFidelity::RawL2,
+            "live_ws_l2://okx+binance/sol_usdt_depth5",
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(forged_err.to_string().contains("missing per-tick raw_l2_provenance"));
+
+    // B-02/B-03: Cross-module exclusivity blocks sharing (account_id, symbol) with main OMS
+    let mut oms_inst = StrategyInstance::default();
+    oms_inst.instance_id = "oms-btc-live".into();
+    oms_inst.stage = InstanceLifecycleStage::CanaryLive;
+    oms_inst.enabled = true;
+    oms_inst.account_ids = vec!["bn-main".into()];
+    oms_inst.symbols = vec!["BTC/USDT".into()];
+    engine.rule_engine.upsert_instance(oms_inst);
+    let mut conflict_inst = StrategyInstance::default();
+    conflict_inst.instance_id = "oms-btc-live-dup".into();
+    conflict_inst.stage = InstanceLifecycleStage::CanaryLive;
+    conflict_inst.enabled = true;
+    conflict_inst.account_ids = vec!["bn-main".into()];
+    conflict_inst.symbols = vec!["BTC/USDT".into()];
+    assert!(engine.validate_live_instance_exclusivity(&conflict_inst).is_err());
+    assert!(engine
+        .validate_account_symbol_exclusivity("bn-main", ExchangeId::Binance, &["BTC/USDT".into()], None)
+        .is_err());
+
+    // P1-1: ScreeningRunConfig anti-gaming floors clamp 0 fee/slippage back up
+    let mut lab_cfg = arb_strategy::screening_lab::ScreeningRunConfig {
+        taker_fee_bps: Decimal::ZERO,
+        maker_fee_bps: Decimal::ZERO,
+        slippage_bps: Decimal::ZERO,
+        ..Default::default()
+    };
+    lab_cfg.enforce_anti_gaming_floors();
+    assert!(lab_cfg.taker_fee_bps >= dec!(5.0));
+    assert!(lab_cfg.maker_fee_bps >= dec!(2.0));
+    assert!(lab_cfg.slippage_bps >= dec!(2.0));
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+
+#[test]
+fn audit_20261222_selective_revocation_config_drift_and_records_isolation() {
+    use arb_strategy::screening_lab::{
+        verified_24_paper_trial_specs, KlineExecutionMode, KlineTrialLedgerState,
+        TrialTradeRecord, TrialVirtualPosition,
+    };
+
+    let dir_path = std::env::temp_dir().join(format!("arb_audit_sel_rev_{}", Uuid::new_v4()));
+    let datasets_root = dir_path.join("raw_l2_datasets");
+    let ds_dir = datasets_root.join("sol_sel_rev_v1");
+    std::fs::create_dir_all(&ds_dir).expect("create dataset dir");
+
+    let start_ms = 1_770_000_000_000i64;
+    let step_ms = 5_000_000i64;
+    let mut jsonl = String::new();
+    for i in 0..850usize {
+        let sell_bid = match i % 5 {
+            0 | 1 => dec!(100.70),
+            2 => dec!(101.20),
+            _ => dec!(101.70),
+        };
+        let mut tick = arb_strategy::backtest::HistoricalMarketTick {
+            timestamp_ms: start_ms + (i as i64) * step_ms,
+            symbol: "SOL/USDT".into(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(99.98),
+            buy_ask: dec!(100.00),
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid,
+            sell_ask: sell_bid + dec!(0.02),
+            ..Default::default()
+        };
+        tick.buy_bids_l2 = vec![
+            arb_types::PriceLevel::new(tick.buy_bid, dec!(108.4)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.01), dec!(92.6)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.02), dec!(115.2)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.04), dec!(84.8)),
+            arb_types::PriceLevel::new(tick.buy_bid - dec!(0.07), dec!(121.0)),
+        ];
+        tick.buy_asks_l2 = vec![
+            arb_types::PriceLevel::new(tick.buy_ask, dec!(104.1)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.01), dec!(96.9)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.02), dec!(118.0)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.04), dec!(88.5)),
+            arb_types::PriceLevel::new(tick.buy_ask + dec!(0.07), dec!(112.5)),
+        ];
+        tick.sell_bids_l2 = vec![
+            arb_types::PriceLevel::new(tick.sell_bid, dec!(111.3)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.01), dec!(89.7)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.02), dec!(119.0)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.04), dec!(86.2)),
+            arb_types::PriceLevel::new(tick.sell_bid - dec!(0.07), dec!(114.8)),
+        ];
+        tick.sell_asks_l2 = vec![
+            arb_types::PriceLevel::new(tick.sell_ask, dec!(102.6)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.01), dec!(98.4)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.02), dec!(121.0)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.04), dec!(87.1)),
+            arb_types::PriceLevel::new(tick.sell_ask + dec!(0.07), dec!(110.9)),
+        ];
+        jsonl.push_str(&serde_json::to_string(&tick).unwrap());
+        jsonl.push('\n');
+    }
+    std::fs::write(ds_dir.join("part-000.jsonl"), jsonl).expect("write shard");
+
+    let now_ms = start_ms + 52 * 86_400_000;
+    let valid_model_hash = "sha256:valid_new_raw_l2";
+    let legacy_model_hash = "sha256:legacy_archive_m1";
+    let cost_ver = "prior_sel_rev_v1";
+    let report_id = "rep-sel-rev-01";
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = arb_config::ExecutionMode::Live;
+
+    // 1. 正常登记一个有效 RawL2 模型 + 实例，并直接注入一条历史 VerifiedExchangeArchive 旧模型 + 实例
+    let valid_model = {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        engine.rule_engine.set_raw_l2_datasets_root(datasets_root.clone());
+        let paired_frames: Vec<_> = (0..850usize)
+            .map(|i| {
+                let sell_bid = match i % 5 {
+                    0 | 1 => dec!(100.70),
+                    2 => dec!(101.20),
+                    _ => dec!(101.70),
+                };
+                build_test_live_ws_pair(
+                    (i + 1) as u64,
+                    start_ms + (i as i64) * step_ms,
+                    "SOL/USDT",
+                    dec!(99.98),
+                    dec!(100.00),
+                    sell_bid,
+                    sell_bid + dec!(0.02),
+                )
+            })
+            .collect();
+        engine
+            .rule_engine
+            .ingest_live_ws_raw_l2_dataset(
+                "sol_sel_rev_v1",
+                "sess-sel-rev-001",
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                &paired_frames,
+                now_ms,
+            )
+            .expect("ingest sol_sel_rev_v1");
+
+        // 篡改副本数据集的 dataset_meta.json manifest hash 必被 Fail-Closed 拒绝
+        let tampered_dir = datasets_root.join("sol_tampered_meta_v1");
+        std::fs::create_dir_all(&tampered_dir).unwrap();
+        std::fs::copy(ds_dir.join("part-000.jsonl"), tampered_dir.join("part-000.jsonl")).unwrap();
+        let mut meta_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(ds_dir.join("dataset_meta.json")).unwrap()).unwrap();
+        meta_val["dataset_name"] = serde_json::json!("sol_tampered_meta_v1");
+        meta_val["dataset_manifest_sha256"] = serde_json::json!(
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        );
+        std::fs::write(
+            tampered_dir.join("dataset_meta.json"),
+            serde_json::to_vec_pretty(&meta_val).unwrap(),
+        )
+        .unwrap();
+        assert!(engine
+            .rule_engine
+            .bootstrap_public_prior_cost_table(
+                arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                    version: "prior_bad_meta".into(),
+                    dataset_name: "sol_tampered_meta_v1".into(),
+                    valid_until_ms: now_ms + 3 * 86_400_000,
+                    conservative_multiplier: dec!(1.5),
+                },
+                &cfg,
+                now_ms,
+            )
+            .is_err());
+
+        let prior_ttl = now_ms + 3 * 86_400_000;
+        engine
+            .rule_engine
+            .bootstrap_public_prior_cost_table(
+                arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                    version: cost_ver.into(),
+                    dataset_name: "sol_sel_rev_v1".into(),
+                    valid_until_ms: prior_ttl,
+                    conservative_multiplier: dec!(1.5),
+                },
+                &cfg,
+                now_ms,
+            )
+            .expect("bootstrap prior");
+        let rep = engine
+            .rule_engine
+            .execute_and_seal_validation_run(
+                arb_control_plane::rules::ExecuteValidationRunRequest {
+                    report_id: report_id.into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    cost_model_version: cost_ver.into(),
+                    dataset_name: "sol_sel_rev_v1".into(),
+                    symbol: "SOL/USDT".into(),
+                    initial_capital_usd: dec!(10_000),
+                    order_notional_usd: dec!(100),
+                    min_net_spread_bps: dec!(5),
+                    network_latency_ms: 0,
+                    folds: 4,
+                    purge_ms: 0,
+                    holdout_fraction: 0.20,
+                },
+                now_ms,
+            )
+            .expect("seal report");
+        let valid_model = engine
+            .rule_engine
+            .register_validation_model(
+                arb_types::ApprovedModelRecord {
+                    model_id: "valid-raw-l2".into(),
+                    model_hash: valid_model_hash.into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    strategy_code_sha256: String::new(),
+                    strategy_params_hash: String::new(),
+                    strategy_config_hash: String::new(),
+                    runtime_strategy_cfg_sha256: String::new(),
+                    cost_model_version: cost_ver.into(),
+                    cost_table_origin: arb_types::CostTableOrigin::ConservativePublicPrior,
+                    data_fidelity: arb_types::DataFidelity::RawL2,
+                    valid_until_ms: prior_ttl,
+                    min_sample_n: 100,
+                    min_independent_clusters: 30,
+                    allowed_regimes: Vec::new(),
+                    allowed_symbols: Vec::new(),
+                    allowed_venues: Vec::new(),
+                    validation_report_id: Some(report_id.into()),
+                    validation_report_sha256: Some(rep.report_sha256),
+                    oos_start_ms: 0,
+                    oos_end_ms: 0,
+                    revoked: false,
+                    min_notional_usd: dec!(10),
+                    max_notional_usd: dec!(250),
+                    horizon_ms: 60_000,
+                    oos_mean_gross_bps: Decimal::ZERO,
+                    oos_lower_gross_bps: Decimal::ZERO,
+                    oos_p_win: Decimal::ZERO,
+                    sample_n: 0,
+                    independent_clusters: 0,
+                    calibration_bins: Vec::new(),
+                },
+                now_ms,
+            )
+            .expect("register valid model");
+
+        let mut inst_valid = StrategyInstance::default();
+        inst_valid.instance_id = "inst-valid".into();
+        inst_valid.archetype = StrategyArchetype::SpatialTakerTaker;
+        inst_valid.stage = InstanceLifecycleStage::CanaryLive;
+        inst_valid.enabled = true;
+        inst_valid.pause_new_orders = false;
+        inst_valid.order_notional_usd = dec!(100);
+        inst_valid.min_net_spread_bps = dec!(5);
+        inst_valid.symbols = vec!["SOL/USDT".into()];
+        engine.rule_engine.upsert_instance(inst_valid);
+        engine
+            .rule_engine
+            .bind_instance_calibration("inst-valid", valid_model_hash, cost_ver, now_ms)
+            .expect("bind valid");
+
+        // 先写入未暂停的历史实例，待 engine 释放 redb 文件锁后再直接向底层库注入旧模型与历史 K 线账本
+        let mut inst_legacy = StrategyInstance::default();
+        inst_legacy.instance_id = "inst-legacy".into();
+        inst_legacy.archetype = StrategyArchetype::SpatialTakerTaker;
+        inst_legacy.stage = InstanceLifecycleStage::CanaryLive;
+        inst_legacy.enabled = true;
+        inst_legacy.pause_new_orders = false;
+        inst_legacy.approved_model_hash = Some(legacy_model_hash.into());
+        inst_legacy.approved_cost_model_version = Some(cost_ver.into());
+        engine.rule_engine.upsert_instance(inst_legacy);
+
+        valid_model
+    };
+
+    // engine 已释放 redb 独占锁后，直接注入历史 VerifiedExchangeArchive 模型与 K 线账本
+    {
+        let mut legacy_model = valid_model;
+        legacy_model.model_id = "legacy-archive".into();
+        legacy_model.model_hash = legacy_model_hash.into();
+        legacy_model.data_fidelity = arb_types::DataFidelity::VerifiedExchangeArchive;
+        legacy_model.revoked = false;
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        rel_store
+            .insert_validation_model(&legacy_model)
+            .expect("inject legacy archive model");
+
+        // 注入历史 Live K 线账本（enabled=true）与带持仓/成交的 Paper 账本
+        let cand = verified_24_paper_trial_specs().into_iter().next().unwrap().0;
+        let mut live_kline = KlineTrialLedgerState::new_paper_ledger(
+            cand.clone(),
+            "live",
+            ExchangeId::Binance,
+            now_ms,
+        );
+        live_kline.strategy_id = "live::bn-main::ETH_1h_st_half_193".into();
+        live_kline.execution_mode = KlineExecutionMode::Live;
+        live_kline.enabled = true;
+        live_kline.pause_new_orders = false;
+        live_kline.account_id = Some("bn-main".into());
+        rel_store.upsert_kline_trial_ledger(&live_kline).unwrap();
+
+        let mut paper_kline = KlineTrialLedgerState::new_paper_ledger(
+            cand,
+            "preliminary_tier_a",
+            ExchangeId::Binance,
+            now_ms,
+        );
+        paper_kline.positions.push(TrialVirtualPosition {
+            symbol: "ETH/USDT".into(),
+            direction: 1,
+            quantity: dec!(0.1),
+            entry_price: dec!(3000),
+            last_price: dec!(3010),
+            notional_usd: dec!(300),
+            stop_price: None,
+            take_profit_price: None,
+            trailing_atr_mult: None,
+            entry_atr: dec!(10),
+            peak_fav_price: dec!(3010),
+            opened_at_ms: now_ms,
+            opened_bar_close_ms: now_ms,
+            ladder_filled_rungs: 1,
+            ladder_pending: Vec::new(),
+            unrealized_pnl_usd: dec!(1),
+        });
+        paper_kline.recent_trades.push(TrialTradeRecord {
+            trade_id: "paper-leak-check".into(),
+            symbol: "ETH/USDT".into(),
+            direction: 1,
+            entry_price: dec!(3000),
+            exit_price: dec!(3010),
+            quantity: dec!(0.1),
+            notional_usd: dec!(300),
+            gross_pnl_usd: dec!(1),
+            fee_usd: dec!(0.15),
+            net_pnl_usd: dec!(0.85),
+            opened_at_ms: now_ms,
+            closed_at_ms: now_ms + 1_000,
+            exit_reason: "tp".into(),
+            exchange_order_id: None,
+        });
+        rel_store.upsert_kline_trial_ledger(&paper_kline).unwrap();
+    }
+
+    // 2. 同配置冷重启：旧 archive 模型必被自动撤销且 inst-legacy 必暂停；有效新 RawL2 模型与 inst-valid 存活！
+    {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        let vs = engine.rule_engine.validation_store_snapshot();
+        assert!(vs.get_model(valid_model_hash).is_some(), "valid RawL2 model MUST survive");
+        assert!(vs.get_model(legacy_model_hash).is_none(), "legacy archive model MUST be excluded");
+        assert!(engine.rule_engine.get_instance("inst-legacy").unwrap().pause_new_orders);
+        assert!(!engine.rule_engine.get_instance("inst-valid").unwrap().pause_new_orders);
+
+        // 历史 Live K 线账本必冻结为停用+只平不开，启用与旁路平仓均拒绝
+        let lk = engine
+            .kline_trials
+            .get_ledger("live::bn-main::ETH_1h_st_half_193")
+            .expect("historical live kline loaded");
+        assert!(!lk.enabled && lk.pause_new_orders);
+        assert!(engine
+            .kline_trials
+            .toggle_trial("live::bn-main::ETH_1h_st_half_193", true, false, false)
+            .is_err());
+
+        // 主 strategy_records 绝不泄漏模拟或历史 K 线虚拟记录
+        let rec = engine.strategy_records_bounded(Some(100));
+        assert!(rec["positions"].as_array().unwrap().is_empty());
+        assert!(rec["orders"].as_array().unwrap().is_empty());
+        assert!(rec["trades"].as_array().unwrap().is_empty());
+        assert!(rec["history"].as_array().unwrap().is_empty());
+        assert!(rec["executions"].as_array().unwrap().is_empty());
+    }
+    // 待 engine 释放 redb 独占锁后，确认旧 archive 模型在库中已持久化为 revoked=true
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let db_models = rel_store.load_validation_models().unwrap();
+        let legacy_row = db_models
+            .iter()
+            .find(|m| m.model_hash == legacy_model_hash)
+            .expect("legacy row kept for audit");
+        assert!(legacy_row.revoked, "legacy archive model MUST be revoked in DB");
+    }
+
+    // 3. 修改 SystemConfig.strategies.spatial.slippage_buffer_bps 后冷重启：
+    //    原 valid 模型因 runtime_strategy_cfg_sha256 失配必被自动撤销且 inst-valid 必暂停
+    let mut drifted_cfg = cfg;
+    drifted_cfg.strategies.spatial.slippage_buffer_bps += dec!(2.5);
+    {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(drifted_cfg),
+            Some(dir_path.as_path()),
+        );
+        let vs = engine.rule_engine.validation_store_snapshot();
+        assert!(
+            vs.get_model(valid_model_hash).is_none(),
+            "runtime strategy config drift MUST invalidate old model on cold restart"
+        );
+        assert!(
+            engine.rule_engine.get_instance("inst-valid").unwrap().pause_new_orders,
+            "inst-valid MUST be auto-paused after runtime strategy config drift"
+        );
+    }
+    // 待 engine 释放 redb 独占锁后，确认配置漂移后的 valid 模型在库中也已持久化为 revoked=true
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let db_models = rel_store.load_validation_models().unwrap();
+        let valid_row = db_models
+            .iter()
+            .find(|m| m.model_hash == valid_model_hash)
+            .expect("valid row kept for audit");
+        assert!(
+            valid_row.revoked,
+            "runtime strategy config drift MUST persist revoked=true in DB"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn audit_20261222_migration_0007_and_source_code_drift_cold_restart() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    // 1. 验证 SQL 迁移 0007 覆盖成本表撤销、全部四类指纹与 K 线实盘冻结，且不改写已签封报告 payload.is_promotable
+    let sql = include_str!(
+        "../migrations/0007_v7_revoke_legacy_synthetic_models_and_disable_kline_live.sql"
+    );
+    let upper_sql = sql.to_ascii_uppercase();
+    for forbidden in ["DROP ", "TRUNCATE ", "DELETE FROM "] {
+        assert!(!upper_sql.contains(forbidden), "migration 0007 must not contain '{forbidden}'");
+    }
+    assert!(
+        !sql.contains("'{is_promotable}'"),
+        "migration 0007 MUST NOT mutate signed report payload.is_promotable (breaks canonical SHA-256)"
+    );
+    assert!(
+        sql.contains("'{revoked}'"),
+        "migration 0007 must mark revoked reports/models/costs via seal-safe payload.revoked"
+    );
+    let update_count = upper_sql.split_whitespace().filter(|w| *w == "UPDATE").count();
+    let where_count = upper_sql.split_whitespace().filter(|w| *w == "WHERE").count();
+    assert!(update_count >= 4 && where_count >= update_count, "every UPDATE in 0007 must carry a WHERE clause (update={update_count}, where={where_count})");
+    for needle in [
+        "UPDATE arb_v7_cost_models",
+        "source_dataset_fidelity",
+        "dataset_capture_chain_hmac",
+        "UPDATE arb_v7_validation_reports",
+        "UPDATE arb_v7_validation_models",
+        "UPDATE arb_v7_kline_trial_ledgers",
+        "strategy_code_sha256",
+        "strategy_params_hash",
+        "strategy_config_hash",
+        "runtime_strategy_cfg_sha256",
+    ] {
+        assert!(sql.contains(needle), "migration 0007 missing '{needle}'");
+    }
+
+    // 2. 验证旧 v2 保守先验成本表（无 RawL2 链式证明）与旧源码指纹报告在冷重启时逐条撤销且不误伤新模型
+    let dir_path = std::env::temp_dir().join(format!("arb_audit_m0007_{}", Uuid::new_v4()));
+    let datasets_root = dir_path.join("raw_l2_datasets");
+    let start_ms = 1_770_000_000_000i64;
+    let step_ms = 5_000_000i64;
+    let now_ms = start_ms + 52 * 86_400_000;
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = arb_config::ExecutionMode::Live;
+
+    let (valid_cost, valid_rep, valid_model, valid_hash) = {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        engine.rule_engine.set_raw_l2_datasets_root(datasets_root.clone());
+        let paired_frames: Vec<_> = (0..850usize)
+            .map(|i| {
+                let sell_bid = match i % 5 {
+                    0 | 1 => dec!(100.70),
+                    2 => dec!(101.20),
+                    _ => dec!(101.70),
+                };
+                build_test_live_ws_pair(
+                    (i + 1) as u64,
+                    start_ms + (i as i64) * step_ms,
+                    "SOL/USDT",
+                    dec!(99.98),
+                    dec!(100.00),
+                    sell_bid,
+                    sell_bid + dec!(0.02),
+                )
+            })
+            .collect();
+        engine
+            .rule_engine
+            .ingest_live_ws_raw_l2_dataset(
+                "sol_m0007_v1",
+                "sess-m0007-001",
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                &paired_frames,
+                now_ms,
+            )
+            .expect("ingest sol_m0007_v1");
+        let prior_ttl = now_ms + 3 * 86_400_000;
+        let valid_cost = engine
+            .rule_engine
+            .bootstrap_public_prior_cost_table(
+                arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                    version: "prior_m0007_valid".into(),
+                    dataset_name: "sol_m0007_v1".into(),
+                    valid_until_ms: prior_ttl,
+                    conservative_multiplier: dec!(1.5),
+                },
+                &cfg,
+                now_ms,
+            )
+            .expect("bootstrap valid prior");
+        let valid_rep = engine
+            .rule_engine
+            .execute_and_seal_validation_run(
+                arb_control_plane::rules::ExecuteValidationRunRequest {
+                    report_id: "rep-m0007-valid".into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    cost_model_version: "prior_m0007_valid".into(),
+                    dataset_name: "sol_m0007_v1".into(),
+                    symbol: "SOL/USDT".into(),
+                    initial_capital_usd: dec!(10_000),
+                    order_notional_usd: dec!(100),
+                    min_net_spread_bps: dec!(5),
+                    network_latency_ms: 0,
+                    folds: 4,
+                    purge_ms: 0,
+                    holdout_fraction: 0.20,
+                },
+                now_ms,
+            )
+            .expect("seal valid report");
+        let valid_hash = "sha256:m0007_valid_model_01";
+        let valid_model = engine
+            .rule_engine
+            .register_validation_model(
+                arb_types::ApprovedModelRecord {
+                    model_id: "m0007-valid".into(),
+                    model_hash: valid_hash.into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    strategy_code_sha256: String::new(),
+                    strategy_params_hash: String::new(),
+                    strategy_config_hash: String::new(),
+                    runtime_strategy_cfg_sha256: String::new(),
+                    cost_model_version: "prior_m0007_valid".into(),
+                    cost_table_origin: arb_types::CostTableOrigin::ConservativePublicPrior,
+                    data_fidelity: arb_types::DataFidelity::RawL2,
+                    valid_until_ms: prior_ttl,
+                    min_sample_n: 100,
+                    min_independent_clusters: 30,
+                    allowed_regimes: Vec::new(),
+                    allowed_symbols: Vec::new(),
+                    allowed_venues: Vec::new(),
+                    validation_report_id: Some("rep-m0007-valid".into()),
+                    validation_report_sha256: Some(valid_rep.report_sha256.clone()),
+                    oos_start_ms: 0,
+                    oos_end_ms: 0,
+                    revoked: false,
+                    min_notional_usd: dec!(10),
+                    max_notional_usd: dec!(250),
+                    horizon_ms: 60_000,
+                    oos_mean_gross_bps: Decimal::ZERO,
+                    oos_lower_gross_bps: Decimal::ZERO,
+                    oos_p_win: Decimal::ZERO,
+                    sample_n: 0,
+                    independent_clusters: 0,
+                    calibration_bins: Vec::new(),
+                },
+                now_ms,
+            )
+            .expect("register valid model");
+
+        let mut inst_valid = StrategyInstance::default();
+        inst_valid.instance_id = "inst-m0007-valid".into();
+        inst_valid.archetype = StrategyArchetype::SpatialTakerTaker;
+        inst_valid.stage = InstanceLifecycleStage::CanaryLive;
+        inst_valid.enabled = true;
+        inst_valid.pause_new_orders = false;
+        inst_valid.order_notional_usd = dec!(100);
+        inst_valid.min_net_spread_bps = dec!(5);
+        inst_valid.symbols = vec!["SOL/USDT".into()];
+        engine.rule_engine.upsert_instance(inst_valid);
+        engine
+            .rule_engine
+            .bind_instance_calibration("inst-m0007-valid", valid_hash, "prior_m0007_valid", now_ms)
+            .expect("bind valid");
+
+        let mut inst_old_code = StrategyInstance::default();
+        inst_old_code.instance_id = "inst-m0007-old-code".into();
+        inst_old_code.archetype = StrategyArchetype::SpatialTakerTaker;
+        inst_old_code.stage = InstanceLifecycleStage::CanaryLive;
+        inst_old_code.enabled = true;
+        inst_old_code.pause_new_orders = false;
+        inst_old_code.approved_model_hash = Some("sha256:m0007_old_code_model".into());
+        inst_old_code.approved_cost_model_version = Some("prior_m0007_valid".into());
+        engine.rule_engine.upsert_instance(inst_old_code);
+
+        (valid_cost, valid_rep, valid_model, valid_hash.to_string())
+    };
+
+    let legacy_cost_original_ttl = valid_cost.valid_until_ms;
+    // 用持久化私钥签发旧 v2 成本表 + 旧源码指纹报告与模型（模拟旧版二进制历史库记录）
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let raw_key_json = rel_store
+            .load_governance_state_json("validation_report_seal_key_enc")
+            .unwrap()
+            .expect("seal key");
+        let key_val: serde_json::Value = serde_json::from_str(&raw_key_json).unwrap();
+        let key_hex = arb_security::SecretCipher::from_env()
+            .decrypt(key_val["key_enc"].as_str().unwrap())
+            .unwrap();
+        let key_bytes = hex::decode(key_hex.trim()).unwrap();
+
+        // R5-01: 构造真实 HEAD 3269fe0 旧版 JSON 形状（不含 revoked / source_dataset_fidelity / dataset_capture_chain_hmac）
+        let mut legacy_cost = valid_cost;
+        legacy_cost.version = "prior_m0007_legacy_v2".into();
+        legacy_cost.revoked = false;
+        if let Some(ref mut p) = legacy_cost.provenance {
+            p.source_dataset_fidelity = None;
+            p.dataset_capture_chain_hmac = None;
+            p.server_seal_hmac.clear();
+        }
+        let raw_head_cost_json = serde_json::to_string(&legacy_cost).unwrap();
+        assert!(
+            !raw_head_cost_json.contains("\"revoked\"")
+                && !raw_head_cost_json.contains("source_dataset_fidelity")
+                && !raw_head_cost_json.contains("dataset_capture_chain_hmac"),
+            "HEAD legacy cost JSON must omit new fields: {raw_head_cost_json}"
+        );
+        let mut head_cost_hasher = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut head_cost_hasher, b"arb_cost_table_v3:");
+        sha2::Digest::update(&mut head_cost_hasher, raw_head_cost_json.as_bytes());
+        let head_cost_canon = format!("sha256:{}", hex::encode(sha2::Digest::finalize(head_cost_hasher)));
+        assert_eq!(
+            legacy_cost.canonical_sha256(),
+            head_cost_canon,
+            "R5-01: current canonical_sha256 MUST equal authentic HEAD canonical digest"
+        );
+        let mut mac = HmacSha256::new_from_slice(&key_bytes).unwrap();
+        mac.update(legacy_cost.legacy_v2_seal_signing_payload().as_bytes());
+        legacy_cost.provenance.as_mut().unwrap().server_seal_hmac =
+            format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        rel_store.insert_cost_model(&legacy_cost).unwrap();
+
+        // R5-02: 构造真实 HEAD 3269fe0 旧版验证报告 JSON 形状（不含四个新增指纹键与 revoked）
+        let mut head_rep_base = valid_rep.clone();
+        head_rep_base.provenance.strategy_code_sha256.clear();
+        head_rep_base.provenance.strategy_params_hash.clear();
+        head_rep_base.provenance.strategy_config_hash.clear();
+        head_rep_base.provenance.runtime_strategy_cfg_sha256.clear();
+        head_rep_base.revoked = false;
+        head_rep_base.is_promotable = true;
+        head_rep_base.report_sha256.clear();
+        head_rep_base.provenance.server_seal_hmac.clear();
+
+        let sign_head_v2_report = |report_id: &str| {
+            let mut r = head_rep_base.clone();
+            r.report_id = report_id.into();
+            let raw = serde_json::to_string(&r).unwrap();
+            for forbidden in [
+                "strategy_code_sha256",
+                "strategy_params_hash",
+                "strategy_config_hash",
+                "runtime_strategy_cfg_sha256",
+                "\"revoked\"",
+            ] {
+                assert!(
+                    !raw.contains(forbidden),
+                    "HEAD legacy report JSON must omit {forbidden}"
+                );
+            }
+            let mut h = <sha2::Sha256 as sha2::Digest>::new();
+            sha2::Digest::update(&mut h, b"arb_validation_report_v2:");
+            sha2::Digest::update(&mut h, raw.as_bytes());
+            let head_sha = format!("sha256:{}", hex::encode(sha2::Digest::finalize(h)));
+            assert_eq!(
+                r.compute_canonical_sha256(),
+                head_sha,
+                "R5-02: current compute_canonical_sha256 MUST equal authentic HEAD report SHA-256"
+            );
+            r.report_sha256 = head_sha;
+            let v2_payload = format!(
+                "arb_report_seal_v2:{}:{}:{}:{}:{}:{}",
+                r.report_id,
+                r.report_sha256,
+                r.provenance.server_run_id,
+                r.provenance.dataset_manifest_sha256,
+                r.provenance.cost_table_sha256,
+                r.provenance.executed_at_ms
+            );
+            let mut srmac = HmacSha256::new_from_slice(&key_bytes).unwrap();
+            srmac.update(v2_payload.as_bytes());
+            r.provenance.server_seal_hmac =
+                format!("hmac-sha256:{}", hex::encode(srmac.finalize().into_bytes()));
+            r
+        };
+
+        // 模拟 0007 SQL：仅将 JSONB payload.{revoked} 置为 true，保持 payload.is_promotable 与 HEAD report_sha256 原样不变。
+        let sql_revoked_rep = sign_head_v2_report("rep-m0007-sql-revoked");
+        let mut sql_rep_val = serde_json::to_value(&sql_revoked_rep).unwrap();
+        sql_rep_val["revoked"] = serde_json::json!(true);
+        let sql_revoked_parsed: arb_types::VerifiableValidationReport =
+            serde_json::from_value(sql_rep_val).unwrap();
+        assert_eq!(
+            sql_revoked_parsed.report_sha256,
+            sql_revoked_parsed.compute_canonical_sha256(),
+            "0007 seal-safe revoked flag must preserve authentic HEAD report canonical SHA-256"
+        );
+        rel_store.insert_validation_report(&sql_revoked_parsed).unwrap();
+
+        // 未经 0007 改写的真实 HEAD 旧版 v2 报告，也必须被选择性隔离而不触发全库清空。
+        let unmigrated_head_rep = sign_head_v2_report("rep-m0007-unmigrated-head-v2");
+        rel_store.insert_validation_report(&unmigrated_head_rep).unwrap();
+
+        let mut old_code_rep = valid_rep;
+        old_code_rep.report_id = "rep-m0007-old-code".into();
+        old_code_rep.provenance.strategy_code_sha256 =
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".into();
+        old_code_rep.report_sha256 = old_code_rep.compute_canonical_sha256();
+        let mut rmac = HmacSha256::new_from_slice(&key_bytes).unwrap();
+        rmac.update(old_code_rep.seal_signing_payload().as_bytes());
+        old_code_rep.provenance.server_seal_hmac =
+            format!("hmac-sha256:{}", hex::encode(rmac.finalize().into_bytes()));
+        rel_store.insert_validation_report(&old_code_rep).unwrap();
+
+        let mut old_code_model = valid_model;
+        old_code_model.model_id = "m0007-old-code".into();
+        old_code_model.model_hash = "sha256:m0007_old_code_model".into();
+        old_code_model.strategy_code_sha256 = old_code_rep.provenance.strategy_code_sha256.clone();
+        old_code_model.validation_report_id = Some("rep-m0007-old-code".into());
+        old_code_model.validation_report_sha256 = Some(old_code_rep.report_sha256.clone());
+        rel_store.insert_validation_model(&old_code_model).unwrap();
+    }
+
+    // 3. 冷重启 #1 验证：旧 v2 成本表、0007 撤销报告与旧源码指纹模型必被隔离且不连坐有效新模型
+    {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        let vs = engine.rule_engine.validation_store_snapshot();
+        assert!(vs.get_cost_table("prior_m0007_valid").is_some());
+        assert!(vs.get_cost_table("prior_m0007_legacy_v2").is_none());
+        assert!(vs.get_report("rep-m0007-sql-revoked").is_none());
+        assert!(vs.get_report("rep-m0007-unmigrated-head-v2").is_none());
+        assert!(vs.get_model(&valid_hash).is_some());
+        assert!(vs.get_model("sha256:m0007_old_code_model").is_none());
+        assert!(!engine.rule_engine.get_instance("inst-m0007-valid").unwrap().pause_new_orders);
+        assert!(engine.rule_engine.get_instance("inst-m0007-old-code").unwrap().pause_new_orders);
+    }
+
+    // 3b. 冷重启 #2 验证（R4-01 & R4-02 回归）：
+    // 自动撤销后的旧成本表必须保留原签封 valid_until_ms，二次冷启动绝不得误判篡改或清空 ValidationStore！
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let db_costs = rel_store.load_cost_models().unwrap();
+        let legacy_cost_row = db_costs
+            .iter()
+            .find(|c| c.version == "prior_m0007_legacy_v2")
+            .expect("legacy cost row retained for audit");
+        assert!(legacy_cost_row.revoked);
+        assert_eq!(
+            legacy_cost_row.valid_until_ms, legacy_cost_original_ttl,
+            "revoke_cost_model_status MUST preserve signed valid_until_ms"
+        );
+    }
+    {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        let vs = engine.rule_engine.validation_store_snapshot();
+        assert!(vs.get_cost_table("prior_m0007_valid").is_some(), "second cold restart must keep valid cost table");
+        assert!(vs.get_cost_table("prior_m0007_legacy_v2").is_none(), "second cold restart must keep legacy cost revoked");
+        assert!(vs.get_report("rep-m0007-sql-revoked").is_none(), "second cold restart must keep 0007-revoked report quarantined");
+        assert!(vs.get_report("rep-m0007-unmigrated-head-v2").is_none(), "second cold restart must keep unmigrated HEAD v2 report quarantined");
+        assert!(vs.get_model(&valid_hash).is_some_and(|m| !m.revoked), "second cold restart must keep valid model active");
+        assert!(
+            !engine.rule_engine.get_instance("inst-m0007-valid").unwrap().pause_new_orders,
+            "second cold restart must not pause valid live/canary instance"
+        );
+
+        // 4. 运行期修改 strategies.spatial.symbols 必须立即撤销模型并暂停实例
+        engine
+            .config_mgr
+            .update_with(false, |c| {
+                c.strategies.spatial.symbols.push("DOGE/USDT".into());
+                Ok(())
+            })
+            .unwrap();
+        engine.rule_engine.quarantine_instances_on_runtime_config_drift();
+        assert!(
+            engine
+                .rule_engine
+                .validation_store_snapshot()
+                .get_model(&valid_hash)
+                .is_some_and(|m| m.revoked),
+            "symbols drift MUST immediately revoke bound model"
+        );
+        assert!(
+            engine.rule_engine.get_instance("inst-m0007-valid").unwrap().pause_new_orders,
+            "symbols drift MUST immediately pause bound instance"
+        );
+    }
+
+    // 5. 待 engine 释放 redb 锁后，确认旧 v2 成本表、旧源码指纹模型与 symbols 漂移模型均已持久化撤销
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let db_costs = rel_store.load_cost_models().unwrap();
+        let legacy_cost_row = db_costs
+            .iter()
+            .find(|c| c.version == "prior_m0007_legacy_v2")
+            .expect("legacy cost row retained for audit");
+        assert!(legacy_cost_row.revoked && legacy_cost_row.valid_until_ms == legacy_cost_original_ttl);
+
+        let db_models = rel_store.load_validation_models().unwrap();
+        let old_code_row = db_models
+            .iter()
+            .find(|m| m.model_hash == "sha256:m0007_old_code_model")
+            .expect("old code model row retained for audit");
+        assert!(old_code_row.revoked);
+
+        let drifted_valid_row = db_models
+            .iter()
+            .find(|m| m.model_hash == valid_hash)
+            .expect("drifted valid model row retained for audit");
+        assert!(drifted_valid_row.revoked);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[tokio::test]
+async fn audit_20261222_round4_http_gates_chain_hmac_and_v2_harvest_hydration() {
+    use arb_control_plane::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use arb_control_plane::web::build_router;
+    use arb_types::{sign_cluster_request_v2, ClusterPrincipalRole};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use tower::ServiceExt;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let dir_path = std::env::temp_dir().join(format!("arb_audit_r4_{}", Uuid::new_v4()));
+    let datasets_root = dir_path.join("raw_l2_datasets");
+    let start_ms = 1_770_000_000_000i64;
+    let step_ms = 5_000_000i64;
+    let now_ms = start_ms + 52 * 86_400_000;
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = arb_config::ExecutionMode::Paper;
+
+    let (valid_cost, _valid_hash, _ds_name) = {
+        // 先预置一条仍有未平仓头寸的历史 K 线 live 账本，验证内部 canary-calibration RPC 的跨模块独占拦截。
+        {
+            let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+                .expect("open redb for legacy live kline");
+            let cand = arb_strategy::screening_lab::verified_24_paper_trial_specs()
+                .into_iter()
+                .next()
+                .unwrap()
+                .0;
+            let mut legacy_live = arb_strategy::screening_lab::KlineTrialLedgerState::new_paper_ledger(
+                cand,
+                "live",
+                ExchangeId::Binance,
+                now_ms,
+            );
+            legacy_live.strategy_id = "live::bn-r4-kline::SOL_1h_test".into();
+            legacy_live.execution_mode = arb_strategy::screening_lab::KlineExecutionMode::Live;
+            legacy_live.account_id = Some("bn-r4-kline".into());
+            legacy_live.symbols = vec!["SOL/USDT".into()];
+            legacy_live.enabled = false;
+            legacy_live.positions.push(arb_strategy::screening_lab::TrialVirtualPosition {
+                symbol: "SOL/USDT".into(),
+                direction: 1,
+                quantity: dec!(0.5),
+                entry_price: dec!(100),
+                last_price: dec!(100),
+                notional_usd: dec!(50),
+                stop_price: None,
+                take_profit_price: None,
+                trailing_atr_mult: None,
+                entry_atr: dec!(1),
+                peak_fav_price: dec!(100),
+                opened_at_ms: now_ms,
+                opened_bar_close_ms: now_ms,
+                ladder_filled_rungs: 1,
+                ladder_pending: Vec::new(),
+                unrealized_pnl_usd: Decimal::ZERO,
+            });
+            rel_store.upsert_kline_trial_ledger(&legacy_live).unwrap();
+        }
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        engine.rule_engine.set_raw_l2_datasets_root(datasets_root.clone());
+        let paired_frames: Vec<_> = (0..850usize)
+            .map(|i| {
+                let sell_bid = match i % 5 {
+                    0 | 1 => dec!(100.70),
+                    2 => dec!(101.20),
+                    _ => dec!(101.70),
+                };
+                build_test_live_ws_pair(
+                    (i + 1) as u64,
+                    start_ms + (i as i64) * step_ms,
+                    "SOL/USDT",
+                    dec!(99.98),
+                    dec!(100.00),
+                    sell_bid,
+                    sell_bid + dec!(0.02),
+                )
+            })
+            .collect();
+        let ds_name = "sol_r4_v1";
+        engine
+            .rule_engine
+            .ingest_live_ws_raw_l2_dataset(
+                ds_name,
+                "sess-r4-001",
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                &paired_frames,
+                now_ms,
+            )
+            .expect("ingest sol_r4_v1");
+
+        // 1. B-01 加固验证：篡改 funding_rate_bps 或顶层 buy_bid_qty 必须被链式 HMAC / 一致性校验拦截
+        let shard_path = datasets_root.join(ds_name).join("part-000.jsonl");
+        let original_jsonl = std::fs::read_to_string(&shard_path).unwrap();
+        let mut lines: Vec<String> = original_jsonl.lines().map(str::to_string).collect();
+        let mut first_tick: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        first_tick["funding_rate_bps"] = serde_json::json!("9.99");
+        lines[0] = serde_json::to_string(&first_tick).unwrap();
+        let tampered_dir = datasets_root.join("sol_r4_tampered_fr");
+        std::fs::create_dir_all(&tampered_dir).unwrap();
+        std::fs::write(tampered_dir.join("part-000.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+        let fr_err = engine
+            .rule_engine
+            .seal_controlled_dataset_manifest(
+                "sol_r4_tampered_fr",
+                arb_types::DataFidelity::RawL2,
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                now_ms,
+            )
+            .unwrap_err();
+        assert!(
+            fr_err.to_string().contains("capture_chain_hmac"),
+            "tampered funding_rate_bps must fail chain HMAC, got: {fr_err}"
+        );
+        let mut qty_tick: serde_json::Value = serde_json::from_str(original_jsonl.lines().next().unwrap()).unwrap();
+        qty_tick["buy_bid_qty"] = serde_json::json!("9999");
+        lines[0] = serde_json::to_string(&qty_tick).unwrap();
+        let tampered_qty_dir = datasets_root.join("sol_r4_tampered_qty");
+        std::fs::create_dir_all(&tampered_qty_dir).unwrap();
+        std::fs::write(tampered_qty_dir.join("part-000.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+        let qty_err = engine
+            .rule_engine
+            .seal_controlled_dataset_manifest(
+                "sol_r4_tampered_qty",
+                arb_types::DataFidelity::RawL2,
+                "live_ws_l2://okx+binance/sol_usdt_depth5",
+                now_ms,
+            )
+            .unwrap_err();
+        assert!(
+            qty_err.to_string().contains("top-level BBO quantity mismatches L2 level-0"),
+            "tampered top-level qty must fail L2 consistency check, got: {qty_err}"
+        );
+
+        let prior_ttl = now_ms + 3 * 86_400_000;
+        let valid_cost = engine
+            .rule_engine
+            .bootstrap_public_prior_cost_table(
+                arb_control_plane::rules::BootstrapPublicPriorCostRequest {
+                    version: "prior_r4_valid".into(),
+                    dataset_name: ds_name.into(),
+                    valid_until_ms: prior_ttl,
+                    conservative_multiplier: dec!(1.5),
+                },
+                &cfg,
+                now_ms,
+            )
+            .expect("bootstrap valid prior");
+        let valid_rep = engine
+            .rule_engine
+            .execute_and_seal_validation_run(
+                arb_control_plane::rules::ExecuteValidationRunRequest {
+                    report_id: "rep-r4-valid".into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    cost_model_version: "prior_r4_valid".into(),
+                    dataset_name: ds_name.into(),
+                    symbol: "SOL/USDT".into(),
+                    initial_capital_usd: dec!(10_000),
+                    order_notional_usd: dec!(100),
+                    min_net_spread_bps: dec!(5),
+                    network_latency_ms: 0,
+                    folds: 4,
+                    purge_ms: 0,
+                    holdout_fraction: 0.20,
+                },
+                now_ms,
+            )
+            .expect("seal valid report");
+        let valid_hash = "sha256:r4_valid_model_01";
+        engine
+            .rule_engine
+            .register_validation_model(
+                arb_types::ApprovedModelRecord {
+                    model_id: "r4-valid".into(),
+                    model_hash: valid_hash.into(),
+                    algorithm: arb_types::AlgorithmId::SpatialTakerTaker,
+                    strategy_code_sha256: String::new(),
+                    strategy_params_hash: String::new(),
+                    strategy_config_hash: String::new(),
+                    runtime_strategy_cfg_sha256: String::new(),
+                    cost_model_version: "prior_r4_valid".into(),
+                    cost_table_origin: arb_types::CostTableOrigin::ConservativePublicPrior,
+                    data_fidelity: arb_types::DataFidelity::RawL2,
+                    valid_until_ms: prior_ttl,
+                    min_sample_n: 100,
+                    min_independent_clusters: 30,
+                    allowed_regimes: Vec::new(),
+                    allowed_symbols: Vec::new(),
+                    allowed_venues: Vec::new(),
+                    validation_report_id: Some("rep-r4-valid".into()),
+                    validation_report_sha256: Some(valid_rep.report_sha256.clone()),
+                    oos_start_ms: 0,
+                    oos_end_ms: 0,
+                    revoked: false,
+                    min_notional_usd: dec!(10),
+                    max_notional_usd: dec!(250),
+                    horizon_ms: 60_000,
+                    oos_mean_gross_bps: Decimal::ZERO,
+                    oos_lower_gross_bps: Decimal::ZERO,
+                    oos_p_win: Decimal::ZERO,
+                    sample_n: 0,
+                    independent_clusters: 0,
+                    calibration_bins: Vec::new(),
+                },
+                now_ms,
+            )
+            .expect("register valid model");
+
+        // 2. 预先注册不同交易所账户与一个占满 (bn-r4, SOL/USDT) 的主 OMS CanaryLive 实例
+        for (id, ex) in [
+            ("bn-r4", ExchangeId::Binance),
+            ("okx-r4", ExchangeId::Okx),
+            ("bn-r4-kline", ExchangeId::Binance),
+        ] {
+            engine
+                .account_registry
+                .upsert(arb_control_plane::accounts::UpsertAccountPayload {
+                    account_id: id.into(),
+                    label: id.into(),
+                    exchange: ex,
+                    enabled: true,
+                    environment: arb_control_plane::accounts::AccountEnvironment::LocalPaper,
+                    margin_mode: arb_control_plane::accounts::AccountMarginMode::UnifiedTradingAccount,
+                    vip_tier: "VIP0".into(),
+                    spot_maker_bps: dec!(2),
+                    spot_taker_bps: dec!(5),
+                    perp_maker_bps: dec!(2),
+                    perp_taker_bps: dec!(5),
+                    platform_token_fee_discount: false,
+                    max_orders_per_sec: 10,
+                    rest_weight_per_min: 600,
+                    raw_api_key: None,
+                    raw_api_secret: None,
+                    raw_passphrase: None,
+                    clear_credentials: false,
+                })
+                .expect("upsert account");
+        }
+        let mut oms_inst = StrategyInstance::default();
+        oms_inst.instance_id = "oms-r4-existing".into();
+        oms_inst.archetype = StrategyArchetype::SpatialTakerTaker;
+        oms_inst.stage = InstanceLifecycleStage::CanaryLive;
+        oms_inst.enabled = true;
+        oms_inst.pause_new_orders = false;
+        oms_inst.order_notional_usd = dec!(100);
+        oms_inst.min_net_spread_bps = dec!(5);
+        oms_inst.account_ids = vec!["bn-r4".into(), "okx-r4".into()];
+        oms_inst.symbols = vec!["SOL/USDT".into()];
+        engine.rule_engine.upsert_instance(oms_inst);
+        engine
+            .rule_engine
+            .bind_instance_calibration("oms-r4-existing", valid_hash, "prior_r4_valid", now_ms)
+            .expect("bind existing");
+
+        let app = build_router(engine.clone());
+        let secret = engine.fleet.cluster_secret().to_string();
+        let models_before = engine.rule_engine.validation_store_snapshot().list_models().len();
+
+        let post_canary = |req_body: serde_json::Value| {
+            let body = serde_json::to_vec(&req_body).unwrap();
+            let signed = sign_cluster_request_v2(
+                &secret,
+                ClusterPrincipalRole::DataNode,
+                "dn-r4-01",
+                chrono::Utc::now().timestamp_millis(),
+                "POST",
+                "/api/v1/cluster/internal/data-node/canary-calibration",
+                &body,
+            )
+            .unwrap();
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/api/v1/cluster/internal/data-node/canary-calibration")
+                .header("content-type", "application/json");
+            for (k, v) in signed.as_header_pairs() {
+                b = b.header(k, v);
+            }
+            app.clone().oneshot(b.body(Body::from(body)).unwrap())
+        };
+
+        // 2a. B-02: 与主 OMS CanaryLive 冲突时 RPC 必须拒绝且实例/模型状态不被改写
+        let conflict_resp = post_canary(serde_json::json!({
+            "node_id": "dn-r4-01",
+            "cost_model_version": "prior_r4_valid",
+            "dataset_name": ds_name,
+            "report_id": "rep-r4-conflict-oms",
+            "algorithm": "spatial_taker_taker",
+            "symbol": "SOL/USDT",
+            "order_notional_usd": "100",
+            "min_net_spread_bps": "5",
+            "bind_instance_id": "canary-r4-conflict",
+            "bind_account_ids": ["bn-r4", "okx-r4"]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(engine.rule_engine.get_instance("canary-r4-conflict").is_none());
+        assert!(engine.rule_engine.get_instance("oms-r4-existing").unwrap().enabled);
+        assert_eq!(
+            engine.rule_engine.validation_store_snapshot().list_models().len(),
+            models_before
+        );
+
+        // 2b. B-02: 账户角色缺失时 RPC 必须拒绝且零副作用
+        let role_resp = post_canary(serde_json::json!({
+            "node_id": "dn-r4-01",
+            "cost_model_version": "prior_r4_valid",
+            "dataset_name": ds_name,
+            "report_id": "rep-r4-bad-role",
+            "algorithm": "spatial_taker_taker",
+            "symbol": "SOL/USDT",
+            "order_notional_usd": "100",
+            "min_net_spread_bps": "5",
+            "bind_instance_id": "canary-r4-bad-role",
+            "bind_account_ids": []
+        }))
+        .await
+        .unwrap();
+        assert_eq!(role_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(engine.rule_engine.get_instance("canary-r4-bad-role").is_none());
+        assert_eq!(
+            engine.rule_engine.validation_store_snapshot().list_models().len(),
+            models_before
+        );
+
+        // 2c. B-02: 与仍有持仓的历史 K 线 live 账本 (bn-r4-kline, SOL/USDT) 冲突时 RPC 必须拒绝且零副作用
+        let kline_conflict_resp = post_canary(serde_json::json!({
+            "node_id": "dn-r4-01",
+            "cost_model_version": "prior_r4_valid",
+            "dataset_name": ds_name,
+            "report_id": "rep-r4-conflict-kline",
+            "algorithm": "spatial_taker_taker",
+            "symbol": "SOL/USDT",
+            "order_notional_usd": "100",
+            "min_net_spread_bps": "5",
+            "bind_instance_id": "canary-r4-conflict-kline",
+            "bind_account_ids": ["bn-r4-kline", "okx-r4"]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(kline_conflict_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(engine.rule_engine.get_instance("canary-r4-conflict-kline").is_none());
+        assert_eq!(
+            engine.rule_engine.validation_store_snapshot().list_models().len(),
+            models_before
+        );
+
+        // 2d. 独占命名空间隔离：主 OMS 不得冒用历史 K 线 live 账本 ID 绕过独占检查
+        let spoof_resp = post_canary(serde_json::json!({
+            "node_id": "dn-r4-01",
+            "cost_model_version": "prior_r4_valid",
+            "dataset_name": ds_name,
+            "report_id": "rep-r4-spoof-kline-id",
+            "algorithm": "spatial_taker_taker",
+            "symbol": "SOL/USDT",
+            "order_notional_usd": "100",
+            "min_net_spread_bps": "5",
+            "bind_instance_id": "live::bn-r4-kline::SOL_1h_test",
+            "bind_account_ids": ["bn-r4-kline", "okx-r4"]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(engine.rule_engine.get_instance("live::bn-r4-kline::SOL_1h_test").is_none());
+        assert_eq!(
+            engine.rule_engine.validation_store_snapshot().list_models().len(),
+            models_before
+        );
+        // 历史只读 live K 线账本禁止通过 set_pause_new_orders 解除暂停
+        assert!(
+            engine
+                .kline_trials
+                .set_pause_new_orders("live::bn-r4-kline::SOL_1h_test", false)
+                .is_err(),
+            "historical live kline ledger MUST reject unpausing"
+        );
+
+        // 3. B-04: POST /api/admin/config/import 请求 live 无凭据提前返回 400 时仍必须立即撤销失配模型并暂停实例
+        engine
+            .rbac
+            .upsert_user(
+                "sa_r4".into(),
+                "Super Admin".into(),
+                arb_control_plane::security::UserRole::SuperAdmin,
+                Some("StrongSuperPass#2026".into()),
+                true,
+            )
+            .expect("create superadmin");
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "username": "sa_r4", "password": "StrongSuperPass#2026" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(login_res.into_body(), 32768).await.unwrap()).unwrap();
+        let bearer = if login_body["totp_required"].as_bool() == Some(true) {
+            let step = chrono::Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+            let otp = generate_totp_code_for_step(login_body["secret_base32"].as_str().unwrap(), step).unwrap();
+            let v_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/totp/verify")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "challenge_token": login_body["challenge_token"],
+                                "totp_code": otp
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let v_body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(v_res.into_body(), 32768).await.unwrap()).unwrap();
+            format!("Bearer {}", v_body["session"]["token"].as_str().unwrap())
+        } else {
+            format!("Bearer {}", login_body["session"]["token"].as_str().unwrap())
+        };
+
+        let mut drifted_cfg = engine.config_mgr.get();
+        drifted_cfg.execution_mode = arb_config::ExecutionMode::Live;
+        drifted_cfg.strategies.spatial.symbols.push("DOGE/USDT".into());
+        let drifted_toml = toml::to_string(&drifted_cfg).unwrap();
+        let import_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/config/import-toml")
+                    .header("content-type", "application/json")
+                    .header("authorization", &bearer)
+                    .body(Body::from(serde_json::json!({ "toml": drifted_toml }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(engine.config_mgr.get().execution_mode, arb_config::ExecutionMode::Paper);
+        assert!(
+            engine
+                .rule_engine
+                .validation_store_snapshot()
+                .get_model(valid_hash)
+                .is_some_and(|m| m.revoked),
+            "import_toml early return MUST revoke drifted model immediately"
+        );
+        assert!(
+            engine.rule_engine.get_instance("oms-r4-existing").unwrap().pause_new_orders,
+            "import_toml early return MUST pause bound live/canary instance immediately"
+        );
+
+        (valid_cost, valid_hash.to_string(), ds_name.to_string())
+    };
+
+    // 4. §2.3 兼容性验证：合法历史 v2 封签的 LiveExecutionHarvest 成本表在冷重启水合时不得触发全库清空
+    {
+        let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
+            .expect("open redb");
+        let raw_key_json = rel_store
+            .load_governance_state_json("validation_report_seal_key_enc")
+            .unwrap()
+            .expect("seal key");
+        let key_val: serde_json::Value = serde_json::from_str(&raw_key_json).unwrap();
+        let key_hex = arb_security::SecretCipher::from_env()
+            .decrypt(key_val["key_enc"].as_str().unwrap())
+            .unwrap();
+        let key_bytes = hex::decode(key_hex.trim()).unwrap();
+
+        let mut legacy_harvest = valid_cost;
+        legacy_harvest.version = "harvest_legacy_v2_ok".into();
+        legacy_harvest.revoked = false;
+        if let Some(ref mut p) = legacy_harvest.provenance {
+            p.origin = arb_types::CostTableOrigin::LiveExecutionHarvest;
+            p.source_dataset_fidelity = None;
+            p.dataset_capture_chain_hmac = None;
+            p.server_seal_hmac.clear();
+        }
+        let raw_harvest_json = serde_json::to_string(&legacy_harvest).unwrap();
+        assert!(
+            !raw_harvest_json.contains("\"revoked\"")
+                && !raw_harvest_json.contains("source_dataset_fidelity")
+                && !raw_harvest_json.contains("dataset_capture_chain_hmac"),
+            "HEAD legacy harvest cost JSON must omit new fields"
+        );
+        let mut mac = HmacSha256::new_from_slice(&key_bytes).unwrap();
+        mac.update(legacy_harvest.legacy_v2_seal_signing_payload().as_bytes());
+        legacy_harvest.provenance.as_mut().unwrap().server_seal_hmac =
+            format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        rel_store.insert_cost_model(&legacy_harvest).unwrap();
+    }
+    for restart in 1..=2 {
+        let engine = ArbitrageEngine::new_with_persistence(
+            ConfigManager::new_in_memory(cfg.clone()),
+            Some(dir_path.as_path()),
+        );
+        let vs = engine.rule_engine.validation_store_snapshot();
+        assert!(
+            vs.get_cost_table("harvest_legacy_v2_ok").is_some(),
+            "restart #{restart}: valid legacy v2 LiveExecutionHarvest cost table must hydrate cleanly"
+        );
+        assert!(
+            vs.get_cost_table("prior_r4_valid").is_some(),
+            "restart #{restart}: valid v3 RawL2 cost table must remain hydrated"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_20261222_concurrent_live_upsert_exclusivity_lock() {
+    use arb_control_plane::security::totp::{generate_totp_code_for_step, TOTP_STEP_SECS};
+    use arb_control_plane::web::build_router;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tower::ServiceExt;
+
+    let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    for (id, ex) in [("bn-r6", ExchangeId::Binance), ("okx-r6", ExchangeId::Okx)] {
+        engine
+            .account_registry
+            .upsert(arb_control_plane::accounts::UpsertAccountPayload {
+                account_id: id.into(),
+                label: id.into(),
+                exchange: ex,
+                enabled: true,
+                environment: arb_control_plane::accounts::AccountEnvironment::LocalPaper,
+                margin_mode: arb_control_plane::accounts::AccountMarginMode::UnifiedTradingAccount,
+                vip_tier: "VIP0".into(),
+                spot_maker_bps: dec!(2),
+                spot_taker_bps: dec!(5),
+                perp_maker_bps: dec!(2),
+                perp_taker_bps: dec!(5),
+                platform_token_fee_discount: false,
+                max_orders_per_sec: 10,
+                rest_weight_per_min: 600,
+                raw_api_key: None,
+                raw_api_secret: None,
+                raw_passphrase: None,
+                clear_credentials: false,
+            })
+            .expect("upsert account");
+    }
+    engine
+        .rbac
+        .upsert_user(
+            "sa_r6".into(),
+            "Super Admin".into(),
+            arb_control_plane::security::UserRole::SuperAdmin,
+            Some("StrongSuperPass#2026".into()),
+            true,
+        )
+        .expect("create superadmin");
+
+    let app = build_router(engine.clone());
+    let login_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "username": "sa_r6", "password": "StrongSuperPass#2026" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let login_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(login_res.into_body(), 32768).await.unwrap()).unwrap();
+    let bearer = if login_body["totp_required"].as_bool() == Some(true) {
+        let step = chrono::Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+        let otp = generate_totp_code_for_step(login_body["secret_base32"].as_str().unwrap(), step).unwrap();
+        let v_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "challenge_token": login_body["challenge_token"],
+                            "totp_code": otp
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_res.into_body(), 32768).await.unwrap()).unwrap();
+        format!("Bearer {}", v_body["session"]["token"].as_str().unwrap())
+    } else {
+        format!("Bearer {}", login_body["session"]["token"].as_str().unwrap())
+    };
+
+    // 使用多线程 Tokio runtime + Barrier 在同一时刻放行 4 个竞争同一 (bn-r6, ETH/USDT) 的 CanaryLive 请求
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let app_c = app.clone();
+        let auth_c = bearer.clone();
+        let b_c = Arc::clone(&barrier);
+        let mut race_inst = StrategyInstance::default();
+        race_inst.instance_id = format!("race-mt-eth-{idx}");
+        race_inst.name = format!("race-mt-eth-{idx}");
+        race_inst.archetype = StrategyArchetype::SpatialTakerTaker;
+        race_inst.stage = InstanceLifecycleStage::CanaryLive;
+        race_inst.enabled = true;
+        race_inst.symbols = vec!["ETH/USDT".into()];
+        race_inst.account_ids = vec!["bn-r6".into(), "okx-r6".into()];
+        race_inst.order_notional_usd = dec!(100);
+        race_inst.min_net_spread_bps = dec!(5);
+        let payload = serde_json::to_string(&race_inst).unwrap();
+        handles.push(tokio::spawn(async move {
+            b_c.wait().await;
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/admin/instances")
+                        .header("content-type", "application/json")
+                        .header("authorization", &auth_c)
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    let mut statuses = Vec::with_capacity(4);
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+    let ok_count = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let conflict_count = statuses.iter().filter(|s| **s == StatusCode::CONFLICT).count();
+    assert_eq!(ok_count, 1, "exactly one concurrent live upsert may win under multi-thread barrier, got {statuses:?}");
+    assert_eq!(conflict_count, 3, "all three losers must receive 409 CONFLICT, got {statuses:?}");
+
+    // L6-01: 隔离引擎下仅保留单一 Binance 账户，调用真实跨所模板 tpl-majors-bbo-ioc 必须触达 validate_account_roles 并严格返回 400
+    let preset_engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
+    for acc in preset_engine.account_registry.list() {
+        let mut disabled = arb_control_plane::accounts::UpsertAccountPayload {
+            account_id: acc.account_id,
+            label: acc.label,
+            exchange: acc.exchange,
+            enabled: false,
+            environment: acc.environment,
+            margin_mode: acc.margin_mode,
+            vip_tier: acc.vip_tier,
+            spot_maker_bps: acc.spot_maker_bps,
+            spot_taker_bps: acc.spot_taker_bps,
+            perp_maker_bps: acc.perp_maker_bps,
+            perp_taker_bps: acc.perp_taker_bps,
+            platform_token_fee_discount: acc.platform_token_fee_discount,
+            max_orders_per_sec: acc.max_orders_per_sec,
+            rest_weight_per_min: acc.rest_weight_per_min,
+            raw_api_key: None,
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: false,
+        };
+        if disabled.account_id == "bn-preset-only" {
+            disabled.enabled = true;
+        }
+        let _ = preset_engine.account_registry.upsert(disabled);
+    }
+    preset_engine
+        .account_registry
+        .upsert(arb_control_plane::accounts::UpsertAccountPayload {
+            account_id: "bn-preset-only".into(),
+            label: "bn-preset-only".into(),
+            exchange: ExchangeId::Binance,
+            enabled: true,
+            environment: arb_control_plane::accounts::AccountEnvironment::LocalPaper,
+            margin_mode: arb_control_plane::accounts::AccountMarginMode::UnifiedTradingAccount,
+            vip_tier: "VIP0".into(),
+            spot_maker_bps: dec!(2),
+            spot_taker_bps: dec!(5),
+            perp_maker_bps: dec!(2),
+            perp_taker_bps: dec!(5),
+            platform_token_fee_discount: false,
+            max_orders_per_sec: 10,
+            rest_weight_per_min: 600,
+            raw_api_key: None,
+            raw_api_secret: None,
+            raw_passphrase: None,
+            clear_credentials: false,
+        })
+        .expect("upsert bn-preset-only");
+    preset_engine
+        .rbac
+        .upsert_user(
+            "sa_preset".into(),
+            "Super Admin".into(),
+            arb_control_plane::security::UserRole::SuperAdmin,
+            Some("StrongSuperPass#2026".into()),
+            true,
+        )
+        .expect("create preset superadmin");
+    let preset_app = build_router(preset_engine);
+    let p_login_res = preset_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "username": "sa_preset", "password": "StrongSuperPass#2026" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let p_login_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(p_login_res.into_body(), 32768).await.unwrap()).unwrap();
+    let p_bearer = if p_login_body["totp_required"].as_bool() == Some(true) {
+        let step = chrono::Utc::now().timestamp().div_euclid(TOTP_STEP_SECS);
+        let otp = generate_totp_code_for_step(p_login_body["secret_base32"].as_str().unwrap(), step).unwrap();
+        let v_res = preset_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "challenge_token": p_login_body["challenge_token"],
+                            "totp_code": otp
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_res.into_body(), 32768).await.unwrap()).unwrap();
+        format!("Bearer {}", v_body["session"]["token"].as_str().unwrap())
+    } else {
+        format!("Bearer {}", p_login_body["session"]["token"].as_str().unwrap())
+    };
+    let preset_bad_resp = preset_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/presets/tpl-majors-bbo-ioc/instantiate")
+                .header("content-type", "application/json")
+                .header("authorization", &p_bearer)
+                .body(Body::from(serde_json::json!({ "stage": "canary_live" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preset_bad_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "cross-exchange preset without distinct target venue MUST return 400 BAD_REQUEST"
+    );
+    let preset_err_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(preset_bad_resp.into_body(), 16384).await.unwrap()).unwrap();
+    assert!(
+        preset_err_body["error"].as_str().unwrap_or("").contains("交易所"),
+        "expected account role validation error message, got: {preset_err_body}"
+    );
 }

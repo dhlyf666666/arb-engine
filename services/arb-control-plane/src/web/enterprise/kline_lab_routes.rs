@@ -1,4 +1,4 @@
-//! 13 家族 6 关回测筛选实验室与 24 组 Binance 100U 前向模拟试跑管理端 HTTP 路由。
+//! 36 家族研究初筛实验室与前向模拟试跑管理端 HTTP 路由（历史 `live` 账本仅保留只读查询，实盘部署路由已物理移除）。
 
 use super::*;
 use arb_strategy::screening_lab::{KlineStrategyCandidate, ScreeningRunConfig};
@@ -41,7 +41,7 @@ pub struct ToggleKlineTrialRequest {
     pub clear_ambiguous_quarantine: bool,
 }
 
-/// 返回全部模拟试跑账本、实盘自动交易账本、可挂载账户清单及最近一次 6 关回测筛选报告。
+/// 返回全部模拟试跑账本、历史只读 `live` 归档账本及最近一次 36 家族研究初筛报告。
 pub async fn get_kline_lab_overview(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -55,13 +55,12 @@ pub async fn get_kline_lab_overview(
         "trials": engine.kline_trials.list_ledgers(),
         "live_summary": engine.kline_trials.live_portfolio_summary(),
         "live_ledgers": engine.kline_trials.list_live_ledgers(),
-        "eligible_accounts": engine.kline_trials.list_eligible_accounts(),
         "latest_report": engine.kline_trials.latest_report(),
     }))
     .into_response()
 }
 
-/// 触发一次完整的 13 家族 207+ 组 6 关历史回测筛选并写入 `arb_v7_kline_lab_runs`。
+/// 触发一次完整的 36 家族研究初筛回测并写入 `arb_v7_kline_lab_runs`。
 pub async fn run_kline_screening_api(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
@@ -208,7 +207,7 @@ pub async fn toggle_kline_trial_api(
     }
 }
 
-/// 手动立即平掉指定模拟试跑或实盘策略持仓（实盘发送真实 `reduceOnly` 市价平仓）。
+/// 手动平掉指定模拟试跑策略虚拟持仓；历史 `Live` 账本已禁止旁路平仓并返回 `409 Conflict`。
 pub async fn close_kline_trial_api(
     headers: HeaderMap,
     Path(strategy_id): Path<String>,
@@ -218,6 +217,18 @@ pub async fn close_kline_trial_api(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if let Some(existing) = engine.kline_trials.get_ledger(&strategy_id) {
+        if existing.execution_mode == arb_strategy::screening_lab::KlineExecutionMode::Live {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "历史 K 线实盘账本已禁用旁路下单，请通过交易所或主 OMS 权威核验平仓",
+                })),
+            )
+                .into_response();
+        }
+    }
     match engine.kline_trials.close_ledger_positions(&strategy_id).await {
         Ok(ledger) => {
             engine.publish_rcu_snapshot();
@@ -229,70 +240,6 @@ pub async fn close_kline_trial_api(
                 engine.config_mgr.version(),
             );
             Json(json!({ "ok": true, "trial": ledger })).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-/// 将任意 K 线信号策略部署至真实交易所账户开始自动交易。
-pub async fn deploy_kline_live_api(
-    headers: HeaderMap,
-    State(engine): State<ArbitrageEngine>,
-    Json(req): Json<crate::kline_lab::DeployKlineLiveInput>,
-) -> impl IntoResponse {
-    let sess = match require_trading_operator_session(&headers, &engine) {
-        Ok(s) => s,
-        Err(err) => return err.into_response(),
-    };
-    engine.sync_registry_credentials_to_vault();
-    match engine.kline_trials.deploy_live_candidate(req) {
-        Ok(ledger) => {
-            engine.publish_rcu_snapshot();
-            engine.audit_store.record(
-                sess.username,
-                "kline_live",
-                "deploy_live",
-                format!(
-                    "Deployed live kline strategy '{}' on {} account={:?} capital={}",
-                    ledger.strategy_id, ledger.venue, ledger.account_id, ledger.initial_capital_usd
-                ),
-                engine.config_mgr.version(),
-            );
-            Json(json!({ "ok": true, "ledger": ledger })).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-/// 移除已空仓的实盘 K 线信号策略账本。
-pub async fn delete_kline_live_api(
-    headers: HeaderMap,
-    Path(strategy_id): Path<String>,
-    State(engine): State<ArbitrageEngine>,
-) -> impl IntoResponse {
-    let sess = match require_trading_operator_session(&headers, &engine) {
-        Ok(s) => s,
-        Err(err) => return err.into_response(),
-    };
-    match engine.kline_trials.delete_live_ledger(&strategy_id) {
-        Ok(()) => {
-            engine.publish_rcu_snapshot();
-            engine.audit_store.record(
-                sess.username,
-                "kline_live",
-                "delete_live",
-                format!("Deleted empty live kline strategy '{}'", strategy_id),
-                engine.config_mgr.version(),
-            );
-            Json(json!({ "ok": true })).into_response()
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,

@@ -678,6 +678,20 @@ impl CloudSqlPool {
                 .execute(&self.pool)
                 .await?;
             }
+            AsyncPgMutation::RevokeCostModel { table } => {
+                let payload = serde_json::to_string(&*table)?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                sqlx::query(
+                    "UPDATE arb_v7_cost_models
+                     SET valid_until_ms = 0, updated_at_ms = $2, payload = $3::jsonb
+                     WHERE version = $1",
+                )
+                .bind(&table.version)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&self.pool)
+                .await?;
+            }
             AsyncPgMutation::InsertValidationReport { report } => {
                 let payload = serde_json::to_string(&*report)?;
                 let now_ms = chrono::Utc::now().timestamp_millis();

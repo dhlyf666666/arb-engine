@@ -654,10 +654,8 @@ pub async fn rollback_config_version(
         .rollback_to_version(target_ver, &sess.username, false)
     {
         Ok((new_ver, cfg)) => {
-            let _ = engine.persist_sanitized_runtime_config_atomic();
             engine.risk_engine.clear_cooldown();
-            engine.fleet.notify_control_change();
-            engine.audit_store.record(
+            engine.finalize_runtime_config_mutation(
                 sess.username,
                 "system",
                 "rollback_config",

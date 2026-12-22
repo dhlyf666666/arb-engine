@@ -351,10 +351,8 @@ pub async fn update_strategies_config(
             Ok(())
         }) {
         Ok((ver, updated)) => {
-            let _ = engine.persist_sanitized_runtime_config_atomic();
             engine.risk_engine.clear_cooldown();
-            engine.fleet.notify_control_change();
-            engine.audit_store.record(
+            engine.finalize_runtime_config_mutation(
                 sess.username,
                 "strategies",
                 "update_strategies",
@@ -520,11 +518,13 @@ pub async fn update_risk_config(
             Ok(())
         }) {
         Ok((ver, updated)) => {
-            let _ = engine.persist_sanitized_runtime_config_atomic();
-            engine.fleet.notify_control_change();
-            engine
-                .audit_store
-                .record(sess.username, "risk", "update_risk", summary, ver);
+            engine.finalize_runtime_config_mutation(
+                sess.username,
+                "risk",
+                "update_risk",
+                summary,
+                ver,
+            );
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1033,11 +1033,21 @@ pub async fn import_toml_config(
             if updated.execution_mode == ExecutionMode::Live
                 && !engine.credential_vault.masked_status().any_live_ready
             {
-                let _ = engine.config_mgr.update_with(false, |c| {
-                    c.execution_mode = ExecutionMode::Paper;
-                    Ok(())
-                });
-                let _ = engine.persist_sanitized_runtime_config_atomic();
+                let reverted_ver = engine
+                    .config_mgr
+                    .update_with(false, |c| {
+                        c.execution_mode = ExecutionMode::Paper;
+                        Ok(())
+                    })
+                    .map(|(v, _)| v)
+                    .unwrap_or(ver);
+                engine.finalize_runtime_config_mutation(
+                    sess.username,
+                    "system",
+                    "import_toml_reverted_paper",
+                    "Imported TOML config with live mode reverted to paper due to missing API credentials",
+                    reverted_ver,
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
@@ -1047,9 +1057,7 @@ pub async fn import_toml_config(
                 )
                     .into_response();
             }
-            let _ = engine.persist_sanitized_runtime_config_atomic();
-            engine.fleet.notify_control_change();
-            engine.audit_store.record(
+            engine.finalize_runtime_config_mutation(
                 sess.username,
                 "system",
                 "import_toml",
@@ -1093,11 +1101,9 @@ pub async fn reset_factory_config(
 
     match engine.config_mgr.reset_to_factory_default(false) {
         Ok((ver, cfg)) => {
-            let _ = engine.persist_sanitized_runtime_config_atomic();
             engine.risk_engine.reset_circuit_breaker();
             engine.risk_engine.clear_cooldown();
-            engine.fleet.notify_control_change();
-            engine.audit_store.record(
+            engine.finalize_runtime_config_mutation(
                 sess.username,
                 "system",
                 "reset_factory_defaults",

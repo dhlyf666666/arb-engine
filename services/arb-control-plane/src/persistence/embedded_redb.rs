@@ -744,6 +744,20 @@ impl EmbeddedRedbBackend {
         self.put_kv_append_only("cost_models", &table.version, &serde_json::to_string(table)?)
     }
 
+    /// 唯一允许的状态单向变更：将已登记经验成本表的 `revoked` 永久置为 `true`（保持已签封 `valid_until_ms` 原值不变以维持 HMAC 完整性）。
+    pub fn revoke_cost_model_status(&self, version: &str) -> Result<()> {
+        let mut tbl: arb_types::EmpiricalCostTable = {
+            let guard = self.mem.read();
+            let raw = guard
+                .v7
+                .get(&("cost_models".to_string(), version.to_string()))
+                .ok_or_else(|| anyhow::anyhow!("cost model '{}' not found", version))?;
+            serde_json::from_str(raw)?
+        };
+        tbl.revoked = true;
+        self.put_kv("cost_models", version, &serde_json::to_string(&tbl)?)
+    }
+
     pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
         Ok(self
             .list_ns_values("cost_models")

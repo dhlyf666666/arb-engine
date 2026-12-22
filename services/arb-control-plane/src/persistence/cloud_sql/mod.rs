@@ -320,6 +320,9 @@ pub(super) enum AsyncPgMutation {
     InsertCostModel {
         table: Box<arb_types::EmpiricalCostTable>,
     },
+    RevokeCostModel {
+        table: Box<arb_types::EmpiricalCostTable>,
+    },
     InsertValidationReport {
         report: Box<arb_types::VerifiableValidationReport>,
     },

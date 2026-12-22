@@ -36,19 +36,86 @@ pub enum DataFidelity {
 }
 
 impl DataFidelity {
-    /// 判断该数据保真度是否允许晋级指定算法；`VerifiedExchangeArchive` 仅放行中周期非排队型策略。
-    pub const fn is_promotable_for_algorithm(self, algo: AlgorithmId) -> bool {
-        match self {
-            Self::RawL2 => true,
-            Self::VerifiedExchangeArchive => algo.permits_archive_canary_calibration(),
-            Self::FeatureOnly | Self::Synthetic => false,
-        }
+    /// 判断该数据保真度是否允许晋级实盘/金丝雀：仅真实多档 `RawL2` 允许放行，
+    /// `VerifiedExchangeArchive` / `FeatureOnly` / `Synthetic` 一律 Fail-Closed 拦截。
+    pub const fn is_promotable_for_algorithm(self, _algo: AlgorithmId) -> bool {
+        matches!(self, Self::RawL2)
     }
 
-    /// 判断该数据保真度是否必须强制锁定在 `CanaryLive`（单笔 `<= $250`）金丝雀阶段。
+    /// 判断该数据保真度是否必须强制锁定在 `CanaryLive` 阶段；非 `RawL2` 数据已全面禁入。
     pub const fn requires_canary_stage_cap(self) -> bool {
-        matches!(self, Self::VerifiedExchangeArchive)
+        false
     }
+}
+
+/// 校验字符串是否为合法的 `sha256:<64-hex>` 摘要格式。
+pub fn is_valid_sha256_digest(s: &str) -> bool {
+    s.len() == 71
+        && s.starts_with("sha256:")
+        && s[7..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 使用域分隔符与多段字节切片计算确定性 `sha256:<64-hex>` 摘要。
+pub fn compute_sha256_digest(domain: &[u8], chunks: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// 计算策略核心入场参数指纹 `sha256:<64-hex>`，用于绑定验证报告、模型与实盘租约。
+pub fn compute_strategy_params_hash(
+    algorithm: AlgorithmId,
+    min_net_spread_bps: Decimal,
+) -> String {
+    let algo_key = algorithm.archetype_key();
+    let spread_str = min_net_spread_bps.normalize().to_string();
+    compute_sha256_digest(
+        b"arb_strategy_params_v1:",
+        &[algo_key.as_bytes(), b":", spread_str.as_bytes()],
+    )
+}
+
+/// 计算策略校准范围与风控配置指纹 `sha256:<64-hex>`（对币对与交易所集合执行规范化排序去重，并纳入运行期决策阈值哈希）。
+pub fn compute_strategy_config_hash(
+    algorithm: AlgorithmId,
+    allowed_symbols: &[String],
+    allowed_venues: &[ExchangeId],
+    min_notional_usd: Decimal,
+    max_notional_usd: Decimal,
+    horizon_ms: i64,
+    runtime_strategy_cfg_sha256: &str,
+) -> String {
+    let mut syms: Vec<String> = allowed_symbols
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    syms.sort();
+    syms.dedup();
+
+    let mut venues: Vec<&'static str> = allowed_venues.iter().map(|v| v.as_str()).collect();
+    venues.sort_unstable();
+    venues.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"arb_strategy_config_v2:");
+    hasher.update(algorithm.archetype_key().as_bytes());
+    hasher.update(b"|syms:");
+    hasher.update(syms.join(",").as_bytes());
+    hasher.update(b"|venues:");
+    hasher.update(venues.join(",").as_bytes());
+    hasher.update(b"|min_n:");
+    hasher.update(min_notional_usd.normalize().to_string().as_bytes());
+    hasher.update(b"|max_n:");
+    hasher.update(max_notional_usd.normalize().to_string().as_bytes());
+    hasher.update(b"|h_ms:");
+    hasher.update(horizon_ms.to_le_bytes());
+    hasher.update(b"|rt_cfg:");
+    hasher.update(runtime_strategy_cfg_sha256.trim().as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 /// 唯一合法的可审计样本外期望值产物（Expected Value SSOT）：
@@ -74,6 +141,15 @@ pub struct EdgeEstimate {
     pub feature_snapshot_hash: String,
     pub model_id: String,
     pub model_hash: String,
+    /// 生成该估值时绑定的策略源码指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_code_sha256: String,
+    /// 生成该估值时绑定的策略参数指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_params_hash: String,
+    /// 生成该估值时绑定的策略范围与规模配置指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_config_hash: String,
     pub cost_model_version: String,
     pub data_fidelity: DataFidelity,
     pub created_at_ms: i64,
@@ -285,6 +361,18 @@ pub struct DatasetShardDigest {
 pub struct ValidationRunProvenance {
     pub server_run_id: Uuid,
     pub executor_binary_version: String,
+    /// 验证运行时对应的策略源码字节 SHA-256 指纹（为空时跳过序列化，保持既有旧版封签报告 canonical SHA-256 字节级不变）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy_code_sha256: String,
+    /// 验证运行时对应的策略参数 SHA-256 指纹（为空时跳过序列化，保持既有旧版封签报告 canonical SHA-256 字节级不变）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy_params_hash: String,
+    /// 验证运行时对应的校准范围与风控配置 SHA-256 指纹（为空时跳过序列化，保持既有旧版封签报告 canonical SHA-256 字节级不变）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy_config_hash: String,
+    /// 验证运行时对应的 `SystemConfig.strategies.*` 决策配置指纹（为空时跳过序列化，保持既有旧版封签报告 canonical SHA-256 字节级不变）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime_strategy_cfg_sha256: String,
     pub dataset_shards: Vec<DatasetShardDigest>,
     pub dataset_manifest_sha256: String,
     pub evaluation_methodology: String,
@@ -337,6 +425,13 @@ pub struct VerifiableValidationReport {
     pub is_promotable: bool,
     #[serde(default)]
     pub rejection_reasons: Vec<String>,
+    /// 单向撤销标记（为 `false` 时跳过 JSON 序列化，确保既有已封签报告的 canonical SHA-256 摘要字节级零漂移）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revoked: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// T3 最低 OOS 跨度硬门槛（28 天，单位：毫秒）。
@@ -348,6 +443,7 @@ impl VerifiableValidationReport {
         let mut clone = self.clone();
         clone.report_sha256.clear();
         clone.provenance.server_seal_hmac.clear();
+        clone.revoked = false;
         let bytes = serde_json::to_vec(&clone).unwrap_or_default();
         let mut hasher = Sha256::new();
         hasher.update(b"arb_validation_report_v2:");
@@ -364,10 +460,14 @@ impl VerifiableValidationReport {
     /// 构造供服务端 CSPRNG 密钥执行 HMAC-SHA256 签章的规范化封条消息。
     pub fn seal_signing_payload(&self) -> String {
         format!(
-            "arb_report_seal_v2:{}:{}:{}:{}:{}:{}",
+            "arb_report_seal_v4:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             self.report_id,
             self.report_sha256,
             self.provenance.server_run_id,
+            self.provenance.strategy_code_sha256,
+            self.provenance.strategy_params_hash,
+            self.provenance.strategy_config_hash,
+            self.provenance.runtime_strategy_cfg_sha256,
             self.provenance.dataset_manifest_sha256,
             self.provenance.cost_table_sha256,
             self.provenance.executed_at_ms
@@ -377,6 +477,9 @@ impl VerifiableValidationReport {
     /// 控制面服务端复核全部 T3 晋级硬门禁、非空白名单、多桶条件校准与溯源字段完整性（不含密钥 HMAC 校验，密钥校验由控制面执行）。
     pub fn verify_promotion_gates(&self) -> Result<(), Vec<String>> {
         let mut reasons = Vec::new();
+        if self.revoked {
+            reasons.push("report_revoked".to_string());
+        }
         if self.report_id.trim().is_empty() {
             reasons.push("empty_report_id".to_string());
         }
@@ -404,6 +507,23 @@ impl VerifiableValidationReport {
             || self.provenance.server_seal_hmac.trim().is_empty()
         {
             reasons.push("invalid_or_missing_server_provenance".to_string());
+        }
+        let expected_cfg_hash = compute_strategy_config_hash(
+            self.algorithm,
+            &self.allowed_symbols,
+            &self.allowed_venues,
+            self.min_notional_usd,
+            self.max_notional_usd,
+            self.horizon_ms,
+            &self.provenance.runtime_strategy_cfg_sha256,
+        );
+        if !is_valid_sha256_digest(&self.provenance.strategy_code_sha256)
+            || !is_valid_sha256_digest(&self.provenance.strategy_params_hash)
+            || !is_valid_sha256_digest(&self.provenance.strategy_config_hash)
+            || !is_valid_sha256_digest(&self.provenance.runtime_strategy_cfg_sha256)
+            || self.provenance.strategy_config_hash != expected_cfg_hash
+        {
+            reasons.push("invalid_or_missing_strategy_fingerprint".to_string());
         }
         if self.valid_folds < 4 {
             reasons.push(format!("valid_folds_below_4:{}", self.valid_folds));
@@ -501,6 +621,18 @@ pub struct ApprovedModelRecord {
     pub model_id: String,
     pub model_hash: String,
     pub algorithm: AlgorithmId,
+    /// 该模型校准所绑定的策略源码指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_code_sha256: String,
+    /// 该模型校准所绑定的策略参数指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_params_hash: String,
+    /// 该模型校准所绑定的策略范围与规模配置指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub strategy_config_hash: String,
+    /// 该模型校准所绑定的运行期 `SystemConfig.strategies.*` 决策配置指纹（`sha256:<64-hex>`）。
+    #[serde(default)]
+    pub runtime_strategy_cfg_sha256: String,
     pub cost_model_version: String,
     /// 该模型校准所依赖成本表的权威来源分级（`ConservativePublicPrior` 仅限 `CanaryLive` <= $250）。
     #[serde(default)]
@@ -574,6 +706,12 @@ impl ValidationStore {
 
     /// 只追加注册一条样本外审计报告（严格禁止覆盖既有 `report_id` 或重复 `report_sha256`）。
     pub fn register_report(&mut self, report: VerifiableValidationReport) -> Result<(), String> {
+        if report.revoked {
+            return Err(format!(
+                "cannot register revoked validation report '{}'",
+                report.report_id
+            ));
+        }
         if self.reports_by_id.contains_key(&report.report_id) {
             return Err(format!(
                 "append-only violation: report_id '{}' already exists",
@@ -636,6 +774,12 @@ impl ValidationStore {
 
     /// 只追加注册完整 T2 经验成本表并同步登记其成本版本有效期（严格禁止覆盖既有版本号）。
     pub fn register_cost_table(&mut self, table: EmpiricalCostTable) -> Result<(), String> {
+        if table.revoked {
+            return Err(format!(
+                "cannot register revoked cost_model '{}'",
+                table.version
+            ));
+        }
         if self.cost_tables_by_version.contains_key(&table.version) {
             return Err(format!(
                 "append-only violation: cost_model version '{}' already exists",
@@ -654,8 +798,15 @@ impl ValidationStore {
         self.models_by_hash.get(model_hash)
     }
 
-    /// 查询成本模型版本的有效期截止毫秒时间戳。
+    /// 查询成本模型版本的有效期截止毫秒时间戳（已撤销版本恒返回 `None`）。
     pub fn cost_version_valid_until(&self, version: &str) -> Option<i64> {
+        if self
+            .cost_tables_by_version
+            .get(version)
+            .is_some_and(|t| t.revoked)
+        {
+            return None;
+        }
         self.cost_versions_expiry.get(version).copied()
     }
 
@@ -712,6 +863,25 @@ impl CalibratedEdgeProducer {
             || rec.allowed_venues.is_empty()
             || rec.allowed_regimes.is_empty()
             || rec.calibration_bins.len() < 2
+        {
+            return None;
+        }
+        if !is_valid_sha256_digest(&rec.strategy_code_sha256)
+            || !is_valid_sha256_digest(&rec.strategy_params_hash)
+            || !is_valid_sha256_digest(&rec.strategy_config_hash)
+            || !is_valid_sha256_digest(&rec.runtime_strategy_cfg_sha256)
+            || rec.strategy_params_hash
+                != compute_strategy_params_hash(rec.algorithm, lease.min_net_spread_bps)
+            || rec.strategy_config_hash
+                != compute_strategy_config_hash(
+                    rec.algorithm,
+                    &rec.allowed_symbols,
+                    &rec.allowed_venues,
+                    rec.min_notional_usd,
+                    rec.max_notional_usd,
+                    rec.horizon_ms,
+                    &rec.runtime_strategy_cfg_sha256,
+                )
         {
             return None;
         }
@@ -806,6 +976,9 @@ impl CalibratedEdgeProducer {
             feature_snapshot_hash: snap_hash,
             model_id: rec.model_id.clone(),
             model_hash: rec.model_hash.clone(),
+            strategy_code_sha256: rec.strategy_code_sha256.clone(),
+            strategy_params_hash: rec.strategy_params_hash.clone(),
+            strategy_config_hash: rec.strategy_config_hash.clone(),
             cost_model_version: cost_est.version.clone(),
             data_fidelity: rec.data_fidelity,
             created_at_ms: now_ms,
@@ -849,6 +1022,12 @@ pub struct DataHealth {
     /// 由实时行情库盘口重算得到的期望 SHA-256 特征快照哈希（`entry_admission` 强制比对）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_snapshot_hash: Option<String>,
+    /// 当前运行二进制对应策略算法的源码 SHA-256 指纹（用于与已验证模型强比对）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_strategy_code_sha256: Option<String>,
+    /// 当前运行期 `SystemConfig.strategies.*` 对应策略算法的决策配置指纹（用于与已验证模型强比对）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runtime_strategy_cfg_sha256: Option<String>,
 }
 
 /// 新开仓总闸拒绝原因枚举（覆盖所有必检不变量，支持状态聚合与可观测查询）。
@@ -1132,6 +1311,36 @@ fn validate_model_and_cost<'a>(
     if !supported {
         return Err(DenyReason::UnsupportedRegime);
     }
+    let expected_params_hash =
+        compute_strategy_params_hash(rec.algorithm, lease.min_net_spread_bps);
+    let expected_cfg_hash = compute_strategy_config_hash(
+        rec.algorithm,
+        &rec.allowed_symbols,
+        &rec.allowed_venues,
+        rec.min_notional_usd,
+        rec.max_notional_usd,
+        rec.horizon_ms,
+        &rec.runtime_strategy_cfg_sha256,
+    );
+    let code_ok = is_valid_sha256_digest(&rec.strategy_code_sha256)
+        && is_valid_sha256_digest(&est.strategy_code_sha256)
+        && rec.strategy_code_sha256 == est.strategy_code_sha256
+        && data_health.active_strategy_code_sha256.as_deref()
+            == Some(rec.strategy_code_sha256.as_str());
+    let params_ok = is_valid_sha256_digest(&rec.strategy_params_hash)
+        && is_valid_sha256_digest(&est.strategy_params_hash)
+        && rec.strategy_params_hash == est.strategy_params_hash
+        && rec.strategy_params_hash == expected_params_hash;
+    let rt_cfg_ok = is_valid_sha256_digest(&rec.runtime_strategy_cfg_sha256)
+        && data_health.active_runtime_strategy_cfg_sha256.as_deref()
+            == Some(rec.runtime_strategy_cfg_sha256.as_str());
+    let cfg_ok = is_valid_sha256_digest(&rec.strategy_config_hash)
+        && is_valid_sha256_digest(&est.strategy_config_hash)
+        && rec.strategy_config_hash == est.strategy_config_hash
+        && rec.strategy_config_hash == expected_cfg_hash;
+    if !code_ok || !params_ok || !rt_cfg_ok || !cfg_ok {
+        return Err(DenyReason::ModelMismatch);
+    }
     Ok(rec)
 }
 
@@ -1267,8 +1476,23 @@ mod tests {
 
     const TEST_SNAPSHOT_HASH: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_CODE_HASH: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_RT_CFG_HASH: &str =
+        "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
     fn sample_edge(opp_id: Uuid, now_ms: i64, lower_bps: Decimal) -> EdgeEstimate {
+        let params_hash =
+            compute_strategy_params_hash(AlgorithmId::DerivativesFundingLifecycle, dec!(1.0));
+        let config_hash = compute_strategy_config_hash(
+            AlgorithmId::DerivativesFundingLifecycle,
+            &["BTC/USDT".to_string()],
+            &[ExchangeId::Binance],
+            dec!(500),
+            dec!(2000),
+            28_800_000,
+            TEST_RT_CFG_HASH,
+        );
         EdgeEstimate {
             opportunity_id: opp_id,
             algorithm: AlgorithmId::DerivativesFundingLifecycle,
@@ -1280,6 +1504,9 @@ mod tests {
             feature_snapshot_hash: TEST_SNAPSHOT_HASH.to_string(),
             model_id: "carry-v1".to_string(),
             model_hash: "sha256:abc123".to_string(),
+            strategy_code_sha256: TEST_CODE_HASH.to_string(),
+            strategy_params_hash: params_hash,
+            strategy_config_hash: config_hash,
             cost_model_version: "cost-v1".to_string(),
             data_fidelity: DataFidelity::RawL2,
             created_at_ms: now_ms - 10_000,
@@ -1347,11 +1574,26 @@ mod tests {
 
     fn sample_store(now_ms: i64) -> ValidationStore {
         let mut store = ValidationStore::new();
+        let params_hash =
+            compute_strategy_params_hash(AlgorithmId::DerivativesFundingLifecycle, dec!(1.0));
+        let config_hash = compute_strategy_config_hash(
+            AlgorithmId::DerivativesFundingLifecycle,
+            &["BTC/USDT".to_string()],
+            &[ExchangeId::Binance],
+            dec!(500),
+            dec!(2000),
+            28_800_000,
+            TEST_RT_CFG_HASH,
+        );
         store
             .register_model(ApprovedModelRecord {
                 model_id: "carry-v1".to_string(),
                 model_hash: "sha256:abc123".to_string(),
                 algorithm: AlgorithmId::DerivativesFundingLifecycle,
+                strategy_code_sha256: TEST_CODE_HASH.to_string(),
+                strategy_params_hash: params_hash,
+                strategy_config_hash: config_hash,
+                runtime_strategy_cfg_sha256: TEST_RT_CFG_HASH.to_string(),
                 cost_model_version: "cost-v1".to_string(),
                 cost_table_origin: CostTableOrigin::LiveExecutionHarvest,
                 data_fidelity: DataFidelity::RawL2,
@@ -1390,6 +1632,8 @@ mod tests {
             fx_rates_valid: true,
             active_regime: Some("normal".to_string()),
             expected_snapshot_hash: Some(TEST_SNAPSHOT_HASH.to_string()),
+            active_strategy_code_sha256: Some(TEST_CODE_HASH.to_string()),
+            active_runtime_strategy_cfg_sha256: Some(TEST_RT_CFG_HASH.to_string()),
         }
     }
 
@@ -1563,6 +1807,39 @@ mod tests {
             book_ts_ms: now,
         }];
         assert_eq!(classify_live_book_regime(&wide).as_deref(), Some("wide_volatile"));
+
+        // 17. B-01: VerifiedExchangeArchive MUST NOT be promotable for any algorithm
+        for &algo in &AlgorithmId::ALL {
+            assert!(
+                !DataFidelity::VerifiedExchangeArchive.is_promotable_for_algorithm(algo),
+                "VerifiedExchangeArchive must be blocked for {:?}",
+                algo
+            );
+        }
+
+        // 18. B-04: Code fingerprint or params mismatch MUST fail entry_admission with ModelMismatch
+        let mut changed_code_health = health.clone();
+        changed_code_health.active_strategy_code_sha256 = Some(
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        );
+        assert_eq!(
+            entry_admission(&ok_opp, now, &lease, &store, &changed_code_health),
+            Err(DenyReason::ModelMismatch)
+        );
+        let mut changed_params_lease = lease.clone();
+        changed_params_lease.min_net_spread_bps = dec!(9.9);
+        assert_eq!(
+            entry_admission(&ok_opp, now, &changed_params_lease, &store, &health),
+            Err(DenyReason::ModelMismatch)
+        );
+        let mut changed_rt_cfg_health = health.clone();
+        changed_rt_cfg_health.active_runtime_strategy_cfg_sha256 = Some(
+            "sha256:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+        );
+        assert_eq!(
+            entry_admission(&ok_opp, now, &lease, &store, &changed_rt_cfg_health),
+            Err(DenyReason::ModelMismatch)
+        );
     }
 
     #[test]
@@ -1571,6 +1848,21 @@ mod tests {
         let provenance = ValidationRunProvenance {
             server_run_id: Uuid::new_v4(),
             executor_binary_version: "arb-control-plane/1.0.0".to_string(),
+            strategy_code_sha256: TEST_CODE_HASH.to_string(),
+            strategy_params_hash: compute_strategy_params_hash(
+                AlgorithmId::DerivativesFundingLifecycle,
+                dec!(1.0),
+            ),
+            strategy_config_hash: compute_strategy_config_hash(
+                AlgorithmId::DerivativesFundingLifecycle,
+                &["BTC/USDT".to_string()],
+                &[ExchangeId::Binance],
+                dec!(500),
+                dec!(2000),
+                28_800_000,
+                TEST_RT_CFG_HASH,
+            ),
+            runtime_strategy_cfg_sha256: TEST_RT_CFG_HASH.to_string(),
             dataset_shards: vec![DatasetShardDigest {
                 file_name: "raw_l2_part0.jsonl".to_string(),
                 byte_len: 1024,
@@ -1646,6 +1938,7 @@ mod tests {
             provenance,
             is_promotable: true,
             rejection_reasons: Vec::new(),
+            revoked: false,
         }
         .with_canonical_sha256();
         assert!(report.verify_promotion_gates().is_ok());

@@ -733,6 +733,14 @@ impl RelationalStore {
         }
     }
 
+    /// 唯一允许的单向变更：永久撤销指定经验成本表并置过期。
+    pub fn revoke_cost_model_status(&self, version: &str) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.revoke_cost_model_status(version),
+            Err(emb) => emb.revoke_cost_model_status(version),
+        }
+    }
+
     pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
         match self.clone_active() {
             Ok(pool) => pool.load_cost_models(),
@@ -806,7 +814,7 @@ impl RelationalStore {
         }
     }
 
-    /// 获取最近一次已落库的 6 关回测筛选实验室报告。
+    /// 获取最近一次已落库的研究初筛实验室报告。
     pub fn latest_kline_lab_run(
         &self,
     ) -> Result<Option<arb_strategy::screening_lab::ScreeningLabReport>> {
@@ -816,7 +824,7 @@ impl RelationalStore {
         }
     }
 
-    /// 保存一次完整的 13 家族 6 关回测筛选实验室报告。
+    /// 保存一次完整的 36 家族研究初筛实验室报告。
     pub fn save_kline_lab_run(
         &self,
         report: &arb_strategy::screening_lab::ScreeningLabReport,

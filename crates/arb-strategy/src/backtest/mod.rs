@@ -49,8 +49,6 @@ const MS_PER_DAY_F64: f64 = 86_400_000.0;
 const DAYS_PER_YEAR_F64: f64 = 365.25;
 /// 因果延迟执行帧允许的最大离散采样间隔上界（毫秒）：超过该间隔（如 60s 粗粒度 K 线测试 20ms 延迟）严格 Fail-Closed 返回 `NoMarketData`（P0 #5）。
 const MAX_CAUSAL_EXEC_FRAME_GAP_MS: i64 = 5_500;
-/// 经校验交易所历史归档（`VerifiedExchangeArchive`）中周期非排队型策略允许的最大次根 K 线间隔（61 分钟，兼容 15m/1h 归档）。
-const MAX_ARCHIVE_CAUSAL_EXEC_FRAME_GAP_MS: i64 = 3_660_000;
 /// 被动 Maker 限价挂单在跨所对冲回测中的最长驻留等待成交窗口（毫秒）。
 const REPLAY_MAKER_RESTING_WINDOW_MS: i64 = 5_000;
 /// 单腿震荡/被动做市 `Post-Only` 挂单在 5s 切片回测中的最长有效驻留窗口（毫秒）。
@@ -64,6 +62,25 @@ const PARQUET_PURGED_EMBARGO_MS: i64 = 930_000;
 
 fn default_tick_depth_qty() -> Decimal {
     DEFAULT_BOOK_LEVEL_QTY
+}
+
+/// 单腿交易所原始多档 WebSocket L2 采集溯源凭证。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawL2LegProvenance {
+    pub ws_channel: String,
+    pub exch_ts_ms: i64,
+    pub recv_ts_us: i64,
+    pub book_seq_id: u64,
+    pub raw_frame_sha256: String,
+}
+
+/// 双腿配对 Tick 的服务端原始 L2 采集溯源与链式 HMAC 封签凭证。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawL2TickProvenance {
+    pub capture_session_id: String,
+    pub buy_leg: RawL2LegProvenance,
+    pub sell_leg: RawL2LegProvenance,
+    pub capture_chain_hmac: String,
 }
 
 /// 单条双边历史盘口、微观挂单厚度、资金费率与链上 OI 时间切片。
@@ -113,10 +130,17 @@ pub struct HistoricalMarketTick {
     pub sell_bids_l2: Vec<PriceLevel>,
     #[serde(default)]
     pub sell_asks_l2: Vec<PriceLevel>,
+    /// 仅限离线单元测试标记：为 `true` 表示多档深度由 BBO 合成，受控 `RawL2` 封签与验证管线一律硬拒绝。
+    #[serde(default)]
+    pub synthetic_l2: bool,
+    /// 服务端采集的逐 Tick 原始 WebSocket L2 溯源与链式 HMAC 封签凭证（`RawL2` 验证强制校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_l2_provenance: Option<RawL2TickProvenance>,
 }
 
 impl HistoricalMarketTick {
-    /// 显式附加 5 档 L2 深度阶梯（总深度严格等于原 Top-1 数量，用于 L2 策略确定性重放测试；默认不自动开启）。
+    /// 仅用于离线确定性单元测试重放：显式附加 5 档等距均分深度阶梯并标记 `synthetic_l2 = true`；
+    /// 受控服务端 `RawL2` 封签与验证管线一律硬拒绝该标记或等距均分特征。
     pub fn with_explicit_five_level_l2(mut self) -> Self {
         let mk_ladder = |top_px: Decimal, total_qty: Decimal, is_bid: bool| -> Vec<PriceLevel> {
             let per_lvl = (total_qty.max(Decimal::ZERO) / dec!(5)).normalize();
@@ -145,6 +169,7 @@ impl HistoricalMarketTick {
         if self.sell_asks_l2.is_empty() {
             self.sell_asks_l2 = mk_ladder(self.sell_ask, self.sell_ask_qty, false);
         }
+        self.synthetic_l2 = true;
         self
     }
 }
@@ -179,6 +204,8 @@ impl Default for HistoricalMarketTick {
             buy_asks_l2: Vec::new(),
             sell_bids_l2: Vec::new(),
             sell_asks_l2: Vec::new(),
+            synthetic_l2: false,
+            raw_l2_provenance: None,
         }
     }
 }
@@ -388,6 +415,7 @@ impl PurgedOosBlockValidationReport {
             provenance,
             is_promotable: self.is_promotable,
             rejection_reasons: self.rejection_reasons.clone(),
+            revoked: false,
         }
         .with_canonical_sha256()
     }
@@ -1557,19 +1585,11 @@ impl BacktestAndDecayLab {
                             &raw_opp.route_key,
                         );
                     scale_replay_opportunity_notional(&mut scaled_opp, jittered_target);
-                    let max_gap_ms = if data_fidelity
-                        == arb_types::DataFidelity::VerifiedExchangeArchive
-                        && algo.permits_archive_canary_calibration()
-                    {
-                        MAX_ARCHIVE_CAUSAL_EXEC_FRAME_GAP_MS
-                    } else {
-                        MAX_CAUSAL_EXEC_FRAME_GAP_MS
-                    };
                     let exec_idx_opt = find_first_causal_exec_frame(
                         &frames,
                         frame_idx,
                         req.network_latency_ms,
-                        max_gap_ms,
+                        MAX_CAUSAL_EXEC_FRAME_GAP_MS,
                     );
                     match exec_idx_opt {
                         None => {
@@ -4645,6 +4665,8 @@ pub fn parquet_row_to_historical_tick(
             buy_asks_l2: Vec::new(),
             sell_bids_l2: Vec::new(),
             sell_asks_l2: Vec::new(),
+            synthetic_l2: false,
+            raw_l2_provenance: None,
         });
     }
 
@@ -4682,6 +4704,8 @@ pub fn parquet_row_to_historical_tick(
         buy_asks_l2: Vec::new(),
         sell_bids_l2: Vec::new(),
         sell_asks_l2: Vec::new(),
+        synthetic_l2: false,
+        raw_l2_provenance: None,
     })
 }
 

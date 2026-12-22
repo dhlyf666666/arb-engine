@@ -387,6 +387,12 @@ pub struct CostTableProvenance {
     /// `ConservativePublicPrior` 使用的保守安全乘数（要求 >= 1.50，`LiveExecutionHarvest` 为 `1`）。
     #[serde(default = "default_one_decimal")]
     pub conservative_multiplier: Decimal,
+    /// 来源受控数据集的数据保真度（`ConservativePublicPrior` 必须为 `RawL2`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dataset_fidelity: Option<crate::admission::DataFidelity>,
+    /// 来源受控 `RawL2` 数据集的末帧链式 HMAC 摘要（绑定逐 Tick 真实 WebSocket 采集证明）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_capture_chain_hmac: Option<String>,
     pub server_seal_hmac: String,
 }
 
@@ -402,6 +408,13 @@ pub struct EmpiricalCostTable {
     /// 服务端真实成交采集溯源封条（无有效服务端 HMAC 封条的成本表严禁参与 T3 验证运行或实盘绑定）。
     #[serde(default)]
     pub provenance: Option<CostTableProvenance>,
+    /// 显式撤销标记（为 `false` 时跳过 JSON 序列化，确保 `HEAD` 既有封签成本表的 canonical SHA-256 与 v2/v3 HMAC 字节级零漂移）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revoked: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// 将 `Decimal`（bps，保留 4 位小数）转换为定点数 `i64`（单位：`1e-4 bps`）。
@@ -612,6 +625,7 @@ impl EmpiricalCostTableBuilder {
             total_observations: self.total_observations,
             buckets,
             provenance: None,
+            revoked: false,
         }
     }
 }
@@ -620,6 +634,7 @@ impl EmpiricalCostTable {
     /// 计算除 `provenance.server_seal_hmac` 外全部字段的确定性内容 SHA-256 摘要（格式 `sha256:<64-hex>`）。
     pub fn canonical_sha256(&self) -> String {
         let mut clone = self.clone();
+        clone.revoked = false;
         if let Some(ref mut p) = clone.provenance {
             p.server_seal_hmac.clear();
         }
@@ -637,8 +652,41 @@ impl EmpiricalCostTable {
             .map_or(CostTableOrigin::LiveExecutionHarvest, |p| p.origin)
     }
 
-    /// 供服务端 CSPRNG HMAC-SHA256 签封与常时间验签的确定性负载（覆盖表内容、来源分级与溯源元数据，排除封条自身）。
+    /// 供服务端 CSPRNG HMAC-SHA256 签封与常时间验签的确定性负载（覆盖表内容、来源分级与溯源元数据，排除封条自身与撤销标志）。
     pub fn seal_signing_payload(&self) -> String {
+        let prov = self.provenance.as_ref();
+        let origin_tag = match prov.map(|p| p.origin) {
+            Some(CostTableOrigin::LiveExecutionHarvest) => "live_execution_harvest",
+            Some(CostTableOrigin::ConservativePublicPrior) => "conservative_public_prior",
+            None => "none",
+        };
+        let fidelity_tag = match prov.and_then(|p| p.source_dataset_fidelity) {
+            Some(crate::admission::DataFidelity::RawL2) => "raw_l2",
+            Some(crate::admission::DataFidelity::VerifiedExchangeArchive) => "verified_exchange_archive",
+            Some(crate::admission::DataFidelity::FeatureOnly) => "feature_only",
+            Some(crate::admission::DataFidelity::Synthetic) => "synthetic",
+            None => "none",
+        };
+        let chain_hmac = prov
+            .and_then(|p| p.dataset_capture_chain_hmac.as_deref())
+            .unwrap_or("");
+        format!(
+            "arb_cost_seal_v3|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.version,
+            self.canonical_sha256(),
+            origin_tag,
+            prov.map_or_else(String::new, |p| p.harvest_run_id.to_string()),
+            prov.map_or(0, |p| p.source_execution_count),
+            prov.map_or("", |p| p.source_execution_ids_sha256.as_str()),
+            prov.map_or(0, |p| p.harvested_at_ms),
+            prov.map_or(Decimal::ONE, |p| p.conservative_multiplier.normalize()),
+            fidelity_tag,
+            chain_hmac,
+        )
+    }
+
+    /// 历史 v2 格式成本表签名负载（仅用于重启水合时区分旧合成表与密码学篡改）。
+    pub fn legacy_v2_seal_signing_payload(&self) -> String {
         let prov = self.provenance.as_ref();
         let origin_tag = match prov.map(|p| p.origin) {
             Some(CostTableOrigin::LiveExecutionHarvest) => "live_execution_harvest",
@@ -694,7 +742,8 @@ impl EmpiricalCostTable {
         notional_usd: Decimal,
         now_ms: i64,
     ) -> Option<CostEstimate> {
-        if legs.is_empty()
+        if self.revoked
+            || legs.is_empty()
             || self.version.trim().is_empty()
             || self.valid_until_ms <= now_ms
         {
@@ -773,6 +822,9 @@ impl EmpiricalCostTable {
 
     /// 校验经验成本表的完整性与单调性约束（拒绝空表、过期表、样本阈值低于下限或分位数倒挂的伪造成本表）。
     pub fn validate_integrity(&self, now_ms: i64) -> Result<(), String> {
+        if self.revoked {
+            return Err("cost table is revoked".to_string());
+        }
         if self.version.trim().is_empty() {
             return Err("cost table version must be non-empty".to_string());
         }

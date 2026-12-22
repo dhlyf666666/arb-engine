@@ -24,8 +24,18 @@ use crate::types::{
 };
 
 const MTF_MAX_SPREAD_BPS: f32 = 9.5;
-const MTF_MIN_BTC_Z72: f64 = 1.15;
-const MTF_MIN_BTC_Z168: f64 = 0.50;
+/// 宏观多头通道：BTC 30d 为正时要求 72h 温和上行强度下限（σ）。
+const MTF_BULL_MIN_BTC_Z72: f64 = 0.85;
+/// 宏观多头通道：BTC 30d 为正时要求 168h 趋势确认强度下限（σ）。
+const MTF_BULL_MIN_BTC_Z168: f64 = 0.30;
+/// 个币独立多头通道：允许 BTC 30d 为负但短期企稳（z72 >= +0.25）时放行独立强势山寨币。
+const MTF_COIN_BULL_MIN_BTC_Z72: f64 = 0.25;
+/// 个币独立多头通道：个币自身 72h 趋势确认强度下限（σ）。
+const MTF_COIN_BULL_MIN_COIN_Z72: f64 = 1.35;
+/// 个币独立多头通道：个币自身 168h 趋势确认强度下限（σ）。
+const MTF_COIN_BULL_MIN_COIN_Z168: f64 = 0.80;
+/// 熊市负费率轧空通道：BTC 30d 为负且 72h 回落至 -0.55σ 以下时解锁恐慌超跌反弹。
+const MTF_BEAR_MAX_BTC_Z72: f64 = -0.55;
 const MTF_MIN_COIN_Z12: f64 = 2.00;
 /// 12h 突破动量上限（防高潮透支追高）：超过 2.55σ 的急拉极易引发短线均值回归，拒绝 Taker 追单。
 const MTF_MAX_COIN_Z12: f64 = 2.55;
@@ -65,49 +75,67 @@ const SWING_TAKER_VENUES: [ExchangeId; 6] = [
     ExchangeId::Astralx,
 ];
 
-/// 判定 `1h` 多周期波段策略所处的宏观/微观共振态并输出归一化毛边际评分：
-/// - 多头突破态：BTC 30d 涨幅 `> 0` 且 72h/168h 双周期强趋势，个币 12h 动量突破 `Z ∈ [2.00, 2.55]`，且多头资金费不拥挤（`<= +2.5 bps/8h`）；
-/// - 熊市清算反弹态：BTC 30d 涨幅 `< 0` 且 72h/168h 急跌，个币 12h 恐慌超跌 `Z ∈ [-3.50, -2.00]`，且 8h 归一化资金费率 `<= -2.5 bps`（多头强平出清、空头拥挤倒贴资金费），将超跌强度线性映射至同量纲 `[70.00, 89.25] bps` 校准区间。
+/// 将熊市 12h 超跌强度 `abs_down_z12 ∈ [2.00, 3.50]` 线性映射至与多头通道同量纲的 `[70.00, 89.25] bps` 毛收益校准区间。
+/// 入参为取正后的 12h 跌幅 Z-Score；返回归一化毛边际评分（bps），无副作用。
+fn map_bear_washout_gross_bps(abs_down_z12: f64) -> f32 {
+    let bull_span = MTF_MAX_COIN_Z12 - MTF_MIN_COIN_Z12;
+    let bear_span = MTF_MAX_BEAR_WASHOUT_Z12 - MTF_MIN_COIN_Z12;
+    let scaled_offset =
+        ((abs_down_z12 - MTF_MIN_COIN_Z12) * (bull_span / bear_span)).clamp(0.0, bull_span);
+    let normalized_z = MTF_MIN_COIN_Z12 + scaled_offset;
+    (normalized_z * 35.0).clamp(55.0, 300.0) as f32
+}
+
+/// 判定 `1h` 内置中频三通道波段策略所处的市场共振态并输出归一化毛边际评分：
+/// 1. 大盘温和多头突破态：BTC 30d 涨幅 `> 0` 且 72h/168h 温热共振（`z72 >= 0.85`, `z168 >= 0.30`）；
+/// 2. 个币独立多周期突破态：BTC 短期企稳（`z72 >= 0.25`）且个币自身 30d `> 0`、72h `>= 1.35`、168h `>= 0.80`；
+/// 3. 熊市负费率轧空反弹态：BTC 30d `< 0` 且 72h `<= -0.55`，个币 12h 超跌 `[-3.50, -2.00]` 且 8h 资金费 `<= -2.5 bps`。
 /// 入参为当前币种特征快照 `s` 与严格已闭合 1h 统计 `stats`；命中时返回 `(路由后缀, 中文标签, 预估毛收益bps)`，无副作用。
 fn classify_mtf_regime_signal(
     s: &SymbolFeatureSnapshot,
     stats: &HourlyMtfBreakoutStats,
 ) -> Option<(&'static str, &'static str, f32)> {
-    let is_macro_bull = stats.btc_ret720_bps > 0.0
-        && stats.btc_z72 >= MTF_MIN_BTC_Z72
-        && stats.btc_z168 >= MTF_MIN_BTC_Z168;
     let is_coin_breakout =
         stats.coin_z12 >= MTF_MIN_COIN_Z12 && stats.coin_z12 <= MTF_MAX_COIN_Z12;
     let is_long_funding_safe =
         !s.has_funding() || s.funding_rate_bps <= MTF_MAX_CROWDED_FUNDING_BPS;
+    let breakout_gross_bps = (stats.coin_z12 * 35.0).clamp(55.0, 300.0) as f32;
+
+    let is_macro_bull = stats.btc_ret720_bps > 0.0
+        && stats.btc_z72 >= MTF_BULL_MIN_BTC_Z72
+        && stats.btc_z168 >= MTF_BULL_MIN_BTC_Z168;
     if is_macro_bull && is_coin_breakout && is_long_funding_safe {
-        let gross_bps = (stats.coin_z12 * 35.0).clamp(55.0, 300.0) as f32;
-        return Some(("long", "1h多日BTC共振突破", gross_bps));
+        return Some(("long", "1h大盘温和多头突破", breakout_gross_bps));
     }
 
-    let is_macro_bear_flush = stats.btc_ret720_bps < 0.0
-        && stats.btc_z72 <= -MTF_MIN_BTC_Z72
-        && stats.btc_z168 <= -MTF_MIN_BTC_Z168;
+    let is_coin_independent_bull = stats.btc_z72 >= MTF_COIN_BULL_MIN_BTC_Z72
+        && stats.coin_ret720_bps > 0.0
+        && stats.coin_z72 >= MTF_COIN_BULL_MIN_COIN_Z72
+        && stats.coin_z168 >= MTF_COIN_BULL_MIN_COIN_Z168;
+    if is_coin_independent_bull && is_coin_breakout && is_long_funding_safe {
+        return Some(("coin_bull_long", "1h个币独立多周期突破", breakout_gross_bps));
+    }
+
+    let is_macro_bear_dip =
+        stats.btc_ret720_bps < 0.0 && stats.btc_z72 <= MTF_BEAR_MAX_BTC_Z72;
     let abs_down_z12 = -stats.coin_z12;
     let is_coin_washout =
         (MTF_MIN_COIN_Z12..=MTF_MAX_BEAR_WASHOUT_Z12).contains(&abs_down_z12);
     let is_short_crowded_backwardation = s.has_funding()
         && s.funding_rate_bps.is_finite()
         && s.funding_rate_bps <= -MTF_MAX_CROWDED_FUNDING_BPS;
-    if is_macro_bear_flush && is_coin_washout && is_short_crowded_backwardation {
-        let bull_span = MTF_MAX_COIN_Z12 - MTF_MIN_COIN_Z12;
-        let bear_span = MTF_MAX_BEAR_WASHOUT_Z12 - MTF_MIN_COIN_Z12;
-        let scaled_offset =
-            ((abs_down_z12 - MTF_MIN_COIN_Z12) * (bull_span / bear_span)).clamp(0.0, bull_span);
-        let normalized_z = MTF_MIN_COIN_Z12 + scaled_offset;
-        let gross_bps = (normalized_z * 35.0).clamp(55.0, 300.0) as f32;
-        return Some(("bear_rebound_long", "1h熊市深度负费率清算反弹", gross_bps));
+    if is_macro_bear_dip && is_coin_washout && is_short_crowded_backwardation {
+        return Some((
+            "bear_rebound_long",
+            "1h熊市负费率轧空反弹",
+            map_bear_washout_gross_bps(abs_down_z12),
+        ));
     }
     None
 }
 
-/// 波段策略 1 (`quant_mtf_cta:`): 严格已闭合 `1h` K 线双态波段引擎（牛市 BTC 72h/168h 趋势共振突破 + 熊市深度负费率恐慌清算反弹；纯 BBO 兼容，零 L2 硬依赖）。
-/// 入参为当前币种快照 `s`、滚动特征追踪器 `tracker` 与评估上下文 `ctx`；满足流动性、仓位与双态共振条件时返回做多机会，无副作用。
+/// 波段策略 1 (`quant_mtf_cta:`): 严格已闭合 `1h` K 线内置中频三通道波段引擎（大盘温和多头突破 + 个币独立多周期突破 + 熊市负费率轧空反弹；纯 BBO 兼容，零 L2 硬依赖）。
+/// 入参为当前币种快照 `s`、滚动特征追踪器 `tracker` 与评估上下文 `ctx`；满足流动性、仓位与三通道共振条件时返回做多机会，无副作用。
 pub(crate) fn evaluate_mtf_trend_trailing(
     s: &SymbolFeatureSnapshot,
     tracker: &RollingFeatureTracker,
@@ -138,8 +166,8 @@ pub(crate) fn evaluate_mtf_trend_trailing(
         AlgorithmId::QuantMtfTrendTrailing,
         format!("quant_mtf_cta:{}:{}:{}", s.symbol, quote.exchange.as_str(), route_suffix),
         format!(
-            "[{}] {} Buy {} (btc_z72={:+.2}, btc_z168={:+.2}, z12={:+.2}, fund8h={:+.2}bps => 净+{:.1}bps)",
-            regime_label, s.symbol, quote.exchange, stats.btc_z72, stats.btc_z168, stats.coin_z12, s.funding_rate_bps, net_bps
+            "[{}] {} Buy {} (btc_z72={:+.2}, btc_z168={:+.2}, coin_z72={:+.2}, coin_z168={:+.2}, z12={:+.2}, fund8h={:+.2}bps => 净+{:.1}bps)",
+            regime_label, s.symbol, quote.exchange, stats.btc_z72, stats.btc_z168, stats.coin_z72, stats.coin_z168, stats.coin_z12, s.funding_rate_bps, net_bps
         ),
         &s.symbol,
         Side::Buy,
@@ -822,6 +850,107 @@ mod tests {
         assert!(
             evaluate_mtf_trend_trailing(swan_sol_snap, &black_swan_tracker, &ctx).is_none(),
             "黑天鹅暴跌（z12 < -3.50）必须被防归零上限严格拦截"
+        );
+    }
+
+    /// 验证内置中频三通道中的「个币独立多周期突破」分支与 BTC 急跌拦截逻辑：
+    /// 1. BTC 30d 为负但近 72h 温和企稳（`btc_z72 >= 0.25`），个币 30d 为正且 72h/168h/12h 同步强势突破时，正常发出 `:coin_bull_long`；
+    /// 2. BTC 30d 为负且近 72h 仍在下行（`btc_z72 < 0.25`）时，即使个币独立强势也必须 Fail-Closed 拦截 `:coin_bull_long`。
+    #[test]
+    fn mtf_cta_emits_independent_coin_bull_when_btc_30d_negative_and_vetoes_btc_dump() {
+        let cfg = SystemConfig::default();
+        let sym = "SOL/USDT";
+        let t0 = 1_750_000_000_000_i64;
+        let hour_ms = 3_600_000_i64;
+        let eval_h = (t0 - t0.rem_euclid(hour_ms)) + 750 * hour_ms;
+        let base_h = eval_h - 730 * hour_ms;
+
+        let mut stable_btc_tracker = RollingFeatureTracker::default();
+        let mut dumping_btc_tracker = RollingFeatureTracker::default();
+        for i in 0..730_i64 {
+            let b_ts = base_h + i * hour_ms;
+            let wave = if i % 2 == 0 { 0.002 } else { -0.001 };
+            let btc_stable = if i < 657 {
+                60_000.0 * (1.0 + wave - (i as f64) * 0.0005)
+            } else {
+                60_000.0 * (1.0 + wave - (657.0 * 0.0005) + ((i - 657) as f64) * 0.0003)
+            };
+            let btc_dump = 60_000.0 * (1.0 + wave - (i as f64) * 0.0005);
+            let sol_px = if i < 561 {
+                150.0 * (1.0 + wave + (i as f64) * 0.0001)
+            } else if i < 717 {
+                150.0 * (1.0 + wave + 561.0 * 0.0001 + ((i - 561) as f64) * 0.00045)
+            } else {
+                150.0
+                    * (1.0
+                        + wave
+                        + 561.0 * 0.0001
+                        + (717.0 - 561.0) * 0.00045
+                        + ((i - 717) as f64) * 0.0021)
+            };
+            stable_btc_tracker.hydrate_external_hourly_bar("BTC/USDT", b_ts, btc_stable, 20_000_000.0, 0.2);
+            stable_btc_tracker.hydrate_external_hourly_bar(sym, b_ts, sol_px, 5_000_000.0, 0.4);
+            dumping_btc_tracker.hydrate_external_hourly_bar("BTC/USDT", b_ts, btc_dump, 20_000_000.0, 0.2);
+            dumping_btc_tracker.hydrate_external_hourly_bar(sym, b_ts, sol_px, 5_000_000.0, 0.4);
+        }
+
+        let store = MarketStore::default();
+        store.update_book(OrderBookSnapshot {
+            exchange: ExchangeId::Binance,
+            symbol: "USDC/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel { price: dec!(0.9999), quantity: dec!(50000) }],
+            asks: vec![PriceLevel { price: dec!(1.0001), quantity: dec!(50000) }],
+            timestamp_ms: eval_h,
+            sequence: eval_h as u64,
+            source: FeedSource::LiveWs,
+        });
+        store.update_book(make_book(ExchangeId::Binance, sym, 173.4, 1.5, 1.0, eval_h));
+        store.update_book(make_book(ExchangeId::Hyperliquid, sym, 173.4, 1.5, 1.0, eval_h));
+        store.update_book(make_book(ExchangeId::Binance, "BTC/USDT", 41_600.0, 1.5, 1.0, eval_h));
+        store.update_funding(FundingRateTick {
+            exchange: ExchangeId::Binance,
+            symbol: sym.to_string(),
+            funding_rate: dec!(0.00005),
+            mark_price: dec!(173.4),
+            index_price: dec!(173.4),
+            next_funding_time_ms: eval_h + hour_ms,
+            timestamp_ms: eval_h,
+            source: FeedSource::LiveWs,
+        });
+        let enabled = cfg.exchanges.enabled_exchanges();
+        let pf = crate::execution::portfolio::AccountPortfolio::new_paper(&cfg.paper, &enabled);
+        let ctx = RangingEvalContext {
+            store: &store,
+            exchanges: &cfg.exchanges,
+            portfolio: &pf,
+            spec_provider: None,
+            now_ms: eval_h,
+        };
+
+        let stable_snaps = stable_btc_tracker.sample_universe(
+            &[sym.to_string(), "BTC/USDT".to_string()],
+            &store,
+            &cfg.exchanges,
+            eval_h,
+        );
+        let sol_stable = stable_snaps.iter().find(|x| x.symbol == sym).unwrap();
+        let opp = evaluate_mtf_trend_trailing(sol_stable, &stable_btc_tracker, &ctx)
+            .expect("BTC 30d 为负但 72h 企稳时，独立多周期强势个币必须触发 coin_bull_long");
+        assert_eq!(opp.legs[0].side, Side::Buy);
+        assert!(opp.route_key.ends_with(":coin_bull_long"));
+        assert!(opp.raw_spread_bps >= dec!(70.0) && opp.raw_spread_bps <= dec!(89.25));
+
+        let dump_snaps = dumping_btc_tracker.sample_universe(
+            &[sym.to_string(), "BTC/USDT".to_string()],
+            &store,
+            &cfg.exchanges,
+            eval_h,
+        );
+        let sol_dump = dump_snaps.iter().find(|x| x.symbol == sym).unwrap();
+        assert!(
+            evaluate_mtf_trend_trailing(sol_dump, &dumping_btc_tracker, &ctx).is_none(),
+            "BTC 72h 仍在下行（z72 < 0.25）且正费率时不得触发 coin_bull_long"
         );
     }
 

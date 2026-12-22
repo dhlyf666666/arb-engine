@@ -18,6 +18,7 @@ pub mod positions {
 }
 
 pub mod backtest;
+pub mod fingerprint;
 pub mod plugin;
 pub mod quant;
 pub mod screening_lab;
@@ -27,6 +28,7 @@ pub use backtest::{
     measure_opportunity_current_net_bps, measure_opportunity_current_net_bps_at, AlphaDecaySample,
     AlphaDecaySummary, BacktestAndDecayLab, BacktestReport, BacktestRequest, HistoricalMarketTick,
 };
+pub use fingerprint::strategy_code_fingerprint;
 pub use plugin::{
     MarketSpecProvider, MatchedDualLegSizing, StrategyMarketSpec, StrategyPlugin,
     StrategyPluginEvalContext, StrategyPluginRegistry,

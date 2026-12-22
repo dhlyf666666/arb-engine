@@ -568,6 +568,15 @@ impl WorkerExecutionNode {
             fx_rates_valid,
             active_regime,
             expected_snapshot_hash,
+            active_strategy_code_sha256: Some(arb_strategy::strategy_code_fingerprint(
+                opp.resolved_algorithm(),
+            )),
+            active_runtime_strategy_cfg_sha256: Some(
+                self.config_mgr
+                    .get_arc()
+                    .strategies
+                    .runtime_decision_fingerprint(opp.resolved_algorithm()),
+            ),
         };
         (health, hash_inputs)
     }

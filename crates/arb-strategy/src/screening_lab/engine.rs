@@ -1,5 +1,6 @@
-//! 36 家族 6 关回测筛选实验室与前向模拟试跑共享确定性内核（`KlineScreeningEngine`）。
-//! 回测与前向模拟试跑共用同一套指标计算、信号状态机、资金费率计提与止盈止损规则（Sim-Live 零分叉）。
+//! 36 家族研究初筛实验室与前向模拟试跑共享确定性内核（`KlineScreeningEngine`）。
+//! 回测与前向模拟试跑共用同一套 `KlineTrialLedgerState` 逐 K 线状态转移函数、指标计算、
+//! 资金费率计提、阶梯限价挂单、止盈止损与 `15%` 回撤硬熔断规则（物理级 Sim-Live 零分叉）。
 
 use std::collections::HashMap;
 
@@ -11,8 +12,8 @@ use uuid::Uuid;
 use super::models::{
     CandidateScreeningResult, EquityCurvePoint, FamilyScreeningSummary, HourlyFundingSample,
     KlineStrategyCandidate, KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle,
-    ScreeningLabReport, ScreeningRunConfig, StrategyParamSpec, TrialTradeRecord,
-    TrialVirtualPosition,
+    PendingTrialEntry, ScreeningLabReport, ScreeningRunConfig, StrategyParamSpec,
+    TrialTradeRecord, TrialVirtualPosition,
 };
 use super::signals::{
     compute_strategy_bar_signals, evaluate_signal_at_bar, BarSignalDecision, IndicatorBundle,
@@ -31,119 +32,103 @@ pub struct ForwardTrialMarketContext<'a> {
     pub now_ms: i64,
 }
 
-/// 单次策略回测内部的单腿模拟持仓与资金账本。
-struct SimBook {
-    equity: Decimal,
-    peak_equity: Decimal,
-    full_max_dd_pct: Decimal,
+/// 回测统计观测器：直接观测共享 `KlineTrialLedgerState` 逐 bar 演进，记录 IS/OOS 指标与完整逐笔成交明细（不做任何独立撮合计算）。
+struct BacktestMetricsObserver {
+    split_ts: i64,
+    oos_entered: bool,
+    oos_start_equity: Decimal,
     oos_peak_equity: Decimal,
     oos_max_dd_pct: Decimal,
-    oos_start_equity: Decimal,
-    total_fees: Decimal,
-    funding_net: Decimal,
-    full_trades: usize,
+    full_max_dd_pct: Decimal,
+    prev_bar_equity: Decimal,
+    oos_start_bench: Decimal,
     oos_trades: usize,
     oos_gross_wins: Decimal,
     oos_max_win: Decimal,
-    pos_dir: i8,
-    pos_qty: Decimal,
-    pos_entry_px: Decimal,
-    pos_stop_px: Option<Decimal>,
-    pos_tp_px: Option<Decimal>,
-    pos_trail_atr: Option<Decimal>,
-    pos_atr: Decimal,
-    pos_peak_fav: Decimal,
-    ladder_pending: Vec<(Decimal, Decimal)>,
     oos_bar_returns: Vec<f64>,
-    prev_bar_equity: Decimal,
     curve: Vec<EquityCurvePoint>,
+    all_closed_trades: Vec<TrialTradeRecord>,
+    current_bar_is_oos: bool,
+    sample_step: usize,
+    total_bars: usize,
+    first_bench_px: Decimal,
+    initial_capital_usd: Decimal,
 }
 
-impl SimBook {
-    fn new(initial_capital: Decimal) -> Self {
+impl BacktestMetricsObserver {
+    fn new(
+        initial_capital_usd: Decimal,
+        split_ts: i64,
+        total_bars: usize,
+        first_bench_px: Decimal,
+    ) -> Self {
         Self {
-            equity: initial_capital,
-            peak_equity: initial_capital,
-            full_max_dd_pct: Decimal::ZERO,
-            oos_peak_equity: initial_capital,
+            split_ts,
+            oos_entered: false,
+            oos_start_equity: initial_capital_usd,
+            oos_peak_equity: initial_capital_usd,
             oos_max_dd_pct: Decimal::ZERO,
-            oos_start_equity: initial_capital,
-            total_fees: Decimal::ZERO,
-            funding_net: Decimal::ZERO,
-            full_trades: 0,
+            full_max_dd_pct: Decimal::ZERO,
+            prev_bar_equity: initial_capital_usd,
+            oos_start_bench: Decimal::ZERO,
             oos_trades: 0,
             oos_gross_wins: Decimal::ZERO,
             oos_max_win: Decimal::ZERO,
-            pos_dir: 0,
-            pos_qty: Decimal::ZERO,
-            pos_entry_px: Decimal::ZERO,
-            pos_stop_px: None,
-            pos_tp_px: None,
-            pos_trail_atr: None,
-            pos_atr: Decimal::ZERO,
-            pos_peak_fav: Decimal::ZERO,
-            ladder_pending: Vec::new(),
             oos_bar_returns: Vec::new(),
-            prev_bar_equity: initial_capital,
             curve: Vec::new(),
+            all_closed_trades: Vec::new(),
+            current_bar_is_oos: false,
+            sample_step: (total_bars / MAX_EQUITY_CURVE_POINTS).max(1),
+            total_bars,
+            first_bench_px: first_bench_px.max(dec!(0.00000001)),
+            initial_capital_usd,
         }
     }
 
-    fn apply_fee(&mut self, notional: Decimal, fee_bps: Decimal) -> Decimal {
-        let fee = (notional.abs() * fee_bps / BPS_DIVISOR).round_dp(8);
-        self.equity -= fee;
-        self.total_fees += fee;
-        fee
+    fn on_bar_open(
+        &mut self,
+        ledger: &KlineTrialLedgerState,
+        bar_close_ts_ms: i64,
+        open_px_map: &HashMap<String, Decimal>,
+        bench_open_px: Decimal,
+    ) {
+        let is_oos = bar_close_ts_ms >= self.split_ts;
+        self.current_bar_is_oos = is_oos;
+        if is_oos && !self.oos_entered {
+            self.oos_entered = true;
+            let open_eq = ledger_mtm_equity_at_prices(ledger, open_px_map);
+            self.oos_start_equity = open_eq;
+            self.oos_peak_equity = open_eq;
+            self.prev_bar_equity = open_eq;
+            self.oos_start_bench = bench_open_px.max(dec!(0.00000001));
+        }
     }
 
-    fn close_position(&mut self, exit_px: Decimal, fee_bps: Decimal, is_oos: bool) {
-        if self.pos_dir == 0 || self.pos_qty <= Decimal::ZERO {
-            self.ladder_pending.clear();
-            return;
-        }
-        let dir_dec = Decimal::from(self.pos_dir);
-        let gross = (exit_px - self.pos_entry_px) * self.pos_qty * dir_dec;
-        let fee = (exit_px * self.pos_qty * fee_bps / BPS_DIVISOR).round_dp(8);
-        self.equity += gross - fee;
-        self.total_fees += fee;
-        let net_trade = gross - fee;
-        self.full_trades += 1;
-        if is_oos {
+    fn on_trade_closed(&mut self, rec: &TrialTradeRecord) {
+        if self.current_bar_is_oos {
             self.oos_trades += 1;
-            if net_trade > Decimal::ZERO {
-                self.oos_gross_wins += net_trade;
-                if net_trade > self.oos_max_win {
-                    self.oos_max_win = net_trade;
+            if rec.net_pnl_usd > Decimal::ZERO {
+                self.oos_gross_wins += rec.net_pnl_usd;
+                if rec.net_pnl_usd > self.oos_max_win {
+                    self.oos_max_win = rec.net_pnl_usd;
                 }
             }
         }
-        self.pos_dir = 0;
-        self.pos_qty = Decimal::ZERO;
-        self.pos_entry_px = Decimal::ZERO;
-        self.pos_stop_px = None;
-        self.pos_tp_px = None;
-        self.pos_trail_atr = None;
-        self.pos_atr = Decimal::ZERO;
-        self.ladder_pending.clear();
+        self.all_closed_trades.push(rec.clone());
     }
 
-    fn mark_bar_end(&mut self, close_px: Decimal, is_oos: bool) {
-        let mtm_unreal = if self.pos_dir != 0 && self.pos_qty > Decimal::ZERO {
-            (close_px - self.pos_entry_px) * self.pos_qty * Decimal::from(self.pos_dir)
-        } else {
-            Decimal::ZERO
-        };
-        let cur_eq = (self.equity + mtm_unreal).max(Decimal::ZERO);
-        if cur_eq > self.peak_equity {
-            self.peak_equity = cur_eq;
+    fn on_bar_close(
+        &mut self,
+        ledger: &KlineTrialLedgerState,
+        bar_idx: usize,
+        bar_close_ts_ms: i64,
+        bench_close_px: Decimal,
+    ) {
+        let cur_eq = ledger.equity_usd;
+        if ledger.max_drawdown_pct > self.full_max_dd_pct {
+            self.full_max_dd_pct = ledger.max_drawdown_pct;
         }
-        if self.peak_equity > Decimal::ZERO {
-            let dd = ((self.peak_equity - cur_eq) / self.peak_equity) * dec!(100);
-            if dd > self.full_max_dd_pct {
-                self.full_max_dd_pct = dd;
-            }
-        }
-        if is_oos {
+        if self.current_bar_is_oos {
             if cur_eq > self.oos_peak_equity {
                 self.oos_peak_equity = cur_eq;
             }
@@ -159,23 +144,23 @@ impl SimBook {
             }
         }
         self.prev_bar_equity = cur_eq;
-    }
-
-    fn current_mtm_equity(&self, close_px: Decimal) -> Decimal {
-        let mtm_unreal = if self.pos_dir != 0 && self.pos_qty > Decimal::ZERO {
-            (close_px - self.pos_entry_px) * self.pos_qty * Decimal::from(self.pos_dir)
-        } else {
-            Decimal::ZERO
-        };
-        (self.equity + mtm_unreal).max(Decimal::ZERO)
+        if bar_idx % self.sample_step == 0 || bar_idx + 1 == self.total_bars {
+            let bench_eq =
+                (self.initial_capital_usd * bench_close_px / self.first_bench_px).round_dp(4);
+            self.curve.push(EquityCurvePoint {
+                timestamp_ms: bar_close_ts_ms,
+                equity_usd: cur_eq.round_dp(4),
+                benchmark_usd: bench_eq,
+            });
+        }
     }
 }
 
-/// 36 家族 6 关回测筛选实验室与前向模拟试跑统一执行引擎。
+/// 36 家族研究初筛实验室与前向模拟试跑统一执行引擎。
 pub struct KlineScreeningEngine;
 
 impl KlineScreeningEngine {
-    /// 执行批量候选策略回测并输出 6 道门槛漏斗、36 家族对比表及排行榜。
+    /// 执行批量候选策略回测并输出 6 道初筛门槛漏斗、36 家族对比表及排行榜。
     pub fn run_screening(
         candidates: &[KlineStrategyCandidate],
         candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
@@ -183,9 +168,26 @@ impl KlineScreeningEngine {
         cfg: &ScreeningRunConfig,
         now_ms: i64,
     ) -> ScreeningLabReport {
-        let split_ts = cfg
-            .split_timestamp_ms
-            .unwrap_or_else(|| infer_is_split_timestamp(candles_by_key, cfg.gates.is_ratio_pct));
+        let mut enforced_cfg = cfg.clone();
+        enforced_cfg.enforce_anti_gaming_floors();
+        let n_trials_planned = candidates.len();
+        let bonferroni_sharpe = if n_trials_planned > 1 {
+            let v = (2.0 * (n_trials_planned as f64).ln()).sqrt();
+            Decimal::from_f64_retain(v)
+                .unwrap_or(dec!(0.5))
+                .round_dp(2)
+        } else {
+            dec!(0.5)
+        };
+        enforced_cfg.gates.min_oos_sharpe =
+            enforced_cfg.gates.min_oos_sharpe.max(bonferroni_sharpe);
+        let split_ts = resolve_clamped_is_split_timestamp(
+            candles_by_key,
+            enforced_cfg.split_timestamp_ms,
+            enforced_cfg.gates.is_ratio_pct,
+        );
+        enforced_cfg.split_timestamp_ms = Some(split_ts);
+        let cfg = &enforced_cfg;
         let mut bundles: HashMap<(String, KlineTimeframe), IndicatorBundle> = HashMap::new();
         for (k, bars) in candles_by_key {
             bundles.insert(k.clone(), IndicatorBundle::build(bars));
@@ -193,26 +195,14 @@ impl KlineScreeningEngine {
 
         let mut results = Vec::with_capacity(candidates.len());
         for cand in candidates {
-            let res = match cand.family {
-                LabStrategyFamily::CrossSectionalPair => {
-                    Self::evaluate_pair_candidate(cand, candles_by_key, funding_by_symbol, cfg, split_ts)
-                }
-                LabStrategyFamily::MultiAssetRotation => {
-                    Self::evaluate_rotation_candidate(cand, candles_by_key, funding_by_symbol, cfg, split_ts)
-                }
-                _ => {
-                    let Some(sym) = cand.symbols.first() else { continue; };
-                    let key = (sym.clone(), cand.timeframe);
-                    let (Some(bars), Some(bundle)) = (candles_by_key.get(&key), bundles.get(&key)) else {
-                        continue;
-                    };
-                    let htf_4h = candles_by_key
-                        .get(&(sym.clone(), KlineTimeframe::H4))
-                        .map(Vec::as_slice);
-                    let funding = funding_by_symbol.get(sym).map(Vec::as_slice).unwrap_or(&[]);
-                    Self::evaluate_single_candidate(cand, (bars, bundle, funding, htf_4h), cfg, split_ts)
-                }
-            };
+            let (res, _ledger, _trades) = Self::simulate_candidate_internal(
+                cand,
+                candles_by_key,
+                &bundles,
+                funding_by_symbol,
+                cfg,
+                split_ts,
+            );
             results.push(res);
         }
 
@@ -233,6 +223,7 @@ impl KlineScreeningEngine {
         let funnel_counts = compute_funnel_counts(&results);
         let family_summaries = compute_family_summaries(&results);
         let lookback_days = estimate_lookback_days(candles_by_key);
+        let n_trials = results.len();
 
         ScreeningLabReport {
             run_id: format!("lab_{}", Uuid::new_v4().simple()),
@@ -240,11 +231,78 @@ impl KlineScreeningEngine {
             lookback_days,
             created_at_ms: now_ms,
             is_split_timestamp_ms: split_ts,
-            total_candidates: results.len(),
+            total_candidates: n_trials,
             funnel_counts,
             family_summaries,
             leaderboard: results,
             config: cfg.clone(),
+            screening_tier: "preliminary_research_only".to_string(),
+            multiple_testing_trials: n_trials_planned,
+            bonferroni_min_oos_sharpe: bonferroni_sharpe,
+        }
+    }
+
+    /// 以完全相同的共享内核回放单个候选策略，并返回筛选结果、终态账本与未截断的逐笔成交列表（供等价性测试逐笔对账）。
+    pub fn simulate_candidate_with_ledger(
+        cand: &KlineStrategyCandidate,
+        candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+        funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
+        cfg: &ScreeningRunConfig,
+    ) -> (CandidateScreeningResult, KlineTrialLedgerState, Vec<TrialTradeRecord>) {
+        let mut enforced_cfg = cfg.clone();
+        enforced_cfg.enforce_anti_gaming_floors();
+        let split_ts = resolve_clamped_is_split_timestamp(
+            candles_by_key,
+            enforced_cfg.split_timestamp_ms,
+            enforced_cfg.gates.is_ratio_pct,
+        );
+        enforced_cfg.split_timestamp_ms = Some(split_ts);
+        let mut bundles: HashMap<(String, KlineTimeframe), IndicatorBundle> = HashMap::new();
+        for (k, bars) in candles_by_key {
+            bundles.insert(k.clone(), IndicatorBundle::build(bars));
+        }
+        Self::simulate_candidate_internal(
+            cand,
+            candles_by_key,
+            &bundles,
+            funding_by_symbol,
+            &enforced_cfg,
+            split_ts,
+        )
+    }
+
+    fn simulate_candidate_internal(
+        cand: &KlineStrategyCandidate,
+        candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+        bundles: &HashMap<(String, KlineTimeframe), IndicatorBundle>,
+        funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
+        cfg: &ScreeningRunConfig,
+        split_ts: i64,
+    ) -> (CandidateScreeningResult, KlineTrialLedgerState, Vec<TrialTradeRecord>) {
+        match cand.family {
+            LabStrategyFamily::CrossSectionalPair => {
+                Self::evaluate_pair_candidate(cand, candles_by_key, funding_by_symbol, cfg, split_ts)
+            }
+            LabStrategyFamily::MultiAssetRotation => {
+                Self::evaluate_rotation_candidate(cand, candles_by_key, funding_by_symbol, cfg, split_ts)
+            }
+            _ => {
+                let mut ledger = init_ledger_from_run_config(cand, cfg);
+                let Some(sym) = cand.symbols.first() else {
+                    let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+                    return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
+                };
+                let key = (sym.clone(), cand.timeframe);
+                let (Some(bars), Some(bundle)) = (candles_by_key.get(&key), bundles.get(&key)) else {
+                    let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+                    return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
+                };
+                let htf_4h = candles_by_key
+                    .get(&(sym.clone(), KlineTimeframe::H4))
+                    .map(Vec::as_slice);
+                let funding = funding_by_symbol.get(sym).map(Vec::as_slice).unwrap_or(&[]);
+                Self::evaluate_single_candidate(cand, &mut ledger, (bars, bundle, funding, htf_4h), cfg, split_ts)
+            }
         }
     }
 
@@ -256,16 +314,15 @@ impl KlineScreeningEngine {
         htf_4h_bars: Option<&[OhlcvCandle]>,
         pos_dir: i8,
     ) -> (i64, Decimal, String, Option<BarSignalDecision>) {
-        if candles.len() < 30 {
-            let last_ts = candles.last().map(|c| c.close_ts_ms).unwrap_or(0);
-            let last_px = candles.last().map(|c| c.close).unwrap_or(Decimal::ZERO);
-            return (last_ts, last_px, "K线样本不足(等待预热)".to_string(), None);
+        if candles.is_empty() {
+            return (0, Decimal::ZERO, "K线样本为空(等待数据)".to_string(), None);
         }
         let bundle = IndicatorBundle::build(candles);
         let signals = compute_strategy_bar_signals(candidate, candles, &bundle, funding, htf_4h_bars);
         let t = candles.len() - 1;
         let last_bar = &candles[t];
-        let mut decision = evaluate_signal_at_bar(&candidate.params, &signals, candles, &bundle, t, pos_dir);
+        let mut decision =
+            evaluate_signal_at_bar(&candidate.params, &signals, candles, &bundle, t, pos_dir);
         if decision.atr_val <= Decimal::ZERO && bundle.atr14[t].is_finite() {
             decision.atr_val = super::signals::dec_from_f64(bundle.atr14[t]);
         }
@@ -279,192 +336,161 @@ impl KlineScreeningEngine {
         latest_prices: &HashMap<String, Decimal>,
         now_ms: i64,
     ) -> bool {
+        ledger.enforce_paper_cost_floors();
         let mut dirty = false;
         for pos in &mut ledger.positions {
-            let Some(&px) = latest_prices.get(&pos.symbol) else { continue; };
-            if px <= Decimal::ZERO { continue; }
+            let Some(&px) = latest_prices.get(&pos.symbol) else {
+                continue;
+            };
+            if px <= Decimal::ZERO {
+                continue;
+            }
             pos.last_price = px;
-            pos.unrealized_pnl_usd = ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction)).round_dp(6);
+            pos.unrealized_pnl_usd =
+                ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction)).round_dp(8);
             dirty = true;
         }
         ledger.last_synced_at_ms = now_ms;
         ledger.recompute_equity_and_drawdown();
-        if ledger.enabled
-            && !ledger.circuit_broken
-            && ledger.current_drawdown_pct >= ledger.max_drawdown_circuit_breaker_pct
-        {
-            Self::force_flatten_trial(
-                ledger,
-                latest_prices,
-                now_ms,
-                &format!("回撤达 {:.2}% >= {:.2}% 自动强平并熔断", ledger.current_drawdown_pct, ledger.max_drawdown_circuit_breaker_pct),
-            );
-            ledger.circuit_broken = true;
-            ledger.enabled = false;
-            ledger.circuit_break_reason = Some(format!(
-                "最大回撤触发硬熔断 ({:.2}% >= {:.2}%)",
-                ledger.current_drawdown_pct, ledger.max_drawdown_circuit_breaker_pct
-            ));
-            ledger.circuit_broken_at_ms = Some(now_ms);
+        if enforce_trial_drawdown_circuit_breaker(ledger, latest_prices, now_ms, None) {
             return true;
         }
         dirty
     }
 
-    /// 立即平掉模拟试跑账本的全部虚拟持仓（扣除 `taker_fee_bps` 手续费）。
+    /// 立即平掉模拟试跑账本的全部虚拟持仓（施加不利滑点并扣除 `taker_fee_bps` 手续费）。
     pub fn force_flatten_trial(
         ledger: &mut KlineTrialLedgerState,
         latest_prices: &HashMap<String, Decimal>,
         now_ms: i64,
         reason: &str,
     ) -> usize {
-        let old_positions = std::mem::take(&mut ledger.positions);
-        let closed_count = old_positions.len();
-        for pos in old_positions {
-            let exit_px = latest_prices.get(&pos.symbol).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(pos.last_price);
-            record_closed_trial_trade(ledger, pos, exit_px, now_ms, reason);
-        }
-        ledger.recompute_equity_and_drawdown();
-        closed_count
+        force_flatten_trial_with_sink(ledger, latest_prices, now_ms, reason, None)
     }
 
-    /// 前向模拟试跑增量推进：按新闭合 K线执行与回测 100% 同源的信号、止盈止损、资金费率结算与熔断。
+    /// 前向模拟试跑增量推进：与回测严格共用同一套 `KlineTrialLedgerState` 逐 bar 转移函数，
+    /// 覆盖单腿、跨币种配对与多币种轮动三大执行模型，支持任意多 bar 跳空补推进。
     pub fn step_forward_trial_on_closed_bar(
         ledger: &mut KlineTrialLedgerState,
         ctx: &ForwardTrialMarketContext<'_>,
     ) {
+        ledger.enforce_paper_cost_floors();
         if ledger.circuit_broken {
             ledger.last_synced_at_ms = ctx.now_ms;
             return;
         }
-        accrue_trial_funding(ledger, ctx.funding_by_symbol, ctx.now_ms);
-        check_trial_intra_bar_exits(ledger, ctx.live_prices, ctx.now_ms);
 
         match ledger.family {
             LabStrategyFamily::CrossSectionalPair => {
                 step_pair_forward_trial(ledger, ctx);
-                Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
                 return;
             }
             LabStrategyFamily::MultiAssetRotation => {
                 step_rotation_forward_trial(ledger, ctx);
-                Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
                 return;
             }
             _ => {}
         }
 
-        let Some(sym) = ledger.symbols.first().cloned() else { return; };
-        let Some(bars) = ctx.candles_by_key.get(&(sym.clone(), ledger.timeframe)) else { return; };
-        let htf_4h = ctx.candles_by_key.get(&(sym.clone(), KlineTimeframe::H4)).map(Vec::as_slice);
+        let Some(sym) = ledger.symbols.first().cloned() else {
+            return;
+        };
+        let Some(bars) = ctx.candles_by_key.get(&(sym.clone(), ledger.timeframe)) else {
+            return;
+        };
+        if bars.is_empty() {
+            return;
+        }
+        let htf_4h = ctx
+            .candles_by_key
+            .get(&(sym.clone(), KlineTimeframe::H4))
+            .map(Vec::as_slice);
         let funding = ctx.funding_by_symbol.get(&sym).map(Vec::as_slice).unwrap_or(&[]);
-        let cur_dir = ledger.positions.first().map(|p| p.direction).unwrap_or(0);
-        let (close_ts, close_px, summary, dec_opt) =
-            Self::evaluate_latest_single_signal(&ledger.candidate, bars, funding, htf_4h, cur_dir);
-        ledger.latest_indicator_summary = summary;
         ledger.last_synced_at_ms = ctx.now_ms;
 
         if ledger.last_evaluated_bar_close_ms == 0 {
+            let cur_dir = ledger.positions.first().map(|p| p.direction).unwrap_or(0);
+            let (close_ts, _close_px, summary, dec_opt) =
+                Self::evaluate_latest_single_signal(&ledger.candidate, bars, funding, htf_4h, cur_dir);
+            ledger.latest_indicator_summary = summary;
             ledger.last_evaluated_bar_close_ms = close_ts;
-            Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
+            ledger.last_funding_accrued_ms = close_ts;
+            ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
+            if let Some(decision) = dec_opt {
+                apply_signal_decision_to_pending(ledger, cur_dir, &decision);
+            }
             return;
         }
-        if !ledger.enabled || close_ts <= ledger.last_evaluated_bar_close_ms {
-            Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
-            return;
-        }
-        ledger.last_evaluated_bar_close_ms = close_ts;
-        let Some(decision) = dec_opt else { return; };
-        let exec_px = ctx.live_prices.get(&sym).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(close_px);
 
-        if decision.force_exit && cur_dir != 0 {
-            Self::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "策略信号平仓");
+        let prev_eval_ts = ledger.last_evaluated_bar_close_ms;
+        let last_close_ts = bars.last().map(|b| b.close_ts_ms).unwrap_or(0);
+        if last_close_ts <= prev_eval_ts {
+            return;
         }
-        if decision.entry_dir != 0 && decision.entry_dir != cur_dir {
-            if cur_dir != 0 {
-                Self::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "策略反手平仓");
+
+        let bundle = IndicatorBundle::build(bars);
+        let signals = compute_strategy_bar_signals(&ledger.candidate, bars, &bundle, funding, htf_4h);
+        let mut f_idx = 0usize;
+
+        for (t, bar) in bars.iter().enumerate() {
+            if bar.close_ts_ms <= prev_eval_ts {
+                continue;
             }
-            if !ledger.pause_new_orders {
-                open_trial_virtual_position(ledger, &sym, exec_px, &decision, (ctx.now_ms, close_ts));
-            }
+            step_single_closed_bar(
+                ledger,
+                &sym,
+                bar,
+                &signals,
+                bars,
+                &bundle,
+                funding,
+                &mut f_idx,
+                t,
+                None,
+            );
         }
-        Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
     }
 
     fn evaluate_single_candidate(
         cand: &KlineStrategyCandidate,
+        ledger: &mut KlineTrialLedgerState,
         data: (&[OhlcvCandle], &IndicatorBundle, &[HourlyFundingSample], Option<&[OhlcvCandle]>),
         cfg: &ScreeningRunConfig,
         split_ts: i64,
-    ) -> CandidateScreeningResult {
+    ) -> (CandidateScreeningResult, KlineTrialLedgerState, Vec<TrialTradeRecord>) {
         let (bars, bundle, funding, htf_4h) = data;
-        let mut book = SimBook::new(cfg.initial_capital_usd);
+        let sym = cand.symbols.first().cloned().unwrap_or_default();
+        let first_open = bars
+            .first()
+            .map(|c| c.open)
+            .unwrap_or(Decimal::ONE)
+            .max(dec!(0.00000001));
+        let mut obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, bars.len(), first_open);
         let signals = compute_strategy_bar_signals(cand, bars, bundle, funding, htf_4h);
         let mut f_idx = 0usize;
-        let mut oos_entered = false;
-        let mut oos_start_bench = Decimal::ZERO;
-        let first_open = bars.first().map(|c| c.open).unwrap_or(Decimal::ONE).max(dec!(0.00000001));
-        let slip_frac = cfg.slippage_bps / BPS_DIVISOR;
-        let sample_step = (bars.len() / MAX_EQUITY_CURVE_POINTS).max(1);
-        let mut pending_entry: Option<(i8, BarSignalDecision)> = None;
-        let mut pending_exit = false;
 
         for t in 0..bars.len() {
-            let bar = &bars[t];
-            let is_oos = bar.close_ts_ms >= split_ts;
-            if is_oos && !oos_entered {
-                oos_entered = true;
-                book.oos_start_equity = book.current_mtm_equity(bar.open);
-                book.oos_peak_equity = book.oos_start_equity;
-                book.prev_bar_equity = book.oos_start_equity;
-                oos_start_bench = bar.open.max(dec!(0.00000001));
-            }
-            if pending_exit {
-                let slip_px = adverse_fill_px(bar.open, -book.pos_dir, slip_frac);
-                book.close_position(slip_px, cfg.taker_fee_bps, is_oos);
-                pending_exit = false;
-            }
-            if let Some((dir, dec)) = pending_entry.take() {
-                if book.pos_dir != 0 && book.pos_dir != dir {
-                    let slip_px = adverse_fill_px(bar.open, -book.pos_dir, slip_frac);
-                    book.close_position(slip_px, cfg.taker_fee_bps, is_oos);
-                }
-                if book.pos_dir == 0 {
-                    open_sim_position_on_bar_open(&mut book, &cand.params, bar, dir, &dec, cfg);
-                }
-            }
-            resolve_sim_intrabar(&mut book, bar, cfg, is_oos);
-            while f_idx < funding.len() && funding[f_idx].timestamp_ms <= bar.close_ts_ms {
-                if funding[f_idx].timestamp_ms > bar.open_ts_ms && book.pos_dir != 0 {
-                    let notional = book.pos_qty * bar.close;
-                    let cf = -(notional * funding[f_idx].hourly_rate * Decimal::from(book.pos_dir));
-                    book.equity += cf;
-                    book.funding_net += cf;
-                }
-                f_idx += 1;
-            }
-            let eval = evaluate_signal_at_bar(&cand.params, &signals, bars, bundle, t, book.pos_dir);
-            if eval.force_exit && book.pos_dir != 0 { pending_exit = true; }
-            if eval.entry_dir != 0 && eval.entry_dir != book.pos_dir { pending_entry = Some((eval.entry_dir, eval)); }
-
-            book.mark_bar_end(bar.close, is_oos);
-            if t % sample_step == 0 || t + 1 == bars.len() {
-                let bench_eq = (cfg.initial_capital_usd * bar.close / first_open).round_dp(4);
-                book.curve.push(EquityCurvePoint {
-                    timestamp_ms: bar.close_ts_ms,
-                    equity_usd: book.current_mtm_equity(bar.close).round_dp(4),
-                    benchmark_usd: bench_eq,
-                });
-            }
+            step_single_closed_bar(
+                ledger,
+                &sym,
+                &bars[t],
+                &signals,
+                bars,
+                bundle,
+                funding,
+                &mut f_idx,
+                t,
+                Some(&mut obs),
+            );
         }
         let last_close = bars.last().map(|c| c.close).unwrap_or(Decimal::ONE);
-        let final_eq = book.current_mtm_equity(last_close);
-        let oos_bench_ret = if oos_start_bench > Decimal::ZERO {
-            ((last_close - oos_start_bench) / oos_start_bench) * dec!(100)
+        let oos_bench_ret = if obs.oos_start_bench > Decimal::ZERO {
+            ((last_close - obs.oos_start_bench) / obs.oos_start_bench) * dec!(100)
         } else {
             Decimal::ZERO
         };
-        finalize_screening_result(cand, &book, final_eq, oos_bench_ret, cfg)
+        let res = finalize_screening_result(cand, ledger, &obs, oos_bench_ret, cfg);
+        (res, ledger.clone(), obs.all_closed_trades)
     }
 
     fn evaluate_pair_candidate(
@@ -473,108 +499,50 @@ impl KlineScreeningEngine {
         funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
         cfg: &ScreeningRunConfig,
         split_ts: i64,
-    ) -> CandidateScreeningResult {
+    ) -> (CandidateScreeningResult, KlineTrialLedgerState, Vec<TrialTradeRecord>) {
         let (lookback, rebalance, side_weight) = match cand.params {
-            StrategyParamSpec::CrossSectionalPair { lookback_bars, rebalance_bars, side_weight } => (lookback_bars, rebalance_bars.max(1), side_weight),
+            StrategyParamSpec::CrossSectionalPair {
+                lookback_bars,
+                rebalance_bars,
+                side_weight,
+            } => (lookback_bars, rebalance_bars.max(1), side_weight),
             _ => (168, 24, dec!(0.5)),
         };
+        let mut ledger = init_ledger_from_run_config(cand, cfg);
         let series_vec = collect_basket_series(cand, candles_by_key);
         let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-        let mut book = SimBook::new(cfg.initial_capital_usd);
         if series_vec.len() < 2 || min_len <= lookback + 2 {
-            return finalize_screening_result(cand, &book, cfg.initial_capital_usd, Decimal::ZERO, cfg);
+            let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+            return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
         }
-        let mut active_legs: Option<(usize, usize, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal)> = None;
-        let mut pending_rebalance: Option<(usize, usize)> = None;
-        let mut oos_start_bench = Decimal::ZERO;
-        let mut oos_entered = false;
-        let mut f_cursors = vec![0usize; series_vec.len()];
-        let sample_step = (min_len / MAX_EQUITY_CURVE_POINTS).max(1);
-        let slip_frac = cfg.slippage_bps / BPS_DIVISOR;
         let first_avg = basket_avg_px(&series_vec, 0, true);
+        let mut obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, min_len, first_avg);
+        let mut f_cursors = vec![0usize; series_vec.len()];
+        ledger.last_funding_accrued_ms = series_vec[0].1[lookback].close_ts_ms;
+        ledger.bars_processed_count = 0;
 
         for t in (lookback + 1)..min_len {
-            let ts = series_vec[0].1[t].close_ts_ms;
-            let is_oos = ts >= split_ts;
-            if is_oos && !oos_entered {
-                oos_entered = true;
-                let init_mtm = pair_holdings_unrealized(&series_vec, active_legs, t, true);
-                let start_eq = (book.equity + init_mtm).max(Decimal::ZERO);
-                book.oos_start_equity = start_eq;
-                book.oos_peak_equity = start_eq;
-                book.prev_bar_equity = start_eq;
-                oos_start_bench = basket_avg_px(&series_vec, t, true).max(dec!(0.00000001));
-            }
-            if let Some((new_l, new_s)) = pending_rebalance.take() {
-                if let Some((li, si, ql, qs, le, se, ef, af)) = active_legs.take() {
-                    let l_exit = adverse_fill_px(series_vec[li].1[t].open, -1, slip_frac);
-                    let s_exit = adverse_fill_px(series_vec[si].1[t].open, 1, slip_frac);
-                    let gross = (l_exit - le) * ql + (se - s_exit) * qs;
-                    let exit_fee = (l_exit * ql + s_exit * qs) * cfg.taker_fee_bps / BPS_DIVISOR;
-                    book.equity += gross - exit_fee;
-                    book.total_fees += exit_fee;
-                    book.full_trades += 1;
-                    let rt_net = gross - ef - exit_fee + af;
-                    if is_oos {
-                        book.oos_trades += 1;
-                        if rt_net > Decimal::ZERO {
-                            book.oos_gross_wins += rt_net;
-                            book.oos_max_win = book.oos_max_win.max(rt_net);
-                        }
-                    }
-                }
-                let leg_notional = book.equity * side_weight;
-                if leg_notional >= cfg.min_notional_usd && new_l != new_s {
-                    let l_entry = adverse_fill_px(series_vec[new_l].1[t].open, 1, slip_frac);
-                    let s_entry = adverse_fill_px(series_vec[new_s].1[t].open, -1, slip_frac);
-                    let ql = leg_notional / l_entry.max(dec!(0.00000001));
-                    let qs = leg_notional / s_entry.max(dec!(0.00000001));
-                    let entry_fees = (leg_notional * dec!(2)) * cfg.taker_fee_bps / BPS_DIVISOR;
-                    book.equity -= entry_fees;
-                    book.total_fees += entry_fees;
-                    active_legs = Some((new_l, new_s, ql, qs, l_entry, s_entry, entry_fees, Decimal::ZERO));
-                }
-            }
-            if let Some((li, si, ql, qs, _, _, _, ref mut af)) = active_legs {
-                for (i, (sym, bars)) in series_vec.iter().enumerate() {
-                    if i != li && i != si { continue; }
-                    let (dir, qty) = if i == li { (dec!(1), ql) } else { (dec!(-1), qs) };
-                    if let Some(f_list) = funding_by_symbol.get(*sym) {
-                        while f_cursors[i] < f_list.len() && f_list[f_cursors[i]].timestamp_ms <= ts {
-                            if f_list[f_cursors[i]].timestamp_ms > bars[t].open_ts_ms {
-                                let cf = -(qty * bars[t].close * f_list[f_cursors[i]].hourly_rate * dir);
-                                book.equity += cf;
-                                book.funding_net += cf;
-                                *af += cf;
-                            }
-                            f_cursors[i] += 1;
-                        }
-                    }
-                }
-            }
-            if t + 1 < min_len && (t - lookback - 1) % rebalance == 0 {
-                let scored = rank_basket_momentum(&series_vec, t, lookback);
-                pending_rebalance = Some((scored[0].0, scored[scored.len() - 1].0));
-            }
-            book.equity = book.equity.max(Decimal::ZERO);
-            let close_unreal = pair_holdings_unrealized(&series_vec, active_legs, t, false);
-            let saved_eq = book.equity;
-            book.equity = (saved_eq + close_unreal).max(Decimal::ZERO);
-            book.mark_bar_end(Decimal::ZERO, is_oos);
-            let mtm_eq = book.equity;
-            book.equity = saved_eq;
-            if t % sample_step == 0 || t + 1 == min_len {
-                let bench_eq = (cfg.initial_capital_usd * basket_avg_px(&series_vec, t, false) / first_avg.max(dec!(0.00000001))).round_dp(4);
-                book.curve.push(EquityCurvePoint { timestamp_ms: ts, equity_usd: mtm_eq.round_dp(4), benchmark_usd: bench_eq });
-            }
+            step_pair_closed_bar(
+                &mut ledger,
+                &series_vec,
+                funding_by_symbol,
+                &mut f_cursors,
+                t,
+                lookback,
+                rebalance,
+                side_weight,
+                Some(&mut obs),
+            );
         }
-        let final_eq = (book.equity + pair_holdings_unrealized(&series_vec, active_legs, min_len - 1, false)).max(Decimal::ZERO);
-        let oos_bench = if oos_start_bench > Decimal::ZERO {
-            ((basket_avg_px(&series_vec, min_len - 1, false) - oos_start_bench) / oos_start_bench) * dec!(100)
+        let oos_bench = if obs.oos_start_bench > Decimal::ZERO {
+            ((basket_avg_px(&series_vec, min_len - 1, false) - obs.oos_start_bench)
+                / obs.oos_start_bench)
+                * dec!(100)
         } else {
             Decimal::ZERO
         };
-        finalize_screening_result(cand, &book, final_eq, oos_bench, cfg)
+        let res = finalize_screening_result(cand, &ledger, &obs, oos_bench, cfg);
+        (res, ledger, obs.all_closed_trades)
     }
 
     fn evaluate_rotation_candidate(
@@ -583,113 +551,586 @@ impl KlineScreeningEngine {
         funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
         cfg: &ScreeningRunConfig,
         split_ts: i64,
-    ) -> CandidateScreeningResult {
+    ) -> (CandidateScreeningResult, KlineTrialLedgerState, Vec<TrialTradeRecord>) {
         let (lookback, rebalance, floor_pct, alloc_w) = match cand.params {
-            StrategyParamSpec::MultiAssetRotation { lookback_bars, rebalance_bars, momentum_floor_pct, alloc_weight } => {
-                (lookback_bars, rebalance_bars.max(1), momentum_floor_pct.to_f64().unwrap_or(0.0), alloc_weight)
-            }
+            StrategyParamSpec::MultiAssetRotation {
+                lookback_bars,
+                rebalance_bars,
+                momentum_floor_pct,
+                alloc_weight,
+            } => (
+                lookback_bars,
+                rebalance_bars.max(1),
+                momentum_floor_pct.to_f64().unwrap_or(0.0),
+                alloc_weight,
+            ),
             _ => (168, 24, 0.0, dec!(0.85)),
         };
+        let mut ledger = init_ledger_from_run_config(cand, cfg);
         let series_vec = collect_basket_series(cand, candles_by_key);
         let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-        let mut book = SimBook::new(cfg.initial_capital_usd);
         if series_vec.len() < 2 || min_len <= lookback + 2 {
-            return finalize_screening_result(cand, &book, cfg.initial_capital_usd, Decimal::ZERO, cfg);
+            let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+            return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
         }
-        let mut holding: Option<(usize, Decimal, Decimal, Decimal, Decimal)> = None;
-        let mut pending: Option<Option<usize>> = None;
-        let mut oos_entered = false;
-        let mut oos_start_bench = Decimal::ZERO;
-        let mut f_cursors = vec![0usize; series_vec.len()];
-        let sample_step = (min_len / MAX_EQUITY_CURVE_POINTS).max(1);
-        let slip_frac = cfg.slippage_bps / BPS_DIVISOR;
         let first_avg = basket_avg_px(&series_vec, 0, true);
+        let mut obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, min_len, first_avg);
+        let mut f_cursors = vec![0usize; series_vec.len()];
+        ledger.last_funding_accrued_ms = series_vec[0].1[lookback].close_ts_ms;
+        ledger.bars_processed_count = 0;
 
         for t in (lookback + 1)..min_len {
-            let ts = series_vec[0].1[t].close_ts_ms;
-            let is_oos = ts >= split_ts;
-            if is_oos && !oos_entered {
-                oos_entered = true;
-                let init_mtm = holding.map_or(Decimal::ZERO, |(i, q, ep, _, _)| (series_vec[i].1[t].open - ep) * q);
-                let start_eq = (book.equity + init_mtm).max(Decimal::ZERO);
-                book.oos_start_equity = start_eq;
-                book.oos_peak_equity = start_eq;
-                book.prev_bar_equity = start_eq;
-                oos_start_bench = basket_avg_px(&series_vec, t, true).max(dec!(0.00000001));
-            }
-            if let Some(target_opt) = pending.take() {
-                if let Some((hi, q, ep, ef, af)) = holding.take() {
-                    if target_opt == Some(hi) {
-                        holding = Some((hi, q, ep, ef, af));
-                    } else {
-                        let ex_px = adverse_fill_px(series_vec[hi].1[t].open, -1, slip_frac);
-                        let gross = (ex_px - ep) * q;
-                        let ex_fee = ex_px * q * cfg.taker_fee_bps / BPS_DIVISOR;
-                        book.equity += gross - ex_fee;
-                        book.total_fees += ex_fee;
-                        book.full_trades += 1;
-                        let rt_net = gross - ef - ex_fee + af;
-                        if is_oos {
-                            book.oos_trades += 1;
-                            if rt_net > Decimal::ZERO {
-                                book.oos_gross_wins += rt_net;
-                                book.oos_max_win = book.oos_max_win.max(rt_net);
-                            }
-                        }
-                    }
-                }
-                if holding.is_none() {
-                    if let Some(ni) = target_opt {
-                        let notional = book.equity * alloc_w;
-                        if notional >= cfg.min_notional_usd {
-                            let en_px = adverse_fill_px(series_vec[ni].1[t].open, 1, slip_frac);
-                            let q = notional / en_px.max(dec!(0.00000001));
-                            let en_fee = notional * cfg.taker_fee_bps / BPS_DIVISOR;
-                            book.equity -= en_fee;
-                            book.total_fees += en_fee;
-                            holding = Some((ni, q, en_px, en_fee, Decimal::ZERO));
-                        }
-                    }
-                }
-            }
-            if let Some((hi, q, _, _, ref mut af)) = holding {
-                let (sym, bars) = series_vec[hi];
-                if let Some(f_list) = funding_by_symbol.get(sym) {
-                    while f_cursors[hi] < f_list.len() && f_list[f_cursors[hi]].timestamp_ms <= ts {
-                        if f_list[f_cursors[hi]].timestamp_ms > bars[t].open_ts_ms {
-                            let cf = -(q * bars[t].close * f_list[f_cursors[hi]].hourly_rate);
-                            book.equity += cf;
-                            book.funding_net += cf;
-                            *af += cf;
-                        }
-                        f_cursors[hi] += 1;
-                    }
-                }
-            }
-            if t + 1 < min_len && (t - lookback - 1) % rebalance == 0 {
-                let scored = rank_basket_momentum(&series_vec, t, lookback);
-                pending = Some(if scored[0].1 >= floor_pct { Some(scored[0].0) } else { None });
-            }
-            book.equity = book.equity.max(Decimal::ZERO);
-            let close_unreal = holding.map_or(Decimal::ZERO, |(i, q, ep, _, _)| (series_vec[i].1[t].close - ep) * q);
-            let saved_eq = book.equity;
-            book.equity = (saved_eq + close_unreal).max(Decimal::ZERO);
-            book.mark_bar_end(Decimal::ZERO, is_oos);
-            let mtm_eq = book.equity;
-            book.equity = saved_eq;
-            if t % sample_step == 0 || t + 1 == min_len {
-                let bench_eq = (cfg.initial_capital_usd * basket_avg_px(&series_vec, t, false) / first_avg.max(dec!(0.00000001))).round_dp(4);
-                book.curve.push(EquityCurvePoint { timestamp_ms: ts, equity_usd: mtm_eq.round_dp(4), benchmark_usd: bench_eq });
-            }
+            step_rotation_closed_bar(
+                &mut ledger,
+                &series_vec,
+                funding_by_symbol,
+                &mut f_cursors,
+                t,
+                lookback,
+                rebalance,
+                floor_pct,
+                alloc_w,
+                Some(&mut obs),
+            );
         }
-        let end_unreal = holding.map_or(Decimal::ZERO, |(i, q, ep, _, _)| (series_vec[i].1[min_len - 1].close - ep) * q);
-        let final_eq = (book.equity + end_unreal).max(Decimal::ZERO);
-        let oos_bench = if oos_start_bench > Decimal::ZERO {
-            ((basket_avg_px(&series_vec, min_len - 1, false) - oos_start_bench) / oos_start_bench) * dec!(100)
+        let oos_bench = if obs.oos_start_bench > Decimal::ZERO {
+            ((basket_avg_px(&series_vec, min_len - 1, false) - obs.oos_start_bench)
+                / obs.oos_start_bench)
+                * dec!(100)
         } else {
             Decimal::ZERO
         };
-        finalize_screening_result(cand, &book, final_eq, oos_bench, cfg)
+        let res = finalize_screening_result(cand, &ledger, &obs, oos_bench, cfg);
+        (res, ledger, obs.all_closed_trades)
+    }
+}
+
+fn init_ledger_from_run_config(
+    cand: &KlineStrategyCandidate,
+    cfg: &ScreeningRunConfig,
+) -> KlineTrialLedgerState {
+    let mut ledger = KlineTrialLedgerState::new_paper_ledger(
+        cand.clone(),
+        "preliminary_research_only",
+        cfg.venue,
+        0,
+    );
+    ledger.initial_capital_usd = cfg.initial_capital_usd;
+    ledger.equity_usd = cfg.initial_capital_usd;
+    ledger.peak_equity_usd = cfg.initial_capital_usd;
+    ledger.taker_fee_bps = cfg.taker_fee_bps;
+    ledger.maker_fee_bps = cfg.maker_fee_bps;
+    ledger.slippage_bps = cfg.slippage_bps;
+    ledger.min_notional_usd = cfg.min_notional_usd;
+    ledger.max_drawdown_circuit_breaker_pct = cfg.max_drawdown_circuit_breaker_pct;
+    ledger.last_funding_accrued_ms = 0;
+    ledger.enforce_paper_cost_floors();
+    ledger
+}
+
+fn apply_signal_decision_to_pending(
+    ledger: &mut KlineTrialLedgerState,
+    cur_dir: i8,
+    decision: &BarSignalDecision,
+) {
+    if decision.force_exit && cur_dir != 0 {
+        ledger.pending_exit = true;
+    }
+    if decision.entry_dir != 0 && decision.entry_dir != cur_dir {
+        ledger.pending_entry = Some(PendingTrialEntry {
+            entry_dir: decision.entry_dir,
+            leverage_frac: decision.leverage_frac,
+            stop_price: decision.stop_price,
+            take_profit_price: decision.take_profit_price,
+            trailing_atr_mult: decision.trailing_atr_mult,
+            atr_val: decision.atr_val,
+        });
+    }
+}
+
+fn ledger_mtm_equity_at_prices(
+    ledger: &KlineTrialLedgerState,
+    px_map: &HashMap<String, Decimal>,
+) -> Decimal {
+    let unreal = ledger
+        .positions
+        .iter()
+        .map(|pos| {
+            let px = px_map.get(&pos.symbol).copied().unwrap_or(pos.last_price);
+            ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction)).round_dp(8)
+        })
+        .fold(Decimal::ZERO, |acc, v| acc + v)
+        .round_dp(8);
+    (ledger.initial_capital_usd + ledger.realized_pnl_usd - ledger.fees_paid_usd
+        + ledger.funding_net_usd
+        + unreal)
+        .max(Decimal::ZERO)
+        .round_dp(8)
+}
+
+fn enforce_trial_drawdown_circuit_breaker(
+    ledger: &mut KlineTrialLedgerState,
+    close_px_map: &HashMap<String, Decimal>,
+    ts_ms: i64,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) -> bool {
+    if !ledger.enabled
+        || ledger.circuit_broken
+        || ledger.current_drawdown_pct < ledger.max_drawdown_circuit_breaker_pct
+    {
+        return false;
+    }
+    let reason = format!(
+        "回撤达 {:.2}% >= {:.2}% 自动强平并熔断",
+        ledger.current_drawdown_pct, ledger.max_drawdown_circuit_breaker_pct
+    );
+    force_flatten_trial_with_sink(ledger, close_px_map, ts_ms, &reason, obs.as_deref_mut());
+    ledger.pending_exit = false;
+    ledger.pending_entry = None;
+    ledger.pending_pair_rebalance = None;
+    ledger.pending_rotation_target = None;
+    ledger.circuit_broken = true;
+    ledger.enabled = false;
+    ledger.circuit_break_reason = Some(format!(
+        "最大回撤触发硬熔断 ({:.2}% >= {:.2}%)",
+        ledger.current_drawdown_pct, ledger.max_drawdown_circuit_breaker_pct
+    ));
+    ledger.circuit_broken_at_ms = Some(ts_ms);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_single_closed_bar(
+    ledger: &mut KlineTrialLedgerState,
+    sym: &str,
+    bar: &OhlcvCandle,
+    signals: &super::signals::PrecomputedSignals,
+    bars: &[OhlcvCandle],
+    bundle: &IndicatorBundle,
+    funding: &[HourlyFundingSample],
+    f_idx: &mut usize,
+    t: usize,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) {
+    let open_px_map = HashMap::from([(sym.to_string(), bar.open)]);
+    if let Some(o) = obs.as_deref_mut() {
+        o.on_bar_open(ledger, bar.close_ts_ms, &open_px_map, bar.open);
+    }
+
+    if ledger.enabled && !ledger.circuit_broken {
+        let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
+        // 1. t 开盘执行 t-1 收盘挂起的平仓 / 反手 / 开仓意图
+        if ledger.pending_exit {
+            force_flatten_trial_with_sink(
+                ledger,
+                &open_px_map,
+                bar.open_ts_ms,
+                "策略信号平仓",
+                obs.as_deref_mut(),
+            );
+            ledger.pending_exit = false;
+        }
+        if let Some(pe) = ledger.pending_entry.take() {
+            let cur_dir = ledger.positions.first().map(|p| p.direction).unwrap_or(0);
+            if cur_dir != 0 && cur_dir != pe.entry_dir {
+                force_flatten_trial_with_sink(
+                    ledger,
+                    &open_px_map,
+                    bar.open_ts_ms,
+                    "策略反手平仓",
+                    obs.as_deref_mut(),
+                );
+            }
+            if ledger.positions.is_empty() && !ledger.pause_new_orders {
+                let entry_px = adverse_fill_px(bar.open, pe.entry_dir, slip_frac);
+                let dec = BarSignalDecision {
+                    entry_dir: pe.entry_dir,
+                    force_exit: false,
+                    leverage_frac: pe.leverage_frac,
+                    stop_price: pe.stop_price,
+                    take_profit_price: pe.take_profit_price,
+                    trailing_atr_mult: pe.trailing_atr_mult,
+                    atr_val: pe.atr_val,
+                    indicator_summary: String::new(),
+                };
+                open_trial_virtual_position(
+                    ledger,
+                    sym,
+                    entry_px,
+                    &dec,
+                    (bar.open_ts_ms, bar.open_ts_ms),
+                );
+            }
+        }
+        // 2. 盘中 OHLC 顺序执行 SL -> Ladder(Maker) -> Trailing -> TP
+        resolve_trial_intrabar_on_closed_bar(ledger, sym, bar, obs.as_deref_mut());
+        // 3. 结算该根 K 线区间 (open_ts, close_ts] 内资金费率
+        while *f_idx < funding.len() && funding[*f_idx].timestamp_ms <= bar.close_ts_ms {
+            if funding[*f_idx].timestamp_ms > bar.open_ts_ms
+                && funding[*f_idx].timestamp_ms > ledger.last_funding_accrued_ms
+            {
+                if let Some(pos) = ledger.positions.first() {
+                    let notional = pos.quantity * bar.close;
+                    let cf =
+                        -(notional * funding[*f_idx].hourly_rate * Decimal::from(pos.direction));
+                    ledger.funding_net_usd += cf.round_dp(8);
+                }
+            }
+            *f_idx += 1;
+        }
+        ledger.last_funding_accrued_ms = ledger.last_funding_accrued_ms.max(bar.close_ts_ms);
+        // 4. 收盘价计算 t 根信号并挂起至 t+1 开盘执行
+        let cur_dir_after = ledger.positions.first().map(|p| p.direction).unwrap_or(0);
+        let eval =
+            evaluate_signal_at_bar(&ledger.candidate.params, signals, bars, bundle, t, cur_dir_after);
+        ledger.latest_indicator_summary = eval.indicator_summary.clone();
+        apply_signal_decision_to_pending(ledger, cur_dir_after, &eval);
+        // 5. 收盘价 MTM 权益刷新与回撤硬熔断检查
+        let close_px_map = HashMap::from([(sym.to_string(), bar.close)]);
+        for pos in &mut ledger.positions {
+            pos.last_price = bar.close;
+            pos.unrealized_pnl_usd =
+                ((bar.close - pos.entry_price) * pos.quantity * Decimal::from(pos.direction))
+                    .round_dp(8);
+        }
+        ledger.recompute_equity_and_drawdown();
+        enforce_trial_drawdown_circuit_breaker(ledger, &close_px_map, bar.close_ts_ms, obs.as_deref_mut());
+    }
+
+    ledger.last_evaluated_bar_close_ms = bar.close_ts_ms;
+    ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
+    if let Some(o) = obs {
+        o.on_bar_close(ledger, t, bar.close_ts_ms, bar.close);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_pair_closed_bar(
+    ledger: &mut KlineTrialLedgerState,
+    series_vec: &[(&str, &[OhlcvCandle])],
+    funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
+    f_cursors: &mut [usize],
+    t: usize,
+    lookback: usize,
+    rebalance: usize,
+    side_weight: Decimal,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) {
+    let open_ts = series_vec[0].1[t].open_ts_ms;
+    let close_ts = series_vec[0].1[t].close_ts_ms;
+    let mut open_px_map = HashMap::with_capacity(series_vec.len());
+    let mut close_px_map = HashMap::with_capacity(series_vec.len());
+    for (sym, bars) in series_vec {
+        open_px_map.insert((*sym).to_string(), bars[t].open);
+        close_px_map.insert((*sym).to_string(), bars[t].close);
+    }
+    if let Some(o) = obs.as_deref_mut() {
+        let bench_open = basket_avg_px(series_vec, t, true);
+        o.on_bar_open(ledger, close_ts, &open_px_map, bench_open);
+    }
+
+    if ledger.enabled && !ledger.circuit_broken {
+        let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
+        // 1. t 开盘执行挂起的配对强弱调仓（平旧双腿 + 开新双腿）
+        if let Some((long_sym, short_sym)) = ledger.pending_pair_rebalance.take() {
+            force_flatten_trial_with_sink(
+                ledger,
+                &open_px_map,
+                open_ts,
+                "定期强弱调仓",
+                obs.as_deref_mut(),
+            );
+            let leg_notional = (ledger.equity_usd * side_weight).max(Decimal::ZERO);
+            if !ledger.pause_new_orders
+                && leg_notional >= ledger.min_notional_usd
+                && long_sym != short_sym
+            {
+                for (sym, dir) in [(&long_sym, 1i8), (&short_sym, -1i8)] {
+                    if let Some(&open_px) = open_px_map.get(sym) {
+                        let px = adverse_fill_px(open_px, dir, slip_frac);
+                        let mut dec = BarSignalDecision::flat(String::new());
+                        dec.entry_dir = dir;
+                        dec.leverage_frac = side_weight;
+                        open_trial_virtual_position(ledger, sym, px, &dec, (open_ts, open_ts));
+                    }
+                }
+            }
+        }
+        // 2. 结算 (open_ts, close_ts] 内各持仓腿资金费率（按 bar.close 计价，8 位小数）
+        accrue_basket_funding(ledger, series_vec, funding_by_symbol, f_cursors, t, close_ts);
+        // 3. 收盘价计算调仓周期排名并挂起至 t+1 开盘执行
+        let scored = rank_basket_momentum(series_vec, t, lookback);
+        ledger.latest_indicator_summary = format!(
+            "强 {} ({:+.2}%) / 弱 {} ({:+.2}%)",
+            series_vec[scored[0].0].0.replace("/USDT", ""),
+            scored[0].1,
+            series_vec[scored[scored.len() - 1].0].0.replace("/USDT", ""),
+            scored[scored.len() - 1].1
+        );
+        let seq = ledger.bars_processed_count;
+        if seq % rebalance == 0 {
+            ledger.pending_pair_rebalance = Some((
+                series_vec[scored[0].0].0.to_string(),
+                series_vec[scored[scored.len() - 1].0].0.to_string(),
+            ));
+        }
+        // 4. 收盘价 MTM 与回撤硬熔断
+        for pos in &mut ledger.positions {
+            if let Some(&px) = close_px_map.get(&pos.symbol) {
+                pos.last_price = px;
+                pos.unrealized_pnl_usd =
+                    ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction))
+                        .round_dp(8);
+            }
+        }
+        ledger.recompute_equity_and_drawdown();
+        enforce_trial_drawdown_circuit_breaker(ledger, &close_px_map, close_ts, obs.as_deref_mut());
+    }
+
+    ledger.last_evaluated_bar_close_ms = close_ts;
+    ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
+    if let Some(o) = obs {
+        let bench_close = basket_avg_px(series_vec, t, false);
+        o.on_bar_close(ledger, t, close_ts, bench_close);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_rotation_closed_bar(
+    ledger: &mut KlineTrialLedgerState,
+    series_vec: &[(&str, &[OhlcvCandle])],
+    funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
+    f_cursors: &mut [usize],
+    t: usize,
+    lookback: usize,
+    rebalance: usize,
+    floor_pct: f64,
+    alloc_w: Decimal,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) {
+    let open_ts = series_vec[0].1[t].open_ts_ms;
+    let close_ts = series_vec[0].1[t].close_ts_ms;
+    let mut open_px_map = HashMap::with_capacity(series_vec.len());
+    let mut close_px_map = HashMap::with_capacity(series_vec.len());
+    for (sym, bars) in series_vec {
+        open_px_map.insert((*sym).to_string(), bars[t].open);
+        close_px_map.insert((*sym).to_string(), bars[t].close);
+    }
+    if let Some(o) = obs.as_deref_mut() {
+        let bench_open = basket_avg_px(series_vec, t, true);
+        o.on_bar_open(ledger, close_ts, &open_px_map, bench_open);
+    }
+
+    if ledger.enabled && !ledger.circuit_broken {
+        let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
+        // 1. t 开盘执行挂起的多币种轮动目标
+        if let Some(pending_target) = ledger.pending_rotation_target.take() {
+            if ledger.positions.first().map(|p| &p.symbol) != pending_target.as_ref() {
+                force_flatten_trial_with_sink(
+                    ledger,
+                    &open_px_map,
+                    open_ts,
+                    "多币种动态轮动调仓",
+                    obs.as_deref_mut(),
+                );
+                if !ledger.pause_new_orders {
+                    if let Some(sym) = pending_target {
+                        if let Some(&open_px) = open_px_map.get(&sym) {
+                            let px = adverse_fill_px(open_px, 1, slip_frac);
+                            let mut dec = BarSignalDecision::flat(String::new());
+                            dec.entry_dir = 1;
+                            dec.leverage_frac = alloc_w;
+                            open_trial_virtual_position(ledger, &sym, px, &dec, (open_ts, open_ts));
+                        }
+                    }
+                }
+            }
+        }
+        // 2. 结算资金费率（按 bar.close 计价，8 位小数）
+        accrue_basket_funding(ledger, series_vec, funding_by_symbol, f_cursors, t, close_ts);
+        // 3. 收盘价计算轮动领涨标的并挂起至 t+1 开盘执行
+        let scored = rank_basket_momentum(series_vec, t, lookback);
+        let top_sym = series_vec[scored[0].0].0;
+        ledger.latest_indicator_summary =
+            format!("轮动领涨 {} ({:+.2}%)", top_sym.replace("/USDT", ""), scored[0].1);
+        let seq = ledger.bars_processed_count;
+        if seq % rebalance == 0 {
+            let target_sym = if scored[0].1 >= floor_pct {
+                Some(top_sym.to_string())
+            } else {
+                None
+            };
+            ledger.pending_rotation_target = Some(target_sym);
+        }
+        // 4. 收盘价 MTM 与回撤硬熔断
+        for pos in &mut ledger.positions {
+            if let Some(&px) = close_px_map.get(&pos.symbol) {
+                pos.last_price = px;
+                pos.unrealized_pnl_usd =
+                    ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction))
+                        .round_dp(8);
+            }
+        }
+        ledger.recompute_equity_and_drawdown();
+        enforce_trial_drawdown_circuit_breaker(ledger, &close_px_map, close_ts, obs.as_deref_mut());
+    }
+
+    ledger.last_evaluated_bar_close_ms = close_ts;
+    ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
+    if let Some(o) = obs {
+        let bench_close = basket_avg_px(series_vec, t, false);
+        o.on_bar_close(ledger, t, close_ts, bench_close);
+    }
+}
+
+fn accrue_basket_funding(
+    ledger: &mut KlineTrialLedgerState,
+    series_vec: &[(&str, &[OhlcvCandle])],
+    funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
+    f_cursors: &mut [usize],
+    t: usize,
+    close_ts: i64,
+) {
+    for (i, (sym, bars)) in series_vec.iter().enumerate() {
+        let Some(pos) = ledger.positions.iter().find(|p| p.symbol == *sym) else {
+            continue;
+        };
+        let qty = pos.quantity;
+        let dir = Decimal::from(pos.direction);
+        let Some(f_list) = funding_by_symbol.get(*sym) else {
+            continue;
+        };
+        while f_cursors[i] < f_list.len() && f_list[f_cursors[i]].timestamp_ms <= close_ts {
+            let s = &f_list[f_cursors[i]];
+            if s.timestamp_ms > bars[t].open_ts_ms && s.timestamp_ms > ledger.last_funding_accrued_ms
+            {
+                let cf = -(qty * bars[t].close * s.hourly_rate * dir);
+                ledger.funding_net_usd += cf.round_dp(8);
+            }
+            f_cursors[i] += 1;
+        }
+    }
+    ledger.last_funding_accrued_ms = ledger.last_funding_accrued_ms.max(close_ts);
+}
+
+fn step_pair_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &ForwardTrialMarketContext<'_>) {
+    let (lookback, rebalance, side_weight) = match ledger.candidate.params {
+        StrategyParamSpec::CrossSectionalPair {
+            lookback_bars,
+            rebalance_bars,
+            side_weight,
+        } => (lookback_bars, rebalance_bars.max(1), side_weight),
+        _ => (168, 24, dec!(0.5)),
+    };
+    let symbols = ledger.symbols.clone();
+    let series_vec = collect_basket_series_by_symbols(&symbols, ledger.timeframe, ctx.candles_by_key);
+    let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
+    if series_vec.len() < 2 || min_len == 0 {
+        return;
+    }
+    ledger.last_synced_at_ms = ctx.now_ms;
+    if min_len <= lookback + 1 {
+        let last_ts = series_vec[0].1[min_len - 1].close_ts_ms;
+        ledger.last_evaluated_bar_close_ms = last_ts;
+        ledger.last_funding_accrued_ms = last_ts;
+        ledger.latest_indicator_summary = format!("回看 {lookback}h 数据预热中 ({min_len}/{})", lookback + 2);
+        return;
+    }
+    let prev_eval_ts = ledger.last_evaluated_bar_close_ms;
+    let latest_close_ts = series_vec[0].1[min_len - 1].close_ts_ms;
+    if prev_eval_ts > 0 && latest_close_ts <= prev_eval_ts {
+        return;
+    }
+    let start_t = if prev_eval_ts == 0 {
+        // 实盘/模拟盘在历史样本已完整时新部署，仅锚定最新闭合 bar 不回填历史。
+        let last_t = min_len - 1;
+        ledger.last_funding_accrued_ms = series_vec[0].1[last_t.saturating_sub(1)].close_ts_ms;
+        last_t
+    } else {
+        lookback + 1
+    };
+    let mut f_cursors = vec![0usize; series_vec.len()];
+    for t in start_t..min_len {
+        let ts = series_vec[0].1[t].close_ts_ms;
+        if prev_eval_ts > 0 && ts <= prev_eval_ts {
+            continue;
+        }
+        step_pair_closed_bar(
+            ledger,
+            &series_vec,
+            ctx.funding_by_symbol,
+            &mut f_cursors,
+            t,
+            lookback,
+            rebalance,
+            side_weight,
+            None,
+        );
+    }
+}
+
+fn step_rotation_forward_trial(
+    ledger: &mut KlineTrialLedgerState,
+    ctx: &ForwardTrialMarketContext<'_>,
+) {
+    let (lookback, rebalance, floor_pct, alloc_w) = match ledger.candidate.params {
+        StrategyParamSpec::MultiAssetRotation {
+            lookback_bars,
+            rebalance_bars,
+            momentum_floor_pct,
+            alloc_weight,
+        } => (
+            lookback_bars,
+            rebalance_bars.max(1),
+            momentum_floor_pct.to_f64().unwrap_or(0.0),
+            alloc_weight,
+        ),
+        _ => (168, 24, 0.0, dec!(0.85)),
+    };
+    let symbols = ledger.symbols.clone();
+    let series_vec = collect_basket_series_by_symbols(&symbols, ledger.timeframe, ctx.candles_by_key);
+    let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
+    if series_vec.len() < 2 || min_len == 0 {
+        return;
+    }
+    ledger.last_synced_at_ms = ctx.now_ms;
+    if min_len <= lookback + 1 {
+        let last_ts = series_vec[0].1[min_len - 1].close_ts_ms;
+        ledger.last_evaluated_bar_close_ms = last_ts;
+        ledger.last_funding_accrued_ms = last_ts;
+        ledger.latest_indicator_summary = format!("回看 {lookback}h 数据预热中 ({min_len}/{})", lookback + 2);
+        return;
+    }
+    let prev_eval_ts = ledger.last_evaluated_bar_close_ms;
+    let latest_close_ts = series_vec[0].1[min_len - 1].close_ts_ms;
+    if prev_eval_ts > 0 && latest_close_ts <= prev_eval_ts {
+        return;
+    }
+    let start_t = if prev_eval_ts == 0 {
+        let last_t = min_len - 1;
+        ledger.last_funding_accrued_ms = series_vec[0].1[last_t.saturating_sub(1)].close_ts_ms;
+        last_t
+    } else {
+        lookback + 1
+    };
+    let mut f_cursors = vec![0usize; series_vec.len()];
+    for t in start_t..min_len {
+        let ts = series_vec[0].1[t].close_ts_ms;
+        if prev_eval_ts > 0 && ts <= prev_eval_ts {
+            continue;
+        }
+        step_rotation_closed_bar(
+            ledger,
+            &series_vec,
+            ctx.funding_by_symbol,
+            &mut f_cursors,
+            t,
+            lookback,
+            rebalance,
+            floor_pct,
+            alloc_w,
+            None,
+        );
     }
 }
 
@@ -697,9 +1138,17 @@ fn collect_basket_series<'a>(
     cand: &KlineStrategyCandidate,
     candles_by_key: &'a HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
 ) -> Vec<(&'a str, &'a [OhlcvCandle])> {
+    collect_basket_series_by_symbols(&cand.symbols, cand.timeframe, candles_by_key)
+}
+
+fn collect_basket_series_by_symbols<'a>(
+    symbols: &[String],
+    timeframe: KlineTimeframe,
+    candles_by_key: &'a HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+) -> Vec<(&'a str, &'a [OhlcvCandle])> {
     let mut out = Vec::new();
-    for sym in &cand.symbols {
-        if let Some((k, v)) = candles_by_key.get_key_value(&(sym.clone(), cand.timeframe)) {
+    for sym in symbols {
+        if let Some((k, v)) = candles_by_key.get_key_value(&(sym.clone(), timeframe)) {
             out.push((k.0.as_str(), v.as_slice()));
         }
     }
@@ -707,12 +1156,21 @@ fn collect_basket_series<'a>(
 }
 
 fn basket_avg_px(series_vec: &[(&str, &[OhlcvCandle])], t: usize, use_open: bool) -> Decimal {
-    if series_vec.is_empty() { return Decimal::ONE; }
-    let sum: Decimal = series_vec.iter().map(|(_, b)| if use_open { b[t].open } else { b[t].close }).sum();
+    if series_vec.is_empty() {
+        return Decimal::ONE;
+    }
+    let sum: Decimal = series_vec
+        .iter()
+        .map(|(_, b)| if use_open { b[t].open } else { b[t].close })
+        .sum();
     sum / Decimal::from(series_vec.len() as u64)
 }
 
-fn rank_basket_momentum(series_vec: &[(&str, &[OhlcvCandle])], t: usize, lookback: usize) -> Vec<(usize, f64)> {
+fn rank_basket_momentum(
+    series_vec: &[(&str, &[OhlcvCandle])],
+    t: usize,
+    lookback: usize,
+) -> Vec<(usize, f64)> {
     let mut scored: Vec<(usize, f64)> = series_vec
         .iter()
         .enumerate()
@@ -726,121 +1184,35 @@ fn rank_basket_momentum(series_vec: &[(&str, &[OhlcvCandle])], t: usize, lookbac
     scored
 }
 
-fn pair_holdings_unrealized(
-    series_vec: &[(&str, &[OhlcvCandle])],
-    active_legs: Option<(usize, usize, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal)>,
-    t: usize,
-    use_open: bool,
-) -> Decimal {
-    let Some((li, si, ql, qs, le, se, _, _)) = active_legs else { return Decimal::ZERO; };
-    let l_px = if use_open { series_vec[li].1[t].open } else { series_vec[li].1[t].close };
-    let s_px = if use_open { series_vec[si].1[t].open } else { series_vec[si].1[t].close };
-    (l_px - le) * ql + (se - s_px) * qs
-}
-
-fn open_sim_position_on_bar_open(
-    book: &mut SimBook,
-    params: &StrategyParamSpec,
-    bar: &OhlcvCandle,
-    dir: i8,
-    dec: &BarSignalDecision,
-    cfg: &ScreeningRunConfig,
-) {
-    let slip_frac = cfg.slippage_bps / BPS_DIVISOR;
-    let entry_px = adverse_fill_px(bar.open, dir, slip_frac);
-    let total_notional = (book.equity * dec.leverage_frac).max(Decimal::ZERO);
-    if total_notional < cfg.min_notional_usd || entry_px <= Decimal::ZERO { return; }
-    let (rungs, step_atr) = match params {
-        StrategyParamSpec::Signal1OscillationLadder { ladder_rungs, ladder_step_atr, .. } if *ladder_rungs > 1 => (*ladder_rungs, *ladder_step_atr),
-        _ => (1u8, Decimal::ZERO),
-    };
-    let first_notional = total_notional / Decimal::from(rungs);
-    book.apply_fee(first_notional, cfg.taker_fee_bps);
-    book.pos_dir = dir;
-    book.pos_qty = first_notional / entry_px;
-    book.pos_entry_px = entry_px;
-    book.pos_stop_px = dec.stop_price;
-    book.pos_tp_px = dec.take_profit_price;
-    book.pos_trail_atr = dec.trailing_atr_mult;
-    book.pos_atr = dec.atr_val;
-    book.pos_peak_fav = entry_px;
-    book.ladder_pending.clear();
-    if rungs > 1 && dec.atr_val > Decimal::ZERO {
-        for i in 1..rungs {
-            let offset = step_atr * dec.atr_val * Decimal::from(i);
-            let rung_px = if dir > 0 { (entry_px - offset).max(dec!(0.00000001)) } else { entry_px + offset };
-            book.ladder_pending.push((rung_px, first_notional / rung_px));
-        }
-    }
-}
-
-fn resolve_sim_intrabar(book: &mut SimBook, bar: &OhlcvCandle, cfg: &ScreeningRunConfig, is_oos: bool) {
-    if book.pos_dir == 0 { return; }
-    if let Some(sl) = book.pos_stop_px {
-        let hit_sl = (book.pos_dir > 0 && bar.low <= sl) || (book.pos_dir < 0 && bar.high >= sl);
-        if hit_sl {
-            let fill = if book.pos_dir > 0 { sl.min(bar.open) } else { sl.max(bar.open) };
-            book.close_position(fill, cfg.taker_fee_bps, is_oos);
-            return;
-        }
-    }
-    if !book.ladder_pending.is_empty() {
-        let mut remaining = Vec::new();
-        for (r_px, r_qty) in std::mem::take(&mut book.ladder_pending) {
-            let filled = (book.pos_dir > 0 && bar.low <= r_px) || (book.pos_dir < 0 && bar.high >= r_px);
-            if filled {
-                let total_qty = book.pos_qty + r_qty;
-                book.pos_entry_px = (book.pos_entry_px * book.pos_qty + r_px * r_qty) / total_qty;
-                book.pos_qty = total_qty;
-                book.apply_fee(r_px * r_qty, cfg.maker_fee_bps);
-            } else {
-                remaining.push((r_px, r_qty));
-            }
-        }
-        book.ladder_pending = remaining;
-    }
-    if let Some(trail_mult) = book.pos_trail_atr {
-        let unit_atr = if book.pos_atr > Decimal::ZERO { book.pos_atr } else { book.pos_entry_px * dec!(0.01) };
-        let dist = unit_atr * trail_mult;
-        if book.pos_dir > 0 && bar.high > book.pos_peak_fav {
-            book.pos_peak_fav = bar.high;
-            let next_sl = (book.pos_peak_fav - dist).max(dec!(0.00000001));
-            book.pos_stop_px = Some(book.pos_stop_px.map_or(next_sl, |old| old.max(next_sl)));
-        } else if book.pos_dir < 0 && bar.low < book.pos_peak_fav {
-            book.pos_peak_fav = bar.low;
-            let next_sl = book.pos_peak_fav + dist;
-            book.pos_stop_px = Some(book.pos_stop_px.map_or(next_sl, |old| old.min(next_sl)));
-        }
-    }
-    if let Some(tp) = book.pos_tp_px {
-        let hit_tp = (book.pos_dir > 0 && bar.high >= tp) || (book.pos_dir < 0 && bar.low <= tp);
-        if hit_tp {
-            book.close_position(tp, cfg.taker_fee_bps, is_oos);
-        }
-    }
-}
-
 fn finalize_screening_result(
     cand: &KlineStrategyCandidate,
-    book: &SimBook,
-    final_eq: Decimal,
+    ledger: &KlineTrialLedgerState,
+    obs: &BacktestMetricsObserver,
     oos_bench_ret: Decimal,
     cfg: &ScreeningRunConfig,
 ) -> CandidateScreeningResult {
+    let final_eq = ledger.equity_usd;
     let is_ret = if cfg.initial_capital_usd > Decimal::ZERO {
-        ((book.oos_start_equity - cfg.initial_capital_usd) / cfg.initial_capital_usd) * dec!(100)
-    } else { Decimal::ZERO };
-    let oos_ret = if book.oos_start_equity > Decimal::ZERO {
-        ((final_eq - book.oos_start_equity) / book.oos_start_equity) * dec!(100)
-    } else { Decimal::ZERO };
-    let oos_sharpe = compute_annualized_sharpe(&book.oos_bar_returns, cand.timeframe.bars_per_year());
-    let win_share = if book.oos_gross_wins > Decimal::ZERO {
-        Some(((book.oos_max_win / book.oos_gross_wins) * dec!(100)).round_dp(2))
-    } else { None };
+        ((obs.oos_start_equity - cfg.initial_capital_usd) / cfg.initial_capital_usd) * dec!(100)
+    } else {
+        Decimal::ZERO
+    };
+    let oos_ret = if obs.oos_start_equity > Decimal::ZERO {
+        ((final_eq - obs.oos_start_equity) / obs.oos_start_equity) * dec!(100)
+    } else {
+        Decimal::ZERO
+    };
+    let oos_sharpe = compute_annualized_sharpe(&obs.oos_bar_returns, cand.timeframe.bars_per_year());
+    let win_share = if obs.oos_gross_wins > Decimal::ZERO {
+        Some(((obs.oos_max_win / obs.oos_gross_wins) * dec!(100)).round_dp(2))
+    } else {
+        None
+    };
+    let full_trades = ledger.trades_count as usize;
     let g = &cfg.gates;
     let g1 = oos_ret > Decimal::ZERO;
-    let g2 = book.oos_max_dd_pct <= g.max_oos_drawdown_pct && book.full_max_dd_pct <= g.max_full_drawdown_pct;
-    let g3 = book.full_trades >= g.min_full_trades && book.oos_trades >= g.min_oos_trades;
+    let g2 = obs.oos_max_dd_pct <= g.max_oos_drawdown_pct && obs.full_max_dd_pct <= g.max_full_drawdown_pct;
+    let g3 = full_trades >= g.min_full_trades && obs.oos_trades >= g.min_oos_trades;
     let g4 = oos_ret > oos_bench_ret && oos_sharpe > g.min_oos_sharpe;
     let g5 = is_ret >= Decimal::ZERO;
     let g6 = win_share.is_some_and(|pct| pct <= g.max_oos_single_win_share_pct);
@@ -857,18 +1229,18 @@ fn finalize_screening_result(
         oos_return_pct: oos_ret.round_dp(2),
         oos_benchmark_return_pct: oos_bench_ret.round_dp(2),
         oos_sharpe: oos_sharpe.round_dp(2),
-        oos_max_drawdown_pct: book.oos_max_dd_pct.round_dp(2),
-        full_max_drawdown_pct: book.full_max_dd_pct.round_dp(2),
-        full_trades: book.full_trades,
-        oos_trades: book.oos_trades,
+        oos_max_drawdown_pct: obs.oos_max_dd_pct.round_dp(2),
+        full_max_drawdown_pct: obs.full_max_dd_pct.round_dp(2),
+        full_trades,
+        oos_trades: obs.oos_trades,
         oos_max_single_win_share_pct: win_share,
         gate_results,
         gates_passed,
         passed_first_four: g1 && g2 && g3 && g4,
         passed_all_six: gates_passed == 6,
-        total_fees_usd: book.total_fees.round_dp(4),
-        funding_net_usd: book.funding_net.round_dp(4),
-        equity_curve: book.curve.clone(),
+        total_fees_usd: ledger.fees_paid_usd.round_dp(4),
+        funding_net_usd: ledger.funding_net_usd.round_dp(4),
+        equity_curve: obs.curve.clone(),
         candidate: cand.clone(),
     }
 }
@@ -889,12 +1261,19 @@ fn compute_funnel_counts(results: &[CandidateScreeningResult]) -> [usize; 7] {
 fn compute_family_summaries(results: &[CandidateScreeningResult]) -> Vec<FamilyScreeningSummary> {
     let mut out = Vec::with_capacity(LabStrategyFamily::ALL.len());
     for fam in LabStrategyFamily::ALL {
-        let rows: Vec<&CandidateScreeningResult> = results.iter().filter(|r| r.family == fam).collect();
+        let rows: Vec<&CandidateScreeningResult> =
+            results.iter().filter(|r| r.family == fam).collect();
         let mut is_vals: Vec<Decimal> = rows.iter().map(|r| r.is_return_pct).collect();
         let mut oos_vals: Vec<Decimal> = rows.iter().map(|r| r.oos_return_pct).collect();
         is_vals.sort();
         oos_vals.sort();
-        let median = |vals: &[Decimal]| if vals.is_empty() { Decimal::ZERO } else { vals[vals.len() / 2] };
+        let median = |vals: &[Decimal]| {
+            if vals.is_empty() {
+                Decimal::ZERO
+            } else {
+                vals[vals.len() / 2]
+            }
+        };
         out.push(FamilyScreeningSummary {
             family: fam,
             label_zh: fam.label_zh().to_string(),
@@ -918,214 +1297,273 @@ fn compute_family_summaries(results: &[CandidateScreeningResult]) -> Vec<FamilyS
 }
 
 fn compute_annualized_sharpe(bar_returns: &[f64], bars_per_year: f64) -> Decimal {
-    if bar_returns.len() < 4 { return Decimal::ZERO; }
+    if bar_returns.len() < 4 {
+        return Decimal::ZERO;
+    }
     let mean = bar_returns.iter().sum::<f64>() / bar_returns.len() as f64;
-    let var = bar_returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / bar_returns.len() as f64;
+    let var = bar_returns
+        .iter()
+        .map(|r| (r - mean) * (r - mean))
+        .sum::<f64>()
+        / bar_returns.len() as f64;
     let std = var.sqrt();
-    if !std.is_finite() || std <= 1e-12 { return Decimal::ZERO; }
+    if !std.is_finite() || std <= 1e-12 {
+        return Decimal::ZERO;
+    }
     super::signals::dec_from_f64((mean / std) * bars_per_year.sqrt())
 }
 
-fn infer_is_split_timestamp(candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>, is_ratio_pct: usize) -> i64 {
-    let Some(bars) = candles_by_key.values().max_by_key(|v| v.len()) else { return 0; };
-    if bars.is_empty() { return 0; }
-    bars[(bars.len() * is_ratio_pct.clamp(10, 90) / 100).min(bars.len() - 1)].close_ts_ms
+fn resolve_clamped_is_split_timestamp(
+    candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+    requested_split_ms: Option<i64>,
+    is_ratio_pct: usize,
+) -> i64 {
+    let Some(bars) = candles_by_key.values().max_by_key(|v| v.len()) else {
+        return requested_split_ms.unwrap_or(0);
+    };
+    if bars.is_empty() {
+        return requested_split_ms.unwrap_or(0);
+    }
+    let last_idx = bars.len() - 1;
+    let default_idx = (bars.len() * is_ratio_pct.clamp(60, 80) / 100).min(last_idx);
+    let min_idx = (bars.len() * 60 / 100).min(last_idx);
+    let max_idx = (bars.len() * 80 / 100).min(last_idx);
+    let min_ts = bars[min_idx].close_ts_ms;
+    let max_ts = bars[max_idx].close_ts_ms;
+    let fallback = bars[default_idx].close_ts_ms;
+    requested_split_ms.unwrap_or(fallback).clamp(min_ts, max_ts)
 }
 
-fn estimate_lookback_days(candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>) -> u32 {
-    let Some(bars) = candles_by_key.values().max_by_key(|v| v.len()) else { return 0; };
-    let (Some(first), Some(last)) = (bars.first(), bars.last()) else { return 0; };
+fn estimate_lookback_days(
+    candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+) -> u32 {
+    let Some(bars) = candles_by_key.values().max_by_key(|v| v.len()) else {
+        return 0;
+    };
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return 0;
+    };
     (last.close_ts_ms.saturating_sub(first.open_ts_ms).max(0) / 86_400_000) as u32
 }
 
-fn accrue_trial_funding(ledger: &mut KlineTrialLedgerState, funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>, now_ms: i64) {
-    if ledger.positions.is_empty() {
-        ledger.last_funding_accrued_ms = now_ms;
-        return;
-    }
-    let since_ms = ledger.last_funding_accrued_ms;
-    for pos in &ledger.positions {
-        let Some(samples) = funding_by_symbol.get(&pos.symbol) else { continue; };
-        for s in samples {
-            if s.timestamp_ms > since_ms && s.timestamp_ms <= now_ms {
-                let cf = -(pos.quantity * pos.last_price * s.hourly_rate * Decimal::from(pos.direction));
-                ledger.funding_net_usd += cf.round_dp(6);
-            }
-        }
-    }
-    ledger.last_funding_accrued_ms = now_ms;
-}
-
-fn check_trial_intra_bar_exits(ledger: &mut KlineTrialLedgerState, live_prices: &HashMap<String, Decimal>, now_ms: i64) {
+fn resolve_trial_intrabar_on_closed_bar(
+    ledger: &mut KlineTrialLedgerState,
+    symbol: &str,
+    bar: &OhlcvCandle,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) {
     let mut keep = Vec::with_capacity(ledger.positions.len());
     for mut pos in std::mem::take(&mut ledger.positions) {
-        let px = live_prices.get(&pos.symbol).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(pos.last_price);
-        pos.last_price = px;
+        if pos.symbol != symbol {
+            keep.push(pos);
+            continue;
+        }
+        pos.last_price = bar.close;
+        // 1. 硬止损优先（SL -> Ladder(Maker) -> Trailing -> TP）
+        if let Some(sl) = pos.stop_price {
+            let hit_sl =
+                (pos.direction > 0 && bar.low <= sl) || (pos.direction < 0 && bar.high >= sl);
+            if hit_sl {
+                let fill = if pos.direction > 0 {
+                    sl.min(bar.open)
+                } else {
+                    sl.max(bar.open)
+                };
+                record_closed_trial_trade_with_sink(
+                    ledger,
+                    pos,
+                    fill,
+                    bar.close_ts_ms,
+                    "硬止损触发",
+                    obs.as_deref_mut(),
+                );
+                continue;
+            }
+        }
+        // 2. 阶梯限价加仓（按 maker_fee_bps 计费）
+        if !pos.ladder_pending.is_empty() {
+            let mut remaining = Vec::new();
+            for (rung_px, rung_qty) in std::mem::take(&mut pos.ladder_pending) {
+                let hit = (pos.direction > 0 && bar.low <= rung_px)
+                    || (pos.direction < 0 && bar.high >= rung_px);
+                if hit && rung_qty > Decimal::ZERO {
+                    let new_qty = pos.quantity + rung_qty;
+                    pos.entry_price =
+                        ((pos.entry_price * pos.quantity) + (rung_px * rung_qty)) / new_qty;
+                    pos.quantity = new_qty;
+                    pos.notional_usd = (new_qty * pos.entry_price).round_dp(4);
+                    pos.ladder_filled_rungs = pos.ladder_filled_rungs.saturating_add(1);
+                    ledger.fees_paid_usd +=
+                        (rung_px * rung_qty * ledger.maker_fee_bps / BPS_DIVISOR).round_dp(8);
+                } else {
+                    remaining.push((rung_px, rung_qty));
+                }
+            }
+            pos.ladder_pending = remaining;
+        }
+        // 3. 移动止损棘轮（按 K 线高低点更新，保持完整 Decimal 精度）
         if let Some(trail_mult) = pos.trailing_atr_mult {
-            let unit_atr = if pos.entry_atr > Decimal::ZERO { pos.entry_atr } else { pos.entry_price * dec!(0.01) };
+            let unit_atr = if pos.entry_atr > Decimal::ZERO {
+                pos.entry_atr
+            } else {
+                pos.entry_price * dec!(0.01)
+            };
             let dist = unit_atr * trail_mult;
-            if pos.direction > 0 && px > pos.peak_fav_price {
-                pos.peak_fav_price = px;
-                let next = (px - dist).max(dec!(0.00000001)).round_dp(6);
+            if pos.direction > 0 && bar.high > pos.peak_fav_price {
+                pos.peak_fav_price = bar.high;
+                let next = (bar.high - dist).max(dec!(0.00000001));
                 pos.stop_price = Some(pos.stop_price.map_or(next, |o| o.max(next)));
-            } else if pos.direction < 0 && px < pos.peak_fav_price {
-                pos.peak_fav_price = px;
-                let next = (px + dist).round_dp(6);
+            } else if pos.direction < 0 && bar.low < pos.peak_fav_price {
+                pos.peak_fav_price = bar.low;
+                let next = bar.low + dist;
                 pos.stop_price = Some(pos.stop_price.map_or(next, |o| o.min(next)));
             }
         }
-        if pos.stop_price.is_some_and(|sl| (pos.direction > 0 && px <= sl) || (pos.direction < 0 && px >= sl)) {
-            record_closed_trial_trade(ledger, pos, px, now_ms, "硬止损触发");
-            continue;
-        }
-        if pos.take_profit_price.is_some_and(|tp| (pos.direction > 0 && px >= tp) || (pos.direction < 0 && px <= tp)) {
-            record_closed_trial_trade(ledger, pos, px, now_ms, "限价止盈触发");
-            continue;
+        // 4. 限价止盈
+        if let Some(tp) = pos.take_profit_price {
+            let hit_tp =
+                (pos.direction > 0 && bar.high >= tp) || (pos.direction < 0 && bar.low <= tp);
+            if hit_tp {
+                record_closed_trial_trade_with_sink(
+                    ledger,
+                    pos,
+                    tp,
+                    bar.close_ts_ms,
+                    "限价止盈触发",
+                    obs.as_deref_mut(),
+                );
+                continue;
+            }
         }
         keep.push(pos);
     }
     ledger.positions = keep;
 }
 
-fn open_trial_virtual_position(ledger: &mut KlineTrialLedgerState, symbol: &str, exec_px: Decimal, decision: &BarSignalDecision, timestamps: (i64, i64)) {
+fn open_trial_virtual_position(
+    ledger: &mut KlineTrialLedgerState,
+    symbol: &str,
+    exec_px: Decimal,
+    decision: &BarSignalDecision,
+    timestamps: (i64, i64),
+) {
     let (now_ms, bar_close_ms) = timestamps;
-    let notional = (ledger.equity_usd * decision.leverage_frac).max(Decimal::ZERO);
-    if notional < dec!(10) || exec_px <= Decimal::ZERO { return; }
-    let qty = (notional / exec_px).round_dp(8);
-    ledger.fees_paid_usd += (notional * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(6);
+    let total_notional = (ledger.equity_usd * decision.leverage_frac).max(Decimal::ZERO);
+    if total_notional < ledger.min_notional_usd || exec_px <= Decimal::ZERO {
+        return;
+    }
+    let (rungs, step_atr) = match ledger.candidate.params {
+        StrategyParamSpec::Signal1OscillationLadder {
+            ladder_rungs,
+            ladder_step_atr,
+            ..
+        } if ladder_rungs > 1 => (ladder_rungs, ladder_step_atr),
+        _ => (1u8, Decimal::ZERO),
+    };
+    let first_notional = total_notional / Decimal::from(rungs);
+    let qty = first_notional / exec_px;
+    ledger.fees_paid_usd += (first_notional * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(8);
+    let mut ladder_pending = Vec::new();
+    if rungs > 1 && decision.atr_val > Decimal::ZERO {
+        for i in 1..rungs {
+            let offset = step_atr * decision.atr_val * Decimal::from(i);
+            let rung_px = if decision.entry_dir > 0 {
+                (exec_px - offset).max(dec!(0.00000001))
+            } else {
+                exec_px + offset
+            };
+            let rung_qty = first_notional / rung_px;
+            ladder_pending.push((rung_px, rung_qty));
+        }
+    }
     ledger.positions.push(TrialVirtualPosition {
         symbol: symbol.to_string(),
         direction: decision.entry_dir,
         quantity: qty,
         entry_price: exec_px,
         last_price: exec_px,
-        notional_usd: notional.round_dp(4),
-        stop_price: decision.stop_price.map(|p| p.round_dp(6)),
-        take_profit_price: decision.take_profit_price.map(|p| p.round_dp(6)),
+        notional_usd: first_notional.round_dp(4),
+        stop_price: decision.stop_price,
+        take_profit_price: decision.take_profit_price,
         trailing_atr_mult: decision.trailing_atr_mult,
-        entry_atr: decision.atr_val.round_dp(8),
+        entry_atr: decision.atr_val,
         peak_fav_price: exec_px,
         opened_at_ms: now_ms,
         opened_bar_close_ms: bar_close_ms,
         ladder_filled_rungs: 1,
+        ladder_pending,
         unrealized_pnl_usd: Decimal::ZERO,
     });
 }
 
-fn step_pair_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &ForwardTrialMarketContext<'_>) {
-    let (lookback, rebalance, side_weight) = match ledger.candidate.params {
-        StrategyParamSpec::CrossSectionalPair { lookback_bars, rebalance_bars, side_weight } => (lookback_bars, rebalance_bars.max(1) as i64, side_weight),
-        _ => (168, 24, dec!(0.5)),
-    };
-    let Some((scored, latest_ts)) = score_live_basket(ledger, ctx, lookback) else { return; };
-    ledger.latest_indicator_summary = format!("强 {} ({:+.2}%) / 弱 {} ({:+.2}%)", scored[0].0.replace("/USDT", ""), scored[0].1, scored[scored.len() - 1].0.replace("/USDT", ""), scored[scored.len() - 1].1);
-    if ledger.last_evaluated_bar_close_ms == 0 {
-        ledger.last_evaluated_bar_close_ms = latest_ts;
-        return;
-    }
-    if !ledger.enabled || latest_ts.saturating_sub(ledger.last_evaluated_bar_close_ms) < rebalance * ledger.timeframe.duration_ms() {
-        return;
-    }
-    ledger.last_evaluated_bar_close_ms = latest_ts;
-    KlineScreeningEngine::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "定期强弱调仓");
-    if ledger.pause_new_orders || ledger.equity_usd * side_weight < dec!(10) { return; }
-    for (idx, dir) in [(0usize, 1i8), (scored.len() - 1, -1i8)] {
-        let sym = &scored[idx].0;
-        let px = ctx.live_prices.get(sym).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(scored[idx].3);
-        let mut dec = BarSignalDecision::flat(String::new());
-        dec.entry_dir = dir;
-        dec.leverage_frac = side_weight;
-        open_trial_virtual_position(ledger, sym, px, &dec, (ctx.now_ms, latest_ts));
-    }
-}
-
-fn step_rotation_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &ForwardTrialMarketContext<'_>) {
-    let (lookback, rebalance, floor_pct, alloc_w) = match ledger.candidate.params {
-        StrategyParamSpec::MultiAssetRotation { lookback_bars, rebalance_bars, momentum_floor_pct, alloc_weight } => {
-            (lookback_bars, rebalance_bars.max(1) as i64, momentum_floor_pct.to_f64().unwrap_or(0.0), alloc_weight)
-        }
-        _ => (168, 24, 0.0, dec!(0.85)),
-    };
-    let Some((scored, latest_ts)) = score_live_basket(ledger, ctx, lookback) else { return; };
-    ledger.latest_indicator_summary = format!("轮动领涨 {} ({:+.2}%)", scored[0].0.replace("/USDT", ""), scored[0].1);
-    if ledger.last_evaluated_bar_close_ms == 0 {
-        ledger.last_evaluated_bar_close_ms = latest_ts;
-        return;
-    }
-    if !ledger.enabled || latest_ts.saturating_sub(ledger.last_evaluated_bar_close_ms) < rebalance * ledger.timeframe.duration_ms() {
-        return;
-    }
-    ledger.last_evaluated_bar_close_ms = latest_ts;
-    let target_sym = if scored[0].1 >= floor_pct { Some(scored[0].0.clone()) } else { None };
-    if ledger.positions.first().map(|p| &p.symbol) == target_sym.as_ref() {
-        return;
-    }
-    KlineScreeningEngine::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "多币种动态轮动调仓");
-    if ledger.pause_new_orders {
-        return;
-    }
-    if let Some(sym) = target_sym {
-        let px = ctx.live_prices.get(&sym).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(scored[0].3);
-        let mut dec = BarSignalDecision::flat(String::new());
-        dec.entry_dir = 1;
-        dec.leverage_frac = alloc_w;
-        open_trial_virtual_position(ledger, &sym, px, &dec, (ctx.now_ms, latest_ts));
-    }
-}
-
-fn score_live_basket(
+fn force_flatten_trial_with_sink(
     ledger: &mut KlineTrialLedgerState,
-    ctx: &ForwardTrialMarketContext<'_>,
-    lookback: usize,
-) -> Option<(Vec<(String, f64, i64, Decimal)>, i64)> {
-    let mut scored = Vec::new();
-    for sym in &ledger.symbols {
-        let bars = ctx.candles_by_key.get(&(sym.clone(), ledger.timeframe))?;
-        if bars.len() <= lookback + 1 {
-            ledger.latest_indicator_summary = format!("{sym} 回看 {lookback}h 数据预热中");
-            return None;
-        }
-        let last = &bars[bars.len() - 1];
-        let prev = &bars[bars.len() - 1 - lookback];
-        let p0 = prev.close.to_f64().unwrap_or(1.0).max(1e-9);
-        let p1 = last.close.to_f64().unwrap_or(p0);
-        scored.push((sym.clone(), (p1 - p0) / p0 * 100.0, last.close_ts_ms, last.close));
+    latest_prices: &HashMap<String, Decimal>,
+    now_ms: i64,
+    reason: &str,
+    mut obs: Option<&mut BacktestMetricsObserver>,
+) -> usize {
+    ledger.enforce_paper_cost_floors();
+    let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
+    let old_positions = std::mem::take(&mut ledger.positions);
+    let closed_count = old_positions.len();
+    for pos in old_positions {
+        let raw_px = latest_prices
+            .get(&pos.symbol)
+            .copied()
+            .filter(|p| *p > Decimal::ZERO)
+            .unwrap_or(pos.last_price);
+        let exit_px = adverse_fill_px(raw_px, -pos.direction, slip_frac);
+        record_closed_trial_trade_with_sink(ledger, pos, exit_px, now_ms, reason, obs.as_deref_mut());
     }
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let latest_ts = scored.iter().map(|r| r.2).min().unwrap_or(0);
-    Some((scored, latest_ts))
+    ledger.recompute_equity_and_drawdown();
+    closed_count
 }
 
-fn record_closed_trial_trade(ledger: &mut KlineTrialLedgerState, pos: TrialVirtualPosition, exit_px: Decimal, now_ms: i64, reason: &str) {
-    let gross = ((exit_px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction)).round_dp(6);
-    let exit_fee = (exit_px * pos.quantity * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(6);
+fn record_closed_trial_trade_with_sink(
+    ledger: &mut KlineTrialLedgerState,
+    pos: TrialVirtualPosition,
+    exit_px: Decimal,
+    now_ms: i64,
+    reason: &str,
+    obs: Option<&mut BacktestMetricsObserver>,
+) {
+    let gross = (exit_px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction);
+    let exit_fee = (exit_px * pos.quantity * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(8);
     let net = gross - exit_fee;
     ledger.realized_pnl_usd += gross;
     ledger.fees_paid_usd += exit_fee;
     ledger.trades_count += 1;
-    if net > Decimal::ZERO { ledger.winning_trades_count += 1; }
-    ledger.recent_trades.insert(
-        0,
-        TrialTradeRecord {
-            trade_id: Uuid::new_v4().simple().to_string(),
-            symbol: pos.symbol,
-            direction: pos.direction,
-            entry_price: pos.entry_price,
-            exit_price: exit_px,
-            quantity: pos.quantity,
-            notional_usd: pos.notional_usd,
-            gross_pnl_usd: gross,
-            fee_usd: exit_fee,
-            net_pnl_usd: net,
-            opened_at_ms: pos.opened_at_ms,
-            closed_at_ms: now_ms,
-            exit_reason: reason.to_string(),
-            exchange_order_id: None,
-        },
-    );
+    if net > Decimal::ZERO {
+        ledger.winning_trades_count += 1;
+    }
+    let rec = TrialTradeRecord {
+        trade_id: Uuid::new_v4().simple().to_string(),
+        symbol: pos.symbol,
+        direction: pos.direction,
+        entry_price: pos.entry_price,
+        exit_price: exit_px,
+        quantity: pos.quantity,
+        notional_usd: pos.notional_usd,
+        gross_pnl_usd: gross,
+        fee_usd: exit_fee,
+        net_pnl_usd: net,
+        opened_at_ms: pos.opened_at_ms,
+        closed_at_ms: now_ms,
+        exit_reason: reason.to_string(),
+        exchange_order_id: None,
+    };
+    if let Some(o) = obs {
+        o.on_trade_closed(&rec);
+    }
+    ledger.recent_trades.insert(0, rec);
     ledger.recent_trades.truncate(MAX_RECENT_TRADES);
 }
 
 fn adverse_fill_px(base_px: Decimal, dir: i8, slip_frac: Decimal) -> Decimal {
-    if dir >= 0 { base_px * (Decimal::ONE + slip_frac) } else { (base_px * (Decimal::ONE - slip_frac)).max(dec!(0.00000001)) }
+    if dir >= 0 {
+        base_px * (Decimal::ONE + slip_frac)
+    } else {
+        (base_px * (Decimal::ONE - slip_frac)).max(dec!(0.00000001))
+    }
 }

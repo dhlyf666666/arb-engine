@@ -144,7 +144,7 @@ impl PublicKlineFeedClient {
         }
     }
 
-    /// 拉取长周期历史 K 线与逐小时资金费率（用于 6 关回测筛选实验室，带 15 分钟缓存）。
+    /// 拉取长周期历史 K 线与逐小时资金费率（用于 36 家族研究初筛实验室，带 15 分钟缓存）。
     pub async fn fetch_history_with_cache(
         &self,
         venue: ExchangeId,

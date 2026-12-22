@@ -1,4 +1,4 @@
-//! 36 家族 6 关回测筛选实验室单元测试：全家族覆盖、严格因果截断不变性、复式权益守恒与 15% 回撤硬熔断。
+//! 36 家族研究初筛实验室单元测试：全家族覆盖、严格因果截断不变性、复式权益守恒与 15% 回撤硬熔断。
 
 use std::collections::{HashMap, HashSet};
 
@@ -60,8 +60,8 @@ fn make_synthetic_funding(bars: &[OhlcvCandle]) -> Vec<HourlyFundingSample> {
 fn verified_24_specs_and_all_36_families_present() {
     let specs = verified_24_paper_trial_specs();
     assert_eq!(specs.len(), 24);
-    assert_eq!(specs.iter().filter(|(_, tier)| *tier == "passed_6_gates").count(), 7);
-    assert_eq!(specs.iter().filter(|(_, tier)| *tier == "passed_5_gates").count(), 17);
+    assert_eq!(specs.iter().filter(|(_, tier)| *tier == "preliminary_tier_a").count(), 7);
+    assert_eq!(specs.iter().filter(|(_, tier)| *tier == "preliminary_tier_b").count(), 17);
 
     assert_eq!(LabStrategyFamily::ALL.len(), 36);
     let grid = generate_full_candidate_grid();
@@ -191,7 +191,7 @@ fn screening_engine_produces_valid_36_family_funnel_and_rotation_and_mtf() {
         KlineScreeningEngine::step_forward_trial_on_closed_bar(&mut ledger, &ctx);
         let expected = ledger.initial_capital_usd + ledger.realized_pnl_usd - ledger.fees_paid_usd
             + ledger.funding_net_usd + ledger.unrealized_pnl_usd;
-        assert_eq!(ledger.equity_usd, expected.max(Decimal::ZERO).round_dp(6));
+        assert_eq!(ledger.equity_usd, expected.max(Decimal::ZERO).round_dp(8));
     }
 }
 
@@ -214,6 +214,7 @@ fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
         opened_at_ms: 1_000,
         opened_bar_close_ms: 999,
         ladder_filled_rungs: 1,
+        ladder_pending: Vec::new(),
         unrealized_pnl_usd: Decimal::ZERO,
     });
     let mut prices = HashMap::new();
@@ -228,7 +229,7 @@ fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
         - ledger.fees_paid_usd
         + ledger.funding_net_usd
         + ledger.unrealized_pnl_usd;
-    assert_eq!(ledger.equity_usd, expected.max(Decimal::ZERO).round_dp(6));
+    assert_eq!(ledger.equity_usd, expected.max(Decimal::ZERO).round_dp(8));
 }
 
 #[test]
@@ -290,22 +291,319 @@ fn screening_run_config_and_full_grid_json_contracts_roundtrip() {
     assert_eq!(serde_json::from_str::<KlineTimeframe>("\"h4\"").unwrap(), KlineTimeframe::H4);
     assert_eq!(serde_json::from_str::<KlineTimeframe>("\"4h\"").unwrap(), KlineTimeframe::H4);
 
-    // 校验实盘账本 JSON 往返与旧版模拟账本缺省字段反序列化
-    let cand = verified_24_paper_trial_specs().into_iter().next().unwrap().0;
-    let live = KlineTrialLedgerState::new_live_ledger(
-        cand,
+    // 校验历史实盘账本 JSON 反序列化兼容与新模拟账本默认防作弊成本底线
+    let paper = KlineTrialLedgerState::new_paper_ledger(
+        verified_24_paper_trial_specs().into_iter().next().unwrap().0,
+        "preliminary_tier_a",
         ExchangeId::Binance,
-        "bn-main".to_string(),
-        "Binance Main".to_string(),
-        dec!(200),
-        dec!(15),
-        dec!(4.5),
-        true,
         1_700_000_000_000,
     );
-    assert_eq!(live.execution_mode, super::KlineExecutionMode::Live);
-    assert!(live.strategy_id.starts_with("live::bn-main::"));
-    let live_json = serde_json::to_string(&live).unwrap();
-    let live_rt: KlineTrialLedgerState = serde_json::from_str(&live_json).unwrap();
-    assert_eq!(live_rt, live);
+    assert_eq!(paper.taker_fee_bps, dec!(5.0));
+    assert_eq!(paper.maker_fee_bps, dec!(2.0));
+    assert_eq!(paper.slippage_bps, dec!(3.0));
+    let mut legacy_val = serde_json::to_value(&paper).unwrap();
+    legacy_val["execution_mode"] = serde_json::json!("live");
+    legacy_val["strategy_id"] = serde_json::json!("live::bn-main::ETH_1h_st_half_193");
+    let live_rt: KlineTrialLedgerState = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(live_rt.execution_mode, super::KlineExecutionMode::Live);
+    assert!(live_rt.strategy_id.starts_with("live::bn-main::"));
+}
+
+#[test]
+fn screening_enforces_bonferroni_gate_and_clamps_split_timestamp() {
+    let grid = generate_full_candidate_grid();
+    let mut candles = HashMap::new();
+    let mut funding = HashMap::new();
+    for (idx, sym) in ["BTC/USDT", "ETH/USDT", "SOL/USDT"].iter().enumerate() {
+        let h1 = make_synthetic_wave_bars(idx as f64 * 0.7, 300, KlineTimeframe::H1);
+        let h4 = make_synthetic_wave_bars(idx as f64 * 0.7, 220, KlineTimeframe::H4);
+        funding.insert((*sym).to_string(), make_synthetic_funding(&h1));
+        candles.insert(((*sym).to_string(), KlineTimeframe::H1), h1);
+        candles.insert(((*sym).to_string(), KlineTimeframe::H4), h4);
+    }
+    let main_bars = candles.get(&("BTC/USDT".to_string(), KlineTimeframe::H1)).unwrap();
+    let min_allowed_split = main_bars[main_bars.len() * 60 / 100].close_ts_ms;
+    let max_allowed_split = main_bars[main_bars.len() * 80 / 100].close_ts_ms;
+
+    // 传入极小 split_timestamp 与宽松 min_oos_sharpe，服务端必须钳制并抬升至 Bonferroni 门槛
+    let cfg = ScreeningRunConfig {
+        taker_fee_bps: dec!(0.0),
+        maker_fee_bps: dec!(0.0),
+        slippage_bps: dec!(0.0),
+        split_timestamp_ms: Some(1),
+        gates: GateThresholds {
+            min_oos_sharpe: dec!(0.1),
+            ..GateThresholds::default()
+        },
+        ..ScreeningRunConfig::default()
+    };
+    let report = KlineScreeningEngine::run_screening(&grid[..64], &candles, &funding, &cfg, 1_800_000_000_000);
+    assert!(report.config.gates.min_oos_sharpe >= report.bonferroni_min_oos_sharpe);
+    assert!(report.bonferroni_min_oos_sharpe >= dec!(2.8));
+    assert!(
+        report.is_split_timestamp_ms >= min_allowed_split
+            && report.is_split_timestamp_ms <= max_allowed_split,
+        "split_timestamp_ms must be clamped within [60%, 80%]"
+    );
+}
+
+#[test]
+fn forward_paper_trial_matches_backtest_ladder_maker_fee_and_closed_bar_ohlc_order() {
+    let cand = verified_24_paper_trial_specs().into_iter().next().unwrap().0;
+    let mut ledger = KlineTrialLedgerState::new_paper_ledger(cand, "preliminary_tier_a", ExchangeId::Binance, 1_000);
+    // 故意篡改低于底线的费率与滑点，前向步进必须先强制抬升至底线
+    ledger.taker_fee_bps = dec!(0.0);
+    ledger.maker_fee_bps = dec!(0.0);
+    ledger.slippage_bps = dec!(0.0);
+    ledger.positions.push(TrialVirtualPosition {
+        symbol: "ETH/USDT".to_string(),
+        direction: 1,
+        quantity: dec!(0.5),
+        entry_price: dec!(100),
+        last_price: dec!(100),
+        notional_usd: dec!(50),
+        stop_price: Some(dec!(90)),
+        take_profit_price: Some(dec!(120)),
+        trailing_atr_mult: None,
+        entry_atr: dec!(2),
+        peak_fav_price: dec!(100),
+        opened_at_ms: 1_000,
+        opened_bar_close_ms: 999,
+        ladder_filled_rungs: 1,
+        ladder_pending: vec![(dec!(95), dec!(0.5))],
+        unrealized_pnl_usd: Decimal::ZERO,
+    });
+    let mut bars = make_synthetic_wave_bars(0.0, 40, KlineTimeframe::H1);
+    ledger.last_evaluated_bar_close_ms = bars[bars.len() - 2].close_ts_ms;
+    // 新闭合 K 线 low=94 触发阶梯挂单(maker 2bps)，high=105 未触 SL(90)/TP(120)
+    let last = bars.last_mut().unwrap();
+    last.open = dec!(99);
+    last.low = dec!(94);
+    last.high = dec!(105);
+    last.close = dec!(102);
+
+    let mut candles = HashMap::new();
+    candles.insert(("ETH/USDT".to_string(), KlineTimeframe::H1), bars);
+    let funding = HashMap::new();
+    let mut live_prices = HashMap::new();
+    live_prices.insert("ETH/USDT".to_string(), dec!(102));
+    let ctx = ForwardTrialMarketContext {
+        candles_by_key: &candles,
+        funding_by_symbol: &funding,
+        live_prices: &live_prices,
+        now_ms: 1_900_000_000_000,
+    };
+    KlineScreeningEngine::step_forward_trial_on_closed_bar(&mut ledger, &ctx);
+    assert_eq!(ledger.taker_fee_bps, dec!(5.0));
+    assert_eq!(ledger.maker_fee_bps, dec!(2.0));
+    assert_eq!(ledger.slippage_bps, dec!(2.0));
+    assert_eq!(ledger.positions.len(), 1);
+    assert_eq!(ledger.positions[0].ladder_filled_rungs, 2);
+    // 阶梯成交额 = 95 * 0.5 = 47.5, 按 maker 2.0 bps = 0.009500
+    assert_eq!(ledger.fees_paid_usd, dec!(0.009500));
+}
+
+fn assert_trade_by_trade_parity(
+    label: &str,
+    bt_trades: &[super::TrialTradeRecord],
+    bt_ledger: &KlineTrialLedgerState,
+    fwd_ledger: &KlineTrialLedgerState,
+) {
+    let mut fwd_trades = fwd_ledger.recent_trades.clone();
+    fwd_trades.reverse();
+    assert_eq!(
+        fwd_trades.len(),
+        bt_trades.len(),
+        "{label}: trade count mismatch (fwd={}, bt={})",
+        fwd_trades.len(),
+        bt_trades.len()
+    );
+    for (idx, (ft, bt)) in fwd_trades.iter().zip(bt_trades.iter()).enumerate() {
+        assert_eq!(ft.symbol, bt.symbol, "{label}[{idx}] symbol");
+        assert_eq!(ft.direction, bt.direction, "{label}[{idx}] direction");
+        assert_eq!(ft.opened_at_ms, bt.opened_at_ms, "{label}[{idx}] opened_at_ms");
+        assert_eq!(ft.closed_at_ms, bt.closed_at_ms, "{label}[{idx}] closed_at_ms");
+        assert_eq!(ft.entry_price, bt.entry_price, "{label}[{idx}] entry_price");
+        assert_eq!(ft.exit_price, bt.exit_price, "{label}[{idx}] exit_price");
+        assert_eq!(ft.quantity, bt.quantity, "{label}[{idx}] quantity");
+        assert_eq!(ft.notional_usd, bt.notional_usd, "{label}[{idx}] notional_usd");
+        assert_eq!(ft.gross_pnl_usd, bt.gross_pnl_usd, "{label}[{idx}] gross_pnl_usd");
+        assert_eq!(ft.fee_usd, bt.fee_usd, "{label}[{idx}] fee_usd");
+        assert_eq!(ft.net_pnl_usd, bt.net_pnl_usd, "{label}[{idx}] net_pnl_usd");
+        assert_eq!(ft.exit_reason, bt.exit_reason, "{label}[{idx}] exit_reason");
+    }
+    assert_eq!(fwd_ledger.trades_count, bt_ledger.trades_count, "{label}: trades_count");
+    assert_eq!(fwd_ledger.fees_paid_usd, bt_ledger.fees_paid_usd, "{label}: fees_paid_usd");
+    assert_eq!(fwd_ledger.funding_net_usd, bt_ledger.funding_net_usd, "{label}: funding_net_usd");
+    assert_eq!(fwd_ledger.realized_pnl_usd, bt_ledger.realized_pnl_usd, "{label}: realized_pnl_usd");
+    assert_eq!(fwd_ledger.equity_usd, bt_ledger.equity_usd, "{label}: equity_usd");
+    assert_eq!(fwd_ledger.max_drawdown_pct, bt_ledger.max_drawdown_pct, "{label}: max_drawdown_pct");
+    assert_eq!(fwd_ledger.circuit_broken, bt_ledger.circuit_broken, "{label}: circuit_broken");
+    assert_eq!(fwd_ledger.circuit_broken_at_ms, bt_ledger.circuit_broken_at_ms, "{label}: circuit_broken_at_ms");
+}
+
+fn stream_forward_bars(
+    cand: &KlineStrategyCandidate,
+    candles_full: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+    funding: &HashMap<String, Vec<HourlyFundingSample>>,
+    cfg: &ScreeningRunConfig,
+    step: usize,
+) -> KlineTrialLedgerState {
+    let mut ledger = KlineTrialLedgerState::new_paper_ledger(cand.clone(), "preliminary_tier_a", ExchangeId::Binance, 0);
+    ledger.initial_capital_usd = cfg.initial_capital_usd;
+    ledger.equity_usd = cfg.initial_capital_usd;
+    ledger.peak_equity_usd = cfg.initial_capital_usd;
+    ledger.taker_fee_bps = cfg.taker_fee_bps;
+    ledger.maker_fee_bps = cfg.maker_fee_bps;
+    ledger.slippage_bps = cfg.slippage_bps;
+    ledger.min_notional_usd = cfg.min_notional_usd;
+    ledger.max_drawdown_circuit_breaker_pct = cfg.max_drawdown_circuit_breaker_pct;
+    ledger.last_funding_accrued_ms = 0;
+
+    let min_len = candles_full.values().map(|v| v.len()).min().unwrap_or(0);
+    let empty_prices = HashMap::new();
+    let mut t = 0usize;
+    loop {
+        let mut slice_map = HashMap::with_capacity(candles_full.len());
+        let mut now_ms = 0i64;
+        for (k, bars) in candles_full {
+            let sliced = bars[..=t].to_vec();
+            now_ms = now_ms.max(sliced.last().map(|b| b.close_ts_ms).unwrap_or(0));
+            slice_map.insert(k.clone(), sliced);
+        }
+        let ctx = ForwardTrialMarketContext {
+            candles_by_key: &slice_map,
+            funding_by_symbol: funding,
+            live_prices: &empty_prices,
+            now_ms,
+        };
+        KlineScreeningEngine::step_forward_trial_on_closed_bar(&mut ledger, &ctx);
+        if t + 1 >= min_len {
+            break;
+        }
+        t = (t + step).min(min_len - 1);
+    }
+    ledger
+}
+
+#[test]
+fn backtest_and_forward_paper_produce_identical_trades_fees_funding_and_equity() {
+    let cfg = ScreeningRunConfig::default();
+    assert_eq!(cfg.max_drawdown_circuit_breaker_pct, dec!(15.0));
+
+    // 1. 单腿（默认 15% 回撤熔断）：逐笔对齐 + 5 bar 跳空补推进一致
+    let single_cand = verified_24_paper_trial_specs()
+        .into_iter()
+        .find(|(c, _)| c.strategy_id == "ETH_1h_st_half_193")
+        .unwrap()
+        .0;
+    let single_bars = make_synthetic_wave_bars(0.3, 180, KlineTimeframe::H1);
+    let mut single_candles = HashMap::new();
+    single_candles.insert(("ETH/USDT".to_string(), KlineTimeframe::H1), single_bars.clone());
+    let mut single_funding = HashMap::new();
+    single_funding.insert("ETH/USDT".to_string(), make_synthetic_funding(&single_bars));
+    let (_bt_res, bt_ledger, bt_trades) =
+        KlineScreeningEngine::simulate_candidate_with_ledger(&single_cand, &single_candles, &single_funding, &cfg);
+    assert!(!bt_trades.is_empty(), "single-leg fixture must generate trades");
+    let fwd_1 = stream_forward_bars(&single_cand, &single_candles, &single_funding, &cfg, 1);
+    assert_trade_by_trade_parity("single_1bar", &bt_trades, &bt_ledger, &fwd_1);
+    let fwd_5 = stream_forward_bars(&single_cand, &single_candles, &single_funding, &cfg, 5);
+    assert_trade_by_trade_parity("single_5bar_gap", &bt_trades, &bt_ledger, &fwd_5);
+
+    // 2. 跨币种强弱配对（CrossSectionalPair）：逐笔对齐 + 5 bar 跳空补推进一致
+    let pair_cand = verified_24_paper_trial_specs()
+        .into_iter()
+        .find(|(c, _)| c.strategy_id == "PAIR_1h_pair_63")
+        .unwrap()
+        .0;
+    let mut basket_candles = HashMap::new();
+    let mut basket_funding = HashMap::new();
+    for (idx, sym) in ["BTC/USDT", "ETH/USDT", "SOL/USDT"].iter().enumerate() {
+        let bars = make_synthetic_wave_bars(idx as f64 * 1.1, 280, KlineTimeframe::H1);
+        basket_funding.insert((*sym).to_string(), make_synthetic_funding(&bars));
+        basket_candles.insert(((*sym).to_string(), KlineTimeframe::H1), bars);
+    }
+    let (_pair_res, pair_bt_ledger, pair_bt_trades) =
+        KlineScreeningEngine::simulate_candidate_with_ledger(&pair_cand, &basket_candles, &basket_funding, &cfg);
+    assert!(pair_bt_trades.len() >= 2, "pair fixture must execute multiple rebalances");
+    let pair_fwd_1 = stream_forward_bars(&pair_cand, &basket_candles, &basket_funding, &cfg, 1);
+    assert_trade_by_trade_parity("pair_1bar", &pair_bt_trades, &pair_bt_ledger, &pair_fwd_1);
+    let pair_fwd_5 = stream_forward_bars(&pair_cand, &basket_candles, &basket_funding, &cfg, 5);
+    assert_trade_by_trade_parity("pair_5bar_gap", &pair_bt_trades, &pair_bt_ledger, &pair_fwd_5);
+
+    // 3. 多币种动态轮动（MultiAssetRotation）：逐笔对齐 + 5 bar 跳空补推进一致
+    let rot_cand = generate_full_candidate_grid()
+        .into_iter()
+        .find(|c| c.family == LabStrategyFamily::MultiAssetRotation)
+        .unwrap();
+    let (_rot_res, rot_bt_ledger, rot_bt_trades) =
+        KlineScreeningEngine::simulate_candidate_with_ledger(&rot_cand, &basket_candles, &basket_funding, &cfg);
+    let rot_fwd_1 = stream_forward_bars(&rot_cand, &basket_candles, &basket_funding, &cfg, 1);
+    assert_trade_by_trade_parity("rotation_1bar", &rot_bt_trades, &rot_bt_ledger, &rot_fwd_1);
+    let rot_fwd_5 = stream_forward_bars(&rot_cand, &basket_candles, &basket_funding, &cfg, 5);
+    assert_trade_by_trade_parity("rotation_5bar_gap", &rot_bt_trades, &rot_bt_ledger, &rot_fwd_5);
+
+    // 4. 默认 15% 回撤硬熔断一致性：剧烈崩盘行情下回测与前向必须在同一根 bar 强平并停止交易
+    let mut crash_bars = Vec::with_capacity(220);
+    let step_ms = KlineTimeframe::H1.duration_ms();
+    let start_ts = 1_780_000_000_000i64;
+    let mut px = 100.0f64;
+    for i in 0..220usize {
+        let next_px = if i < 120 {
+            100.0 + (i as f64) * 0.25
+        } else if i < 170 {
+            (px * 0.96).max(15.0)
+        } else {
+            px * 1.03
+        };
+        let d = |v: f64| Decimal::from_f64(v).unwrap().round_dp(4);
+        crash_bars.push(OhlcvCandle {
+            open_ts_ms: start_ts + (i as i64) * step_ms,
+            close_ts_ms: start_ts + ((i + 1) as i64) * step_ms - 1,
+            open: d(px),
+            high: d(px.max(next_px) * 1.01),
+            low: d(px.min(next_px) * 0.99),
+            close: d(next_px),
+            volume_base: dec!(1500),
+            volume_quote: dec!(150000),
+        });
+        px = next_px;
+    }
+    let ema_cand = generate_full_candidate_grid()
+        .into_iter()
+        .find(|c| {
+            c.family == LabStrategyFamily::EmaTrend
+                && c.timeframe == KlineTimeframe::H1
+                && c.symbols.first().map(String::as_str) == Some("BTC/USDT")
+        })
+        .unwrap();
+    let mut crash_candles = HashMap::new();
+    crash_candles.insert(("BTC/USDT".to_string(), KlineTimeframe::H1), crash_bars.clone());
+    let mut crash_funding = HashMap::new();
+    crash_funding.insert("BTC/USDT".to_string(), make_synthetic_funding(&crash_bars));
+    let mut crash_pair_cand = pair_cand.clone();
+    crash_pair_cand.symbols = vec!["BTC/USDT".to_string(), "ETH/USDT".to_string()];
+    let mut flat_eth = crash_bars.clone();
+    for (i, b) in flat_eth.iter_mut().enumerate() {
+        let p = Decimal::from(100 + (i as i64) / 2);
+        b.open = p;
+        b.high = p + dec!(1);
+        b.low = p - dec!(1);
+        b.close = p;
+    }
+    let mut crash_basket = HashMap::new();
+    crash_basket.insert(("BTC/USDT".to_string(), KlineTimeframe::H1), crash_bars.clone());
+    crash_basket.insert(("ETH/USDT".to_string(), KlineTimeframe::H1), flat_eth);
+    let (_cb_res, cb_bt_ledger, cb_bt_trades) =
+        KlineScreeningEngine::simulate_candidate_with_ledger(&crash_pair_cand, &crash_basket, &crash_funding, &cfg);
+    assert!(cb_bt_ledger.circuit_broken, "crash scenario must trigger 15% drawdown circuit breaker in backtest");
+    let cb_fwd_1 = stream_forward_bars(&crash_pair_cand, &crash_basket, &crash_funding, &cfg, 1);
+    assert_trade_by_trade_parity("circuit_breaker_1bar", &cb_bt_trades, &cb_bt_ledger, &cb_fwd_1);
+    let cb_fwd_5 = stream_forward_bars(&crash_pair_cand, &crash_basket, &crash_funding, &cfg, 5);
+    assert_trade_by_trade_parity("circuit_breaker_5bar_gap", &cb_bt_trades, &cb_bt_ledger, &cb_fwd_5);
+
+    let (_ema_res, ema_bt_ledger, ema_bt_trades) =
+        KlineScreeningEngine::simulate_candidate_with_ledger(&ema_cand, &crash_candles, &crash_funding, &cfg);
+    let ema_fwd_1 = stream_forward_bars(&ema_cand, &crash_candles, &crash_funding, &cfg, 1);
+    assert_trade_by_trade_parity("ema_crash_1bar", &ema_bt_trades, &ema_bt_ledger, &ema_fwd_1);
 }

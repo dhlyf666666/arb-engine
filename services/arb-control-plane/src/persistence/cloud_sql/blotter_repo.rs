@@ -915,6 +915,23 @@ impl CloudSqlPool {
         Ok(())
     }
 
+    /// 唯一允许的状态单向变更：永久撤销指定经验成本表（保持已签封 `valid_until_ms` 原值不变，关系列由异步 SQL 更新为 `0`）。
+    pub fn revoke_cost_model_status(&self, version: &str) -> Result<()> {
+        let updated = {
+            let mut guard = self.cache.write();
+            let tbl = guard
+                .cost_models
+                .get_mut(version)
+                .ok_or_else(|| anyhow::anyhow!("cost model '{}' not found", version))?;
+            tbl.revoked = true;
+            tbl.clone()
+        };
+        self.enqueue_governance_mutation(AsyncPgMutation::RevokeCostModel {
+            table: Box::new(updated),
+        });
+        Ok(())
+    }
+
     pub fn load_cost_models(&self) -> Result<Vec<arb_types::EmpiricalCostTable>> {
         Ok(self.cache.read().cost_models.values().cloned().collect())
     }

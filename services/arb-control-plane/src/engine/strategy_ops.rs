@@ -1687,8 +1687,8 @@ impl ArbitrageEngine {
             && lv.archetype == crate::rules::StrategyArchetype::QuantMtfTrendTrailing
         {
             Some((
-                "1h 全天候双态波段策略：牛市需 BTC 30d > 0 且 72h/168h 多头共振 + 个币 12h 突破 Z ∈ [2.0, 2.55]；熊市需 BTC 30d < 0 且急跌 + 个币 12h 超跌 Z ∈ [-3.5, -2.0] + 8h 资金费 ≤ -2.5bps 空头拥挤才出手，其余震荡期自动空仓等待".to_string(),
-                "1h all-weather dual-regime CTA: enters on macro bull breakout (BTC 30d > 0, z72 >= 1.15, z168 >= 0.50, coin z12 in [2.0, 2.55]) or bear negative-funding washout rebound (BTC 30d < 0, z72 <= -1.15, z168 <= -0.50, coin z12 in [-3.5, -2.0], 8h funding <= -2.5bps); waits flat otherwise".to_string(),
+                "1h 内置中频三通道波段策略：支持大盘温和多头突破（BTC 30d > 0, z72 ≥ 0.85, z168 ≥ 0.30）、个币独立多周期突破（BTC z72 ≥ 0.25 且个币 30d > 0, z72 ≥ 1.35, z168 ≥ 0.80）以及熊市负费率轧空反弹（BTC 30d < 0, z72 ≤ -0.55, 个币 z12 ∈ [-3.5, -2.0], 8h 资金费 ≤ -2.5bps），其余噪声期自动空仓等待".to_string(),
+                "1h medium-frequency 3-channel CTA: enters on macro bull breakout (BTC 30d > 0, z72 >= 0.85, z168 >= 0.30, coin z12 in [2.0, 2.55]), independent coin bull breakout (BTC z72 >= 0.25, coin 30d > 0, z72 >= 1.35, z168 >= 0.80, z12 in [2.0, 2.55]), or bear negative-funding squeeze (BTC 30d < 0, z72 <= -0.55, coin z12 in [-3.5, -2.0], 8h funding <= -2.5bps); waits flat otherwise".to_string(),
             ))
         } else {
             None

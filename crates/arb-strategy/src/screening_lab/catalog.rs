@@ -35,10 +35,10 @@ fn st_spec(atr_period: usize, multiplier: f64, target_atr_pct: Decimal, min_lev:
     StrategyParamSpec::SupertrendAtr { atr_period, multiplier, target_atr_pct, min_lev, max_lev, sl_atr: dec!(3.0) }
 }
 
-/// 返回用户指定的全部 **24 组**通过前 5 关（含 7 组 6 关全过 + 17 组过前 5 关）的精确策略规格清单。
+/// 返回 **24 组**研究初筛模拟模板（7 组初筛 A 组 + 17 组初筛 B 组；仅限研究与模拟试跑，不可作为实盘准入依据）。
 pub fn verified_24_paper_trial_specs() -> Vec<(KlineStrategyCandidate, &'static str)> {
-    const T6: &str = "passed_6_gates";
-    const T5: &str = "passed_5_gates";
+    const T6: &str = "preliminary_tier_a";
+    const T5: &str = "preliminary_tier_b";
     vec![
         (KlineStrategyCandidate { strategy_id: "ETH_1h_st_half_193".into(), title_zh: "ETH 1h｜Supertrend 半仓".into(), family: LabStrategyFamily::SupertrendAtrHalf, symbols: sym("ETH"), timeframe: KlineTimeframe::H1, params: st_spec(14, 2.0, dec!(1.0), dec!(0.1), dec!(0.5)) }, T6),
         (KlineStrategyCandidate { strategy_id: "ETH_4h_sig1_142".into(), title_zh: "ETH 4h｜信号一：主力震荡铺单".into(), family: LabStrategyFamily::Signal1OscillationLadder, symbols: sym("ETH"), timeframe: KlineTimeframe::H4, params: sig1_spec(20.0, Signal1TpMode::Mid) }, T6),

@@ -1,16 +1,13 @@
 //! 将 K 线信号策略账本（模拟试跑与实盘）统一投影为 ArbitrageOS 标准 `StrategyInstance`、
 //! `InstanceLiveMonitorView` 与策略明细记录，实现零孤岛原生菜单融合。
 
-use std::collections::HashSet;
-
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use arb_strategy::screening_lab::{
-    KlineExecutionMode, KlineLiveOrderRecord, KlineTrialLedgerState, LabStrategyFamily,
-    TrialTradeRecord,
+    KlineExecutionMode, KlineTrialLedgerState, LabStrategyFamily, TrialTradeRecord,
 };
 
 use super::trial_coordinator::KlineTrialCoordinator;
@@ -22,9 +19,9 @@ use crate::rules::{
 };
 use crate::subscription::DepthTier;
 use crate::types::{
-    ArbitrageOpportunity, ExecutionReport, ExecutionRole, ExecutionStatus, FleetClusterSnapshot,
-    InstrumentType, LegExecutionResult, OpportunityIntentKind, OrderDeliveryCertainty, PlannedLeg,
-    Side, StrategyKind,
+    ArbitrageOpportunity, ExchangeId, ExecutionReport, ExecutionRole, ExecutionStatus,
+    FleetClusterSnapshot, InstrumentType, LegExecutionResult, OpportunityIntentKind,
+    OrderDeliveryCertainty, PlannedLeg, Side, StrategyKind,
 };
 
 /// K 线策略投影使用的统一执行引擎节点标识。
@@ -75,18 +72,9 @@ pub fn map_family_to_archetype(family: LabStrategyFamily) -> StrategyArchetype {
     }
 }
 
-/// 解析 K 线账本在统一策略体系中的生命周期阶段。
-pub fn resolve_kline_stage(ledger: &KlineTrialLedgerState) -> InstanceLifecycleStage {
-    match ledger.execution_mode {
-        KlineExecutionMode::Paper => InstanceLifecycleStage::ShadowPaper,
-        KlineExecutionMode::Live => {
-            if ledger.is_production_stage || ledger.initial_capital_usd > dec!(250) {
-                InstanceLifecycleStage::ProductionLive
-            } else {
-                InstanceLifecycleStage::CanaryLive
-            }
-        }
-    }
+/// 解析 K 线账本在统一策略体系中的生命周期阶段（历史实盘旁路账本一律降级为只读归档，绝不混入活跃实盘阶段）。
+pub fn resolve_kline_stage(_ledger: &KlineTrialLedgerState) -> InstanceLifecycleStage {
+    InstanceLifecycleStage::ShadowPaper
 }
 
 /// 从 K 线账本构造统一的附加档案（携带原始参数与净盈亏口径）。
@@ -122,7 +110,8 @@ pub fn build_kline_profile(ledger: &KlineTrialLedgerState) -> KlineInstanceProfi
     }
 }
 
-/// 将单条 K 线账本投影为统一 `StrategyInstance`；模拟盘强制保持顶层 `realized_pnl_usd = 0` 以确保实盘资金总览守恒。
+/// 将单条 K 线账本投影为统一 `StrategyInstance`；顶层一律保持 `ShadowPaper` 且 `realized_pnl_usd = 0`，
+/// 确保历史旧 K 线账本与模拟盘绝不污染实盘资金总览与权威运行列表。
 pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInstance {
     let is_live = ledger.execution_mode == KlineExecutionMode::Live;
     let stage = resolve_kline_stage(ledger);
@@ -138,7 +127,7 @@ pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInst
         name: ledger.display_name(),
         archetype: map_family_to_archetype(ledger.family),
         stage,
-        enabled: ledger.enabled,
+        enabled: if is_live { false } else { ledger.enabled },
         allocated_capital_usd: ledger.initial_capital_usd,
         symbols: ledger.symbols.clone(),
         account_ids: if is_live {
@@ -155,12 +144,8 @@ pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInst
         twap_slice_usd: Decimal::ZERO,
         max_breakeven_days: Decimal::ZERO,
         daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: if is_live {
-            ledger.net_realized_pnl_usd()
-        } else {
-            Decimal::ZERO
-        },
-        trades_count: if is_live { ledger.trades_count } else { 0 },
+        realized_pnl_usd: Decimal::ZERO,
+        trades_count: 0,
         shadow_signals_count: if is_live { 0 } else { ledger.trades_count },
         alpha_decay_50ms_survival_pct: Decimal::ZERO,
         max_loss_usd: max_loss,
@@ -170,19 +155,14 @@ pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInst
         loss_guard_reason: guard_reason,
         loss_guard_tripped_at_ms: ledger.circuit_broken_at_ms,
         target_leverage: Decimal::ONE,
-        pause_new_orders: ledger.pause_new_orders,
-        pause_new_orders_cause: ledger
-            .pause_new_orders
+        pause_new_orders: if is_live { true } else { ledger.pause_new_orders },
+        pause_new_orders_cause: (is_live || ledger.pause_new_orders)
             .then_some(PauseNewOrdersCause::OperatorManual),
         activated_at_ms: ledger.deployed_at_ms,
         version: 1,
         consecutive_losing_trades: 0,
         max_consecutive_losing_trades: 0,
-        peak_realized_pnl_usd: if is_live {
-            (ledger.peak_equity_usd - ledger.initial_capital_usd).max(Decimal::ZERO).round_dp(4)
-        } else {
-            Decimal::ZERO
-        },
+        peak_realized_pnl_usd: Decimal::ZERO,
         max_drawdown_demotion_pct: ledger.max_drawdown_circuit_breaker_pct,
         approved_model_hash: None,
         approved_cost_model_version: None,
@@ -266,89 +246,6 @@ fn build_trade_execution_report(
     }
 }
 
-fn build_live_order_execution_report(
-    ledger: &KlineTrialLedgerState,
-    ord: &KlineLiveOrderRecord,
-) -> ExecutionReport {
-    let key = ord
-        .exchange_order_id
-        .as_deref()
-        .unwrap_or(ord.client_order_id.as_str());
-    let exec_id = deterministic_kline_uuid("order", &ledger.strategy_id, key);
-    let side = if ord.side.eq_ignore_ascii_case("buy") {
-        Side::Buy
-    } else {
-        Side::Sell
-    };
-    let filled_ok = ord.filled_qty > Decimal::ZERO && ord.certainty == "confirmed";
-    let certainty = match ord.certainty.as_str() {
-        "confirmed" => OrderDeliveryCertainty::Confirmed,
-        "ambiguous_timeout" => OrderDeliveryCertainty::AmbiguousTimeout,
-        _ => OrderDeliveryCertainty::RejectedZeroExposure,
-    };
-    let status = if filled_ok {
-        ExecutionStatus::Filled
-    } else if certainty == OrderDeliveryCertainty::AmbiguousTimeout {
-        ExecutionStatus::RollbackFailed
-    } else {
-        ExecutionStatus::RejectedByRisk
-    };
-    let leg = LegExecutionResult {
-        leg_index: 0,
-        exchange: ledger.venue,
-        account_id: ledger.account_id.clone(),
-        symbol: ord.symbol.clone(),
-        instrument: InstrumentType::Perp,
-        side,
-        requested_qty: ord.requested_qty,
-        filled_qty: ord.filled_qty,
-        avg_fill_price: ord.avg_fill_price,
-        fee_usd: ord.fee_usd,
-        fee_in_base_qty: Decimal::ZERO,
-        authoritative_fee_usd: filled_ok.then_some(ord.fee_usd),
-        quote_to_usd_fx: Some(Decimal::ONE),
-        success: filled_ok,
-        is_rollback: false,
-        exchange_order_id: ord.exchange_order_id.clone(),
-        certainty,
-        error: ord.error.clone(),
-        latency_us: 0,
-        execution_microstructure: None,
-    };
-    let role = if ord.reduce_only {
-        ExecutionRole::Exit
-    } else {
-        ExecutionRole::Entry
-    };
-    ExecutionReport {
-        schema_version: arb_types::CURRENT_SCHEMA_VERSION,
-        execution_id: exec_id,
-        execution_instance_id: Some(ledger.strategy_id.clone()),
-        opportunity_id: exec_id,
-        round_trip_id: exec_id,
-        execution_role: role,
-        cost_model_version: Some(format!("kline-{}", ledger.timeframe.as_str())),
-        calibrated_ev_usd: None,
-        strategy: StrategyKind::Dislocation,
-        summary: format!(
-            "[K线实盘] {} {} {} ({})",
-            ord.side.to_uppercase(),
-            ord.symbol,
-            if ord.reduce_only { "reduceOnly" } else { "open" },
-            ord.reason
-        ),
-        status,
-        notional_usd: (ord.filled_qty * ord.avg_fill_price).round_dp(4),
-        realized_pnl_usd: Decimal::ZERO,
-        total_fees_usd: ord.fee_usd,
-        leg_results: vec![leg],
-        rollback_results: Vec::new(),
-        total_latency_us: 0,
-        timestamp_ms: ord.timestamp_ms,
-        notes: ord.error.clone().unwrap_or_else(|| ord.reason.clone()),
-    }
-}
-
 fn build_kline_candidate_snapshot(ledger: &KlineTrialLedgerState) -> Option<ArbitrageOpportunity> {
     let symbol = ledger.symbols.first()?;
     let ref_px = ledger
@@ -402,20 +299,16 @@ fn build_kline_candidate_snapshot(ledger: &KlineTrialLedgerState) -> Option<Arbi
     })
 }
 
-/// 组装 K 线策略的运行回报列表（倒序排列）。
+/// 组装 K 线模拟策略的运行回报列表（倒序排列）；历史 `Live` 旧账本严禁伪造/混出 `ExecutionReport`。
 pub fn build_kline_executions(ledger: &KlineTrialLedgerState) -> Vec<ExecutionReport> {
+    if ledger.execution_mode == KlineExecutionMode::Live {
+        return Vec::new();
+    }
     let mut execs: Vec<ExecutionReport> = ledger
         .recent_trades
         .iter()
         .map(|tr| build_trade_execution_report(ledger, tr))
         .collect();
-    if ledger.execution_mode == KlineExecutionMode::Live {
-        for ord in &ledger.recent_live_orders {
-            if ord.filled_qty > Decimal::ZERO || ord.certainty != "confirmed" {
-                execs.push(build_live_order_execution_report(ledger, ord));
-            }
-        }
-    }
     execs.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
     execs
 }
@@ -657,37 +550,6 @@ fn kline_trade_to_history_json(ledger: &KlineTrialLedgerState, tr: &TrialTradeRe
     })
 }
 
-fn kline_live_order_to_json(ledger: &KlineTrialLedgerState, ord: &KlineLiveOrderRecord) -> Value {
-    let status = match ord.certainty.as_str() {
-        "confirmed" if ord.filled_qty > Decimal::ZERO => "FILLED",
-        "ambiguous_timeout" => "AMBIGUOUS",
-        _ => "REJECTED",
-    };
-    let oid = ord
-        .exchange_order_id
-        .clone()
-        .unwrap_or_else(|| ord.client_order_id.clone());
-    json!({
-        "uid": format!("kline-ord-{}-{}", ledger.strategy_id, ord.client_order_id),
-        "exchange": ledger.venue,
-        "symbol": ord.symbol,
-        "instrument": "perp",
-        "order_id": oid,
-        "side": ord.side,
-        "order_type": if ord.reduce_only { "MARKET_REDUCE_ONLY" } else { "MARKET" },
-        "status": status,
-        "price": ord.avg_fill_price,
-        "avg_fill_price": ord.avg_fill_price,
-        "orig_qty": ord.requested_qty,
-        "executed_qty": ord.filled_qty,
-        "notional_usd": (ord.filled_qty * ord.avg_fill_price).round_dp(4),
-        "reduce_only": ord.reduce_only,
-        "created_at_ms": ord.timestamp_ms,
-        "updated_at_ms": ord.timestamp_ms,
-        "strategy_ids": [ledger.strategy_id],
-    })
-}
-
 fn kline_trade_to_fill_json(ledger: &KlineTrialLedgerState, tr: &TrialTradeRecord) -> Value {
     let side = if tr.direction > 0 { "sell" } else { "buy" };
     json!({
@@ -719,68 +581,21 @@ impl KlineTrialCoordinator {
             .collect()
     }
 
-    /// 投影 K 线账本为统一 `InstanceLiveMonitorView` 列表（`live_only = true` 仅含实盘策略）。
+    /// 投影 K 线模拟试跑账本为统一 `InstanceLiveMonitorView` 列表；
+    /// `live_only = true` 恒返回空（历史旧 K 线账本严禁混入 `live_strategies`）。
     pub fn project_live_monitor_views(
         &self,
         risk_snap: &RiskStatusSnapshot,
         live_only: bool,
     ) -> Vec<InstanceLiveMonitorView> {
+        if live_only {
+            return Vec::new();
+        }
         self.list_all_ledgers()
             .into_iter()
-            .filter(|l| !live_only || l.execution_mode == KlineExecutionMode::Live)
+            .filter(|l| l.execution_mode == KlineExecutionMode::Paper)
             .map(|l| project_kline_to_monitor_view(&l, risk_snap))
             .collect()
-    }
-
-    /// 收集全部已部署实盘 K 线策略的近期执行回报（按时间倒序截断）。
-    pub fn collect_live_execution_reports(&self, cap: usize) -> Vec<ExecutionReport> {
-        let mut out = Vec::new();
-        for l in self.list_live_ledgers() {
-            out.extend(build_kline_executions(&l));
-        }
-        out.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
-        out.truncate(cap);
-        out
-    }
-
-    /// 向统一 `strategy-records` 载荷追加实盘 K 线策略的平仓历史、委托与成交（按既有实盘订单号去重）。
-    ///
-    /// 当前持仓一律以交易所权威 `exchange_ledger` 为唯一事实源；模拟试跑（Paper）账本及其虚拟持仓、
-    /// 虚拟成交绝不混入实盘监控交易明细，仅在各模拟策略自身的详情页内展示。
-    pub fn collect_records_supplement(
-        &self,
-        existing_order_ids: &HashSet<String>,
-        limit: usize,
-    ) -> (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) {
-        let positions = Vec::new();
-        let mut history = Vec::new();
-        let mut orders = Vec::new();
-        let mut trades = Vec::new();
-        for ledger in self.list_live_ledgers() {
-            for tr in &ledger.recent_trades {
-                history.push(kline_trade_to_history_json(&ledger, tr));
-                let already_real = tr
-                    .exchange_order_id
-                    .as_deref()
-                    .is_some_and(|oid| !oid.is_empty() && existing_order_ids.contains(oid));
-                if !already_real {
-                    trades.push(kline_trade_to_fill_json(&ledger, tr));
-                }
-            }
-            for ord in &ledger.recent_live_orders {
-                let already_real = ord
-                    .exchange_order_id
-                    .as_deref()
-                    .is_some_and(|oid| !oid.is_empty() && existing_order_ids.contains(oid));
-                if !already_real {
-                    orders.push(kline_live_order_to_json(&ledger, ord));
-                }
-            }
-        }
-        history.truncate(limit);
-        orders.truncate(limit);
-        trades.truncate(limit);
-        (positions, history, orders, trades)
     }
 }
 
@@ -824,16 +639,19 @@ impl ArbitrageEngine {
             crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,
             crate::execution::exchange_ledger::WS_LEDGER_TRADES_CAP,
         );
-        // 实盘 K 线策略的持仓以交易所权威账本为准；模拟试跑策略仅在自身详情页展示虚拟持仓。
-        let open_perp_positions: Vec<Value> = if ledger.execution_mode == KlineExecutionMode::Live {
+        let is_legacy_live = ledger.execution_mode == KlineExecutionMode::Live;
+        let matches_legacy_scope = |ex: ExchangeId, sym: &str, acc: Option<&str>| {
+            ex == ledger.venue
+                && ledger.account_id.as_deref().is_some_and(|aid| acc == Some(aid))
+                && ledger.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym))
+        };
+        let open_perp_positions: Vec<Value> = if is_legacy_live {
             ledger_snap
                 .positions
                 .iter()
                 .filter(|p| {
-                    p.exchange == ledger.venue
-                        && p.instrument == InstrumentType::Perp
-                        && ledger.account_id.as_deref().is_some_and(|aid| aid == p.account_id)
-                        && ledger.symbols.iter().any(|s| s.eq_ignore_ascii_case(&p.symbol))
+                    p.instrument == InstrumentType::Perp
+                        && matches_legacy_scope(p.exchange, &p.symbol, Some(p.account_id.as_str()))
                 })
                 .map(|p| {
                     let mut row = json!(p);
@@ -848,24 +666,55 @@ impl ArbitrageEngine {
                 .map(|p| kline_position_to_json(&ledger, p))
                 .collect()
         };
-        let position_history: Vec<Value> = ledger
-            .recent_trades
-            .iter()
-            .rev()
-            .map(|tr| kline_trade_to_history_json(&ledger, tr))
-            .collect();
-        let order_history: Vec<Value> = ledger
-            .recent_live_orders
-            .iter()
-            .rev()
-            .map(|ord| kline_live_order_to_json(&ledger, ord))
-            .collect();
-        let trade_history: Vec<Value> = ledger
-            .recent_trades
-            .iter()
-            .rev()
-            .map(|tr| kline_trade_to_fill_json(&ledger, tr))
-            .collect();
+        let position_history: Vec<Value> = if is_legacy_live {
+            Vec::new()
+        } else {
+            ledger
+                .recent_trades
+                .iter()
+                .rev()
+                .map(|tr| kline_trade_to_history_json(&ledger, tr))
+                .collect()
+        };
+        let order_history: Vec<Value> = if is_legacy_live {
+            ledger_snap
+                .orders
+                .iter()
+                .filter(|o| {
+                    o.instrument == InstrumentType::Perp
+                        && matches_legacy_scope(o.exchange, &o.symbol, Some(o.account_id.as_str()))
+                })
+                .map(|o| {
+                    let mut row = json!(o);
+                    row["strategy_ids"] = json!([ledger.strategy_id]);
+                    row
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let trade_history: Vec<Value> = if is_legacy_live {
+            ledger_snap
+                .trades
+                .iter()
+                .filter(|t| {
+                    t.instrument == InstrumentType::Perp
+                        && matches_legacy_scope(t.exchange, &t.symbol, Some(t.account_id.as_str()))
+                })
+                .map(|t| {
+                    let mut row = json!(t);
+                    row["strategy_ids"] = json!([ledger.strategy_id]);
+                    row
+                })
+                .collect()
+        } else {
+            ledger
+                .recent_trades
+                .iter()
+                .rev()
+                .map(|tr| kline_trade_to_fill_json(&ledger, tr))
+                .collect()
+        };
         let executions = build_kline_executions(&ledger);
 
         Some(json!({
@@ -886,6 +735,7 @@ impl ArbitrageEngine {
                 "trade_history": trade_history,
                 "executions": executions,
             },
+            "legacy_kline_audit_snapshot": if is_legacy_live { json!(ledger) } else { Value::Null },
             "wallets": self.portfolio.snapshot_wallets(&self.store),
             "positions": self.position_mgr.all_positions(),
             "exchange_ledger": ledger_snap,
@@ -951,18 +801,17 @@ mod tests {
     }
 
     #[test]
-    fn live_kline_projects_real_pnl_and_desk_scrubs_account_id() {
-        let mut ledger = KlineTrialLedgerState::new_live_ledger(
+    fn legacy_live_kline_is_quarantined_readonly_and_desk_scrubs_account_id() {
+        let mut ledger = KlineTrialLedgerState::new_paper_ledger(
             sample_candidate("BTC_4h_sig1_138"),
+            "live",
             ExchangeId::Binance,
-            "binance-secret-acc".to_string(),
-            "Binance Main".to_string(),
-            dec!(100),
-            dec!(15),
-            dec!(4.5),
-            true,
             1_700_000_000_000,
         );
+        ledger.strategy_id = "live::binance-secret-acc::BTC_4h_sig1_138".to_string();
+        ledger.execution_mode = KlineExecutionMode::Live;
+        ledger.account_id = Some("binance-secret-acc".to_string());
+        ledger.account_label = Some("Binance Main".to_string());
         ledger.realized_pnl_usd = dec!(5.00);
         ledger.fees_paid_usd = dec!(0.20);
         ledger.funding_net_usd = dec!(0.10);
@@ -971,9 +820,11 @@ mod tests {
         ledger.recompute_equity_and_drawdown();
 
         let inst = project_kline_to_instance(&ledger);
-        assert_eq!(inst.stage, InstanceLifecycleStage::CanaryLive);
-        assert_eq!(inst.realized_pnl_usd, dec!(4.90));
-        assert_eq!(inst.trades_count, 2);
+        assert_eq!(inst.stage, InstanceLifecycleStage::ShadowPaper);
+        assert!(!inst.enabled && inst.pause_new_orders);
+        assert_eq!(inst.realized_pnl_usd, Decimal::ZERO);
+        assert_eq!(inst.trades_count, 0);
+        assert!(build_kline_executions(&ledger).is_empty());
 
         let desk_inst = crate::web::desk_read_model::DeskPublicStrategyInstance::from(&inst);
         assert!(!desk_inst.instance_id.contains("binance-secret-acc"));
@@ -1008,6 +859,7 @@ mod tests {
             opened_at_ms: 1_700_000_000_000,
             opened_bar_close_ms: 1_700_000_000_000,
             ladder_filled_rungs: 1,
+            ladder_pending: Vec::new(),
             unrealized_pnl_usd: dec!(1),
         });
         paper.recent_trades.push(TrialTradeRecord {
@@ -1030,13 +882,6 @@ mod tests {
         let db = crate::persistence::RelationalStore::default();
         let _ = db.upsert_kline_trial_ledger(&paper);
         let coord = KlineTrialCoordinator::new(db, None);
-
-        let (positions, history, orders, trades) =
-            coord.collect_records_supplement(&HashSet::new(), 100);
-        assert!(positions.is_empty(), "paper positions must never leak into strategy-records");
-        assert!(history.is_empty(), "paper history must never leak into strategy-records");
-        assert!(orders.is_empty(), "paper orders must never leak into strategy-records");
-        assert!(trades.is_empty(), "paper trades must never leak into strategy-records");
 
         let risk_snap = RiskStatusSnapshot {
             circuit_breaker_active: false,

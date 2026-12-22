@@ -273,20 +273,30 @@ pub async fn upsert_instance(
         )
             .into_response();
     }
-    let saved = match engine.rule_engine.upsert_instance_cas(inst, expected_ver) {
-        Ok(saved) => saved,
-        Err(conflict) => {
+    let saved = {
+        let _excl_guard = engine.lock_live_exclusivity();
+        if let Err(excl_err) = engine.validate_live_instance_exclusivity(&inst) {
             return (
                 StatusCode::CONFLICT,
-                Json(json!({
-                    "ok": false,
-                    "code": "CAS_VERSION_CONFLICT",
-                    "expected_version": conflict.expected,
-                    "actual_version": conflict.actual,
-                    "error": conflict.to_string(),
-                })),
+                Json(json!({ "ok": false, "error": excl_err.to_string() })),
             )
                 .into_response();
+        }
+        match engine.rule_engine.upsert_instance_cas(inst, expected_ver) {
+            Ok(saved) => saved,
+            Err(conflict) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "CAS_VERSION_CONFLICT",
+                        "expected_version": conflict.expected,
+                        "actual_version": conflict.actual,
+                        "error": conflict.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
         }
     };
     let _ = engine.reconcile_subscriptions();
@@ -539,16 +549,30 @@ pub async fn toggle_instance_enabled(
         } else if let Some(ref mut rep) = close_report {
             rep["strategy_stopped"] = json!(false);
         }
-    } else if engine
-        .rule_engine
-        .set_instance_enabled(&instance_id, req.enabled)
-        .is_none()
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
-        )
-            .into_response();
+    } else {
+        let _excl_guard = engine.lock_live_exclusivity();
+        if req.enabled {
+            let mut enabling = inst.clone();
+            enabling.enabled = true;
+            if let Err(excl_err) = engine.validate_live_instance_exclusivity(&enabling) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": excl_err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+        if engine
+            .rule_engine
+            .set_instance_enabled(&instance_id, req.enabled)
+            .is_none()
+        {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+            )
+                .into_response();
+        }
     }
     let updated = engine
         .rule_engine
@@ -1058,7 +1082,32 @@ pub async fn instantiate_preset(
         ..Default::default()
     };
 
-    let saved = engine.rule_engine.upsert_instance(inst);
+    let mut inst = inst;
+    inst.normalize_account_roles(Some(&engine.account_registry));
+    if matches!(
+        inst.stage,
+        InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+    ) {
+        if let Err(role_err) = inst.validate_account_roles(&engine.account_registry) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": role_err })),
+            )
+                .into_response();
+        }
+    }
+
+    let saved = {
+        let _excl_guard = engine.lock_live_exclusivity();
+        if let Err(excl_err) = engine.validate_live_instance_exclusivity(&inst) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": excl_err.to_string() })),
+            )
+                .into_response();
+        }
+        engine.rule_engine.upsert_instance(inst)
+    };
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
     engine.audit_store.record(

@@ -30,11 +30,46 @@ const MAX_VALIDATION_FOLDS: usize = 12;
 const MAX_VALIDATION_DATASET_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_VALIDATION_TICKS: usize = 2_500_000;
 
-/// 受控数据集可选元信息文件（`dataset_meta.json`），用于显式声明归档数据保真度；缺省视为 `RawL2`。
-#[derive(Debug, Clone, Deserialize)]
+/// 受控数据集服务端封签元信息（`dataset_meta.json`）：严禁缺失默认 `RawL2` 或未经 HMAC 封签的自声明文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ControlledDatasetMeta {
-    data_fidelity: arb_types::DataFidelity,
+pub struct ControlledDatasetMeta {
+    pub dataset_name: String,
+    pub data_fidelity: arb_types::DataFidelity,
+    pub source_origin: String,
+    pub dataset_manifest_sha256: String,
+    pub sealed_at_ms: i64,
+    /// `RawL2` 采集会话唯一标识（与逐 Tick `raw_l2_provenance.capture_session_id` 强绑定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_session_id: Option<String>,
+    /// `RawL2` 末帧链式 HMAC 摘要（覆盖整段采集序列全部 L2 档位与交易所原始帧摘要）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_capture_chain_hmac: Option<String>,
+    pub server_seal_hmac: String,
+}
+
+impl ControlledDatasetMeta {
+    fn seal_signing_payload(&self) -> String {
+        format!(
+            "arb_dataset_meta_seal_v2:{}:{:?}:{}:{}:{}:{}:{}",
+            self.dataset_name,
+            self.data_fidelity,
+            self.source_origin,
+            self.dataset_manifest_sha256,
+            self.sealed_at_ms,
+            self.capture_session_id.as_deref().unwrap_or(""),
+            self.final_capture_chain_hmac.as_deref().unwrap_or("")
+        )
+    }
+}
+
+/// 经交易所 WebSocket 实时接收的单腿原始多档 L2 深度帧（用于服务端校验与链式 HMAC 封签）。
+#[derive(Debug, Clone)]
+pub struct CapturedLiveWsDepthFrame {
+    pub snapshot: arb_types::OrderBookSnapshot,
+    pub ws_channel: String,
+    pub recv_ts_us: i64,
+    pub raw_ws_payload: Vec<u8>,
 }
 
 /// P0-4 服务端受控原始 L2 验证运行请求（杜绝外部提交自填统计 JSON；名义区间与持有期边界严格由实际 OOS 成交样本推导）。
@@ -436,6 +471,8 @@ pub struct RuleAndInstanceEngine {
     report_seal_key: Arc<Result<[u8; 32], String>>,
     /// P0-4 受控原始 L2 数据集根目录（服务端只从该目录内读取原始 L2 分片运行验证）。
     raw_l2_datasets_root: Arc<RwLock<PathBuf>>,
+    /// 运行期配置管理器（用于将 `SystemConfig.strategies.*` 决策阈值哈希绑定到模型与准入）。
+    config_mgr: Arc<RwLock<Option<arb_config::ConfigManager>>>,
     db: Option<crate::persistence::RelationalStore>,
 }
 
@@ -555,6 +592,15 @@ impl RuleAndInstanceEngine {
         db: Option<crate::persistence::RelationalStore>,
         seed_demo_data: bool,
     ) -> Self {
+        Self::new_with_db_config_and_seed(db, None, seed_demo_data)
+    }
+
+    /// 初始化币对路由规则与策略实例引擎，并在首次 `reload_from_db` 前即绑定 `config_mgr`。
+    pub fn new_with_db_config_and_seed(
+        db: Option<crate::persistence::RelationalStore>,
+        config_mgr: Option<arb_config::ConfigManager>,
+        seed_demo_data: bool,
+    ) -> Self {
         let seal_key = load_or_init_report_seal_key(db.as_ref());
         let datasets_root = std::env::var("ARB_RAW_L2_DATASETS_ROOT")
             .ok()
@@ -569,6 +615,7 @@ impl RuleAndInstanceEngine {
             validation_store: Arc::new(RwLock::new(arb_types::ValidationStore::new())),
             report_seal_key: Arc::new(seal_key),
             raw_l2_datasets_root: Arc::new(RwLock::new(datasets_root)),
+            config_mgr: Arc::new(RwLock::new(config_mgr)),
             db,
         };
 
@@ -579,6 +626,86 @@ impl RuleAndInstanceEngine {
             eng.flush_all_to_db();
         }
         eng
+    }
+
+    /// 绑定运行期配置管理器，并在绑定后立即按最新策略阈值重新水合验证库。
+    pub fn attach_config_manager(&self, config_mgr: arb_config::ConfigManager) {
+        *self.config_mgr.write() = Some(config_mgr);
+        let _ = self.reload_from_db();
+    }
+
+    /// 计算当前控制面 `SystemConfig.strategies.*` 对应的决策配置指纹。
+    pub fn current_runtime_strategy_cfg_sha256(&self, algo: arb_types::AlgorithmId) -> String {
+        if let Some(cfg_mgr) = self.config_mgr.read().as_ref() {
+            cfg_mgr
+                .get_arc()
+                .strategies
+                .runtime_decision_fingerprint(algo)
+        } else {
+            crate::config::SystemConfig::default()
+                .strategies
+                .runtime_decision_fingerprint(algo)
+        }
+    }
+
+    /// 配置变更/回滚后立即撤销失配模型并暂停所有实盘/灰度实例的新开仓。
+    pub fn quarantine_instances_on_runtime_config_drift(&self) {
+        let revoked_hashes: Vec<String> = {
+            let mut vs = self.validation_store.write();
+            let stale: Vec<String> = vs
+                .list_models()
+                .into_iter()
+                .filter(|m| {
+                    !m.revoked
+                        && m.runtime_strategy_cfg_sha256
+                            != self.current_runtime_strategy_cfg_sha256(m.algorithm)
+                })
+                .map(|m| m.model_hash)
+                .collect();
+            for mh in &stale {
+                vs.revoke_model(mh);
+            }
+            stale
+        };
+        if let Some(ref store) = self.db {
+            for mh in &revoked_hashes {
+                let _ = store.revoke_validation_model_status(mh);
+            }
+        }
+        let to_persist: Vec<StrategyInstance> = {
+            let vs = self.validation_store.read();
+            let mut guard = self.instances.write();
+            let mut changed = Vec::new();
+            for inst in guard.values_mut() {
+                if !matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                ) || inst.pause_new_orders
+                {
+                    continue;
+                }
+                let ok = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key())
+                    .is_some_and(|algo| {
+                        let cur_rt_cfg = self.current_runtime_strategy_cfg_sha256(algo);
+                        inst.approved_model_hash.as_deref().is_some_and(|mh| {
+                            vs.get_model(mh).is_some_and(|m| {
+                                !m.revoked && m.runtime_strategy_cfg_sha256 == cur_rt_cfg
+                            })
+                        })
+                    });
+                if !ok {
+                    inst.pause_new_orders = true;
+                    inst.pause_new_orders_cause =
+                        Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
+                    inst.version = inst.version.max(1).saturating_add(1);
+                    changed.push(inst.clone());
+                }
+            }
+            changed
+        };
+        for inst in &to_persist {
+            self.persist_instance(inst);
+        }
     }
 
     /// 验证状态表被篡改或签封私钥不可用时，立即强制暂停所有 `CanaryLive` / `ProductionLive` 策略实例的新开仓权限并持久化告警。
@@ -607,17 +734,124 @@ impl RuleAndInstanceEngine {
         }
     }
 
+    /// 仅校验经验成本表的密码学 HMAC 封条完整性（支持当前 v3 与历史 v2 格式），用于区分
+    /// “恶意篡改（触发全库清空熔断）”与“合法历史合成先验成本表（逐条撤销不连坐新模型）”。
+    fn verify_cost_table_cryptographic_seal_any_version(
+        &self,
+        table: &arb_types::EmpiricalCostTable,
+    ) -> bool {
+        let Ok(key) = self.require_report_seal_key() else {
+            return false;
+        };
+        let Some(prov) = table.provenance.as_ref() else {
+            return false;
+        };
+        let Some(hex_sig) = prov.server_seal_hmac.strip_prefix("hmac-sha256:") else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(hex_sig) else {
+            return false;
+        };
+        let check = |payload: &str| -> bool {
+            let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+            mac.update(payload.as_bytes());
+            mac.verify_slice(&sig_bytes).is_ok()
+        };
+        check(&table.seal_signing_payload()) || check(&table.legacy_v2_seal_signing_payload())
+    }
+
     /// 核验成本表的服务端 HMAC 封条与建表时刻完整性（供 `reload_from_db` 重启水合与报告验签共用）。
+    /// 对历史 `v2` 封签的 `LiveExecutionHarvest` 成本表允许在完整溯源元数据与常时间 HMAC 校验通过后无损水合；
+    /// 对 `ConservativePublicPrior` 强制执行当前 `v3` 封签校验。
     fn verify_cost_table_for_hydration(
         &self,
         table: &arb_types::EmpiricalCostTable,
     ) -> anyhow::Result<()> {
-        self.verify_cost_table_provenance_seal(table)?;
+        if table.origin() == arb_types::CostTableOrigin::LiveExecutionHarvest {
+            let prov = table.provenance.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "EmpiricalCostTable '{}' lacks server provenance (unprovenanced manual cost tables are rejected)",
+                    table.version
+                )
+            })?;
+            anyhow::ensure!(
+                prov.source_execution_count > 0
+                    && prov.source_execution_ids_sha256.starts_with("sha256:")
+                    && prov.source_execution_ids_sha256.len() == 71,
+                "EmpiricalCostTable '{}' has invalid provenance metadata",
+                table.version
+            );
+            anyhow::ensure!(
+                self.verify_cost_table_cryptographic_seal_any_version(table),
+                "EmpiricalCostTable '{}' failed constant-time server HMAC seal verification",
+                table.version
+            );
+        } else {
+            self.verify_cost_table_provenance_seal(table)?;
+        }
         let harvested_at = table.provenance.as_ref().map_or(0, |p| p.harvested_at_ms);
         table
             .validate_integrity(harvested_at)
             .map_err(|e| anyhow::anyhow!(e))?;
         Ok(())
+    }
+
+    /// 仅校验验证报告的密码学封条完整性（支持当前 v4 与历史 v3/v2 格式），用于区分
+    /// “恶意篡改/跨库伪造（触发全库清空熔断）”与“合法历史报告因版本/数据保真度升级被淘汰（逐条撤销不连坐新模型）”。
+    fn verify_report_cryptographic_seal_any_version(
+        &self,
+        report: &arb_types::VerifiableValidationReport,
+    ) -> bool {
+        let Ok(key) = self.require_report_seal_key() else {
+            return false;
+        };
+        if report.report_sha256 != report.compute_canonical_sha256() {
+            return false;
+        }
+        let Some(hex_sig) = report
+            .provenance
+            .server_seal_hmac
+            .strip_prefix("hmac-sha256:")
+        else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(hex_sig) else {
+            return false;
+        };
+        let check = |payload: &str| -> bool {
+            let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+            mac.update(payload.as_bytes());
+            mac.verify_slice(&sig_bytes).is_ok()
+        };
+        let v4 = report.seal_signing_payload();
+        if check(&v4) {
+            return true;
+        }
+        let v3 = format!(
+            "arb_report_seal_v3:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            report.report_id,
+            report.report_sha256,
+            report.provenance.server_run_id,
+            report.provenance.strategy_code_sha256,
+            report.provenance.strategy_params_hash,
+            report.provenance.strategy_config_hash,
+            report.provenance.dataset_manifest_sha256,
+            report.provenance.cost_table_sha256,
+            report.provenance.executed_at_ms
+        );
+        if check(&v3) {
+            return true;
+        }
+        let v2 = format!(
+            "arb_report_seal_v2:{}:{}:{}:{}:{}:{}",
+            report.report_id,
+            report.report_sha256,
+            report.provenance.server_run_id,
+            report.provenance.dataset_manifest_sha256,
+            report.provenance.cost_table_sha256,
+            report.provenance.executed_at_ms
+        );
+        check(&v2)
     }
 
     /// 针对给定 `ValidationStore` 复核验证报告的服务端 HMAC-SHA256 封条、T3 硬门禁与成本表摘要绑定。
@@ -683,6 +917,22 @@ impl RuleAndInstanceEngine {
             expected_cost_sha,
             report.provenance.cost_table_sha256
         );
+        let expected_code_sha = arb_strategy::strategy_code_fingerprint(report.algorithm);
+        anyhow::ensure!(
+            report.provenance.strategy_code_sha256 == expected_code_sha,
+            "Report '{}' strategy_code_sha256 mismatch against current binary ({} != {}); re-run validation after strategy code changes",
+            report.report_id,
+            report.provenance.strategy_code_sha256,
+            expected_code_sha
+        );
+        let expected_rt_cfg_sha = self.current_runtime_strategy_cfg_sha256(report.algorithm);
+        anyhow::ensure!(
+            report.provenance.runtime_strategy_cfg_sha256 == expected_rt_cfg_sha,
+            "Report '{}' runtime_strategy_cfg_sha256 mismatch against current SystemConfig ({} != {}); re-run validation after strategy config changes",
+            report.report_id,
+            report.provenance.runtime_strategy_cfg_sha256,
+            expected_rt_cfg_sha
+        );
         Ok(())
     }
 
@@ -729,6 +979,10 @@ impl RuleAndInstanceEngine {
             report_id
         );
         let fields_match = rec.algorithm == rep.algorithm
+            && rec.strategy_code_sha256 == rep.provenance.strategy_code_sha256
+            && rec.strategy_params_hash == rep.provenance.strategy_params_hash
+            && rec.strategy_config_hash == rep.provenance.strategy_config_hash
+            && rec.runtime_strategy_cfg_sha256 == rep.provenance.runtime_strategy_cfg_sha256
             && rec.cost_model_version == rep.cost_model_version
             && rec.cost_table_origin == rep.cost_table_origin
             && rec.allowed_symbols == rep.allowed_symbols
@@ -826,7 +1080,36 @@ impl RuleAndInstanceEngine {
             };
 
             let mut hydrated_vs = arb_types::ValidationStore::new();
+            let mut revoked_cost_versions: HashSet<String> = HashSet::new();
             for tbl in tables {
+                if !self.verify_cost_table_cryptographic_seal_any_version(&tbl) {
+                    *self.validation_store.write() = arb_types::ValidationStore::new();
+                    self.quarantine_live_instances_on_validation_tamper(&format!(
+                        "Fail-Closed reload_from_db: persisted EmpiricalCostTable '{}' failed cryptographic HMAC seal verification",
+                        tbl.version
+                    ));
+                    return (loaded_rules, loaded_instances);
+                }
+                if tbl.revoked {
+                    revoked_cost_versions.insert(tbl.version);
+                    continue;
+                }
+                let legacy_prior_invalid = tbl.origin() == arb_types::CostTableOrigin::ConservativePublicPrior
+                    && tbl.provenance.as_ref().is_none_or(|p| {
+                        p.source_dataset_fidelity != Some(arb_types::DataFidelity::RawL2)
+                            || p.dataset_capture_chain_hmac
+                                .as_deref()
+                                .is_none_or(|h| h.trim().is_empty())
+                    });
+                if legacy_prior_invalid {
+                    tracing::warn!(
+                        cost_version = %tbl.version,
+                        "Auto-revoking legacy ConservativePublicPrior cost table lacking RawL2 capture chain provenance"
+                    );
+                    let _ = store.revoke_cost_model_status(&tbl.version);
+                    revoked_cost_versions.insert(tbl.version);
+                    continue;
+                }
                 if let Err(err) = self
                     .verify_cost_table_for_hydration(&tbl)
                     .and_then(|_| hydrated_vs.register_cost_table(tbl).map_err(|e| anyhow::anyhow!(e)))
@@ -838,19 +1121,67 @@ impl RuleAndInstanceEngine {
                     return (loaded_rules, loaded_instances);
                 }
             }
+            let mut obsolete_report_ids: HashSet<String> = HashSet::new();
             for rep in reports {
-                if let Err(err) = self
-                    .verify_report_provenance_seal_against_store(&rep, &hydrated_vs)
-                    .and_then(|_| hydrated_vs.register_report(rep).map_err(|e| anyhow::anyhow!(e)))
-                {
+                if !self.verify_report_cryptographic_seal_any_version(&rep) {
                     *self.validation_store.write() = arb_types::ValidationStore::new();
                     self.quarantine_live_instances_on_validation_tamper(&format!(
-                        "Fail-Closed reload_from_db: persisted VerifiableValidationReport failed seal verification ({err})"
+                        "Fail-Closed reload_from_db: persisted VerifiableValidationReport '{}' failed cryptographic HMAC seal verification",
+                        rep.report_id
                     ));
                     return (loaded_rules, loaded_instances);
                 }
+                if rep.revoked {
+                    tracing::warn!(
+                        report_id = %rep.report_id,
+                        "Quarantining revoked persisted validation report without clearing newer valid models"
+                    );
+                    obsolete_report_ids.insert(rep.report_id);
+                    continue;
+                }
+                if revoked_cost_versions.contains(&rep.cost_model_version) {
+                    tracing::warn!(
+                        report_id = %rep.report_id,
+                        "Quarantining validation report bound to revoked legacy cost table '{}'",
+                        rep.cost_model_version
+                    );
+                    obsolete_report_ids.insert(rep.report_id);
+                    continue;
+                }
+                if let Err(err) = self
+                    .verify_report_provenance_seal_against_store(&rep, &hydrated_vs)
+                    .and_then(|_| hydrated_vs.register_report(rep.clone()).map_err(|e| anyhow::anyhow!(e)))
+                {
+                    tracing::warn!(
+                        report_id = %rep.report_id,
+                        "Quarantining obsolete persisted validation report without clearing newer valid models: {err}"
+                    );
+                    obsolete_report_ids.insert(rep.report_id);
+                }
             }
             for rec in models {
+                if rec.revoked {
+                    continue;
+                }
+                let ref_obsolete = rec
+                    .validation_report_id
+                    .as_deref()
+                    .is_some_and(|rid| obsolete_report_ids.contains(rid));
+                let legacy_invalid = !rec.data_fidelity.is_promotable_for_algorithm(rec.algorithm)
+                    || rec.strategy_code_sha256.trim().is_empty()
+                    || rec.strategy_params_hash.trim().is_empty()
+                    || rec.strategy_config_hash.trim().is_empty()
+                    || rec.runtime_strategy_cfg_sha256.trim().is_empty()
+                    || revoked_cost_versions.contains(&rec.cost_model_version)
+                    || ref_obsolete;
+                if legacy_invalid {
+                    tracing::warn!(
+                        model_hash = %rec.model_hash,
+                        "Auto-revoking obsolete/non-RawL2/stale-fingerprint persisted model in DB"
+                    );
+                    let _ = store.revoke_validation_model_status(&rec.model_hash);
+                    continue;
+                }
                 if let Err(err) = self
                     .verify_model_record_against_store(&rec, &hydrated_vs)
                     .and_then(|_| hydrated_vs.register_model(rec).map_err(|e| anyhow::anyhow!(e)))
@@ -864,7 +1195,10 @@ impl RuleAndInstanceEngine {
             }
             *self.validation_store.write() = hydrated_vs;
 
-            // 对绑定了缺失或已撤销模型的实盘/灰度实例强制保持暂停新开仓
+            // 对绑定了缺失/已撤销模型的实例，以及实盘模式下未绑定模型的实盘/灰度实例强制保持暂停新开仓
+            let is_live_runtime = self.config_mgr.read().as_ref().is_none_or(|cm| {
+                cm.get_arc().execution_mode == crate::config::ExecutionMode::Live
+            });
             let missing_model_instances: Vec<StrategyInstance> = {
                 let vs = self.validation_store.read();
                 let mut i_guard = self.instances.write();
@@ -875,15 +1209,16 @@ impl RuleAndInstanceEngine {
                         InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
                     ) && !inst.pause_new_orders
                     {
-                        if let Some(ref mh) = inst.approved_model_hash {
-                            let valid = vs.get_model(mh).is_some_and(|m| !m.revoked);
-                            if !valid {
-                                inst.pause_new_orders = true;
-                                inst.pause_new_orders_cause =
-                                    Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-                                inst.version = inst.version.max(1).saturating_add(1);
-                                changed.push(inst.clone());
-                            }
+                        let valid = match inst.approved_model_hash.as_deref() {
+                            Some(mh) => vs.get_model(mh).is_some_and(|m| !m.revoked),
+                            None => !is_live_runtime,
+                        };
+                        if !valid {
+                            inst.pause_new_orders = true;
+                            inst.pause_new_orders_cause =
+                                Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
+                            inst.version = inst.version.max(1).saturating_add(1);
+                            changed.push(inst.clone());
                         }
                     }
                 }
@@ -1080,17 +1415,479 @@ impl RuleAndInstanceEngine {
         self.verify_report_provenance_seal_against_store(report, &vs)
     }
 
-    /// 流式读取受控 `raw_l2_datasets_root/<ds_name>` 下的原始多档 L2 / 交易所归档 JSONL(.gz) 分片，
-    /// 逐行校验并回调消费，避免整文件解压缓冲与全量驻留内存造成 OOM。
-    fn stream_controlled_dataset_ticks<F>(
+    /// 校验证明 `RawL2` 来源于真实 WebSocket 多档采集流（拒绝自由文本及 synthetic/archive/kline/mock 标注）。
+    fn validate_raw_l2_source_origin(source_origin: &str) -> anyhow::Result<()> {
+        let trimmed = source_origin.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for banned in ["synthetic", "archive", "kline", "mock"] {
+            anyhow::ensure!(
+                !lower.contains(banned),
+                "Fail-Closed: RawL2 source_origin '{}' must not contain '{}'",
+                trimmed,
+                banned
+            );
+        }
+        let valid_prefix = trimmed
+            .strip_prefix("live_ws_l2://")
+            .is_some_and(|rest| rest.trim().len() >= 6 && rest.contains('/'));
+        anyhow::ensure!(
+            valid_prefix,
+            "Fail-Closed: RawL2 source_origin '{}' must match 'live_ws_l2://<exchange>/<channel>'",
+            trimmed
+        );
+        Ok(())
+    }
+
+    /// 结构级反 BBO 均分合成盘口检测：若某侧 3+ 档挂单量完全相等且相邻价差严格等距，判定为程序合成阶梯。
+    fn is_uniform_bbo_subdivided_ladder(levels: &[arb_types::PriceLevel]) -> bool {
+        if levels.len() < 3 {
+            return false;
+        }
+        let eq_qty = levels.windows(2).all(|w| w[0].quantity == w[1].quantity);
+        let eq_step = levels
+            .windows(3)
+            .all(|w| (w[0].price - w[1].price).abs() == (w[1].price - w[2].price).abs());
+        eq_qty && eq_step
+    }
+
+    /// 计算单条 `RawL2` 配对 Tick 的服务端链式 HMAC-SHA256 封签（覆盖全部 L2 档位、顶层数量、全部辅助市场字段与双腿原始 WS 帧摘要）。
+    fn compute_raw_l2_tick_chain_hmac(
+        key: &[u8; 32],
+        prev_chain_tag: &str,
+        ds_name: &str,
+        tick: &arb_strategy::backtest::HistoricalMarketTick,
+        prov: &arb_strategy::backtest::RawL2TickProvenance,
+    ) -> String {
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        let write_levels = |mac: &mut HmacSha256, tag: &[u8], lvls: &[arb_types::PriceLevel]| {
+            mac.update(tag);
+            mac.update((lvls.len() as u32).to_le_bytes().as_slice());
+            for l in lvls {
+                mac.update(l.price.normalize().to_string().as_bytes());
+                mac.update(b":");
+                mac.update(l.quantity.normalize().to_string().as_bytes());
+                mac.update(b",");
+            }
+        };
+        let write_leg = |mac: &mut HmacSha256, tag: &[u8], leg: &arb_strategy::backtest::RawL2LegProvenance| {
+            mac.update(tag);
+            mac.update(leg.ws_channel.trim().as_bytes());
+            mac.update(b"|");
+            mac.update(leg.exch_ts_ms.to_le_bytes().as_slice());
+            mac.update(leg.recv_ts_us.to_le_bytes().as_slice());
+            mac.update(leg.book_seq_id.to_le_bytes().as_slice());
+            mac.update(leg.raw_frame_sha256.trim().as_bytes());
+        };
+        let write_opt_dec = |mac: &mut HmacSha256, tag: &[u8], val: Option<Decimal>| {
+            mac.update(tag);
+            if let Some(d) = val {
+                mac.update(b"1:");
+                mac.update(d.normalize().to_string().as_bytes());
+            } else {
+                mac.update(b"0");
+            }
+        };
+        mac.update(b"arb_rawl2_tick_chain_v2:");
+        mac.update(prev_chain_tag.as_bytes());
+        mac.update(b"|ds:");
+        mac.update(ds_name.as_bytes());
+        mac.update(b"|sid:");
+        mac.update(prov.capture_session_id.trim().as_bytes());
+        mac.update(b"|ts:");
+        mac.update(tick.timestamp_ms.to_le_bytes().as_slice());
+        mac.update(b"|sym:");
+        mac.update(tick.symbol.trim().to_ascii_uppercase().as_bytes());
+        mac.update(b"|buy:");
+        mac.update(tick.buy_exchange.as_str().as_bytes());
+        mac.update(format!("{:?}", tick.buy_instrument).as_bytes());
+        mac.update(b"|sell:");
+        mac.update(tick.sell_exchange.as_str().as_bytes());
+        mac.update(format!("{:?}", tick.sell_instrument).as_bytes());
+        mac.update(b"|topqty:");
+        mac.update(tick.buy_bid_qty.normalize().to_string().as_bytes());
+        mac.update(b",");
+        mac.update(tick.buy_ask_qty.normalize().to_string().as_bytes());
+        mac.update(b",");
+        mac.update(tick.sell_bid_qty.normalize().to_string().as_bytes());
+        mac.update(b",");
+        mac.update(tick.sell_ask_qty.normalize().to_string().as_bytes());
+        mac.update(b"|fr:");
+        mac.update(tick.funding_rate_bps.normalize().to_string().as_bytes());
+        write_opt_dec(&mut mac, b"|bfr:", tick.buy_funding_rate_bps);
+        mac.update(b"|nft:");
+        if let Some(t) = tick.next_funding_time_ms {
+            mac.update(b"1:");
+            mac.update(t.to_le_bytes().as_slice());
+        } else {
+            mac.update(b"0");
+        }
+        write_opt_dec(&mut mac, b"|oi:", tick.open_interest_base);
+        write_opt_dec(&mut mac, b"|hlop:", tick.hl_oracle_premium_bps);
+        write_opt_dec(&mut mac, b"|hlis:", tick.hl_impact_spread_bps);
+        write_opt_dec(&mut mac, b"|hlhf:", tick.hl_hourly_funding_bps);
+        write_opt_dec(&mut mac, b"|tbn:", tick.taker_buy_notional_usd);
+        write_opt_dec(&mut mac, b"|tsn:", tick.taker_sell_notional_usd);
+        write_levels(&mut mac, b"|bb:", &tick.buy_bids_l2);
+        write_levels(&mut mac, b"|ba:", &tick.buy_asks_l2);
+        write_levels(&mut mac, b"|sb:", &tick.sell_bids_l2);
+        write_levels(&mut mac, b"|sa:", &tick.sell_asks_l2);
+        write_leg(&mut mac, b"|bleg:", &prov.buy_leg);
+        write_leg(&mut mac, b"|sleg:", &prov.sell_leg);
+        format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// 解析并校验交易所原始 WebSocket 多档 L2 JSON 帧与 `OrderBookSnapshot` 逐档价格/数量/序号完全一致。
+    fn verify_raw_ws_depth_frame(frame: &CapturedLiveWsDepthFrame) -> anyhow::Result<String> {
+        use std::str::FromStr;
+
+        anyhow::ensure!(
+            frame.snapshot.source == arb_types::FeedSource::LiveWs,
+            "Fail-Closed: RawL2 capture requires FeedSource::LiveWs (got {:?})",
+            frame.snapshot.source
+        );
+        anyhow::ensure!(
+            frame.snapshot.sequence > 0 && frame.snapshot.timestamp_ms > 0,
+            "Fail-Closed: RawL2 frame requires positive sequence and exchange timestamp"
+        );
+        anyhow::ensure!(
+            frame.recv_ts_us >= frame.snapshot.timestamp_ms.saturating_mul(1_000),
+            "Fail-Closed: RawL2 recv_ts_us precedes exchange timestamp_ms"
+        );
+        let ch_trim = frame.ws_channel.trim();
+        let ch_lower = ch_trim.to_ascii_lowercase();
+        anyhow::ensure!(
+            !ch_trim.is_empty()
+                && ["synthetic", "archive", "kline", "mock"]
+                    .iter()
+                    .all(|b| !ch_lower.contains(b)),
+            "Fail-Closed: invalid RawL2 ws_channel '{}'",
+            ch_trim
+        );
+        anyhow::ensure!(
+            frame.snapshot.bids.len() >= 2 && frame.snapshot.asks.len() >= 2,
+            "Fail-Closed: RawL2 snapshot requires >= 2 bid and >= 2 ask levels"
+        );
+        let val: serde_json::Value = serde_json::from_slice(&frame.raw_ws_payload)
+            .map_err(|e| anyhow::anyhow!("Fail-Closed: invalid raw WS L2 JSON payload: {e}"))?;
+        let book_obj = val
+            .get("data")
+            .and_then(|d| {
+                if let Some(arr) = d.as_array() {
+                    arr.first()
+                } else {
+                    Some(d)
+                }
+            })
+            .unwrap_or(&val);
+        let parse_levels = |key_a: &str, key_b: &str| -> anyhow::Result<Vec<arb_types::PriceLevel>> {
+            let arr = book_obj
+                .get(key_a)
+                .or_else(|| book_obj.get(key_b))
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("Fail-Closed: raw WS frame missing '{key_a}'/'{key_b}' array"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for row in arr {
+                let items = row
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("Fail-Closed: raw WS level must be JSON array"))?;
+                anyhow::ensure!(items.len() >= 2, "Fail-Closed: raw WS level needs [price, qty]");
+                let parse_dec = |v: &serde_json::Value| -> anyhow::Result<Decimal> {
+                    if let Some(s) = v.as_str() {
+                        Decimal::from_str(s.trim()).map_err(|e| anyhow::anyhow!("bad decimal '{s}': {e}"))
+                    } else if let Some(n) = v.as_f64() {
+                        Decimal::from_f64_retain(n).ok_or_else(|| anyhow::anyhow!("bad float decimal"))
+                    } else {
+                        anyhow::bail!("raw WS price/qty must be string or number")
+                    }
+                };
+                out.push(arb_types::PriceLevel::new(parse_dec(&items[0])?, parse_dec(&items[1])?));
+            }
+            Ok(out)
+        };
+        let wire_bids = parse_levels("bids", "b")?;
+        let wire_asks = parse_levels("asks", "a")?;
+        anyhow::ensure!(
+            wire_bids == frame.snapshot.bids && wire_asks == frame.snapshot.asks,
+            "Fail-Closed: raw WS L2 frame levels mismatch OrderBookSnapshot"
+        );
+        let wire_seq = book_obj
+            .get("lastUpdateId")
+            .or_else(|| book_obj.get("u"))
+            .or_else(|| book_obj.get("seqId"))
+            .or_else(|| book_obj.get("seq"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())));
+        anyhow::ensure!(
+            wire_seq == Some(frame.snapshot.sequence),
+            "Fail-Closed: raw WS L2 frame sequence ({:?}) mismatches snapshot.sequence ({})",
+            wire_seq,
+            frame.snapshot.sequence
+        );
+        Ok(arb_types::compute_sha256_digest(
+            b"arb_raw_ws_l2_frame_v1:",
+            &[&frame.raw_ws_payload],
+        ))
+    }
+
+    /// 服务端采集入库入口：逐帧校验真实 WebSocket 原始多档 L2 载荷并写入带链式 HMAC 溯源的受控数据集。
+    pub fn ingest_live_ws_raw_l2_dataset(
         &self,
         ds_name: &str,
+        capture_session_id: &str,
+        source_origin: &str,
+        paired_frames: &[(CapturedLiveWsDepthFrame, CapturedLiveWsDepthFrame)],
+        now_ms: i64,
+    ) -> anyhow::Result<ControlledDatasetMeta> {
+        anyhow::ensure!(
+            !ds_name.is_empty()
+                && !ds_name.contains('/')
+                && !ds_name.contains('\\')
+                && !ds_name.contains("..")
+                && !ds_name.contains('\0'),
+            "dataset_name must be a safe single-segment directory name"
+        );
+        let sid = capture_session_id.trim();
+        anyhow::ensure!(!sid.is_empty(), "capture_session_id must be non-empty");
+        Self::validate_raw_l2_source_origin(source_origin)?;
+        anyhow::ensure!(!paired_frames.is_empty(), "paired_frames must be non-empty");
+        let key = self.require_report_seal_key()?;
+
+        let root_path = self.raw_l2_datasets_root.read().clone();
+        std::fs::create_dir_all(&root_path)?;
+        let ds_dir = root_path.join(ds_name);
+        std::fs::create_dir_all(&ds_dir)?;
+
+        let mut prev_seq: HashMap<(ExchangeId, InstrumentType, String), (u64, i64)> = HashMap::new();
+        let mut chain_tag = format!("arb_rawl2_chain_v1:{ds_name}:{sid}");
+        let mut jsonl = String::with_capacity(paired_frames.len() * 512);
+
+        for (buy_f, sell_f) in paired_frames {
+            let buy_sha = Self::verify_raw_ws_depth_frame(buy_f)?;
+            let sell_sha = Self::verify_raw_ws_depth_frame(sell_f)?;
+            for f in [buy_f, sell_f] {
+                let k = (
+                    f.snapshot.exchange,
+                    f.snapshot.instrument,
+                    f.snapshot.symbol.trim().to_ascii_uppercase(),
+                );
+                if let Some((last_seq, last_ts)) = prev_seq.get(&k).copied() {
+                    anyhow::ensure!(
+                        f.snapshot.sequence > last_seq && f.snapshot.timestamp_ms >= last_ts,
+                        "Fail-Closed: non-monotonic RawL2 sequence/timestamp for {:?}",
+                        k
+                    );
+                }
+                prev_seq.insert(k, (f.snapshot.sequence, f.snapshot.timestamp_ms));
+            }
+            let (Some(buy_b0), Some(buy_a0), Some(sell_b0), Some(sell_a0)) = (
+                buy_f.snapshot.bids.first(),
+                buy_f.snapshot.asks.first(),
+                sell_f.snapshot.bids.first(),
+                sell_f.snapshot.asks.first(),
+            ) else {
+                anyhow::bail!("Fail-Closed: empty book side during RawL2 capture");
+            };
+            let mut tick = arb_strategy::backtest::HistoricalMarketTick {
+                timestamp_ms: buy_f.snapshot.timestamp_ms.max(sell_f.snapshot.timestamp_ms),
+                symbol: buy_f.snapshot.symbol.trim().to_ascii_uppercase(),
+                buy_exchange: buy_f.snapshot.exchange,
+                buy_instrument: buy_f.snapshot.instrument,
+                buy_bid: buy_b0.price,
+                buy_ask: buy_a0.price,
+                buy_bid_qty: buy_b0.quantity,
+                buy_ask_qty: buy_a0.quantity,
+                sell_exchange: sell_f.snapshot.exchange,
+                sell_instrument: sell_f.snapshot.instrument,
+                sell_bid: sell_b0.price,
+                sell_ask: sell_a0.price,
+                sell_bid_qty: sell_b0.quantity,
+                sell_ask_qty: sell_a0.quantity,
+                buy_bids_l2: buy_f.snapshot.bids.clone(),
+                buy_asks_l2: buy_f.snapshot.asks.clone(),
+                sell_bids_l2: sell_f.snapshot.bids.clone(),
+                sell_asks_l2: sell_f.snapshot.asks.clone(),
+                synthetic_l2: false,
+                raw_l2_provenance: None,
+                ..Default::default()
+            };
+            let mut prov = arb_strategy::backtest::RawL2TickProvenance {
+                capture_session_id: sid.to_string(),
+                buy_leg: arb_strategy::backtest::RawL2LegProvenance {
+                    ws_channel: buy_f.ws_channel.trim().to_string(),
+                    exch_ts_ms: buy_f.snapshot.timestamp_ms,
+                    recv_ts_us: buy_f.recv_ts_us,
+                    book_seq_id: buy_f.snapshot.sequence,
+                    raw_frame_sha256: buy_sha,
+                },
+                sell_leg: arb_strategy::backtest::RawL2LegProvenance {
+                    ws_channel: sell_f.ws_channel.trim().to_string(),
+                    exch_ts_ms: sell_f.snapshot.timestamp_ms,
+                    recv_ts_us: sell_f.recv_ts_us,
+                    book_seq_id: sell_f.snapshot.sequence,
+                    raw_frame_sha256: sell_sha,
+                },
+                capture_chain_hmac: String::new(),
+            };
+            let hmac = Self::compute_raw_l2_tick_chain_hmac(key, &chain_tag, ds_name, &tick, &prov);
+            prov.capture_chain_hmac = hmac.clone();
+            chain_tag = hmac;
+            tick.raw_l2_provenance = Some(prov);
+            jsonl.push_str(&serde_json::to_string(&tick)?);
+            jsonl.push('\n');
+        }
+
+        std::fs::write(ds_dir.join("part-000.jsonl"), jsonl)?;
+        self.seal_controlled_dataset_manifest(
+            ds_name,
+            arb_types::DataFidelity::RawL2,
+            source_origin,
+            now_ms,
+        )
+    }
+
+    /// 使用控制面服务端 HMAC-SHA256 封签受控数据集的 `dataset_meta.json`（先逐分片校验并固化 manifest 与链式 HMAC 哈希）。
+    pub fn seal_controlled_dataset_manifest(
+        &self,
+        ds_name: &str,
+        data_fidelity: arb_types::DataFidelity,
+        source_origin: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<ControlledDatasetMeta> {
+        let source_trimmed = source_origin.trim();
+        anyhow::ensure!(!source_trimmed.is_empty(), "source_origin must be non-empty");
+        if data_fidelity == arb_types::DataFidelity::RawL2 {
+            Self::validate_raw_l2_source_origin(source_trimmed)?;
+        }
+        let key = self.require_report_seal_key()?;
+        let (_shards, dataset_manifest_sha256, _total_ticks, canonical_dir, chain_opt) =
+            self.scan_controlled_dataset_shards(ds_name, data_fidelity, |_| {})?;
+        let (capture_session_id, final_capture_chain_hmac) = match chain_opt {
+            Some((sid, hmac)) => (Some(sid), Some(hmac)),
+            None => (None, None),
+        };
+        let mut meta = ControlledDatasetMeta {
+            dataset_name: ds_name.to_string(),
+            data_fidelity,
+            source_origin: source_trimmed.to_string(),
+            dataset_manifest_sha256,
+            sealed_at_ms: now_ms,
+            capture_session_id,
+            final_capture_chain_hmac,
+            server_seal_hmac: String::new(),
+        };
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(meta.seal_signing_payload().as_bytes());
+        meta.server_seal_hmac = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        let meta_path = canonical_dir.join("dataset_meta.json");
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
+        Ok(meta)
+    }
+
+    /// 仅读取受控数据集分片中出现的去重交易对集合（供金丝雀校准预检阶段校验独占性，不修改任何状态）。
+    pub fn peek_controlled_dataset_symbols(&self, ds_name: &str) -> anyhow::Result<Vec<String>> {
+        let root_path = self.raw_l2_datasets_root.read().clone();
+        let canonical_dir = root_path.join(ds_name).canonicalize()?;
+        let canonical_root = root_path.canonicalize()?;
+        anyhow::ensure!(
+            canonical_dir.starts_with(&canonical_root),
+            "Fail-Closed: dataset path traversal rejected for '{ds_name}'"
+        );
+        let mut symbols = HashSet::new();
+        let mut files: Vec<_> = std::fs::read_dir(&canonical_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
+        for path in files {
+            let file = std::fs::File::open(&path)?;
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader) {
+                let raw = line?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(sym) = val.get("symbol").and_then(|v| v.as_str()) {
+                        let up = sym.trim().to_ascii_uppercase();
+                        if !up.is_empty() {
+                            symbols.insert(up);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = symbols.into_iter().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    fn verify_dataset_meta_seal(
+        &self,
+        ds_name: &str,
+        meta: &ControlledDatasetMeta,
+    ) -> anyhow::Result<()> {
+        let key = self.require_report_seal_key()?;
+        anyhow::ensure!(
+            meta.dataset_name == ds_name,
+            "dataset_meta.json dataset_name '{}' mismatches directory '{}'",
+            meta.dataset_name,
+            ds_name
+        );
+        anyhow::ensure!(
+            !meta.source_origin.trim().is_empty(),
+            "dataset_meta.json missing source_origin for '{}'",
+            ds_name
+        );
+        if meta.data_fidelity == arb_types::DataFidelity::RawL2 {
+            Self::validate_raw_l2_source_origin(&meta.source_origin)?;
+            anyhow::ensure!(
+                meta.capture_session_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && meta
+                        .final_capture_chain_hmac
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with("hmac-sha256:") && h.len() == 76),
+                "Fail-Closed: RawL2 dataset_meta.json missing capture_session_id or final_capture_chain_hmac in '{}'",
+                ds_name
+            );
+        }
+        anyhow::ensure!(
+            arb_types::is_valid_sha256_digest(&meta.dataset_manifest_sha256),
+            "dataset_meta.json invalid dataset_manifest_sha256 for '{}'",
+            ds_name
+        );
+        let Some(hex_sig) = meta.server_seal_hmac.strip_prefix("hmac-sha256:") else {
+            anyhow::bail!(
+                "Fail-Closed: dataset_meta.json missing hmac-sha256 server seal in '{}'",
+                ds_name
+            );
+        };
+        let sig_bytes = hex::decode(hex_sig)
+            .map_err(|_| anyhow::anyhow!("invalid hex in dataset_meta.json server_seal_hmac"))?;
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(meta.seal_signing_payload().as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "Fail-Closed: dataset_meta.json failed server HMAC verification in '{}'",
+                ds_name
+            )
+        })?;
+        Ok(())
+    }
+
+    fn scan_controlled_dataset_shards<F>(
+        &self,
+        ds_name: &str,
+        data_fidelity: arb_types::DataFidelity,
         mut on_tick: F,
     ) -> anyhow::Result<(
-        arb_types::DataFidelity,
         Vec<arb_types::DatasetShardDigest>,
         String,
         u64,
+        PathBuf,
+        Option<(String, String)>,
     )>
     where
         F: FnMut(arb_strategy::backtest::HistoricalMarketTick),
@@ -1143,16 +1940,6 @@ impl RuleAndInstanceEngine {
             "dataset path escapes controlled raw_l2_datasets_root"
         );
 
-        let meta_path = canonical_dir.join("dataset_meta.json");
-        let data_fidelity = if meta_path.is_file() {
-            let meta_bytes = std::fs::read(&meta_path)?;
-            let meta: ControlledDatasetMeta = serde_json::from_slice(&meta_bytes)
-                .map_err(|e| anyhow::anyhow!("invalid dataset_meta.json in '{}': {}", ds_name, e))?;
-            meta.data_fidelity
-        } else {
-            arb_types::DataFidelity::RawL2
-        };
-
         let mut shard_paths: Vec<PathBuf> = std::fs::read_dir(&canonical_dir)?
             .filter_map(|e| e.ok().map(|de| de.path()))
             .filter(|p| {
@@ -1177,6 +1964,15 @@ impl RuleAndInstanceEngine {
         let mut manifest_hasher = Sha256::new();
         manifest_hasher.update(b"arb_dataset_manifest_v1:");
         let mut line_buf = String::with_capacity(4096);
+        let mut chain_session_id: Option<String> = None;
+        let mut running_chain_tag: Option<String> = None;
+        let mut prev_leg_seq: HashMap<(ExchangeId, InstrumentType, String), (u64, i64)> =
+            HashMap::new();
+        let seal_key_for_raw_l2 = if data_fidelity == arb_types::DataFidelity::RawL2 {
+            Some(*self.require_report_seal_key()?)
+        } else {
+            None
+        };
 
         for shard_path in &shard_paths {
             let file_name = shard_path
@@ -1236,24 +2032,163 @@ impl RuleAndInstanceEngine {
                             e
                         )
                     })?;
-                let valid_l2 = tick.buy_bids_l2.len() >= 2
-                    && tick.buy_asks_l2.len() >= 2
-                    && tick.sell_bids_l2.len() >= 2
-                    && tick.sell_asks_l2.len() >= 2
-                    && tick.buy_bid > Decimal::ZERO
-                    && tick.buy_ask > tick.buy_bid
-                    && tick.sell_bid > Decimal::ZERO
-                    && tick.sell_ask > tick.sell_bid;
-                anyhow::ensure!(
-                    valid_l2,
-                    "shard '{}:{}' fails strict multi-level depth check (buy_bids={}, buy_asks={}, sell_bids={}, sell_asks={})",
-                    file_name,
-                    line_no,
-                    tick.buy_bids_l2.len(),
-                    tick.buy_asks_l2.len(),
-                    tick.sell_bids_l2.len(),
-                    tick.sell_asks_l2.len()
-                );
+                if data_fidelity == arb_types::DataFidelity::RawL2 {
+                    anyhow::ensure!(
+                        !tick.synthetic_l2,
+                        "Fail-Closed: shard '{}:{}' rejected because synthetic_l2=true is forbidden for RawL2",
+                        file_name,
+                        line_no
+                    );
+                    let side_ok = |levels: &[arb_types::PriceLevel], top_px: Decimal, is_bid: bool| {
+                        if levels.len() < 2 {
+                            return false;
+                        }
+                        if levels[0].price != top_px {
+                            return false;
+                        }
+                        if !levels
+                            .iter()
+                            .all(|l| l.price > Decimal::ZERO && l.quantity > Decimal::ZERO)
+                        {
+                            return false;
+                        }
+                        levels.windows(2).all(|w| {
+                            if is_bid {
+                                w[1].price < w[0].price
+                            } else {
+                                w[1].price > w[0].price
+                            }
+                        })
+                    };
+                    let valid_l2 = tick.buy_bid > Decimal::ZERO
+                        && tick.buy_ask > tick.buy_bid
+                        && tick.sell_bid > Decimal::ZERO
+                        && tick.sell_ask > tick.sell_bid
+                        && side_ok(&tick.buy_bids_l2, tick.buy_bid, true)
+                        && side_ok(&tick.buy_asks_l2, tick.buy_ask, false)
+                        && side_ok(&tick.sell_bids_l2, tick.sell_bid, true)
+                        && side_ok(&tick.sell_asks_l2, tick.sell_ask, false);
+                    anyhow::ensure!(
+                        valid_l2,
+                        "shard '{}:{}' fails strict multi-level depth check (buy_bids={}, buy_asks={}, sell_bids={}, sell_asks={})",
+                        file_name,
+                        line_no,
+                        tick.buy_bids_l2.len(),
+                        tick.buy_asks_l2.len(),
+                        tick.sell_bids_l2.len(),
+                        tick.sell_asks_l2.len()
+                    );
+                    let all_uniform = Self::is_uniform_bbo_subdivided_ladder(&tick.buy_bids_l2)
+                        && Self::is_uniform_bbo_subdivided_ladder(&tick.buy_asks_l2)
+                        && Self::is_uniform_bbo_subdivided_ladder(&tick.sell_bids_l2)
+                        && Self::is_uniform_bbo_subdivided_ladder(&tick.sell_asks_l2);
+                    anyhow::ensure!(
+                        !all_uniform,
+                        "shard '{}:{}' rejected: detected uniform BBO-subdivided synthetic L2 ladder",
+                        file_name,
+                        line_no
+                    );
+                    let prov = tick.raw_l2_provenance.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Fail-Closed: shard '{}:{}' missing per-tick raw_l2_provenance",
+                            file_name,
+                            line_no
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        tick.buy_bid_qty == tick.buy_bids_l2[0].quantity
+                            && tick.buy_ask_qty == tick.buy_asks_l2[0].quantity
+                            && tick.sell_bid_qty == tick.sell_bids_l2[0].quantity
+                            && tick.sell_ask_qty == tick.sell_asks_l2[0].quantity,
+                        "Fail-Closed: shard '{}:{}' top-level BBO quantity mismatches L2 level-0 quantity",
+                        file_name,
+                        line_no
+                    );
+                    let sid = prov.capture_session_id.trim();
+                    anyhow::ensure!(
+                        !sid.is_empty(),
+                        "Fail-Closed: shard '{}:{}' missing capture_session_id",
+                        file_name,
+                        line_no
+                    );
+                    if let Some(ref existing_sid) = chain_session_id {
+                        anyhow::ensure!(
+                            existing_sid == sid,
+                            "Fail-Closed: shard '{}:{}' capture_session_id mismatch",
+                            file_name,
+                            line_no
+                        );
+                    } else {
+                        chain_session_id = Some(sid.to_string());
+                        running_chain_tag = Some(format!("arb_rawl2_chain_v1:{ds_name}:{sid}"));
+                    }
+                    let leg_ok = |leg: &arb_strategy::backtest::RawL2LegProvenance| -> bool {
+                        let ch_l = leg.ws_channel.trim().to_ascii_lowercase();
+                        !ch_l.is_empty()
+                            && ["synthetic", "archive", "kline", "mock"]
+                                .iter()
+                                .all(|b| !ch_l.contains(b))
+                            && leg.exch_ts_ms > 0
+                            && leg.recv_ts_us >= leg.exch_ts_ms.saturating_mul(1_000)
+                            && leg.book_seq_id > 0
+                            && arb_types::is_valid_sha256_digest(&leg.raw_frame_sha256)
+                    };
+                    anyhow::ensure!(
+                        leg_ok(&prov.buy_leg) && leg_ok(&prov.sell_leg),
+                        "Fail-Closed: shard '{}:{}' invalid per-leg RawL2 provenance metadata",
+                        file_name,
+                        line_no
+                    );
+                    for (ex, inst, leg) in [
+                        (tick.buy_exchange, tick.buy_instrument, &prov.buy_leg),
+                        (tick.sell_exchange, tick.sell_instrument, &prov.sell_leg),
+                    ] {
+                        let lk = (ex, inst, tick.symbol.trim().to_ascii_uppercase());
+                        if let Some((last_seq, last_ts)) = prev_leg_seq.get(&lk).copied() {
+                            anyhow::ensure!(
+                                leg.book_seq_id > last_seq && leg.exch_ts_ms >= last_ts,
+                                "Fail-Closed: shard '{}:{}' non-monotonic RawL2 leg sequence/timestamp for {:?}",
+                                file_name,
+                                line_no,
+                                lk
+                            );
+                        }
+                        prev_leg_seq.insert(lk, (leg.book_seq_id, leg.exch_ts_ms));
+                    }
+                    let key = seal_key_for_raw_l2.as_ref().expect("raw_l2 key verified");
+                    let expected_hmac = Self::compute_raw_l2_tick_chain_hmac(
+                        key,
+                        running_chain_tag.as_deref().unwrap_or(""),
+                        ds_name,
+                        &tick,
+                        prov,
+                    );
+                    let Some(got_hex) = prov.capture_chain_hmac.strip_prefix("hmac-sha256:") else {
+                        anyhow::bail!(
+                            "Fail-Closed: shard '{}:{}' missing hmac-sha256 capture_chain_hmac",
+                            file_name,
+                            line_no
+                        );
+                    };
+                    let exp_hex = expected_hmac
+                        .strip_prefix("hmac-sha256:")
+                        .expect("prefix guaranteed");
+                    let (Ok(got_bytes), Ok(exp_bytes)) = (hex::decode(got_hex), hex::decode(exp_hex)) else {
+                        anyhow::bail!(
+                            "Fail-Closed: shard '{}:{}' invalid hex capture_chain_hmac",
+                            file_name,
+                            line_no
+                        );
+                    };
+                    anyhow::ensure!(
+                        got_bytes.len() == exp_bytes.len()
+                            && got_bytes.iter().zip(exp_bytes.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0,
+                        "Fail-Closed: shard '{}:{}' failed RawL2 capture_chain_hmac verification",
+                        file_name,
+                        line_no
+                    );
+                    running_chain_tag = Some(expected_hmac);
+                }
                 tick.symbol.shrink_to_fit();
                 tick.buy_bids_l2.shrink_to_fit();
                 tick.buy_asks_l2.shrink_to_fit();
@@ -1298,11 +2233,95 @@ impl RuleAndInstanceEngine {
 
         let dataset_manifest_sha256 =
             format!("sha256:{}", hex::encode(manifest_hasher.finalize()));
+        let chain_out = match (chain_session_id, running_chain_tag) {
+            (Some(sid), Some(hmac)) => Some((sid, hmac)),
+            _ => None,
+        };
         Ok((
-            data_fidelity,
             dataset_shards,
             dataset_manifest_sha256,
             total_ticks,
+            canonical_dir,
+            chain_out,
+        ))
+    }
+
+    /// 流式读取受控 `raw_l2_datasets_root/<ds_name>` 下的原始多档 L2 JSONL(.gz) 分片；
+    /// 缺失或伪造 `dataset_meta.json` 封条及逐 Tick 链式 HMAC 一律 Fail-Closed 拒绝。
+    fn stream_controlled_dataset_ticks<F>(
+        &self,
+        ds_name: &str,
+        on_tick: F,
+    ) -> anyhow::Result<(
+        arb_types::DataFidelity,
+        Vec<arb_types::DatasetShardDigest>,
+        String,
+        u64,
+        Option<String>,
+    )>
+    where
+        F: FnMut(arb_strategy::backtest::HistoricalMarketTick),
+    {
+        let root_path = self.raw_l2_datasets_root.read().clone();
+        let canonical_root = std::fs::canonicalize(&root_path).map_err(|e| {
+            anyhow::anyhow!(
+                "raw_l2_datasets_root '{}' unavailable: {}",
+                root_path.display(),
+                e
+            )
+        })?;
+        let canonical_dir = std::fs::canonicalize(canonical_root.join(ds_name)).map_err(|e| {
+            anyhow::anyhow!(
+                "dataset directory '{}' unavailable under controlled root: {}",
+                ds_name,
+                e
+            )
+        })?;
+        anyhow::ensure!(
+            canonical_dir.starts_with(&canonical_root) && canonical_dir.is_dir(),
+            "dataset path escapes controlled raw_l2_datasets_root"
+        );
+        let meta_path = canonical_dir.join("dataset_meta.json");
+        anyhow::ensure!(
+            meta_path.is_file(),
+            "Fail-Closed: missing sealed dataset_meta.json in dataset '{}'",
+            ds_name
+        );
+        let meta_bytes = std::fs::read(&meta_path)?;
+        let meta: ControlledDatasetMeta = serde_json::from_slice(&meta_bytes)
+            .map_err(|e| anyhow::anyhow!("invalid dataset_meta.json in '{}': {}", ds_name, e))?;
+        self.verify_dataset_meta_seal(ds_name, &meta)?;
+
+        let (dataset_shards, dataset_manifest_sha256, total_ticks, _, chain_opt) =
+            self.scan_controlled_dataset_shards(ds_name, meta.data_fidelity, on_tick)?;
+        anyhow::ensure!(
+            dataset_manifest_sha256 == meta.dataset_manifest_sha256,
+            "Fail-Closed: dataset '{}' shard manifest mismatch against sealed dataset_meta.json",
+            ds_name
+        );
+        let final_chain_hmac = if meta.data_fidelity == arb_types::DataFidelity::RawL2 {
+            let (sid, hmac) = chain_opt.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Fail-Closed: RawL2 dataset '{}' missing verified capture chain",
+                    ds_name
+                )
+            })?;
+            anyhow::ensure!(
+                meta.capture_session_id.as_deref() == Some(sid.as_str())
+                    && meta.final_capture_chain_hmac.as_deref() == Some(hmac.as_str()),
+                "Fail-Closed: RawL2 dataset '{}' capture chain mismatch against sealed dataset_meta.json",
+                ds_name
+            );
+            Some(hmac)
+        } else {
+            None
+        };
+        Ok((
+            meta.data_fidelity,
+            dataset_shards,
+            dataset_manifest_sha256,
+            total_ticks,
+            final_chain_hmac,
         ))
     }
 
@@ -1317,7 +2336,7 @@ impl RuleAndInstanceEngine {
         Vec<arb_strategy::backtest::HistoricalMarketTick>,
     )> {
         let mut all_ticks: Vec<arb_strategy::backtest::HistoricalMarketTick> = Vec::new();
-        let (data_fidelity, dataset_shards, dataset_manifest_sha256, _total_ticks) =
+        let (data_fidelity, dataset_shards, dataset_manifest_sha256, _total_ticks, _chain_hmac) =
             self.stream_controlled_dataset_ticks(ds_name, |tick| {
                 all_ticks.push(tick);
             })?;
@@ -1369,7 +2388,7 @@ impl RuleAndInstanceEngine {
             HashMap::new();
         let mut obs_builder = arb_types::EmpiricalCostTableBuilder::new();
 
-        let (_fidelity, _shards, dataset_manifest_sha256, total_ticks) =
+        let (dataset_fidelity, _shards, dataset_manifest_sha256, total_ticks, final_chain_hmac) =
             self.stream_controlled_dataset_ticks(req.dataset_name.trim(), |tick| {
                 let sym = tick.symbol.trim().to_ascii_uppercase();
                 let fx_base_bps = if sym.ends_with("/USDT") {
@@ -1545,6 +2564,12 @@ impl RuleAndInstanceEngine {
                 }
             })?;
 
+        anyhow::ensure!(
+            dataset_fidelity == arb_types::DataFidelity::RawL2,
+            "Fail-Closed: non-RawL2 dataset ({:?}) is forbidden for cost table sealing",
+            dataset_fidelity
+        );
+
         let mut table = obs_builder.finalize(
             version,
             req.valid_until_ms,
@@ -1557,6 +2582,8 @@ impl RuleAndInstanceEngine {
             source_execution_ids_sha256: dataset_manifest_sha256,
             harvested_at_ms: now_ms,
             conservative_multiplier: mult,
+            source_dataset_fidelity: Some(arb_types::DataFidelity::RawL2),
+            dataset_capture_chain_hmac: final_chain_hmac,
             server_seal_hmac: String::new(),
         });
         let seal = self.compute_cost_table_seal_hmac(&table)?;
@@ -1631,22 +2658,11 @@ impl RuleAndInstanceEngine {
         let (data_fidelity, dataset_shards, dataset_manifest_sha256, all_ticks) =
             self.load_controlled_raw_l2_dataset(ds_name)?;
         anyhow::ensure!(
-            data_fidelity.is_promotable_for_algorithm(req.algorithm),
-            "dataset '{}' fidelity {:?} is not permitted for algorithm {:?}",
+            data_fidelity == arb_types::DataFidelity::RawL2,
+            "Fail-Closed: dataset '{}' fidelity {:?} is forbidden for validation sealing (RawL2 required)",
             ds_name,
-            data_fidelity,
-            req.algorithm
+            data_fidelity
         );
-        if data_fidelity.requires_canary_stage_cap() {
-            anyhow::ensure!(
-                req.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
-                "dataset '{}' fidelity {:?} only permits Canary validation notional <= ${} (got ${})",
-                ds_name,
-                data_fidelity,
-                arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
-                req.order_notional_usd
-            );
-        }
 
         // Fail-Closed: 核验经验成本表真实覆盖数据集全部观测腿与名义桶（杜绝仅检查首帧导致后续分片漏检）
         let mut observed_legs: BTreeSet<(ExchangeId, String, InstrumentType, crate::types::Side)> =
@@ -1747,9 +2763,17 @@ impl RuleAndInstanceEngine {
             req.holdout_fraction,
         );
 
+        let rt_cfg_sha = self.current_runtime_strategy_cfg_sha256(req.algorithm);
         let provenance = arb_types::ValidationRunProvenance {
             server_run_id: uuid::Uuid::new_v4(),
             executor_binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            strategy_code_sha256: arb_strategy::strategy_code_fingerprint(req.algorithm),
+            strategy_params_hash: arb_types::compute_strategy_params_hash(
+                req.algorithm,
+                req.min_net_spread_bps,
+            ),
+            strategy_config_hash: String::new(),
+            runtime_strategy_cfg_sha256: rt_cfg_sha.clone(),
             dataset_shards,
             dataset_manifest_sha256,
             evaluation_methodology: eval.evaluation_methodology.clone(),
@@ -1764,6 +2788,16 @@ impl RuleAndInstanceEngine {
             cost_table.origin(),
             provenance,
         );
+        report.provenance.strategy_config_hash = arb_types::compute_strategy_config_hash(
+            report.algorithm,
+            &report.allowed_symbols,
+            &report.allowed_venues,
+            report.min_notional_usd,
+            report.max_notional_usd,
+            report.horizon_ms,
+            &rt_cfg_sha,
+        );
+        report = report.with_canonical_sha256();
         report.provenance.server_seal_hmac = self.compute_report_seal_hmac(&report)?;
 
         if let Err(reasons) = report.verify_promotion_gates() {
@@ -1898,7 +2932,12 @@ impl RuleAndInstanceEngine {
             rec.algorithm,
             verified_report.algorithm
         );
-        // 服务端权威覆写：杜绝调用方在请求体中自报夸大的 OOS 毛收益、空白名单、来源分级或单桶校准表
+        // 服务端权威覆写：杜绝调用方在请求体中自报夸大的 OOS 毛收益、空白名单、来源分级、指纹或单桶校准表
+        rec.strategy_code_sha256 = verified_report.provenance.strategy_code_sha256.clone();
+        rec.strategy_params_hash = verified_report.provenance.strategy_params_hash.clone();
+        rec.strategy_config_hash = verified_report.provenance.strategy_config_hash.clone();
+        rec.runtime_strategy_cfg_sha256 =
+            verified_report.provenance.runtime_strategy_cfg_sha256.clone();
         rec.data_fidelity = verified_report.data_fidelity;
         rec.cost_model_version = verified_report.cost_model_version.clone();
         rec.cost_table_origin = verified_report.cost_table_origin;
@@ -2032,6 +3071,8 @@ impl RuleAndInstanceEngine {
             source_execution_ids_sha256,
             harvested_at_ms: now_ms,
             conservative_multiplier: Decimal::ONE,
+            source_dataset_fidelity: None,
+            dataset_capture_chain_hmac: None,
             server_seal_hmac: String::new(),
         });
         let seal = self.compute_cost_table_seal_hmac(&table)?;
