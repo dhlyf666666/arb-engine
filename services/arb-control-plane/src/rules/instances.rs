@@ -48,6 +48,39 @@ pub enum PauseNewOrdersCause {
     ReconciliationDriftFreeze,
 }
 
+/// K 线指标信号策略附加档案（挂接在统一 `StrategyInstance` 与 `InstanceLiveMonitorView` 上，保持 25 大套利原型集合不变）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KlineInstanceProfile {
+    pub family: String,
+    pub family_label_zh: String,
+    pub family_label_en: String,
+    pub timeframe: String,
+    pub venue: ExchangeId,
+    /// `"paper"` 或 `"live"`。
+    pub execution_mode: String,
+    pub gate_tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    pub param_summary_zh: String,
+    pub latest_indicator_summary: String,
+    pub equity_usd: Decimal,
+    pub net_pnl_usd: Decimal,
+    pub fees_paid_usd: Decimal,
+    pub funding_net_usd: Decimal,
+    pub current_drawdown_pct: Decimal,
+    pub max_drawdown_circuit_breaker_pct: Decimal,
+    pub circuit_broken: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_break_reason: Option<String>,
+    pub ambiguous_quarantined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_live_error: Option<String>,
+    pub ledger_trades_count: u64,
+    pub open_positions_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<arb_strategy::screening_lab::KlineStrategyCandidate>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyInstance {
     pub instance_id: String,
@@ -135,6 +168,9 @@ pub struct StrategyInstance {
     /// T4 已绑定校准模型的到期时间戳（UTC 毫秒，到期后自动阻断新开仓）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_expires_at_ms: Option<i64>,
+    /// K 线信号策略专用附加档案（套利与微观量化策略为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_profile: Option<KlineInstanceProfile>,
 }
 
 impl Default for StrategyInstance {
@@ -180,6 +216,7 @@ impl Default for StrategyInstance {
             approved_cost_model_version: None,
             validation_report_id: None,
             model_expires_at_ms: None,
+            kline_profile: None,
         }
     }
 }
@@ -750,6 +787,9 @@ pub struct InstanceLiveMonitorView {
     pub last_execution_at_ms: Option<i64>,
     pub recent_candidates: Vec<crate::types::ArbitrageOpportunity>,
     pub recent_executions: Vec<crate::types::ExecutionReport>,
+    /// K 线信号策略专用附加档案（套利与微观量化策略为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_profile: Option<KlineInstanceProfile>,
 }
 
 
@@ -1723,6 +1763,7 @@ impl RuleAndInstanceEngine {
             last_execution_at_ms: rt.last_execution_at_ms,
             recent_candidates: rt.recent_candidates.into_iter().collect(),
             recent_executions: rt.recent_executions.into_iter().collect(),
+            kline_profile: inst.kline_profile,
         }
     }
 

@@ -3,6 +3,7 @@
 pub mod feed_client;
 pub mod live_runner;
 pub mod trial_coordinator;
+pub mod unified_projection;
 
 pub use feed_client::PublicKlineFeedClient;
 pub use live_runner::{
@@ -10,3 +11,7 @@ pub use live_runner::{
     KlineLivePortfolioSummary,
 };
 pub use trial_coordinator::KlineTrialCoordinator;
+pub use unified_projection::{
+    build_kline_executions, build_kline_profile, map_family_to_archetype,
+    project_kline_to_instance, project_kline_to_monitor_view, resolve_kline_stage, KLINE_NODE_ID,
+};

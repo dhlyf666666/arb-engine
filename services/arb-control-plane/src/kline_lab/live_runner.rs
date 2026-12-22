@@ -267,6 +267,10 @@ pub async fn step_live_ledger_on_tick(
                 return true;
             }
         }
+        if ledger.pause_new_orders {
+            ledger.recompute_equity_and_drawdown();
+            return true;
+        }
         let side = if decision.entry_dir > 0 { Side::Buy } else { Side::Sell };
         let notional = (ledger.equity_usd * decision.leverage_frac).max(Decimal::ZERO);
         let raw_qty = if exec_px > Decimal::ZERO { notional / exec_px } else { Decimal::ZERO };
@@ -328,9 +332,28 @@ pub async fn flatten_all_live_positions(
     now_ms: i64,
     reason: &str,
 ) -> usize {
+    flatten_live_positions_scoped(ledger, deps, live_prices, None, now_ms, reason).await
+}
+
+/// 按可选币对范围向交易所发送 `reduceOnly` 市价平仓指令（`symbol_filter = None` 表示全平）。
+pub async fn flatten_live_positions_scoped(
+    ledger: &mut KlineTrialLedgerState,
+    deps: &KlineLiveExecutionDeps,
+    live_prices: &HashMap<String, Decimal>,
+    symbol_filter: Option<&str>,
+    now_ms: i64,
+    reason: &str,
+) -> usize {
     let mut keep = Vec::new();
     let mut closed = 0usize;
+    let target_upper = symbol_filter.map(|s| s.trim().to_uppercase());
     for pos in std::mem::take(&mut ledger.positions) {
+        if let Some(ref target) = target_upper {
+            if pos.symbol.trim().to_uppercase() != *target {
+                keep.push(pos);
+                continue;
+            }
+        }
         let ref_px = live_prices.get(&pos.symbol).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(pos.last_price);
         let close_side = if pos.direction > 0 { Side::Sell } else { Side::Buy };
         match execute_live_perp_order(

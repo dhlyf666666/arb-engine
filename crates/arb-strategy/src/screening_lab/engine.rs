@@ -384,7 +384,9 @@ impl KlineScreeningEngine {
             if cur_dir != 0 {
                 Self::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "策略反手平仓");
             }
-            open_trial_virtual_position(ledger, &sym, exec_px, &decision, (ctx.now_ms, close_ts));
+            if !ledger.pause_new_orders {
+                open_trial_virtual_position(ledger, &sym, exec_px, &decision, (ctx.now_ms, close_ts));
+            }
         }
         Self::refresh_trial_mtm(ledger, ctx.live_prices, ctx.now_ms);
     }
@@ -1026,7 +1028,7 @@ fn step_pair_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &ForwardTria
     }
     ledger.last_evaluated_bar_close_ms = latest_ts;
     KlineScreeningEngine::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "定期强弱调仓");
-    if ledger.equity_usd * side_weight < dec!(10) { return; }
+    if ledger.pause_new_orders || ledger.equity_usd * side_weight < dec!(10) { return; }
     for (idx, dir) in [(0usize, 1i8), (scored.len() - 1, -1i8)] {
         let sym = &scored[idx].0;
         let px = ctx.live_prices.get(sym).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(scored[idx].3);
@@ -1059,6 +1061,9 @@ fn step_rotation_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &Forward
         return;
     }
     KlineScreeningEngine::force_flatten_trial(ledger, ctx.live_prices, ctx.now_ms, "多币种动态轮动调仓");
+    if ledger.pause_new_orders {
+        return;
+    }
     if let Some(sym) = target_sym {
         let px = ctx.live_prices.get(&sym).copied().filter(|p| *p > Decimal::ZERO).unwrap_or(scored[0].3);
         let mut dec = BarSignalDecision::flat(String::new());

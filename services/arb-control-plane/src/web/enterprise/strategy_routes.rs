@@ -146,7 +146,7 @@ pub async fn list_instances(
     }
     Json(json!({
         "ok": true,
-        "instances": engine.rule_engine.list_instances(),
+        "instances": engine.unified_instances(),
         "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
         "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "presets": RuleAndInstanceEngine::preset_templates(),
@@ -165,6 +165,55 @@ pub async fn upsert_instance(
         Err(err) => return err.into_response(),
     };
     let mut inst = req.instance;
+    if engine.kline_trials.has_ledger(&inst.instance_id) {
+        let is_prod = inst.stage == InstanceLifecycleStage::ProductionLive;
+        let max_dd_pct = if inst.max_drawdown_demotion_pct > Decimal::ZERO {
+            Some(inst.max_drawdown_demotion_pct)
+        } else {
+            None
+        };
+        engine.sync_registry_credentials_to_vault();
+        let updated_ledger = match engine.kline_trials.update_ledger_settings(
+            &inst.instance_id,
+            Some(inst.name.clone()),
+            inst.allocated_capital_usd,
+            max_dd_pct,
+            is_prod,
+            inst.enabled,
+        ) {
+            Ok(l) => l,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        engine.publish_rcu_snapshot();
+        engine.audit_store.record(
+            sess.username,
+            "instances",
+            "upsert_kline_instance",
+            format!(
+                "Updated kline strategy '{}' (capital={}, prod={}, enabled={})",
+                updated_ledger.strategy_id,
+                updated_ledger.initial_capital_usd,
+                updated_ledger.is_production_stage,
+                updated_ledger.enabled
+            ),
+            engine.config_mgr.version(),
+        );
+        return Json(json!({
+            "ok": true,
+            "instance": crate::kline_lab::project_kline_to_instance(&updated_ledger),
+            "instances": engine.unified_instances(),
+            "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
+            "account_pool_usage": engine.fleet.account_pool_usage(&engine),
+            "subscriptions": engine.sub_governor.snapshot(),
+        }))
+        .into_response();
+    }
     let expected_ver = req.expected_version.or(q.expected_version);
     let ceiling = engine.risk_engine.master_ceiling();
     if !sess.role.can_edit_risk_ceilings() {
@@ -255,7 +304,7 @@ pub async fn upsert_instance(
     Json(json!({
         "ok": true,
         "instance": saved,
-        "instances": engine.rule_engine.list_instances(),
+        "instances": engine.unified_instances(),
         "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
         "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "subscriptions": engine.sub_governor.snapshot(),
@@ -272,6 +321,30 @@ pub async fn delete_instance(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.kline_trials.has_ledger(&instance_id) {
+        return match engine.kline_trials.delete_ledger(&instance_id) {
+            Ok(deleted) => {
+                engine.publish_rcu_snapshot();
+                engine.audit_store.record(
+                    sess.username,
+                    "instances",
+                    "delete_kline_instance",
+                    format!("Deleted kline strategy instance '{}'", instance_id),
+                    engine.config_mgr.version(),
+                );
+                Json(json!({
+                    "ok": deleted,
+                    "instances": engine.unified_instances(),
+                }))
+                .into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let deleted = engine.rule_engine.delete_instance(&instance_id);
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
@@ -284,7 +357,7 @@ pub async fn delete_instance(
     );
     Json(json!({
         "ok": deleted,
-        "instances": engine.rule_engine.list_instances()
+        "instances": engine.unified_instances()
     }))
     .into_response()
 }
@@ -294,7 +367,9 @@ fn assemble_instance_detail_response(
     engine: &ArbitrageEngine,
     instance_id: &str,
 ) -> Option<serde_json::Value> {
-    let inst = engine.rule_engine.get_instance(instance_id)?;
+    let Some(inst) = engine.rule_engine.get_instance(instance_id) else {
+        return engine.assemble_kline_instance_detail_response(instance_id);
+    };
     let fleet_snap = engine.fleet.snapshot(engine);
     let pool_conflicts = engine.fleet.strategy_pool_conflicts(engine);
     let mut detail = engine.rule_engine.get_instance_monitor_view(
@@ -307,7 +382,7 @@ fn assemble_instance_detail_response(
     Some(json!({
         "ok": true,
         "instance": inst,
-        "instances": engine.rule_engine.list_instances(),
+        "instances": engine.unified_instances(),
         "pool_conflicts": pool_conflicts,
         "account_pool_usage": engine.fleet.account_pool_usage(engine),
         "detail": detail,
@@ -360,6 +435,57 @@ pub async fn toggle_instance_enabled(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.kline_trials.has_ledger(&instance_id) {
+        let mut close_report = None;
+        if !req.enabled && req.auto_close_positions {
+            match engine.kline_trials.close_ledger_positions_scoped(&instance_id, None).await {
+                Ok((after_close, closed)) => {
+                    let verified_flat = after_close.positions.is_empty();
+                    close_report = Some(json!({
+                        "delegated_to_worker": false,
+                        "verified_flat": verified_flat,
+                        "strategy_stopped": verified_flat,
+                        "total_closed": closed,
+                        "errors": if verified_flat { Vec::<String>::new() } else { vec!["仍有未平仓头寸".to_string()] },
+                    }));
+                }
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        let updated = match engine.kline_trials.toggle_trial(&instance_id, req.enabled, false, false) {
+            Ok(l) => l,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        engine.publish_rcu_snapshot();
+        engine.audit_store.record(
+            sess.username,
+            "instances",
+            if req.enabled { "start_kline_instance" } else { "stop_kline_instance" },
+            format!("Toggled kline strategy '{}' (enabled={})", instance_id, updated.enabled),
+            engine.config_mgr.version(),
+        );
+        let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+            .unwrap_or_else(|| json!({ "ok": true }));
+        resp["close_report"] = json!(close_report);
+        resp["message"] = json!(format!(
+            "{}: {}",
+            if updated.enabled { "已启动策略" } else { "已停止策略" },
+            updated.display_name()
+        ));
+        return Json(resp).into_response();
+    }
     let Some(inst) = engine.rule_engine.get_instance(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -481,6 +607,35 @@ pub async fn set_instance_pause_new_orders_api(
             Err(err) => return err.into_response(),
         }
     };
+    if engine.kline_trials.has_ledger(&instance_id) {
+        let updated = match engine.kline_trials.set_pause_new_orders(&instance_id, req.pause_new_orders) {
+            Ok(l) => l,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        engine.publish_rcu_snapshot();
+        let action_desc = if req.pause_new_orders {
+            "已开启暂停新单（只平不开收敛）"
+        } else {
+            "已恢复接收收盘信号开仓"
+        };
+        engine.audit_store.record(
+            sess.username,
+            "instances",
+            if req.pause_new_orders { "pause_kline_new_orders" } else { "resume_kline_new_orders" },
+            format!("{} '{}'", action_desc, instance_id),
+            engine.config_mgr.version(),
+        );
+        let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+            .unwrap_or_else(|| json!({ "ok": true }));
+        resp["message"] = json!(format!("{}: {}", action_desc, updated.display_name()));
+        return Json(resp).into_response();
+    }
     let Some(updated) = engine
         .rule_engine
         .set_instance_pause_new_orders(&instance_id, req.pause_new_orders)
@@ -536,6 +691,66 @@ pub async fn close_instance_positions(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.kline_trials.has_ledger(&instance_id) {
+        let (after_close, closed_count) = match engine
+            .kline_trials
+            .close_ledger_positions_scoped(&instance_id, req.symbol.as_deref())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        let remaining_open = after_close.positions.len();
+        let verified_flat = remaining_open == 0;
+        let mut strategy_stopped = !after_close.enabled;
+        if req.also_stop_strategy && verified_flat {
+            if engine
+                .kline_trials
+                .toggle_trial(&instance_id, false, false, false)
+                .is_ok()
+            {
+                strategy_stopped = true;
+            }
+        }
+        let errors: Vec<String> = if verified_flat {
+            Vec::new()
+        } else {
+            after_close
+                .last_live_error
+                .clone()
+                .into_iter()
+                .chain(std::iter::once(format!("仍有 {remaining_open} 笔未平仓头寸")))
+                .collect()
+        };
+        engine.publish_rcu_snapshot();
+        let report = json!({
+            "delegated_to_worker": false,
+            "verified_flat": verified_flat,
+            "strategy_stopped": strategy_stopped,
+            "remaining_open_positions": remaining_open,
+            "remaining_open_orders": 0,
+            "canceled_orders_count": 0,
+            "total_closed": closed_count,
+            "errors": errors,
+        });
+        engine.audit_store.record(
+            sess.username,
+            "positions",
+            "close_kline_instance_positions",
+            format!("Kline instance '{}' close positions (stop={}, verified_flat={}, closed={})", instance_id, req.also_stop_strategy, verified_flat, closed_count),
+            engine.config_mgr.version(),
+        );
+        let mut resp = assemble_instance_detail_response(&engine, &instance_id)
+            .unwrap_or_else(|| json!({ "ok": true }));
+        resp["close_report"] = report;
+        return Json(resp).into_response();
+    }
     let Some(inst) = engine.rule_engine.get_instance(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -859,7 +1074,7 @@ pub async fn instantiate_preset(
     Json(json!({
         "ok": true,
         "instance": saved,
-        "instances": engine.rule_engine.list_instances(),
+        "instances": engine.unified_instances(),
         "pool_conflicts": engine.fleet.strategy_pool_conflicts(&engine),
         "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "subscriptions": engine.sub_governor.snapshot(),

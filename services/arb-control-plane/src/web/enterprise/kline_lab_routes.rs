@@ -112,6 +112,7 @@ pub async fn seed_and_sync_kline_trials_api(
     let seeded = engine.kline_trials.ensure_verified_24_seeded();
     match engine.kline_trials.sync_binance_once().await {
         Ok(summary) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_lab",
@@ -147,6 +148,7 @@ pub async fn promote_kline_candidate_api(
     };
     match engine.kline_trials.promote_candidate(req.candidate, &req.gate_tier) {
         Ok(ledger) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_lab",
@@ -182,6 +184,7 @@ pub async fn toggle_kline_trial_api(
         req.clear_ambiguous_quarantine,
     ) {
         Ok(ledger) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_lab",
@@ -217,6 +220,7 @@ pub async fn close_kline_trial_api(
     };
     match engine.kline_trials.close_ledger_positions(&strategy_id).await {
         Ok(ledger) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_lab",
@@ -247,6 +251,7 @@ pub async fn deploy_kline_live_api(
     engine.sync_registry_credentials_to_vault();
     match engine.kline_trials.deploy_live_candidate(req) {
         Ok(ledger) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_live",
@@ -279,6 +284,7 @@ pub async fn delete_kline_live_api(
     };
     match engine.kline_trials.delete_live_ledger(&strategy_id) {
         Ok(()) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "kline_live",

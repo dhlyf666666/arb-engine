@@ -531,6 +531,7 @@ impl ArbitrageEngine {
         engine.restore_risk_governance_state();
         engine.sync_registry_credentials_to_vault();
         engine.sync_account_fees_to_runtime_and_workers();
+        engine.kline_trials.attach_rcu_dirty_flag(engine.rcu_dirty.clone());
         engine.kline_trials.attach_live_deps(crate::kline_lab::KlineLiveExecutionDeps {
             live_executor: kline_live_executor,
             credential_vault: engine.credential_vault.clone(),
@@ -539,7 +540,9 @@ impl ArbitrageEngine {
             catalog: engine.catalog.clone(),
             audit_store: engine.audit_store.clone(),
         });
-        let _ = engine.kline_trials.ensure_verified_24_seeded();
+        if engine.kline_trials.list_all_ledgers().is_empty() {
+            let _ = engine.kline_trials.ensure_verified_24_seeded();
+        }
         let _ = engine.reconcile_subscriptions();
         engine
     }
@@ -2166,6 +2169,11 @@ impl ArbitrageEngine {
         let mut capped_opps = tel.recent_opportunities;
         capped_opps.truncate(WS_SNAPSHOT_OPPORTUNITIES_CAP);
         let mut capped_execs = tel.recent_executions;
+        capped_execs.extend(
+            self.kline_trials
+                .collect_live_execution_reports(WS_SNAPSHOT_EXECUTIONS_CAP),
+        );
+        capped_execs.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
         capped_execs.truncate(WS_SNAPSHOT_EXECUTIONS_CAP);
         let mut capped_pnl_curve = tel.pnl_curve;
         if capped_pnl_curve.len() > WS_SNAPSHOT_PNL_CURVE_CAP {
@@ -2175,16 +2183,7 @@ impl ArbitrageEngine {
 
         let fleet_snap = self.fleet.snapshot(self);
         let (pool_conflicts, account_pool_usage) = self.fleet.pool_conflicts_and_account_usage(self);
-        let mut live_strategies =
-            self.rule_engine
-                .build_live_monitor_views(&self.account_registry, &fleet_snap, true);
-        for lv in &mut live_strategies {
-            if let Some(inst) = self.rule_engine.get_instance(&lv.instance_id) {
-                self.enrich_instance_monitor_view(&inst, lv, &pool_conflicts);
-            } else {
-                self.enrich_instance_live_status(lv, &pool_conflicts);
-            }
-        }
+        let live_strategies = self.unified_live_monitor_views(&fleet_snap, &pool_conflicts, true);
 
         DashboardStatePayload {
             stats,
@@ -2204,7 +2203,7 @@ impl ArbitrageEngine {
             pnl_curve: capped_pnl_curve,
             accounts: self.account_registry.list(),
             rules: self.rule_engine.list_rules(),
-            instances: self.rule_engine.list_instances(),
+            instances: self.unified_instances(),
             live_strategies,
             exchange_ledger: self.exchange_ledger.snapshot(
                 crate::execution::exchange_ledger::WS_LEDGER_ORDERS_CAP,

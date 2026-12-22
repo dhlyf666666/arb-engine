@@ -922,6 +922,15 @@ pub struct KlineTrialLedgerState {
     pub last_live_error: Option<String>,
     #[serde(default)]
     pub recent_live_orders: Vec<KlineLiveOrderRecord>,
+    /// 用户自定义策略显示名（为空时按标题与执行模式自动派生）。
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    /// 只平不开收敛模式开关：开启后拒绝新开仓信号，但继续执行止盈/止损/信号平仓与回撤熔断。
+    #[serde(default)]
+    pub pause_new_orders: bool,
+    /// 实盘阶段标记（`false` = 金丝雀 `canary_live`，`true` = 正式实盘 `production_live`）。
+    #[serde(default)]
+    pub is_production_stage: bool,
     pub enabled: bool,
     pub circuit_broken: bool,
     pub circuit_break_reason: Option<String>,
@@ -973,6 +982,9 @@ impl KlineTrialLedgerState {
             ambiguous_quarantined: false,
             last_live_error: None,
             recent_live_orders: Vec::new(),
+            custom_name: None,
+            pause_new_orders: false,
+            is_production_stage: false,
             enabled: true,
             circuit_broken: false,
             circuit_break_reason: None,
@@ -1032,6 +1044,9 @@ impl KlineTrialLedgerState {
             ambiguous_quarantined: false,
             last_live_error: None,
             recent_live_orders: Vec::new(),
+            custom_name: None,
+            pause_new_orders: false,
+            is_production_stage: cap > dec!(250),
             enabled,
             circuit_broken: false,
             circuit_break_reason: None,
@@ -1058,6 +1073,24 @@ impl KlineTrialLedgerState {
             recent_trades: Vec::new(),
             param_summary_zh,
             candidate,
+        }
+    }
+
+    /// 返回扣除显式手续费与资金费率后的净已实现盈亏（保留 4 位小数）。
+    pub fn net_realized_pnl_usd(&self) -> Decimal {
+        (self.realized_pnl_usd - self.fees_paid_usd + self.funding_net_usd).round_dp(4)
+    }
+
+    /// 返回面向策略列表与运行看板的统一展示名称。
+    pub fn display_name(&self) -> String {
+        if let Some(custom) = self.custom_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return custom.to_string();
+        }
+        match self.execution_mode {
+            KlineExecutionMode::Live => {
+                format!("{} [实盘 · {}]", self.title_zh, self.venue.as_str().to_uppercase())
+            }
+            KlineExecutionMode::Paper => format!("{} [模拟试跑]", self.title_zh),
         }
     }
 

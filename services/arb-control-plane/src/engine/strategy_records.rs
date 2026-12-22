@@ -501,6 +501,7 @@ impl ArbitrageEngine {
             g.trades_filled
                 .wrapping_add(g.trades_rolled_back)
                 .wrapping_add(g.opportunities_detected)
+                .wrapping_add(self.kline_trials.revision())
         };
         if let Some(cached) = self.strategy_records_cache.read().as_ref() {
             if now_ms.saturating_sub(cached.cached_at_ms) < STRATEGY_RECORDS_CACHE_TTL_MS
@@ -524,11 +525,13 @@ impl ArbitrageEngine {
     }
 
     fn build_strategy_records_uncached(&self, limit: usize) -> Value {
-        let views = self.rule_engine.build_live_monitor_views(
+        let mut views = self.rule_engine.build_live_monitor_views(
             &self.account_registry,
             &self.fleet.snapshot(self),
             false,
         );
+        let risk_snap = self.risk_engine.status_snapshot_with_store(Some(&self.store));
+        views.extend(self.kline_trials.project_live_monitor_views(&risk_snap, false));
         let (mut executions, _) = self.record_activity(&views);
         if executions.len() > limit {
             executions.truncate(limit);
@@ -536,8 +539,17 @@ impl ArbitrageEngine {
         let ledger = self.exchange_ledger.snapshot(limit, limit);
         let (disambiguated_owners, market_fills) =
             self.build_attributed_owners_and_fills(&ledger, &views);
+        let existing_order_ids: HashSet<String> = ledger
+            .orders
+            .iter()
+            .map(|o| o.order_id.clone())
+            .chain(ledger.trades.iter().map(|t| t.order_id.clone()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        let (k_pos, k_hist, k_ord, k_tr) =
+            self.kline_trials.collect_records_supplement(&existing_order_ids, limit);
         let strategies: Vec<_> = views.into_iter().map(strategy_activity).collect();
-        let positions: Vec<_> = ledger
+        let mut positions: Vec<_> = ledger
             .positions
             .iter()
             .take(limit)
@@ -552,7 +564,8 @@ impl ArbitrageEngine {
                 ledger_record(json!(p), owner.as_ref())
             })
             .collect();
-        let history: Vec<_> = ledger
+        positions.extend(k_pos);
+        let mut history: Vec<_> = ledger
             .closed_positions
             .iter()
             .take(limit)
@@ -569,7 +582,10 @@ impl ArbitrageEngine {
                 ledger_record(json!(p), owner.as_ref())
             })
             .collect();
-        let (orders, trades) = order_records(&ledger, disambiguated_owners);
+        history.extend(k_hist);
+        let (mut orders, mut trades) = order_records(&ledger, disambiguated_owners);
+        orders.extend(k_ord);
+        trades.extend(k_tr);
         let hedges: Vec<_> = self
             .position_mgr
             .all_positions()

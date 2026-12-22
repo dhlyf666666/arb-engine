@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use arb_strategy::screening_lab::{
 
 use super::feed_client::PublicKlineFeedClient;
 use super::live_runner::{
-    flatten_all_live_positions, list_eligible_accounts as build_eligible_accounts,
+    flatten_live_positions_scoped, list_eligible_accounts as build_eligible_accounts,
     step_live_ledger_on_tick, validate_live_account_and_exclusivity, DeployKlineLiveInput,
     KlineEligibleAccountView, KlineLiveExecutionDeps, KlineLivePortfolioSummary,
 };
@@ -63,6 +63,8 @@ pub struct KlineTrialCoordinator {
     last_live_prices: Arc<RwLock<HashMap<String, Decimal>>>,
     last_persisted_ms: Arc<RwLock<HashMap<String, i64>>>,
     live_deps: Arc<RwLock<Option<KlineLiveExecutionDeps>>>,
+    revision: Arc<AtomicU64>,
+    rcu_dirty: Arc<RwLock<Option<Arc<AtomicBool>>>>,
 }
 
 impl KlineTrialCoordinator {
@@ -84,7 +86,54 @@ impl KlineTrialCoordinator {
             last_live_prices: Arc::new(RwLock::new(HashMap::new())),
             last_persisted_ms: Arc::new(RwLock::new(HashMap::new())),
             live_deps: Arc::new(RwLock::new(None)),
+            revision: Arc::new(AtomicU64::new(1)),
+            rcu_dirty: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// 绑定控制面 RCU 脏标记，在 K 线账本发生状态变更时自动触发快照合并刷新。
+    pub fn attach_rcu_dirty_flag(&self, dirty: Arc<AtomicBool>) {
+        *self.rcu_dirty.write() = Some(dirty);
+    }
+
+    /// 递增账本修订号并通知 RCU 快照置脏。
+    pub fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        if let Some(flag) = self.rcu_dirty.read().as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// 返回当前 K 线账本单调修订号（供明细缓存键校验）。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// 判断指定 `strategy_id` 是否归属于 K 线信号账本。
+    pub fn has_ledger(&self, strategy_id: &str) -> bool {
+        self.ledgers.read().contains_key(strategy_id)
+    }
+
+    /// 查询单个 K 线信号账本快照。
+    pub fn get_ledger(&self, strategy_id: &str) -> Option<KlineTrialLedgerState> {
+        self.ledgers.read().get(strategy_id).cloned()
+    }
+
+    /// 列出全部 K 线信号账本（实盘优先按部署时间倒序，其次模拟试跑按过关等级排序）。
+    pub fn list_all_ledgers(&self) -> Vec<KlineTrialLedgerState> {
+        let mut live = Vec::new();
+        let mut paper = Vec::new();
+        for l in self.ledgers.read().values() {
+            if l.execution_mode == KlineExecutionMode::Live {
+                live.push(l.clone());
+            } else {
+                paper.push(l.clone());
+            }
+        }
+        live.sort_by(|a, b| b.deployed_at_ms.cmp(&a.deployed_at_ms).then_with(|| a.strategy_id.cmp(&b.strategy_id)));
+        paper.sort_by(|a, b| tier_rank(&a.gate_tier).cmp(&tier_rank(&b.gate_tier)).then_with(|| a.strategy_id.cmp(&b.strategy_id)));
+        live.extend(paper);
+        live
     }
 
     /// 注入实盘下单执行依赖（`LiveRestExecutor`、`CredentialVault`、`AccountRegistry` 等）。
@@ -130,9 +179,12 @@ impl KlineTrialCoordinator {
     pub fn spawn_binance_trial_supervisor(&self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
-            let seeded = this.ensure_verified_24_seeded();
-            if seeded > 0 {
-                info!(seeded_count = seeded, "已幂等播种 24 组 Binance 100U 前向模拟试跑策略至数据库");
+            if this.ledgers.read().is_empty() {
+                let seeded = this.ensure_verified_24_seeded();
+                if seeded > 0 {
+                    this.bump_revision();
+                    info!(seeded_count = seeded, "数据库为空，已自动播种 24 组 Binance 100U 前向模拟试跑策略");
+                }
             }
             if let Err(err) = this.sync_binance_once().await {
                 warn!(error = %err, "启动期首次 Binance K线模拟试跑同步异常");
@@ -301,6 +353,7 @@ impl KlineTrialCoordinator {
         let summary = self.portfolio_summary();
         if !dirty_batch.is_empty() {
             let _ = self.db.upsert_kline_trial_ledgers_batch(&dirty_batch);
+            self.bump_revision();
             info!(
                 total = summary.total_strategies,
                 active = summary.active_count,
@@ -350,6 +403,7 @@ impl KlineTrialCoordinator {
         let ledger = KlineTrialLedgerState::new_paper_ledger(candidate, gate_tier, ExchangeId::Binance, now_ms);
         self.ledgers.write().insert(ledger.strategy_id.clone(), ledger.clone());
         self.db.upsert_kline_trial_ledger(&ledger)?;
+        self.bump_revision();
         Ok(ledger)
     }
 
@@ -396,10 +450,28 @@ impl KlineTrialCoordinator {
             ledger
         };
         self.db.upsert_kline_trial_ledger(&ledger)?;
+        self.bump_revision();
         Ok(ledger)
     }
 
-    /// 移除指定已空仓的实盘 K 线策略账本（模拟试跑账本不允许删除）。
+    /// 移除指定 K 线策略账本（实盘策略须确认空仓后才能删除；模拟试跑策略可直接删除）。
+    pub fn delete_ledger(&self, strategy_id: &str) -> Result<bool> {
+        {
+            let mut guard = self.ledgers.write();
+            let Some(ledger) = guard.get(strategy_id) else {
+                return Ok(false);
+            };
+            if ledger.execution_mode == KlineExecutionMode::Live && !ledger.positions.is_empty() {
+                bail!("该实盘策略仍有未平仓头寸，请先执行实盘平仓后再移除");
+            }
+            guard.remove(strategy_id);
+        }
+        let _ = self.db.delete_kline_trial_ledger(strategy_id)?;
+        self.bump_revision();
+        Ok(true)
+    }
+
+    /// 移除指定已空仓的实盘 K 线策略账本（模拟试跑账本不允许通过此旧入口删除）。
     pub fn delete_live_ledger(&self, strategy_id: &str) -> Result<()> {
         {
             let mut guard = self.ledgers.write();
@@ -415,7 +487,93 @@ impl KlineTrialCoordinator {
             guard.remove(strategy_id);
         }
         let _ = self.db.delete_kline_trial_ledger(strategy_id)?;
+        self.bump_revision();
         Ok(())
+    }
+
+    /// 切换指定 K 线策略的「只平不开收敛模式」。
+    pub fn set_pause_new_orders(&self, strategy_id: &str, pause: bool) -> Result<KlineTrialLedgerState> {
+        let updated = {
+            let mut guard = self.ledgers.write();
+            let ledger = guard
+                .get_mut(strategy_id)
+                .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
+            ledger.pause_new_orders = pause;
+            ledger.clone()
+        };
+        self.db.upsert_kline_trial_ledger(&updated)?;
+        self.bump_revision();
+        Ok(updated)
+    }
+
+    /// 编辑既有 K 线策略的名称、分配本金、回撤熔断百分比、阶段与启停状态（本金变动同步平移权益高水位）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ledger_settings(
+        &self,
+        strategy_id: &str,
+        custom_name: Option<String>,
+        allocated_capital_usd: Decimal,
+        max_drawdown_pct: Option<Decimal>,
+        is_production_stage: bool,
+        enabled: bool,
+    ) -> Result<KlineTrialLedgerState> {
+        let deps_opt = self.live_deps.read().clone();
+        let updated = {
+            let mut guard = self.ledgers.write();
+            let existing = guard
+                .get(strategy_id)
+                .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?
+                .clone();
+            if enabled && existing.execution_mode == KlineExecutionMode::Live {
+                let deps = deps_opt.ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
+                let acc_id = existing
+                    .account_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("实盘策略未绑定账户"))?;
+                validate_live_account_and_exclusivity(
+                    &deps.account_registry,
+                    &guard,
+                    acc_id,
+                    &existing.symbols,
+                    Some(strategy_id),
+                    allocated_capital_usd.max(Decimal::from(20)),
+                )?;
+            }
+            let ledger = guard.get_mut(strategy_id).unwrap();
+            if let Some(name) = custom_name {
+                let trimmed = name.trim();
+                ledger.custom_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            let next_cap = allocated_capital_usd.max(Decimal::from(10)).round_dp(4);
+            let delta = next_cap - ledger.initial_capital_usd;
+            if delta != Decimal::ZERO {
+                ledger.initial_capital_usd = next_cap;
+                ledger.peak_equity_usd = (ledger.peak_equity_usd + delta).max(Decimal::ZERO);
+            }
+            if let Some(dd) = max_drawdown_pct {
+                if dd > Decimal::ZERO {
+                    ledger.max_drawdown_circuit_breaker_pct = dd.clamp(Decimal::from(1), Decimal::from(80));
+                }
+            }
+            if ledger.execution_mode == KlineExecutionMode::Live {
+                ledger.is_production_stage = is_production_stage;
+            }
+            if enabled && ledger.ambiguous_quarantined {
+                bail!("策略处于未知单隔离态，请先核对交易所仓位并解除隔离");
+            }
+            if enabled && ledger.circuit_broken {
+                bail!("策略处于回撤熔断态，请先重置熔断锁后再启用");
+            }
+            ledger.enabled = enabled;
+            if !enabled {
+                ledger.pause_new_orders = false;
+            }
+            ledger.recompute_equity_and_drawdown();
+            ledger.clone()
+        };
+        self.db.upsert_kline_trial_ledger(&updated)?;
+        self.bump_revision();
+        Ok(updated)
     }
 
     /// 启停指定试跑或实盘策略，支持显式重置回撤熔断锁与未知单隔离态。
@@ -470,11 +628,22 @@ impl KlineTrialCoordinator {
             ledger.clone()
         };
         self.db.upsert_kline_trial_ledger(&updated)?;
+        self.bump_revision();
         Ok(updated)
     }
 
     /// 立即平掉指定策略持仓（模拟策略执行虚拟平仓，实盘策略向交易所发送真实 `reduceOnly` 市价平仓）。
     pub async fn close_ledger_positions(&self, strategy_id: &str) -> Result<KlineTrialLedgerState> {
+        let (updated, _) = self.close_ledger_positions_scoped(strategy_id, None).await?;
+        Ok(updated)
+    }
+
+    /// 按可选币对范围立即平掉指定 K 线策略持仓，返回更新后的账本与实际平掉的腿数。
+    pub async fn close_ledger_positions_scoped(
+        &self,
+        strategy_id: &str,
+        symbol: Option<&str>,
+    ) -> Result<(KlineTrialLedgerState, usize)> {
         let prices = self.last_live_prices.read().clone();
         let now_ms = Utc::now().timestamp_millis();
         let snapshot = self
@@ -483,26 +652,48 @@ impl KlineTrialCoordinator {
             .get(strategy_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
-        let updated = if snapshot.execution_mode == KlineExecutionMode::Live {
+        let (updated, closed_count) = if snapshot.execution_mode == KlineExecutionMode::Live {
             let deps = self
                 .live_deps
                 .read()
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("实盘执行引擎未挂载"))?;
             let mut ledger = snapshot;
-            flatten_all_live_positions(&mut ledger, &deps, &prices, now_ms, "管理员手动实盘平仓").await;
+            let closed = flatten_live_positions_scoped(&mut ledger, &deps, &prices, symbol, now_ms, "管理员手动实盘平仓").await;
             self.ledgers.write().insert(strategy_id.to_string(), ledger.clone());
-            ledger
+            (ledger, closed)
         } else {
             let mut guard = self.ledgers.write();
             let ledger = guard
                 .get_mut(strategy_id)
                 .ok_or_else(|| anyhow::anyhow!("strategy trial '{}' not found", strategy_id))?;
-            KlineScreeningEngine::force_flatten_trial(ledger, &prices, now_ms, "管理员手动平仓");
-            ledger.clone()
+            let before = ledger.positions.len();
+            if let Some(sym) = symbol.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) {
+                let target_positions: Vec<_> = ledger
+                    .positions
+                    .iter()
+                    .filter(|p| p.symbol.trim().to_uppercase() == sym)
+                    .cloned()
+                    .collect();
+                let mut rest: Vec<_> = ledger
+                    .positions
+                    .iter()
+                    .filter(|p| p.symbol.trim().to_uppercase() != sym)
+                    .cloned()
+                    .collect();
+                ledger.positions = target_positions;
+                KlineScreeningEngine::force_flatten_trial(ledger, &prices, now_ms, "管理员手动平仓");
+                ledger.positions.append(&mut rest);
+                ledger.recompute_equity_and_drawdown();
+            } else {
+                KlineScreeningEngine::force_flatten_trial(ledger, &prices, now_ms, "管理员手动平仓");
+            }
+            let closed = before.saturating_sub(ledger.positions.len());
+            (ledger.clone(), closed)
         };
         self.db.upsert_kline_trial_ledger(&updated)?;
-        Ok(updated)
+        self.bump_revision();
+        Ok((updated, closed_count))
     }
 
     /// 列出全部模拟试跑账本（优先 6 关全过 -> 过前 5 关 -> 其他，按 `strategy_id` 稳定排序）。

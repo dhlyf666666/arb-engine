@@ -17,8 +17,8 @@ use crate::positions::{HedgedPosition, InventorySkewReport};
 use crate::quant::FeatureStoreStatusSnapshot;
 use crate::risk::RiskStatusSnapshot;
 use crate::rules::{
-    InstanceLifecycleStage, InstanceLiveMonitorView, LossProtectionAction, StrategyArchetype,
-    StrategyInstance,
+    InstanceLifecycleStage, InstanceLiveMonitorView, KlineInstanceProfile, LossProtectionAction,
+    StrategyArchetype, StrategyInstance,
 };
 use crate::subscription::{DepthTier, SubscriptionPlanSnapshot};
 use crate::treasury::TreasurySnapshot;
@@ -55,12 +55,33 @@ pub struct DeskPublicStrategyInstance {
     pub target_leverage: Decimal,
     pub pause_new_orders: bool,
     pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_profile: Option<KlineInstanceProfile>,
+}
+
+/// 将含账户标识的 `live::...` K 线实例 ID 单向脱敏，防止 `account_id` 经观测台泄露。
+pub fn scrub_desk_instance_id(instance_id: &str) -> String {
+    if instance_id.starts_with("live::") {
+        arb_types::anonymize_desk_uid("kl", instance_id)
+    } else {
+        instance_id.to_string()
+    }
+}
+
+/// 剥离 K 线附加档案中的账户标签与原始参数快照，供只读观测台安全展示。
+fn scrub_desk_kline_profile(profile: Option<&KlineInstanceProfile>) -> Option<KlineInstanceProfile> {
+    profile.map(|p| {
+        let mut clean = p.clone();
+        clean.account_label = None;
+        clean.candidate = None;
+        clean
+    })
 }
 
 impl From<&StrategyInstance> for DeskPublicStrategyInstance {
     fn from(s: &StrategyInstance) -> Self {
         Self {
-            instance_id: s.instance_id.clone(),
+            instance_id: scrub_desk_instance_id(&s.instance_id),
             name: s.name.clone(),
             archetype: s.archetype,
             stage: s.stage,
@@ -85,6 +106,7 @@ impl From<&StrategyInstance> for DeskPublicStrategyInstance {
             target_leverage: s.effective_target_leverage(),
             pause_new_orders: s.pause_new_orders,
             version: s.version,
+            kline_profile: scrub_desk_kline_profile(s.kline_profile.as_ref()),
         }
     }
 }
@@ -219,6 +241,35 @@ pub fn build_desk_public_read_model_from_snapshot(
     bounded_opps.truncate(120);
     let mut bounded_execs = snap.recent_executions.clone();
     bounded_execs.truncate(120);
+    for ex in &mut bounded_execs {
+        if let Some(ref mut eid) = ex.execution_instance_id {
+            if eid.starts_with("live::") {
+                *eid = scrub_desk_instance_id(eid);
+            }
+        }
+        for leg in ex.leg_results.iter_mut().chain(&mut ex.rollback_results) {
+            if leg.account_id.is_some() {
+                leg.account_id = None;
+            }
+        }
+    }
+    let sanitized_live_strategies: Vec<InstanceLiveMonitorView> = snap
+        .live_strategies
+        .iter()
+        .map(|lv| {
+            let mut clean = lv.clone();
+            clean.instance_id = scrub_desk_instance_id(&clean.instance_id);
+            clean.kline_profile = scrub_desk_kline_profile(clean.kline_profile.as_ref());
+            for ex in &mut clean.recent_executions {
+                if let Some(ref mut eid) = ex.execution_instance_id {
+                    if eid.starts_with("live::") {
+                        *eid = scrub_desk_instance_id(eid);
+                    }
+                }
+            }
+            clean
+        })
+        .collect();
     let mut bounded_pnl = snap.pnl_curve.clone();
     if bounded_pnl.len() > 240 {
         let skip = bounded_pnl.len() - 240;
@@ -244,7 +295,7 @@ pub fn build_desk_public_read_model_from_snapshot(
             .iter()
             .map(DeskPublicStrategyInstance::from)
             .collect(),
-        live_strategies: snap.live_strategies.clone(),
+        live_strategies: sanitized_live_strategies,
         exchange_ledger: DeskPublicExchangeLedger::from(&snap.exchange_ledger),
         subscriptions: snap.subscriptions.clone(),
         waterfall: snap.waterfall.clone(),
