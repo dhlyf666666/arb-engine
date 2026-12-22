@@ -17,9 +17,10 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use arb_strategy::screening_lab::{
-    export_pine_script_v5, generate_full_207_candidate_grid, verified_24_paper_trial_specs,
-    HourlyFundingSample, KlineScreeningEngine, KlineStrategyCandidate, KlineTimeframe,
-    KlineTrialLedgerState, OhlcvCandle, ScreeningLabReport, ScreeningRunConfig,
+    export_pine_script_v5, generate_full_candidate_grid, verified_24_paper_trial_specs,
+    ForwardTrialMarketContext, HourlyFundingSample, KlineScreeningEngine, KlineStrategyCandidate,
+    KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle, ScreeningLabReport,
+    ScreeningRunConfig,
 };
 
 use super::feed_client::PublicKlineFeedClient;
@@ -118,20 +119,24 @@ impl KlineTrialCoordinator {
             if let Err(err) = this.sync_binance_once().await {
                 warn!(error = %err, "启动期首次 Binance K线模拟试跑同步异常");
             }
-            if this.latest_report().is_none() {
+            let needs_screening = this
+                .latest_report()
+                .is_none_or(|rep| rep.family_summaries.len() < LabStrategyFamily::ALL.len());
+            if needs_screening {
                 match this
                     .run_screening_lab(ExchangeId::Binance, 190, ScreeningRunConfig::default())
                     .await
                 {
                     Ok(rep) => {
                         info!(
+                            families = rep.family_summaries.len(),
                             candidates = rep.total_candidates,
                             passed_all_6 = rep.funnel_counts[6],
-                            "启动期首次 13 家族 6 关历史回测筛选报告生成并落库完成"
+                            "启动期全量 36 家族 6 关历史回测筛选报告生成并落库完成"
                         );
                     }
                     Err(err) => {
-                        warn!(error = %err, "启动期首次 13 家族 6 关回测筛选异常");
+                        warn!(error = %err, "启动期 36 家族 6 关回测筛选异常");
                     }
                 }
             }
@@ -153,9 +158,8 @@ impl KlineTrialCoordinator {
     /// 执行一次 Binance `1h`/`4h` 最新已闭合 K 线、资金费率抓取与全部账本的确定性推进。
     pub async fn sync_binance_once(&self) -> Result<KlineTrialPortfolioSummary> {
         let now_ms = Utc::now().timestamp_millis();
-        let mut h1_bars: HashMap<String, Vec<OhlcvCandle>> = HashMap::new();
-        let mut h4_bars: HashMap<String, Vec<OhlcvCandle>> = HashMap::new();
-        let mut funding_map: HashMap<String, Vec<HourlyFundingSample>> = HashMap::new();
+        let mut candles_by_key: HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>> = HashMap::new();
+        let mut funding_by_symbol: HashMap<String, Vec<HourlyFundingSample>> = HashMap::new();
         let mut live_prices: HashMap<String, Decimal> = HashMap::new();
 
         for sym in TRIAL_SYMBOLS {
@@ -175,11 +179,17 @@ impl KlineTrialCoordinator {
             if let Some(px) = p1.or(p4) {
                 live_prices.insert(sym.to_string(), px);
             }
-            h1_bars.insert(sym.to_string(), b1);
-            h4_bars.insert(sym.to_string(), b4);
-            funding_map.insert(sym.to_string(), funds);
+            candles_by_key.insert((sym.to_string(), KlineTimeframe::H1), b1);
+            candles_by_key.insert((sym.to_string(), KlineTimeframe::H4), b4);
+            funding_by_symbol.insert(sym.to_string(), funds);
         }
 
+        let market_ctx = ForwardTrialMarketContext {
+            candles_by_key: &candles_by_key,
+            funding_by_symbol: &funding_by_symbol,
+            live_prices: &live_prices,
+            now_ms,
+        };
         let dirty_batch: Vec<KlineTrialLedgerState> = {
             let mut guard = self.ledgers.write();
             let mut p_guard = self.last_persisted_ms.write();
@@ -191,17 +201,7 @@ impl KlineTrialCoordinator {
                 let prev_cb = ledger.circuit_broken;
                 let prev_enabled = ledger.enabled;
                 let prev_funding = ledger.funding_net_usd;
-                let bars_ref = match ledger.timeframe {
-                    KlineTimeframe::H4 => &h4_bars,
-                    _ => &h1_bars,
-                };
-                KlineScreeningEngine::step_forward_trial_on_closed_bar(
-                    ledger,
-                    bars_ref,
-                    &funding_map,
-                    &live_prices,
-                    now_ms,
-                );
+                KlineScreeningEngine::step_forward_trial_on_closed_bar(ledger, &market_ctx);
                 let state_changed = ledger.last_evaluated_bar_close_ms != prev_bar
                     || ledger.trades_count != prev_trades
                     || ledger.positions.len() != prev_pos_len
@@ -260,7 +260,7 @@ impl KlineTrialCoordinator {
             funding_by_symbol.insert(sym.to_string(), f1);
         }
 
-        let candidates = generate_full_207_candidate_grid();
+        let candidates = generate_full_candidate_grid();
         let now_ms = Utc::now().timestamp_millis();
         let report = tokio::task::spawn_blocking(move || {
             KlineScreeningEngine::run_screening(&candidates, &candles_by_key, &funding_by_symbol, &cfg, now_ms)
@@ -392,7 +392,7 @@ impl KlineTrialCoordinator {
                 ));
             }
         }
-        let grid = generate_full_207_candidate_grid();
+        let grid = generate_full_candidate_grid();
         let cand = grid.into_iter().find(|c| c.strategy_id == strategy_id)?;
         Some((
             cand.title_zh.clone(),

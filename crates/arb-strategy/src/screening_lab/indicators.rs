@@ -397,8 +397,13 @@ pub(crate) fn donchian_prev(series: &CandleSeries, period: usize) -> (Vec<f64>, 
     (hi, lo)
 }
 
-/// MACD 能量柱序列（`EMA(12) - EMA(26) - EMA(9)`）。
-pub(crate) fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
+/// MACD 三线序列 `(macd_line, signal_line, histogram)`。
+pub(crate) fn macd_lines(
+    close: &[f64],
+    fast: usize,
+    slow: usize,
+    signal: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let ef = ema(close, fast);
     let es = ema(close, slow);
     let n = close.len();
@@ -415,7 +420,12 @@ pub(crate) fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: us
             hist[i] = macd_line[i] - sig_line[i];
         }
     }
-    hist
+    (macd_line, sig_line, hist)
+}
+
+/// MACD 能量柱序列（`EMA(fast) - EMA(slow) - EMA(signal)`）。
+pub(crate) fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
+    macd_lines(close, fast, slow, signal).2
 }
 
 /// 变动率 `ROC(%)`（回看 `lookback` 根）。

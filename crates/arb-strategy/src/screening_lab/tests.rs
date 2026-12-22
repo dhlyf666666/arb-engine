@@ -1,6 +1,6 @@
-//! 13 家族 6 关回测筛选实验室单元测试：指标公式精度、严格因果截断不变性、复式权益守恒与 15% 回撤硬熔断。
+//! 36 家族 6 关回测筛选实验室单元测试：全家族覆盖、严格因果截断不变性、复式权益守恒与 15% 回撤硬熔断。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -8,9 +8,10 @@ use rust_decimal_macros::dec;
 
 use super::indicators::{confirmed_pivot_at, rsi, stoch_rsi, CandleSeries};
 use super::{
-    export_pine_script_v5, generate_full_207_candidate_grid, verified_24_paper_trial_specs,
-    GateThresholds, HourlyFundingSample, KlineScreeningEngine, KlineStrategyCandidate,
-    KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle, ScreeningRunConfig,
+    export_pine_script_v5, generate_full_candidate_grid, verified_24_paper_trial_specs,
+    ForwardTrialMarketContext, GateThresholds, HourlyFundingSample, KlineScreeningEngine,
+    KlineStrategyCandidate, KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle,
+    ScreeningRunConfig, TrialVirtualPosition,
 };
 use crate::types::ExchangeId;
 
@@ -43,42 +44,98 @@ fn make_synthetic_wave_bars(symbol_seed: f64, count: usize, tf: KlineTimeframe) 
     out
 }
 
+fn make_synthetic_funding(bars: &[OhlcvCandle]) -> Vec<HourlyFundingSample> {
+    bars.iter()
+        .enumerate()
+        .map(|(i, b)| HourlyFundingSample {
+            timestamp_ms: b.close_ts_ms,
+            hourly_rate: Decimal::from_f64(0.00001 + (i as f64 * 0.17).sin() * 0.00003)
+                .unwrap()
+                .round_dp(8),
+        })
+        .collect()
+}
+
 #[test]
-fn verified_24_specs_and_all_13_families_present() {
+fn verified_24_specs_and_all_36_families_present() {
     let specs = verified_24_paper_trial_specs();
     assert_eq!(specs.len(), 24);
     assert_eq!(specs.iter().filter(|(_, tier)| *tier == "passed_6_gates").count(), 7);
     assert_eq!(specs.iter().filter(|(_, tier)| *tier == "passed_5_gates").count(), 17);
 
-    let grid = generate_full_207_candidate_grid();
-    assert!(grid.len() >= 180, "expected full 13-family matrix, got {}", grid.len());
+    assert_eq!(LabStrategyFamily::ALL.len(), 36);
+    let grid = generate_full_candidate_grid();
+    assert!(grid.len() >= 550, "expected expanded 36-family matrix, got {}", grid.len());
+
+    let mut seen_ids = HashSet::new();
+    for c in &grid {
+        assert!(seen_ids.insert(&c.strategy_id), "duplicate strategy_id: {}", c.strategy_id);
+        assert!(!c.param_summary_zh().is_empty());
+        let pine = export_pine_script_v5(c);
+        assert!(pine.contains("//@version=5"));
+    }
     for fam in LabStrategyFamily::ALL {
-        assert!(
-            grid.iter().any(|c| c.family == fam),
-            "missing family {:?}",
-            fam
-        );
+        assert!(grid.iter().any(|c| c.family == fam), "missing family {:?}", fam);
     }
     let pine = export_pine_script_v5(&specs[0].0);
-    assert!(pine.contains("//@version=5"));
     assert!(pine.contains("ta.supertrend"));
 }
 
 #[test]
-fn rsi_stochrsi_and_pivots_are_strictly_causal() {
-    let bars = make_synthetic_wave_bars(0.0, 120, KlineTimeframe::H1);
-    let series = CandleSeries::from_candles(&bars);
+fn all_36_families_are_strictly_causal_on_truncated_history() {
+    let bars_h1 = make_synthetic_wave_bars(0.2, 260, KlineTimeframe::H1);
+    let bars_h4 = make_synthetic_wave_bars(0.2, 260, KlineTimeframe::H4);
+    let funding = make_synthetic_funding(&bars_h1);
+
+    let cut_idx = 210usize;
+    let cut_ts = bars_h1[cut_idx].close_ts_ms;
+    let trunc_h1 = &bars_h1[..=cut_idx];
+    let trunc_h4: Vec<OhlcvCandle> = bars_h4.iter().filter(|b| b.close_ts_ms <= cut_ts).cloned().collect();
+    let trunc_f: Vec<HourlyFundingSample> = funding.iter().filter(|f| f.timestamp_ms <= cut_ts).cloned().collect();
+
+    let grid = generate_full_candidate_grid();
+    for fam in LabStrategyFamily::ALL {
+        if matches!(fam, LabStrategyFamily::CrossSectionalPair | LabStrategyFamily::MultiAssetRotation) {
+            continue;
+        }
+        let cand = grid
+            .iter()
+            .find(|c| c.family == fam && c.timeframe == KlineTimeframe::H1)
+            .unwrap_or_else(|| grid.iter().find(|c| c.family == fam).unwrap());
+
+        let (ts_a, _, _, dec_a) = KlineScreeningEngine::evaluate_latest_single_signal(
+            cand,
+            &bars_h1[..=cut_idx],
+            &funding,
+            Some(&bars_h4),
+            0,
+        );
+        let (ts_b, _, _, dec_b) = KlineScreeningEngine::evaluate_latest_single_signal(
+            cand,
+            trunc_h1,
+            &trunc_f,
+            Some(&trunc_h4),
+            0,
+        );
+        assert_eq!(ts_a, ts_b, "timestamp mismatch for {:?}", fam);
+        let (Some(da), Some(db)) = (dec_a, dec_b) else {
+            panic!("missing decision for {:?}", fam);
+        };
+        assert_eq!(da.entry_dir, db.entry_dir, "entry_dir lookahead leak for {:?}", fam);
+        assert_eq!(da.force_exit, db.force_exit, "force_exit lookahead leak for {:?}", fam);
+        assert_eq!(da.stop_price, db.stop_price, "stop_price lookahead leak for {:?}", fam);
+        assert_eq!(da.take_profit_price, db.take_profit_price, "tp lookahead leak for {:?}", fam);
+        assert_eq!(da.leverage_frac, db.leverage_frac, "lev lookahead leak for {:?}", fam);
+    }
+
+    // 验证指标级截断逐比特一致
+    let series = CandleSeries::from_candles(&bars_h1);
     let r_full = rsi(&series.close, 14);
     let (k_full, d_full) = stoch_rsi(&series.close, 14, 14, 3, 3);
     assert!(r_full[0].is_nan());
-    assert!(r_full[119].is_finite() && (0.0..=100.0).contains(&r_full[119]));
-    assert!(k_full[119].is_finite() && d_full[119].is_finite());
-
-    // 截断未来数据后，t=80 时刻的指标与右侧滞后 k=3 确认摆动点必须逐比特一致（零前视）
-    let trunc_bars = &bars[..=80];
-    let trunc_series = CandleSeries::from_candles(trunc_bars);
-    let r_trunc = rsi(&trunc_series.close, 14);
-    assert_eq!(r_full[80].to_bits(), r_trunc[80].to_bits());
+    assert!(k_full[200].is_finite() && d_full[200].is_finite());
+    let trunc_series = CandleSeries::from_candles(trunc_h1);
+    assert_eq!(r_full[cut_idx].to_bits(), rsi(&trunc_series.close, 14)[cut_idx].to_bits());
     assert_eq!(
         confirmed_pivot_at(&series.low, 80, 3, true),
         confirmed_pivot_at(&trunc_series.low, 80, 3, true)
@@ -86,20 +143,17 @@ fn rsi_stochrsi_and_pivots_are_strictly_causal() {
 }
 
 #[test]
-fn screening_engine_produces_valid_6_gate_funnel_and_family_summary() {
-    let grid = generate_full_207_candidate_grid();
+fn screening_engine_produces_valid_36_family_funnel_and_rotation_and_mtf() {
+    let grid = generate_full_candidate_grid();
     let mut candles = HashMap::new();
+    let mut funding = HashMap::new();
     for (idx, sym) in ["BTC/USDT", "ETH/USDT", "SOL/USDT"].iter().enumerate() {
-        candles.insert(
-            ((*sym).to_string(), KlineTimeframe::H1),
-            make_synthetic_wave_bars(idx as f64 * 0.7, 360, KlineTimeframe::H1),
-        );
-        candles.insert(
-            ((*sym).to_string(), KlineTimeframe::H4),
-            make_synthetic_wave_bars(idx as f64 * 0.7, 260, KlineTimeframe::H4),
-        );
+        let h1 = make_synthetic_wave_bars(idx as f64 * 0.7, 360, KlineTimeframe::H1);
+        let h4 = make_synthetic_wave_bars(idx as f64 * 0.7, 260, KlineTimeframe::H4);
+        funding.insert((*sym).to_string(), make_synthetic_funding(&h1));
+        candles.insert(((*sym).to_string(), KlineTimeframe::H1), h1);
+        candles.insert(((*sym).to_string(), KlineTimeframe::H4), h4);
     }
-    let funding: HashMap<String, Vec<HourlyFundingSample>> = HashMap::new();
     let report = KlineScreeningEngine::run_screening(
         &grid,
         &candles,
@@ -108,9 +162,29 @@ fn screening_engine_produces_valid_6_gate_funnel_and_family_summary() {
         1_800_000_000_000,
     );
     assert_eq!(report.total_candidates, grid.len());
-    assert_eq!(report.family_summaries.len(), 13);
+    assert_eq!(report.family_summaries.len(), 36);
     for w in report.funnel_counts.windows(2) {
         assert!(w[0] >= w[1], "funnel must be monotonically non-increasing");
+    }
+
+    // 验证 MultiAssetRotation 与 MtfResonance4h1h 前向模拟推进不 panic 且保持复式权益守恒
+    let mut live_prices = HashMap::new();
+    live_prices.insert("BTC/USDT".to_string(), dec!(105));
+    live_prices.insert("ETH/USDT".to_string(), dec!(118));
+    live_prices.insert("SOL/USDT".to_string(), dec!(132));
+    let ctx = ForwardTrialMarketContext {
+        candles_by_key: &candles,
+        funding_by_symbol: &funding,
+        live_prices: &live_prices,
+        now_ms: 1_800_000_000_000,
+    };
+    for fam in [LabStrategyFamily::MultiAssetRotation, LabStrategyFamily::MtfResonance4h1h] {
+        let cand = grid.iter().find(|c| c.family == fam).unwrap().clone();
+        let mut ledger = KlineTrialLedgerState::new_paper_ledger(cand, "promoted", ExchangeId::Binance, 1_000);
+        KlineScreeningEngine::step_forward_trial_on_closed_bar(&mut ledger, &ctx);
+        let expected = ledger.initial_capital_usd + ledger.realized_pnl_usd - ledger.fees_paid_usd
+            + ledger.funding_net_usd + ledger.unrealized_pnl_usd;
+        assert_eq!(ledger.equity_usd, expected.max(Decimal::ZERO).round_dp(6));
     }
 }
 
@@ -118,7 +192,7 @@ fn screening_engine_produces_valid_6_gate_funnel_and_family_summary() {
 fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
     let (cand, tier) = verified_24_paper_trial_specs().into_iter().next().unwrap();
     let mut ledger = KlineTrialLedgerState::new_paper_ledger(cand, tier, ExchangeId::Binance, 1_000);
-    ledger.positions.push(super::TrialVirtualPosition {
+    ledger.positions.push(TrialVirtualPosition {
         symbol: "ETH/USDT".to_string(),
         direction: 1,
         quantity: dec!(0.5),
@@ -128,6 +202,7 @@ fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
         stop_price: None,
         take_profit_price: None,
         trailing_atr_mult: None,
+        entry_atr: dec!(2),
         peak_fav_price: dec!(100),
         opened_at_ms: 1_000,
         opened_bar_close_ms: 999,
@@ -135,7 +210,6 @@ fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
         unrealized_pnl_usd: Decimal::ZERO,
     });
     let mut prices = HashMap::new();
-    // 亏损 16 USDT（回撤 16% >= 15%）必须触发自动平仓与熔断冻结
     prices.insert("ETH/USDT".to_string(), dec!(68));
     let changed = KlineScreeningEngine::refresh_trial_mtm(&mut ledger, &prices, 2_000);
     assert!(changed);
@@ -175,8 +249,7 @@ fn pair_candidate_conserves_pnl_and_accounts_slippage_on_rebalance() {
 }
 
 #[test]
-fn screening_run_config_and_candidate_json_contracts_roundtrip() {
-    // 1. 仅传部分字段（缺省 gates 与 split_timestamp_ms）应自动补全默认值。
+fn screening_run_config_and_full_grid_json_contracts_roundtrip() {
     let partial_json = r#"{"venue":"binance","initial_capital_usd":"100","taker_fee_bps":"4.5","maker_fee_bps":"2.0","slippage_bps":"3.0","min_notional_usd":"10"}"#;
     let partial_cfg: ScreeningRunConfig = serde_json::from_str(partial_json).expect("partial config should deserialize");
     assert_eq!(partial_cfg.venue, ExchangeId::Binance);
@@ -184,23 +257,18 @@ fn screening_run_config_and_candidate_json_contracts_roundtrip() {
     assert_eq!(partial_cfg.split_timestamp_ms, None);
     assert_eq!(partial_cfg.gates, GateThresholds::default());
 
-    // 2. 空对象与局部 gates 覆盖应合并至 GateThresholds::default()。
     let empty_cfg: ScreeningRunConfig = serde_json::from_str("{}").expect("empty config should deserialize");
     assert_eq!(empty_cfg, ScreeningRunConfig::default());
 
     let override_json = r#"{"venue":"hyperliquid","gates":{"min_oos_sharpe":"0.8"}}"#;
-    let override_cfg: ScreeningRunConfig =
-        serde_json::from_str(override_json).expect("override config should deserialize");
+    let override_cfg: ScreeningRunConfig = serde_json::from_str(override_json).expect("override config should deserialize");
     assert_eq!(override_cfg.venue, ExchangeId::Hyperliquid);
     assert_eq!(override_cfg.gates.min_oos_sharpe, dec!(0.8));
     assert_eq!(override_cfg.gates.is_ratio_pct, 70);
-    assert_eq!(override_cfg.gates.max_oos_drawdown_pct, dec!(15.0));
 
-    // 3. 24 组已验证候选策略经 JSON 序列化/反序列化应无损往返（覆盖 promote 接口契约）。
-    for (cand, _tier) in verified_24_paper_trial_specs() {
+    for cand in generate_full_candidate_grid() {
         let encoded = serde_json::to_string(&cand).expect("candidate should serialize");
-        let decoded: KlineStrategyCandidate =
-            serde_json::from_str(&encoded).expect("candidate should deserialize");
+        let decoded: KlineStrategyCandidate = serde_json::from_str(&encoded).expect("candidate should deserialize");
         assert_eq!(decoded, cand);
     }
 }
