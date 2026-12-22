@@ -166,6 +166,13 @@ fn screening_engine_produces_valid_36_family_funnel_and_rotation_and_mtf() {
     for w in report.funnel_counts.windows(2) {
         assert!(w[0] >= w[1], "funnel must be monotonically non-increasing");
     }
+    for w in report.family_summaries.windows(2) {
+        assert!(
+            (w[0].passed_all_six, w[0].passed_first_four, w[0].median_oos_return_pct)
+                >= (w[1].passed_all_six, w[1].passed_first_four, w[1].median_oos_return_pct),
+            "family_summaries must be sorted best-first"
+        );
+    }
 
     // 验证 MultiAssetRotation 与 MtfResonance4h1h 前向模拟推进不 panic 且保持复式权益守恒
     let mut live_prices = HashMap::new();

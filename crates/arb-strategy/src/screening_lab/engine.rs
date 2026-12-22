@@ -904,6 +904,14 @@ fn compute_family_summaries(results: &[CandidateScreeningResult]) -> Vec<FamilyS
             median_oos_return_pct: median(&oos_vals),
         });
     }
+    out.sort_by(|a, b| {
+        b.passed_all_six
+            .cmp(&a.passed_all_six)
+            .then_with(|| b.passed_first_four.cmp(&a.passed_first_four))
+            .then_with(|| b.median_oos_return_pct.cmp(&a.median_oos_return_pct))
+            .then_with(|| b.median_is_return_pct.cmp(&a.median_is_return_pct))
+            .then_with(|| a.round.cmp(&b.round))
+    });
     out
 }
 
