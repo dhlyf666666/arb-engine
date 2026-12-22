@@ -423,8 +423,9 @@ impl KlineStrategyCandidate {
     }
 }
 
-/// 6 道硬门槛阈值配置（默认严格对齐第三轮筛选实验室口径）。
+/// 6 道硬门槛阈值配置（默认严格对齐第三轮筛选实验室口径，支持部分字段缺省反序列化）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GateThresholds {
     pub is_ratio_pct: usize,
     pub max_oos_drawdown_pct: Decimal,
@@ -449,8 +450,9 @@ impl Default for GateThresholds {
     }
 }
 
-/// 批量回测执行参数配置。
+/// 批量回测执行参数配置（支持前端仅传部分覆盖字段，其余自动回落标准默认值）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScreeningRunConfig {
     pub venue: ExchangeId,
     pub initial_capital_usd: Decimal,

@@ -9,8 +9,8 @@ use rust_decimal_macros::dec;
 use super::indicators::{confirmed_pivot_at, rsi, stoch_rsi, CandleSeries};
 use super::{
     export_pine_script_v5, generate_full_207_candidate_grid, verified_24_paper_trial_specs,
-    HourlyFundingSample, KlineScreeningEngine, KlineTimeframe, KlineTrialLedgerState,
-    LabStrategyFamily, OhlcvCandle, ScreeningRunConfig,
+    GateThresholds, HourlyFundingSample, KlineScreeningEngine, KlineStrategyCandidate,
+    KlineTimeframe, KlineTrialLedgerState, LabStrategyFamily, OhlcvCandle, ScreeningRunConfig,
 };
 use crate::types::ExchangeId;
 
@@ -172,4 +172,35 @@ fn pair_candidate_conserves_pnl_and_accounts_slippage_on_rebalance() {
     assert!(r.full_trades >= 2, "pair candidate should execute periodic rebalances");
     assert!(r.total_fees_usd > Decimal::ZERO);
     assert!(r.equity_curve.last().unwrap().equity_usd > Decimal::ZERO);
+}
+
+#[test]
+fn screening_run_config_and_candidate_json_contracts_roundtrip() {
+    // 1. 仅传部分字段（缺省 gates 与 split_timestamp_ms）应自动补全默认值。
+    let partial_json = r#"{"venue":"binance","initial_capital_usd":"100","taker_fee_bps":"4.5","maker_fee_bps":"2.0","slippage_bps":"3.0","min_notional_usd":"10"}"#;
+    let partial_cfg: ScreeningRunConfig = serde_json::from_str(partial_json).expect("partial config should deserialize");
+    assert_eq!(partial_cfg.venue, ExchangeId::Binance);
+    assert_eq!(partial_cfg.initial_capital_usd, dec!(100));
+    assert_eq!(partial_cfg.split_timestamp_ms, None);
+    assert_eq!(partial_cfg.gates, GateThresholds::default());
+
+    // 2. 空对象与局部 gates 覆盖应合并至 GateThresholds::default()。
+    let empty_cfg: ScreeningRunConfig = serde_json::from_str("{}").expect("empty config should deserialize");
+    assert_eq!(empty_cfg, ScreeningRunConfig::default());
+
+    let override_json = r#"{"venue":"hyperliquid","gates":{"min_oos_sharpe":"0.8"}}"#;
+    let override_cfg: ScreeningRunConfig =
+        serde_json::from_str(override_json).expect("override config should deserialize");
+    assert_eq!(override_cfg.venue, ExchangeId::Hyperliquid);
+    assert_eq!(override_cfg.gates.min_oos_sharpe, dec!(0.8));
+    assert_eq!(override_cfg.gates.is_ratio_pct, 70);
+    assert_eq!(override_cfg.gates.max_oos_drawdown_pct, dec!(15.0));
+
+    // 3. 24 组已验证候选策略经 JSON 序列化/反序列化应无损往返（覆盖 promote 接口契约）。
+    for (cand, _tier) in verified_24_paper_trial_specs() {
+        let encoded = serde_json::to_string(&cand).expect("candidate should serialize");
+        let decoded: KlineStrategyCandidate =
+            serde_json::from_str(&encoded).expect("candidate should deserialize");
+        assert_eq!(decoded, cand);
+    }
 }
