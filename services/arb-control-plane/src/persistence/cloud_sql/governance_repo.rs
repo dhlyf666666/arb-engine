@@ -816,6 +816,17 @@ impl CloudSqlPool {
                 .bind(&payload)
                 .execute(&self.pool)
                 .await?;
+                sqlx::query(
+                    "DELETE FROM arb_v7_kline_lab_runs
+                     WHERE run_id IN (
+                         SELECT run_id
+                         FROM arb_v7_kline_lab_runs
+                         ORDER BY created_at_ms DESC
+                         OFFSET 24
+                     )",
+                )
+                .execute(&self.pool)
+                .await?;
             }
             AsyncPgMutation::InsertOpportunity { opp } => {
                 self.insert_opportunity_pg_async(&opp).await?;

@@ -168,9 +168,16 @@ fn screening_engine_produces_valid_36_family_funnel_and_rotation_and_mtf() {
     }
     for w in report.family_summaries.windows(2) {
         assert!(
-            (w[0].passed_all_six, w[0].passed_first_four, w[0].median_oos_return_pct)
-                >= (w[1].passed_all_six, w[1].passed_first_four, w[1].median_oos_return_pct),
-            "family_summaries must be sorted best-first"
+            (w[0].median_oos_return_pct, w[0].median_is_return_pct, w[0].passed_all_six)
+                >= (w[1].median_oos_return_pct, w[1].median_is_return_pct, w[1].passed_all_six),
+            "family_summaries must be sorted by OOS median return descending by default"
+        );
+    }
+    for w in report.leaderboard.windows(2) {
+        assert!(
+            (w[0].oos_return_pct, w[0].is_return_pct, w[0].gates_passed)
+                >= (w[1].oos_return_pct, w[1].is_return_pct, w[1].gates_passed),
+            "leaderboard must be sorted by OOS return descending by default"
         );
     }
 

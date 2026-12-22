@@ -207,10 +207,12 @@ impl KlineScreeningEngine {
         }
 
         results.sort_by(|a, b| {
-            b.gates_passed
-                .cmp(&a.gates_passed)
+            b.oos_return_pct
+                .cmp(&a.oos_return_pct)
+                .then_with(|| b.is_return_pct.cmp(&a.is_return_pct))
+                .then_with(|| b.gates_passed.cmp(&a.gates_passed))
                 .then_with(|| b.oos_sharpe.cmp(&a.oos_sharpe))
-                .then_with(|| b.oos_return_pct.cmp(&a.oos_return_pct))
+                .then_with(|| a.strategy_id.cmp(&b.strategy_id))
         });
 
         // 保留前 64 名及所有过 5 关及以上候选的完整资金曲线，其余尾部清空以控制报告体积。
@@ -1286,12 +1288,13 @@ fn compute_family_summaries(results: &[CandidateScreeningResult]) -> Vec<FamilyS
         });
     }
     out.sort_by(|a, b| {
-        b.passed_all_six
-            .cmp(&a.passed_all_six)
-            .then_with(|| b.passed_first_four.cmp(&a.passed_first_four))
-            .then_with(|| b.median_oos_return_pct.cmp(&a.median_oos_return_pct))
+        b.median_oos_return_pct
+            .cmp(&a.median_oos_return_pct)
             .then_with(|| b.median_is_return_pct.cmp(&a.median_is_return_pct))
+            .then_with(|| b.passed_all_six.cmp(&a.passed_all_six))
+            .then_with(|| b.passed_first_four.cmp(&a.passed_first_four))
             .then_with(|| a.round.cmp(&b.round))
+            .then_with(|| a.family.as_key().cmp(b.family.as_key()))
     });
     out
 }

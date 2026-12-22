@@ -823,14 +823,41 @@ impl EmbeddedRedbBackend {
         Ok(runs.pop())
     }
 
+    /// 持久化一次研究初筛报告，并仅保留最新 24 条历史记录防止定时重算无界增长。
     pub fn save_kline_lab_run(
         &self,
         report: &arb_strategy::screening_lab::ScreeningLabReport,
     ) -> Result<()> {
+        const MAX_RETAINED_KLINE_LAB_RUNS: usize = 24;
         self.put_kv(
             "kline_lab_runs",
             &report.run_id,
             &serde_json::to_string(report)?,
-        )
+        )?;
+        let rows = self.list_ns_values("kline_lab_runs");
+        if rows.len() <= MAX_RETAINED_KLINE_LAB_RUNS {
+            return Ok(());
+        }
+        let mut indexed: Vec<(i64, String)> = rows
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                let ts = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()?
+                    .get("created_at_ms")?
+                    .as_i64()?;
+                Some((ts, key))
+            })
+            .collect();
+        indexed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let excess = indexed.len().saturating_sub(MAX_RETAINED_KLINE_LAB_RUNS);
+        for (_, key) in indexed.into_iter().take(excess) {
+            let _ = self.remove_kv("kline_lab_runs", &key);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kline_lab_runs_count(&self) -> usize {
+        self.list_ns_values("kline_lab_runs").len()
     }
 }

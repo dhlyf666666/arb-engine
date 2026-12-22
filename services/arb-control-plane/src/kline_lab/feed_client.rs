@@ -27,6 +27,14 @@ const BINANCE_KLINE_PAGE_LIMIT: usize = 1_500;
 const BINANCE_FUNDING_PAGE_LIMIT: usize = 1_000;
 const MAX_PAGINATION_ROUNDS: usize = 20;
 const CACHE_TTL_MS: i64 = 15 * 60 * 1_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// 判断历史 K 线缓存是否仍有效（同 UTC 小时且未超过 TTL，跨整点立即失效以拉取最新闭合 K 线）。
+pub fn is_history_cache_fresh(fetched_at_ms: i64, now_ms: i64) -> bool {
+    now_ms >= fetched_at_ms
+        && now_ms.saturating_sub(fetched_at_ms) <= CACHE_TTL_MS
+        && fetched_at_ms.div_euclid(HOUR_MS) == now_ms.div_euclid(HOUR_MS)
+}
 
 /// 判断给定交易所是否支持公开永续 K 线信号与资金费率抓取（Binance / Hyperliquid / OKX / Bybit）。
 pub const fn is_supported_kline_venue(ex: ExchangeId) -> bool {
@@ -162,12 +170,12 @@ impl PublicKlineFeedClient {
             days
         );
         if let Some(hit) = self.mem_cache.read().get(&cache_key) {
-            if now_ms.saturating_sub(hit.fetched_at_ms) <= CACHE_TTL_MS && !hit.candles.is_empty() {
+            if is_history_cache_fresh(hit.fetched_at_ms, now_ms) && !hit.candles.is_empty() {
                 return Ok((hit.candles.clone(), hit.funding.clone()));
             }
         }
         if let Some(hit) = self.load_disk_cache(&cache_key) {
-            if now_ms.saturating_sub(hit.fetched_at_ms) <= CACHE_TTL_MS && !hit.candles.is_empty() {
+            if is_history_cache_fresh(hit.fetched_at_ms, now_ms) && !hit.candles.is_empty() {
                 self.mem_cache.write().insert(cache_key, hit.clone());
                 return Ok((hit.candles, hit.funding));
             }
@@ -609,5 +617,24 @@ fn parse_dec_value(val: Option<&Value>) -> Decimal {
         Value::String(s) => Decimal::from_str(s.trim()).unwrap_or(Decimal::ZERO),
         Value::Number(n) => Decimal::from_str(&n.to_string()).unwrap_or(Decimal::ZERO),
         _ => Decimal::ZERO,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_history_cache_fresh;
+
+    #[test]
+    fn history_cache_invalidates_across_utc_hour_boundary() {
+        let base_hour = 1_760_000_400_000_i64; // aligned UTC hour
+        let h17_m58 = base_hour + 58 * 60 * 1_000;
+        let h17_m59 = base_hour + 59 * 60 * 1_000;
+        let h18_s25 = base_hour + 3_600_000 + 25_000;
+        let h18_m20 = base_hour + 3_600_000 + 20 * 60 * 1_000;
+
+        assert!(is_history_cache_fresh(h17_m58, h17_m59));
+        assert!(!is_history_cache_fresh(h17_m58, h18_s25));
+        assert!(!is_history_cache_fresh(h18_s25, h18_m20));
+        assert!(!is_history_cache_fresh(h17_m59, h17_m58));
     }
 }

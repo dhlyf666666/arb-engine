@@ -227,6 +227,9 @@ async fn main() -> Result<()> {
     let kline_trial_handle = engine
         .kline_trials
         .spawn_binance_trial_supervisor(shutdown_rx.clone());
+    let kline_screening_handle = engine
+        .kline_trials
+        .spawn_auto_screening_scheduler(shutdown_rx.clone());
     let watchdog_handle = engine
         .fleet
         .spawn_watchdog(engine.clone(), shutdown_rx.clone());
@@ -379,6 +382,7 @@ async fn main() -> Result<()> {
 
     let _ = leverage_handle.await;
     let _ = kline_trial_handle.await;
+    let _ = kline_screening_handle.await;
     let _ = watchdog_handle.await;
     let _ = rcu_handle.await;
     let _ = probe_handle.await;

@@ -31,6 +31,81 @@ use crate::types::ExchangeId;
 const TRIAL_SUPERVISOR_INTERVAL_SECS: u64 = 20;
 const TRIAL_SYMBOLS: [&str; 3] = ["BTC/USDT", "ETH/USDT", "SOL/USDT"];
 const OPEN_POS_CHECKPOINT_INTERVAL_MS: i64 = 300_000;
+const HOUR_MS: i64 = 3_600_000;
+/// 36 家族研究初筛定时自动重算周期（秒）。
+pub const AUTO_SCREENING_INTERVAL_SECS: u64 = 3_600;
+const AUTO_SCREENING_CHECK_SECS: u64 = 30;
+/// 整点 K 线闭合后等待交易所数据落稳的缓冲毫秒数。
+pub const AUTO_SCREENING_SETTLE_DELAY_MS: i64 = 25_000;
+/// 单次初筛失败后的退避重试间隔（毫秒）。
+pub const AUTO_SCREENING_RETRY_BACKOFF_MS: i64 = 120_000;
+const DEFAULT_SCREENING_LOOKBACK_DAYS: u32 = 190;
+
+/// 研究初筛定时自动重算状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KlineScreeningScheduleStatus {
+    pub auto_enabled: bool,
+    pub interval_secs: u64,
+    pub running: bool,
+    pub venue: ExchangeId,
+    pub lookback_days: u32,
+    pub last_run_at_ms: Option<i64>,
+    pub next_run_at_ms: i64,
+    pub last_error: Option<String>,
+}
+
+struct RunningFlagGuard(Arc<AtomicBool>);
+
+impl RunningFlagGuard {
+    fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 纯函数判定当前时刻是否应触发一次新的每小时整点研究初筛。
+pub fn should_trigger_auto_screening(
+    now_ms: i64,
+    last_report_ms: Option<i64>,
+    last_attempt_ms: i64,
+) -> bool {
+    if last_attempt_ms > 0 && now_ms.saturating_sub(last_attempt_ms) < AUTO_SCREENING_RETRY_BACKOFF_MS {
+        return false;
+    }
+    match last_report_ms {
+        None => true,
+        Some(rep_ms) => {
+            let settled_hour = (now_ms - AUTO_SCREENING_SETTLE_DELAY_MS).div_euclid(HOUR_MS);
+            let report_hour = rep_ms.div_euclid(HOUR_MS);
+            settled_hour > report_hour
+                || now_ms.saturating_sub(rep_ms) >= (AUTO_SCREENING_INTERVAL_SECS as i64) * 1_000
+        }
+    }
+}
+
+/// 纯函数计算下一次研究初筛自动执行的时间戳（毫秒）。
+pub fn compute_next_auto_screening_ms(
+    now_ms: i64,
+    last_report_ms: Option<i64>,
+    last_attempt_ms: i64,
+) -> i64 {
+    let base_next = match last_report_ms {
+        Some(rep_ms) => (rep_ms.div_euclid(HOUR_MS) + 1) * HOUR_MS + AUTO_SCREENING_SETTLE_DELAY_MS,
+        None => now_ms,
+    };
+    let backoff_until = if last_attempt_ms > 0 {
+        last_attempt_ms.saturating_add(AUTO_SCREENING_RETRY_BACKOFF_MS)
+    } else {
+        0
+    };
+    base_next.max(backoff_until).max(now_ms)
+}
 
 /// 前向模拟试跑组合汇总统计快照。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,6 +136,10 @@ pub struct KlineTrialCoordinator {
     last_persisted_ms: Arc<RwLock<HashMap<String, i64>>>,
     revision: Arc<AtomicU64>,
     rcu_dirty: Arc<RwLock<Option<Arc<AtomicBool>>>>,
+    screening_run_lock: Arc<tokio::sync::Mutex<()>>,
+    screening_running: Arc<AtomicBool>,
+    last_screening_attempt_ms: Arc<AtomicI64>,
+    last_auto_screening_error: Arc<RwLock<Option<String>>>,
 }
 
 impl KlineTrialCoordinator {
@@ -89,6 +168,10 @@ impl KlineTrialCoordinator {
             last_persisted_ms: Arc::new(RwLock::new(HashMap::new())),
             revision: Arc::new(AtomicU64::new(1)),
             rcu_dirty: Arc::new(RwLock::new(None)),
+            screening_run_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screening_running: Arc::new(AtomicBool::new(false)),
+            last_screening_attempt_ms: Arc::new(AtomicI64::new(0)),
+            last_auto_screening_error: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -278,8 +361,33 @@ impl KlineTrialCoordinator {
         Ok(summary)
     }
 
-    /// 运行完整 36 家族 591+ 组研究初筛回测并持久化结果。
+    /// 运行完整 36 家族 591+ 组研究初筛回测并持久化结果（单飞互斥，避免手动与定时任务并发打爆限频）。
     pub async fn run_screening_lab(
+        &self,
+        venue: ExchangeId,
+        lookback_days: u32,
+        cfg: ScreeningRunConfig,
+    ) -> Result<ScreeningLabReport> {
+        let _run_guard = self.screening_run_lock.lock().await;
+        let _flag = RunningFlagGuard::enter(self.screening_running.clone());
+        let attempt_ms = Utc::now().timestamp_millis();
+        self.last_screening_attempt_ms.store(attempt_ms, Ordering::Relaxed);
+        match self.execute_screening_unlocked(venue, lookback_days, cfg).await {
+            Ok(report) => {
+                *self.last_auto_screening_error.write() = None;
+                *self.latest_report.write() = Some(report.clone());
+                let _ = self.db.save_kline_lab_run(&report);
+                self.bump_revision();
+                Ok(report)
+            }
+            Err(err) => {
+                *self.last_auto_screening_error.write() = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_screening_unlocked(
         &self,
         venue: ExchangeId,
         lookback_days: u32,
@@ -304,10 +412,71 @@ impl KlineTrialCoordinator {
             KlineScreeningEngine::run_screening(&candidates, &candles_by_key, &funding_by_symbol, &cfg, now_ms)
         })
         .await?;
-
-        *self.latest_report.write() = Some(report.clone());
-        let _ = self.db.save_kline_lab_run(&report);
         Ok(report)
+    }
+
+    /// 返回当前 36 家族研究初筛定时自动重算状态快照。
+    pub fn screening_schedule_status(&self) -> KlineScreeningScheduleStatus {
+        let now_ms = Utc::now().timestamp_millis();
+        let last_rep = self.latest_report.read().clone();
+        let last_run_at_ms = last_rep.as_ref().map(|r| r.created_at_ms);
+        let venue = last_rep.as_ref().map(|r| r.venue).unwrap_or(ExchangeId::Binance);
+        let lookback_days = last_rep
+            .as_ref()
+            .map(|r| r.lookback_days)
+            .unwrap_or(DEFAULT_SCREENING_LOOKBACK_DAYS);
+        let last_attempt_ms = self.last_screening_attempt_ms.load(Ordering::Relaxed);
+        KlineScreeningScheduleStatus {
+            auto_enabled: true,
+            interval_secs: AUTO_SCREENING_INTERVAL_SECS,
+            running: self.screening_running.load(Ordering::Acquire),
+            venue,
+            lookback_days,
+            last_run_at_ms,
+            next_run_at_ms: compute_next_auto_screening_ms(now_ms, last_run_at_ms, last_attempt_ms),
+            last_error: self.last_auto_screening_error.read().clone(),
+        }
+    }
+
+    /// 启动后台冷路径定时研究初筛调度器（每小时 `HH:00:25 UTC` 自动滚动重算，启动时若无当期报告立即补算）。
+    pub fn spawn_auto_screening_scheduler(&self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(AUTO_SCREENING_CHECK_SECS));
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if this.screening_running.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let now_ms = Utc::now().timestamp_millis();
+                        let last_rep = this.latest_report();
+                        let last_run_at_ms = last_rep.as_ref().map(|r| r.created_at_ms);
+                        let last_attempt_ms = this.last_screening_attempt_ms.load(Ordering::Relaxed);
+                        if !should_trigger_auto_screening(now_ms, last_run_at_ms, last_attempt_ms) {
+                            continue;
+                        }
+                        let (venue, days, mut cfg) = match last_rep {
+                            Some(rep) => (rep.venue, rep.lookback_days.clamp(60, 365), rep.config),
+                            None => (ExchangeId::Binance, DEFAULT_SCREENING_LOOKBACK_DAYS, ScreeningRunConfig::default()),
+                        };
+                        cfg.split_timestamp_ms = None;
+                        match this.run_screening_lab(venue, days, cfg).await {
+                            Ok(report) => info!(
+                                run_id = %report.run_id,
+                                venue = venue.as_str(),
+                                lookback_days = days,
+                                total = report.total_candidates,
+                                passed_all = report.funnel_counts[6],
+                                "定时 36 家族研究初筛自动重算完成"
+                            ),
+                            Err(err) => warn!(error = %err, "定时 36 家族研究初筛自动重算异常"),
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// 将排行榜中的任意候选策略晋升为新的 100 USDT Binance 模拟盘试跑账本。
@@ -618,5 +787,69 @@ fn tier_rank(tier: &str) -> u8 {
         "preliminary_tier_a" | "passed_6_gates" => 0,
         "preliminary_tier_b" | "passed_5_gates" => 1,
         _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report(run_id: &str, created_at_ms: i64) -> ScreeningLabReport {
+        ScreeningLabReport {
+            run_id: run_id.to_string(),
+            venue: ExchangeId::Binance,
+            lookback_days: 190,
+            created_at_ms,
+            is_split_timestamp_ms: 0,
+            total_candidates: 0,
+            funnel_counts: [0; 7],
+            family_summaries: Vec::new(),
+            leaderboard: Vec::new(),
+            config: ScreeningRunConfig::default(),
+            screening_tier: "preliminary_research_only".to_string(),
+            multiple_testing_trials: 0,
+            bonferroni_min_oos_sharpe: Decimal::ZERO,
+        }
+    }
+
+    #[test]
+    fn auto_screening_trigger_respects_hour_settle_delay_and_backoff() {
+        let h17 = 1_760_000_400_000_i64;
+        let h17_m45 = h17 + 45 * 60 * 1_000;
+        let h18_s10 = h17 + HOUR_MS + 10_000;
+        let h18_s26 = h17 + HOUR_MS + 26_000;
+        let h18_m30 = h17 + HOUR_MS + 30 * 60 * 1_000;
+
+        assert!(should_trigger_auto_screening(h17_m45, None, 0));
+        assert!(!should_trigger_auto_screening(h18_s10, Some(h17_m45), 0));
+        assert!(should_trigger_auto_screening(h18_s26, Some(h17_m45), 0));
+        assert!(!should_trigger_auto_screening(h18_m30, Some(h18_s26), 0));
+        assert!(!should_trigger_auto_screening(
+            h18_s26 + 30_000,
+            None,
+            h18_s26
+        ));
+        assert!(should_trigger_auto_screening(
+            h18_s26 + AUTO_SCREENING_RETRY_BACKOFF_MS,
+            None,
+            h18_s26
+        ));
+        assert_eq!(
+            compute_next_auto_screening_ms(h18_m30, Some(h18_s26), 0),
+            h17 + 2 * HOUR_MS + AUTO_SCREENING_SETTLE_DELAY_MS
+        );
+    }
+
+    #[test]
+    fn embedded_redb_prunes_kline_lab_runs_to_latest_24() {
+        let db = crate::persistence::embedded_redb::EmbeddedRedbBackend::new_in_memory()
+            .expect("open in-memory redb");
+        for i in 0..30_i64 {
+            let rep = sample_report(&format!("run_{i:02}"), 1_760_000_000_000 + i * 1_000);
+            db.save_kline_lab_run(&rep).expect("save run");
+        }
+        assert_eq!(db.kline_lab_runs_count(), 24);
+        let latest = db.latest_kline_lab_run().expect("query latest").expect("some");
+        assert_eq!(latest.run_id, "run_29");
     }
 }

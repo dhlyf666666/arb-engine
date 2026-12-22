@@ -56,6 +56,7 @@ pub async fn get_kline_lab_overview(
         "live_summary": engine.kline_trials.live_portfolio_summary(),
         "live_ledgers": engine.kline_trials.list_live_ledgers(),
         "latest_report": engine.kline_trials.latest_report(),
+        "auto_schedule": engine.kline_trials.screening_schedule_status(),
     }))
     .into_response()
 }
@@ -81,7 +82,7 @@ pub async fn run_kline_screening_api(
                 "kline_lab",
                 "run_screening",
                 format!(
-                    "Completed 13-family 6-gate screening ({:?}, {}d): {} candidates, {} passed all 6",
+                    "Completed 36-family 6-gate screening ({:?}, {}d): {} candidates, {} passed all 6",
                     report.venue,
                     report.lookback_days,
                     report.total_candidates,
@@ -89,7 +90,12 @@ pub async fn run_kline_screening_api(
                 ),
                 engine.config_mgr.version(),
             );
-            Json(json!({ "ok": true, "report": report })).into_response()
+            Json(json!({
+                "ok": true,
+                "report": report,
+                "auto_schedule": engine.kline_trials.screening_schedule_status(),
+            }))
+            .into_response()
         }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
