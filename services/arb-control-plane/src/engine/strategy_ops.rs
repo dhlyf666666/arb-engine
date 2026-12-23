@@ -1333,6 +1333,9 @@ impl ArbitrageEngine {
         lv.open_positions_count = open_cnt;
         lv.unrealized_pnl_usd = open_upnl;
         lv.current_tracked_loss_usd = inst.current_tracked_loss_usd(open_upnl);
+        if lv.kline_profile.is_none() {
+            lv.kline_profile = self.build_oms_live_kline_profile(inst);
+        }
         self.enrich_instance_live_status(lv, pool_conflicts);
     }
 

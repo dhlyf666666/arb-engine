@@ -563,7 +563,22 @@ impl WorkerExecutionNode {
 
     /// 返回当前各策略实例最新门禁拦截诊断的快照副本。
     pub fn snapshot_instance_gate_notices(&self) -> HashMap<String, StrategyGateNotice> {
-        self.instance_gate_notices.read().clone()
+        let active_ids: HashSet<String> = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .filter(|l| l.enabled)
+                    .map(|l| l.instance_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut guard = self.instance_gate_notices.write();
+        guard.retain(|inst_id, notice| {
+            active_ids.contains(inst_id) && notice.code != "lease_revoked_fenced"
+        });
+        guard.clone()
     }
 
     /// 同步控制面下发的各策略单边总分配资金上限（`allocated_capital_usd`）。

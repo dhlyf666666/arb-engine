@@ -66,6 +66,35 @@ impl ClusterFleetCoordinator {
         guard.push_front(ev);
     }
 
+    /// 查询指定策略实例当前在集群调度表中的权威归属工作节点 ID。
+    pub fn assigned_node_id(&self, instance_id: &str) -> Option<String> {
+        self.assignments
+            .read()
+            .get(instance_id)
+            .and_then(|l| l.assigned_node_id.clone())
+    }
+
+    /// 计算 `LatencyAffinity` 调度策略下单个在线工作节点对目标亲和交易所的综合负载延迟得分（越低越优）。
+    pub(super) fn latency_affinity_node_score(
+        node: &WorkerNodeInfo,
+        affinity_ex: ExchangeId,
+        assigned_count: usize,
+    ) -> i64 {
+        let rtt = node
+            .venue_latencies
+            .iter()
+            .find(|p| p.exchange == affinity_ex)
+            .map(|p| p.rtt_ms as i64)
+            .unwrap_or(50);
+        let cpu = node
+            .cpu_usage_pct
+            .round()
+            .to_string()
+            .parse::<i64>()
+            .unwrap_or(10);
+        rtt * 12 + (assigned_count as i64) * 18 + cpu
+    }
+
     /// 从预拍摄的节点快照表按调度策略、实测延迟与负载选出最优在线工作节点（无锁纯计算）。
     pub(super) fn pick_best_online_node_from_map(
         &self,
@@ -112,20 +141,8 @@ impl ClusterFleetCoordinator {
             PlacementPolicy::LatencyAffinity | PlacementPolicy::ManualPin => online_nodes
                 .into_iter()
                 .min_by_key(|n| {
-                    let rtt = n
-                        .venue_latencies
-                        .iter()
-                        .find(|p| p.exchange == affinity_ex)
-                        .map(|p| p.rtt_ms as i64)
-                        .unwrap_or(50);
-                    let assigned = *load_counts.get(&n.node_id).unwrap_or(&0) as i64;
-                    let cpu = n
-                        .cpu_usage_pct
-                        .round()
-                        .to_string()
-                        .parse::<i64>()
-                        .unwrap_or(10);
-                    rtt * 12 + assigned * 18 + cpu
+                    let assigned = *load_counts.get(&n.node_id).unwrap_or(&0);
+                    Self::latency_affinity_node_score(n, affinity_ex, assigned)
                 })
                 .map(|n| n.node_id.clone()),
         }
@@ -376,7 +393,8 @@ impl ClusterFleetCoordinator {
                 inst.stage,
                 crate::rules::InstanceLifecycleStage::ProductionLive
                     | crate::rules::InstanceLifecycleStage::CanaryLive
-            ) && inst.archetype.is_intentional_unhedged_perp_strategy();
+            ) && (inst.archetype.is_intentional_unhedged_perp_strategy()
+                || inst.kline_live_seal.is_some());
             let needs_reassignment = forced
                 || match &prev_node {
                     Some(nid) => {
@@ -405,9 +423,9 @@ impl ClusterFleetCoordinator {
                         } else if is_stateful_directional_live
                             && entry.placement_policy == PlacementPolicy::LatencyAffinity
                         {
-                            // 零成交冷启动策略允许在延迟差异显著（>40ms，如 SG 76ms vs 东京 2ms）时迁往更近节点
-                            let cur_rtt = nodes_map
-                                .get(nid)
+                            // 零成交冷启动策略仅在延迟差 >40ms 且目标节点综合得分显著优于当前节点（滞回余量 120）时迁移，防止双核 CPU 抖动导致来回漂移
+                            let cur_node_opt = nodes_map.get(nid);
+                            let cur_rtt = cur_node_opt
                                 .and_then(|n| {
                                     n.venue_latencies
                                         .iter()
@@ -426,12 +444,32 @@ impl ClusterFleetCoordinator {
                                 })
                                 .min()
                                 .unwrap_or(cur_rtt);
+                            let cur_score = cur_node_opt
+                                .map(|n| {
+                                    let assigned = load_counts
+                                        .get(nid)
+                                        .copied()
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    Self::latency_affinity_node_score(n, affinity, assigned)
+                                })
+                                .unwrap_or(i64::MAX / 2);
+                            let best_other_score = nodes_map
+                                .values()
+                                .filter(|n| n.status == WorkerNodeStatus::Online && n.node_id != *nid)
+                                .map(|n| {
+                                    let assigned = load_counts.get(&n.node_id).copied().unwrap_or(0);
+                                    Self::latency_affinity_node_score(n, affinity, assigned)
+                                })
+                                .min()
+                                .unwrap_or(i64::MAX / 2);
                             cur_rtt > min_online_rtt.saturating_add(40)
+                                && best_other_score.saturating_add(120) < cur_score
                         } else if is_stateful_directional_live {
                             false
                         } else if entry.placement_policy == PlacementPolicy::LatencyAffinity {
-                            let cur_rtt = nodes_map
-                                .get(nid)
+                            let cur_node_opt = nodes_map.get(nid);
+                            let cur_rtt = cur_node_opt
                                 .and_then(|n| {
                                     n.venue_latencies
                                         .iter()
@@ -450,7 +488,27 @@ impl ClusterFleetCoordinator {
                                 })
                                 .min()
                                 .unwrap_or(cur_rtt);
-                            cur_rtt > min_online_rtt.saturating_add(4)
+                            let cur_score = cur_node_opt
+                                .map(|n| {
+                                    let assigned = load_counts
+                                        .get(nid)
+                                        .copied()
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    Self::latency_affinity_node_score(n, affinity, assigned)
+                                })
+                                .unwrap_or(i64::MAX / 2);
+                            let best_other_score = nodes_map
+                                .values()
+                                .filter(|n| n.status == WorkerNodeStatus::Online && n.node_id != *nid)
+                                .map(|n| {
+                                    let assigned = load_counts.get(&n.node_id).copied().unwrap_or(0);
+                                    Self::latency_affinity_node_score(n, affinity, assigned)
+                                })
+                                .min()
+                                .unwrap_or(i64::MAX / 2);
+                            cur_rtt > min_online_rtt.saturating_add(8)
+                                && best_other_score.saturating_add(60) < cur_score
                         } else {
                             false
                         }

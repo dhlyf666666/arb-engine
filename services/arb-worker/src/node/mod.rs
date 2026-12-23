@@ -593,7 +593,7 @@ impl WorkerExecutionNode {
                 instance_id,
                 revoked_lease_epoch,
                 cancel_resting_orders,
-                reason,
+                reason: _,
             } => {
                 self.revoked_lease_instances
                     .write()
@@ -606,13 +606,8 @@ impl WorkerExecutionNode {
                     .insert(instance_id.clone());
                 self.verified_perps.write().remove(instance_id);
                 self.portfolio.release_perp_claims_for_instance(instance_id);
-                let now_ms = Utc::now().timestamp_millis();
-                self.record_instance_gate_notice(
-                    instance_id,
-                    "lease_revoked_fenced",
-                    reason.clone(),
-                    now_ms,
-                );
+                // 租约撤回/迁移卸任时清理本节点旧门禁提示，防止旧节点向控制面持续回传孤立的卸任告警污染新归属节点。
+                self.instance_gate_notices.write().remove(instance_id);
                 let canceled = if *cancel_resting_orders {
                     self.cancel_all_resting_orders(Some(instance_id)).await
                 } else {

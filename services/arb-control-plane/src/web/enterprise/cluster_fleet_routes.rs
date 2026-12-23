@@ -711,7 +711,18 @@ pub(crate) async fn apply_worker_telemetry_envelope(
     if ack.stale_lease_fenced {
         return ack;
     }
-    engine.rule_engine.ingest_instance_gate_notices(gate_notices);
+    let filtered_notices: std::collections::HashMap<String, crate::rules::StrategyGateNotice> =
+        gate_notices
+            .into_iter()
+            .filter(|(inst_id, notice)| {
+                notice.code != "lease_revoked_fenced"
+                    && engine.fleet.assigned_node_id(inst_id).as_deref()
+                        == Some(src_node_id.as_str())
+            })
+            .collect();
+    engine
+        .rule_engine
+        .ingest_instance_gate_notices(filtered_notices);
     if has_new_execs {
         let _ = engine.evaluate_all_strategies_loss_protection().await;
     }

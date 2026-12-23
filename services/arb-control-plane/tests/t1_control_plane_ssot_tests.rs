@@ -5107,6 +5107,45 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
     assert_eq!(recorded_before.realized_pnl_usd, dec!(3.45));
     assert_eq!(recorded_before.trades_count, 2);
 
+    // 6a. 实盘详情 `/runtime` 必须返回完整 `kline_profile`（含 `oms_live` 与 `source_paper_strategy_id`），且忽略孤立 `lease_revoked_fenced` 通知
+    let mut bad_notices = std::collections::HashMap::new();
+    bad_notices.insert(
+        "oms-kline-BTC_4h_sig1_138".to_string(),
+        arb_control_plane::rules::StrategyGateNotice {
+            code: "lease_revoked_fenced".to_string(),
+            message: "Two-phase strategy lease migration".to_string(),
+            updated_at_ms: now_ts + 500,
+        },
+    );
+    engine.rule_engine.ingest_instance_gate_notices(bad_notices);
+    let rt_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/instances/oms-kline-BTC_4h_sig1_138/runtime")
+                .header("authorization", bearer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_res.status(), StatusCode::OK);
+    let rt_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(rt_res.into_body(), 131_072).await.unwrap()).unwrap();
+    assert_eq!(
+        rt_json["detail"]["kline_profile"]["execution_mode"].as_str(),
+        Some("oms_live")
+    );
+    assert_eq!(
+        rt_json["detail"]["kline_profile"]["source_paper_strategy_id"].as_str(),
+        Some("BTC_4h_sig1_138")
+    );
+    assert!(
+        rt_json["detail"]["last_gate_notice"].is_null(),
+        "lease_revoked_fenced must never surface as last_gate_notice"
+    );
+
     let demote_ok = post_json(
         "/api/admin/kline-lab/demote-paper",
         serde_json::json!({

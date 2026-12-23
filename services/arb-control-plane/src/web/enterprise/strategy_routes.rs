@@ -414,9 +414,12 @@ fn assemble_instance_detail_response(
     engine: &ArbitrageEngine,
     instance_id: &str,
 ) -> Option<serde_json::Value> {
-    let Some(inst) = engine.rule_engine.get_instance(instance_id) else {
+    let Some(mut inst) = engine.rule_engine.get_instance(instance_id) else {
         return engine.assemble_kline_instance_detail_response(instance_id);
     };
+    if inst.kline_profile.is_none() {
+        inst.kline_profile = engine.build_oms_live_kline_profile(&inst);
+    }
     let fleet_snap = engine.fleet.snapshot(engine);
     let pool_conflicts = engine.fleet.strategy_pool_conflicts(engine);
     let mut detail = engine.rule_engine.get_instance_monitor_view(

@@ -1808,7 +1808,9 @@ impl RuleAndInstanceEngine {
             status_resolution_zh: None,
             status_resolution_en: None,
             isolated_bound_exchanges: Vec::new(),
-            last_gate_notice: rt.last_gate_notice,
+            last_gate_notice: rt
+                .last_gate_notice
+                .filter(|n| n.code != "lease_revoked_fenced"),
             last_execution_at_ms: rt.last_execution_at_ms,
             recent_candidates: rt.recent_candidates.into_iter().collect(),
             recent_executions: rt.recent_executions.into_iter().collect(),
@@ -1826,6 +1828,9 @@ impl RuleAndInstanceEngine {
         }
         let mut acc_guard = self.runtime_acc.write();
         for (inst_id, notice) in notices {
+            if notice.code == "lease_revoked_fenced" {
+                continue;
+            }
             let entry = acc_guard.entry(inst_id).or_default();
             let should_update = entry
                 .last_gate_notice
