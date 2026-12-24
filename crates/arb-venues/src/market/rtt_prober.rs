@@ -132,10 +132,11 @@ impl ExchangeRttProber {
     }
 }
 
-/// 构建启用 `TCP_NODELAY` 与长空闲复用的 Keep-Alive HTTP 客户端。
+/// 构建启用 `TCP_NODELAY`、显式 5 秒连接超时与长空闲复用的 Keep-Alive HTTP 客户端。
 fn build_keepalive_probe_client() -> Client {
     Client::builder()
         .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(PROBE_POOL_IDLE_SECS))
         .pool_max_idle_per_host(2)
         .timeout(Duration::from_millis(PROBE_HTTP_TIMEOUT_MS))

@@ -15,14 +15,17 @@ pub use reconciler_rpc::{
     ReconcilerSyncTarget, ReconcilerTargetsResponse,
 };
 pub use round_trip::{
-    compute_canonical_round_trip, AccountReconciliationReport, AuthoritativeFundingEvent,
+    compute_canonical_round_trip, AccountReconciliationReport, ArchivedAccountHourlySlice,
+    ArchivedInstanceLedgerSummary, ArchivedRoundTripLedgerSnapshot, AuthoritativeFundingEvent,
     CanonicalRoundTrip, CanonicalRoundTripLedger, HistoricalRebuildInput,
     InstanceCanonicalProjection, LedgerIngestError, LedgerRebuildReport, RoundTripExecutionLink,
-    RoundTripStatus,
+    RoundTripStatus, ARCHIVED_ACCOUNT_SLICE_BUCKET_MS, MAX_ARCHIVED_ACCOUNT_HOURLY_BUCKETS,
+    MAX_ARCHIVED_EVENT_TOMBSTONES, MAX_RESIDENT_CLOSED_ROUND_TRIPS,
 };
 pub use venue_hyperliquid::{
-    parse_hyperliquid_historical_orders, parse_hyperliquid_open_orders,
-    parse_hyperliquid_positions, parse_hyperliquid_user_fills, post_hl_info,
+    ensure_hyperliquid_spot_meta_warmed, parse_hyperliquid_historical_orders,
+    parse_hyperliquid_open_orders, parse_hyperliquid_positions, parse_hyperliquid_user_fills,
+    post_hl_info, pull_hyperliquid_account_ledger_at_info_url,
 };
 pub use venues_cex::{
     binance_get_json, bybit_get_json, okx_get_json, parse_binance_futures_positions,
@@ -54,9 +57,7 @@ use types::{
     InstrumentType, Side,
 };
 
-use venue_hyperliquid::{
-    classify_hyperliquid_coin, hyperliquid_info_target, pull_hyperliquid_account_ledger,
-};
+use venue_hyperliquid::{hyperliquid_info_target, pull_hyperliquid_account_ledger};
 use venues_cex::{
     pull_astralx_account_ledger, pull_binance_account_ledger, pull_bybit_account_ledger,
     pull_hotcoin_account_ledger, pull_okx_account_ledger,
@@ -64,12 +65,15 @@ use venues_cex::{
 
 pub const LEDGER_RECV_WINDOW_MS: u64 = 10_000;
 const PER_ACCOUNT_ORDERS_CAP: usize = 120;
-const PER_ACCOUNT_TRADES_CAP: usize = 150;
+/// 单账户成交明细有界时间窗保留跨度（30 天，与滚动结算窗口严格同源；彻底解除旧 150 条现货成交硬截断）。
+pub const TRADE_RETENTION_WINDOW_MS: i64 = 30 * 86_400_000;
+/// 30 天时间窗内的内存安全软上限（容纳高频单日上千笔现货/合约成交而不丢失）。
+const MAX_WINDOW_TRADES_SAFETY_BOUND: usize = 50_000;
 const PER_ACCOUNT_CLOSED_POSITIONS_CAP: usize = 80;
 pub(crate) const MAX_BINANCE_ACTIVE_PERP_SYMBOLS: usize = 8;
-pub(crate) const MAX_BINANCE_ACTIVE_SPOT_SYMBOLS: usize = 4;
+pub(crate) const MAX_BINANCE_ACTIVE_SPOT_SYMBOLS: usize = 8;
 pub(crate) const HL_HISTORICAL_ORDERS_FETCH_CAP: usize = 80;
-pub(crate) const HL_USER_FILLS_FETCH_CAP: usize = 100;
+pub(crate) const HL_USER_FILLS_FETCH_CAP: usize = 2_000;
 
 /// WebSocket 实时快照帧中附带的最近委托订单条数上限。
 pub const WS_LEDGER_ORDERS_CAP: usize = 60;
@@ -137,6 +141,15 @@ pub struct AccountLedgerPullResult {
     pub synced_at_ms: i64,
     pub sync_ok: bool,
     pub error_message: Option<String>,
+    /// 不含未实现盈亏 `uPnL` 的合约已实现钱包现金余额（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_wallet_balance_usd: Option<Decimal>,
+    /// 含未实现盈亏 `uPnL` 的合约账户总权益（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_equity_usd: Option<Decimal>,
+    /// 统一保证金/组合保证金账户级持仓初始保证金占用（USD，如 Bybit `totalPositionIM` / OKX `imr`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_initial_margin_usd: Option<Decimal>,
     pub positions: Vec<ExchangeSyncedPosition>,
     pub orders: Vec<ExchangeSyncedOrder>,
     pub trades: Vec<ExchangeSyncedTrade>,
@@ -160,6 +173,7 @@ pub struct ExchangeLedgerStore {
     settled: Arc<RwLock<(i64, Option<types::RealizedLedgerPnl>)>>,
     accounts: Arc<RwLock<HashMap<String, PersistedAccountLedger>>>,
     db: Option<Arc<dyn LedgerStorageBackend>>,
+    market_store: Arc<RwLock<Option<arb_venues::market::store::MarketStore>>>,
 }
 
 impl ExchangeLedgerStore {
@@ -176,9 +190,26 @@ impl ExchangeLedgerStore {
             settled: Arc::default(),
             accounts: Arc::new(RwLock::new(HashMap::new())),
             db,
+            market_store: Arc::new(RwLock::new(None)),
         };
         store.reload_from_db();
         store
+    }
+
+    /// 链式挂载实时 `MarketStore`，用于精确按实时标记价折算 `BNB` / 基础币等非稳定币手续费。
+    pub fn with_market_store(self, store: arb_venues::market::store::MarketStore) -> Self {
+        self.attach_market_store(store);
+        self
+    }
+
+    /// 运行期挂载或更新实时 `MarketStore` 引用。
+    pub fn attach_market_store(&self, store: arb_venues::market::store::MarketStore) {
+        *self.market_store.write() = Some(store);
+    }
+
+    /// 获取当前挂载的 `MarketStore` 克隆句柄。
+    pub fn market_store_snapshot(&self) -> Option<arb_venues::market::store::MarketStore> {
+        self.market_store.read().clone()
     }
 
     /// 从持久化后端重新加载全部账户账本快照（用于旧表导入后热刷新内存账本）。
@@ -277,9 +308,17 @@ impl ExchangeLedgerStore {
         for tr in pull.trades {
             trade_map.insert(tr.uid.clone(), tr);
         }
-        let mut trades: Vec<ExchangeSyncedTrade> = trade_map.into_values().collect();
+        let retention_cutoff_ms = if pull.synced_at_ms > TRADE_RETENTION_WINDOW_MS {
+            pull.synced_at_ms - TRADE_RETENTION_WINDOW_MS
+        } else {
+            0
+        };
+        let mut trades: Vec<ExchangeSyncedTrade> = trade_map
+            .into_values()
+            .filter(|tr| tr.timestamp_ms > 0 && tr.timestamp_ms >= retention_cutoff_ms)
+            .collect();
         trades.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
-        trades.truncate(PER_ACCOUNT_TRADES_CAP);
+        trades.truncate(MAX_WINDOW_TRADES_SAFETY_BOUND);
 
         let open_orders_count = orders.iter().filter(|o| is_open_order_status(&o.status)).count();
         let closed_positions = Self::merge_closed_positions_from_diff(
@@ -298,6 +337,15 @@ impl ExchangeLedgerStore {
             synced_trades_count: trades.len(),
             open_positions_count: pull.positions.len(),
             error_message: None,
+            perp_wallet_balance_usd: pull
+                .perp_wallet_balance_usd
+                .or_else(|| prev.and_then(|old| old.status.perp_wallet_balance_usd)),
+            perp_equity_usd: pull
+                .perp_equity_usd
+                .or_else(|| prev.and_then(|old| old.status.perp_equity_usd)),
+            perp_initial_margin_usd: pull
+                .perp_initial_margin_usd
+                .or_else(|| prev.and_then(|old| old.status.perp_initial_margin_usd)),
         };
         PersistedAccountLedger {
             settlement: prev.and_then(|old| old.settlement.clone()),
@@ -399,6 +447,9 @@ impl ExchangeLedgerStore {
                 synced_trades_count: 0,
                 open_positions_count: 0,
                 error_message: pull.error_message,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
             },
             positions: Vec::new(),
             closed_positions: Vec::new(),
@@ -497,6 +548,53 @@ impl ExchangeLedgerStore {
         }
     }
 
+    /// 更新指定账户物理分离的合约已实现钱包现金余额（不含 `uPnL`）与合约总权益（含 `uPnL`）。
+    pub fn update_account_perp_wallet_balances(
+        &self,
+        account_id: &str,
+        perp_wallet_balance_usd: Option<Decimal>,
+        perp_equity_usd: Option<Decimal>,
+    ) {
+        self.update_account_perp_wallet_balances_and_margin(
+            account_id,
+            perp_wallet_balance_usd,
+            perp_equity_usd,
+            None,
+        );
+    }
+
+    /// 更新指定账户的合约已实现钱包现金余额、合约总权益及可选组合保证金账户级持仓初始保证金占用。
+    pub fn update_account_perp_wallet_balances_and_margin(
+        &self,
+        account_id: &str,
+        perp_wallet_balance_usd: Option<Decimal>,
+        perp_equity_usd: Option<Decimal>,
+        perp_initial_margin_usd: Option<Decimal>,
+    ) {
+        let mut guard = self.accounts.write();
+        if let Some(entry) = guard.get_mut(account_id) {
+            if perp_wallet_balance_usd.is_some() {
+                entry.status.perp_wallet_balance_usd = perp_wallet_balance_usd;
+            }
+            if perp_equity_usd.is_some() {
+                entry.status.perp_equity_usd = perp_equity_usd;
+            }
+            if perp_initial_margin_usd.is_some() {
+                entry.status.perp_initial_margin_usd = perp_initial_margin_usd;
+            }
+            if let Some(ref rel) = self.db {
+                if let Ok(raw) = serde_json::to_string(entry) {
+                    let _ = rel.upsert_exchange_ledger_json(
+                        &entry.status.account_id,
+                        entry.status.exchange.as_str(),
+                        entry.status.last_synced_at_ms,
+                        &raw,
+                    );
+                }
+            }
+        }
+    }
+
     /// 清空全部内存账本缓存。
     pub fn clear_all(&self) {
         self.accounts.write().clear();
@@ -576,6 +674,54 @@ impl ExchangeLedgerStore {
         evidence
     }
 
+    /// 提取指定账户在当前权威同步快照同拍已观测到的每张订单累计成交量索引（同时建立 `cid:<client_order_id>` 与 `oid:<exchange_order_id>` 键，覆盖在挂 `0` 成交单、部分成交单、历史终态单及成交明细表）。
+    pub fn account_synced_order_filled_qty(&self, account_id: &str) -> BTreeMap<String, Decimal> {
+        let accounts = self.accounts.read();
+        let Some(entry) = accounts.get(account_id) else {
+            return BTreeMap::new();
+        };
+        if !entry.status.sync_ok || entry.status.last_synced_at_ms <= 0 {
+            return BTreeMap::new();
+        }
+        let mut trades_by_oid: HashMap<String, Decimal> = HashMap::new();
+        for tr in &entry.trades {
+            let oid = tr.order_id.trim().to_ascii_lowercase();
+            if !oid.is_empty() && tr.qty > Decimal::ZERO {
+                *trades_by_oid.entry(oid).or_insert(Decimal::ZERO) += tr.qty;
+            }
+        }
+        let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+        for ord in &entry.orders {
+            let oid = ord.order_id.trim().to_ascii_lowercase();
+            let cid = ord.client_order_id.trim().to_ascii_lowercase();
+            let trade_sum = if oid.is_empty() {
+                Decimal::ZERO
+            } else {
+                trades_by_oid.get(&oid).copied().unwrap_or(Decimal::ZERO)
+            };
+            let observed = ord.executed_qty.max(Decimal::ZERO).max(trade_sum);
+            if !oid.is_empty() {
+                let k = format!("oid:{oid}");
+                out.entry(k)
+                    .and_modify(|prev| *prev = (*prev).max(observed))
+                    .or_insert(observed);
+            }
+            if !cid.is_empty() {
+                let k = format!("cid:{cid}");
+                out.entry(k)
+                    .and_modify(|prev| *prev = (*prev).max(observed))
+                    .or_insert(observed);
+            }
+        }
+        for (oid, trade_sum) in trades_by_oid {
+            let k = format!("oid:{oid}");
+            out.entry(k)
+                .and_modify(|prev| *prev = (*prev).max(trade_sum))
+                .or_insert(trade_sum);
+        }
+        out
+    }
+
     /// 生成跨交易所聚合的委托订单、成交明细与实时仓位快照。
     pub fn snapshot(&self, max_orders: usize, max_trades: usize) -> ExchangeLedgerSnapshot {
         let guard = self.accounts.read();
@@ -621,9 +767,13 @@ impl ExchangeLedgerStore {
             .iter()
             .fold(Decimal::ZERO, |acc, t| acc + t.realized_pnl_usd)
             .round_dp(4);
+        let live_store = self.market_store.read().clone();
         let total_fees_usd = trades
             .iter()
-            .fold(Decimal::ZERO, |acc, t| acc + estimate_trade_fee_usd(t))
+            .fold(Decimal::ZERO, |acc, t| {
+                acc + resolve_trade_fee_usd_with_store(t, live_store.as_ref())
+                    .unwrap_or(Decimal::ZERO)
+            })
             .round_dp(4);
 
         orders.truncate(max_orders);
@@ -650,30 +800,52 @@ impl ExchangeLedgerStore {
     }
 }
 
-/// 按手续费计价资产将单笔成交手续费折算为 USD 量纲（消除基础币/BNB 手续费与 USDT 1:1 混加失真）。
-fn estimate_trade_fee_usd(t: &ExchangeSyncedTrade) -> Decimal {
-    if t.fee == Decimal::ZERO {
-        return Decimal::ZERO;
+/// 统一通过实时 `MarketStore`（`{ASSET}/USDT`、`{ASSET}/USDC`）与本笔成交价精确折算任意币种手续费为 USD：
+/// - 彻底废除 `BNB=$600, BTC=$85000, ETH=$2500` 过时硬编码猜测以及未知/空币种 `1:1 USD` 回退；
+/// - 当 `fee_asset` 为空串时严格按 `(exchange, instrument, side, symbol)` 推导真实默认扣费币种；
+/// - 无实时行情且无法由本笔成交价推导时严格 Fail-Closed 返回 `None`。
+pub fn resolve_trade_fee_usd_with_store(
+    t: &ExchangeSyncedTrade,
+    store: Option<&arb_venues::market::store::MarketStore>,
+) -> Option<Decimal> {
+    if t.fee.is_zero() {
+        return Some(Decimal::ZERO);
     }
-    let asset = t.fee_asset.trim().to_uppercase();
-    if matches!(asset.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
-        return t.fee;
+    let resolved_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+        Some(t.fee_asset.as_str()),
+        t.exchange,
+        t.instrument,
+        t.side,
+        &t.symbol,
+    )?;
+    let trade_ts = t.timestamp_ms.max(1);
+    if let Some(usd) = arb_venues::user_stream::try_normalize_commission_to_usd(
+        t.fee.abs(),
+        Some(resolved_asset.as_str()),
+        &t.symbol,
+        t.price,
+        store,
+        trade_ts,
+    ) {
+        let signed = if t.fee.is_sign_negative() { -usd } else { usd };
+        return Some(signed.round_dp(6));
     }
-    if let Some((base, _)) = types::split_symbol(&t.symbol) {
-        if base.eq_ignore_ascii_case(&asset) && t.price > Decimal::ZERO {
-            return t.fee * t.price;
+    // 同步成交时间戳早于当前实时盘口最新快照时，用当前墙钟时刻二次匹配新鲜盘口标记价
+    if store.is_some() {
+        let wall_now = Utc::now().timestamp_millis().max(trade_ts);
+        if let Some(usd) = arb_venues::user_stream::try_normalize_commission_to_usd(
+            t.fee.abs(),
+            Some(resolved_asset.as_str()),
+            &t.symbol,
+            t.price,
+            store,
+            wall_now,
+        ) {
+            let signed = if t.fee.is_sign_negative() { -usd } else { usd };
+            return Some(signed.round_dp(6));
         }
     }
-    if asset == "BNB" {
-        return t.fee * dec!(600);
-    }
-    if asset == "BTC" {
-        return t.fee * dec!(85000);
-    }
-    if asset == "ETH" {
-        return t.fee * dec!(2500);
-    }
-    t.fee
+    None
 }
 
 /// 判断委托单状态是否仍处于挂单活跃态。
@@ -708,6 +880,22 @@ pub fn normalize_exchange_symbol(raw: &str, default_quote: &str) -> String {
     format!("{}/{}", up, default_quote.trim().to_uppercase())
 }
 
+/// 将交易所原始秒/毫秒/微秒/纳秒时间戳统一归一化为 Unix 毫秒时间戳（`<= 0` 原样返回 `0`，严禁篡改为当前墙钟）。
+#[inline]
+pub(crate) fn normalize_venue_timestamp_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else if (1_000_000_000..100_000_000_000).contains(&raw) {
+        raw.saturating_mul(1_000)
+    } else if raw >= 100_000_000_000_000_000 {
+        raw / 1_000_000
+    } else if raw >= 100_000_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
 fn parse_json_i64(val: Option<&Value>) -> i64 {
     let Some(v) = val else {
         return 0;
@@ -739,10 +927,13 @@ pub async fn fetch_account_exchange_ledger(
     client: &Client,
     query: &ExchangeLedgerQuery<'_>,
 ) -> AccountLedgerPullResult {
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Utc::now().timestamp_millis() + query.wallet.clock_offset_ms;
+    let mut hl_balances: (Option<Decimal>, Option<Decimal>) = (None, None);
     let res = match query.wallet.exchange {
         ExchangeId::Binance => pull_binance_account_ledger(client, query).await,
-        ExchangeId::Hyperliquid => pull_hyperliquid_account_ledger(client, query).await,
+        ExchangeId::Hyperliquid => {
+            pull_hyperliquid_account_ledger(client, query, &mut hl_balances).await
+        }
         ExchangeId::Okx => pull_okx_account_ledger(client, query).await,
         ExchangeId::Bybit => pull_bybit_account_ledger(client, query).await,
         ExchangeId::Astralx => pull_astralx_account_ledger(client, query).await,
@@ -755,6 +946,9 @@ pub async fn fetch_account_exchange_ledger(
             synced_at_ms: now_ms,
             sync_ok: true,
             error_message: None,
+            perp_wallet_balance_usd: hl_balances.0,
+            perp_equity_usd: hl_balances.1,
+            perp_initial_margin_usd: None,
             positions,
             orders,
             trades,
@@ -765,6 +959,9 @@ pub async fn fetch_account_exchange_ledger(
             synced_at_ms: now_ms,
             sync_ok: false,
             error_message: Some(err.to_string()),
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             positions: Vec::new(),
             orders: Vec::new(),
             trades: Vec::new(),

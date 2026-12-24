@@ -46,12 +46,13 @@ fn finalize_admin_authenticated_response(
     );
     let cookie_header = build_admin_session_cookie(engine, &session.token, 86_400);
     let perms = build_role_permissions_json(session.role);
+    let session_payload = session.to_client_issue_payload();
     let mut res = (
         StatusCode::OK,
         Json(json!({
             "ok": true,
             "totp_required": false,
-            "session": session,
+            "session": session_payload,
             "permissions": perms
         })),
     )
@@ -515,12 +516,22 @@ pub async fn api_change_password(
         Err(err) => return err.into_response(),
     };
     let caller_tok = extract_provided_token(&headers);
-    match engine.rbac.change_own_password_preserving_token(
-        &sess.username,
-        &req.current_password,
-        &req.new_password,
-        caller_tok.as_deref(),
-    ) {
+    let rbac = engine.rbac.clone();
+    let username_for_pw = sess.username.clone();
+    let current_pw = req.current_password;
+    let new_pw = req.new_password;
+    let pw_res = tokio::task::spawn_blocking(move || {
+        rbac.change_own_password_preserving_token(
+            &username_for_pw,
+            &current_pw,
+            &new_pw,
+            caller_tok.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("password hashing worker panicked: {e}"))
+    .and_then(|r| r);
+    match pw_res {
         Ok(()) => {
             engine.audit_store.record(
                 sess.username,
@@ -615,13 +626,20 @@ pub async fn upsert_rbac_user(
         )
             .into_response();
     }
-    match engine.rbac.upsert_user(
-        req.username,
-        req.display_name,
-        req.role,
-        req.password,
-        req.enabled,
-    ) {
+    let rbac = engine.rbac.clone();
+    let upsert_res = tokio::task::spawn_blocking(move || {
+        rbac.upsert_user(
+            req.username,
+            req.display_name,
+            req.role,
+            req.password,
+            req.enabled,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("user upsert hashing worker panicked: {e}"))
+    .and_then(|r| r);
+    match upsert_res {
         Ok(user) => {
             engine.audit_store.record(
                 sess.username,
@@ -723,10 +741,16 @@ pub async fn admin_reset_user_password(
         )
             .into_response();
     }
-    match engine
-        .rbac
-        .admin_reset_password(&target_username, &req.new_password)
-    {
+    let rbac = engine.rbac.clone();
+    let target_for_pw = target_username.clone();
+    let new_pw = req.new_password;
+    let reset_res = tokio::task::spawn_blocking(move || {
+        rbac.admin_reset_password(&target_for_pw, &new_pw)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("password reset hashing worker panicked: {e}"))
+    .and_then(|r| r);
+    match reset_res {
         Ok(()) => {
             engine.audit_store.record(
                 sess.username,

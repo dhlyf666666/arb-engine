@@ -817,6 +817,7 @@ async fn p1_f_paper_executor_non_usdt_fill_without_fx_book_returns_none_instead_
                 decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
+                effective_leverage: Decimal::ONE,
             },
         )
         .await;

@@ -8,7 +8,7 @@ mod strategy_records;
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use crate::fleet::ClusterFleetCoordinator;
 use crate::market::simulator::{InjectedScenario, SimulationController};
 use crate::market::store::{MarketStore, VenueHealthSnapshot};
 use crate::oms::{DustItemView, OmsAccountingEngine, PnlWaterfallSnapshot};
-use crate::persistence::{AuditStore, ConfigManager, SqliteStore};
+use crate::persistence::{AuditStore, ConfigManager, RelationalStore};
 use crate::positions::{HedgedPosition, InventoryRebalancer, InventorySkewReport, PositionManager};
 use crate::quant::feature_store::QuantFeatureCollector;
 use crate::quant::strategy::QuantAlphaEngine;
@@ -47,7 +47,6 @@ use crate::rules::{
     RuleAndInstanceEngine, StrategyInstance, SymbolRoutingRule,
 };
 use crate::security::{RbacManager, SecretCipher};
-use crate::strategy::spatial::SpatialArbitrageStrategy;
 use crate::strategy::StrategyEngine;
 use crate::subscription::{SubscriptionGovernor, SubscriptionPlanSnapshot, SubscriptionTopic};
 use crate::treasury::{TreasuryEngine, TreasurySnapshot};
@@ -120,6 +119,12 @@ pub struct EngineStatsSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardStatePayload {
+    #[serde(default)]
+    pub boot_epoch_id: String,
+    #[serde(default)]
+    pub snapshot_seq: u64,
+    #[serde(default)]
+    pub generated_at_ms: i64,
     pub stats: EngineStatsSnapshot,
     pub risk: RiskStatusSnapshot,
     pub venue_health: Vec<VenueHealthSnapshot>,
@@ -158,6 +163,9 @@ pub struct DashboardStatePayload {
     pub pool_conflicts: Vec<crate::fleet::StrategyPoolConflict>,
     #[serde(default)]
     pub account_pool_usage: Vec<crate::fleet::AccountPoolUsageView>,
+    /// 近期审计日志切片（供 `adm-system` WebSocket 作用域实时同步治理事件）。
+    #[serde(default)]
+    pub audit_logs: Vec<crate::persistence::AuditEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_cutover: Option<crate::types::HistoryCutoverManifest>,
 }
@@ -204,7 +212,7 @@ struct StrategyRecordsCacheSlot {
 #[derive(Clone)]
 pub struct ArbitrageEngine {
     pub config_mgr: ConfigManager,
-    pub db: SqliteStore,
+    pub db: RelationalStore,
     pub observability: crate::observability::SystemObservability,
     pub audit_store: AuditStore,
     pub alert_mgr: AlertManager,
@@ -245,6 +253,20 @@ pub struct ArbitrageEngine {
     exec_gate: Arc<tokio::sync::Mutex<()>>,
     last_rcu_publish_ms: Arc<AtomicI64>,
     rcu_dirty: Arc<AtomicBool>,
+    /// 控制面当前进程启动纪元唯一标识（随 `DashboardStatePayload`、`ws_scope` 与 `DeskPublicReadModel` 顶层水位下发）。
+    boot_epoch_id: String,
+    /// 当前进程纪元内严格单调递增的管理台快照序列号。
+    admin_snapshot_seq: Arc<AtomicU64>,
+    /// 最近一次通过 RCU 广播发布的管理台快照序列号。
+    last_rcu_snapshot_seq: Arc<AtomicU64>,
+    /// 串行化 RCU 快照生成与广播提交的发布互斥锁，配合 `last_rcu_snapshot_seq` 单调水位守卫彻底封死慢线程旧序号倒退覆盖。
+    rcu_publish_lock: Arc<parking_lot::Mutex<()>>,
+    /// 按 `((boot_epoch_id, snapshot_seq), view_id)` 惰性缓存单次裁剪序列化结果的共享槽位。
+    pub(crate) scoped_ws_frame_cache: Arc<RwLock<crate::web::ws_scope::ScopedSnapshotFrameCache>>,
+    /// 按账本版本与成交计数缓存的实仓策略归因索引，消除每 500ms `O(N_live * E log E)` 重复克隆排序风暴。
+    attributed_market_cache: Arc<RwLock<Option<strategy_records::AttributedMarketCacheSlot>>>,
+    /// 当前进程纪元内严格单调递增的只读观测台快照序列号。
+    desk_snapshot_seq: Arc<AtomicU64>,
     cached_desk_snapshot_json: Arc<RwLock<Arc<String>>>,
     strategy_records_cache: Arc<RwLock<Option<StrategyRecordsCacheSlot>>>,
     history_cutover: Arc<RwLock<Option<crate::types::HistoryCutoverManifest>>>,
@@ -260,10 +282,10 @@ impl ArbitrageEngine {
         let fallback_mgr = config_mgr.clone();
         Self::try_new_with_persistence(config_mgr, data_dir).unwrap_or_else(|err| {
             tracing::error!(
-                "Database initialization error ({}); falling back to embedded SQLite",
+                "Database initialization error ({}); falling back to embedded redb store",
                 err
             );
-            let db = SqliteStore::open(data_dir).unwrap_or_default();
+            let db = RelationalStore::open(data_dir).unwrap_or_default();
             Self::build_with_store(fallback_mgr, db)
         })
     }
@@ -273,7 +295,7 @@ impl ArbitrageEngine {
         data_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let initial_cfg = config_mgr.get();
-        let db = SqliteStore::open_from_config(&initial_cfg.database, data_dir)?;
+        let db = RelationalStore::open_from_config(&initial_cfg.database, data_dir)?;
         Ok(Self::build_with_store(config_mgr, db))
     }
 
@@ -283,16 +305,59 @@ impl ArbitrageEngine {
         data_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let initial_cfg = config_mgr.get();
-        let db = SqliteStore::open_from_config_async(&initial_cfg.database, data_dir).await?;
+        let db = RelationalStore::open_from_config_async(&initial_cfg.database, data_dir).await?;
         Ok(Self::build_with_store(config_mgr, db))
     }
 
-    fn build_with_store(config_mgr: ConfigManager, db: SqliteStore) -> Self {
-        let initial_cfg = config_mgr.get();
+    /// 启动时优先从持久层（PG / `redb`）最新 `config_versions` 快照水合运行时配置，同时保留进程启动参数（数据库 DSN、监听端口、节点角色与未脱敏告警凭据）。
+    fn hydrate_config_manager_from_persisted_store(
+        config_mgr: &ConfigManager,
+        db: &RelationalStore,
+    ) {
+        let Ok(loaded) = db.load_config_versions(64) else {
+            return;
+        };
+        let Some(latest) = loaded.iter().max_by_key(|r| r.version) else {
+            return;
+        };
+        // 仅当持久层存在真实提交的运行时治理修订（`version > 1` 或非初始自动引导记录）时才覆盖启动静态 TOML，
+        // 既保证线上后台热改配置重启不丢失，又允许未发生运行时热改时通过更新启动配置触发 `runtime_strategy_cfg_sha256` 漂移吊销。
+        if latest.version <= 1
+            && latest.actor == "system"
+            && latest.note == "Initial system configuration loaded"
+        {
+            return;
+        }
+        let Ok(mut persisted_cfg) = toml::from_str::<SystemConfig>(&latest.toml_snapshot) else {
+            return;
+        };
+        let boot_cfg = config_mgr.get();
+        persisted_cfg.database = boot_cfg.database;
+        persisted_cfg.server = boot_cfg.server;
+        persisted_cfg.cluster.node_role = boot_cfg.cluster.node_role;
+        persisted_cfg.seed_demo_data = boot_cfg.seed_demo_data;
+        if persisted_cfg.alerts.feishu_webhook_url.contains("****") {
+            persisted_cfg.alerts.feishu_webhook_url = boot_cfg.alerts.feishu_webhook_url;
+        }
+        if persisted_cfg.alerts.slack_webhook_url.contains("****") {
+            persisted_cfg.alerts.slack_webhook_url = boot_cfg.alerts.slack_webhook_url;
+        }
+        if persisted_cfg.alerts.telegram_bot_token.contains("****") {
+            persisted_cfg.alerts.telegram_bot_token = boot_cfg.alerts.telegram_bot_token;
+        }
+        let _ = config_mgr.update_with(false, |cfg| {
+            *cfg = persisted_cfg;
+            Ok(())
+        });
+    }
+
+    fn build_with_store(config_mgr: ConfigManager, db: RelationalStore) -> Self {
+        Self::hydrate_config_manager_from_persisted_store(&config_mgr, &db);
         config_mgr.attach_validator(Arc::new(
             crate::persistence::validate_control_plane_outbound_urls,
         ));
         config_mgr.attach_store(db.clone());
+        let initial_cfg = config_mgr.get();
 
         let observability = crate::observability::SystemObservability::new();
         db.attach_observability(observability.clone());
@@ -317,15 +382,73 @@ impl ArbitrageEngine {
         );
         let oms = OmsAccountingEngine::new();
         let treasury = TreasuryEngine::new();
+        treasury
+            .hlp_vault
+            .set_live_execution_mode(initial_cfg.execution_mode == ExecutionMode::Live);
         let backtest_lab = BacktestAndDecayLab::new();
-        let cluster = ClusterRuntime::new(
-            initial_cfg.cluster.node_role,
-            initial_cfg.cluster.worker_shards,
-        );
+        backtest_lab.bind_spec_provider(Arc::new(crate::rules::CatalogMarketSpecProvider(
+            catalog.clone(),
+        )));
         let fleet = ClusterFleetCoordinator::new();
         fleet.attach_governance_db(db.clone());
+        let startup_shards = fleet
+            .target_worker_shards()
+            .unwrap_or(initial_cfg.cluster.worker_shards);
+        let cluster = ClusterRuntime::new(initial_cfg.cluster.node_role, startup_shards);
+        rule_engine.set_cluster_secret(fleet.cluster_secret());
+        rule_engine.attach_account_registry(account_registry.clone());
+        rule_engine.attach_catalog(catalog.clone());
+        for ov in fleet.catalog_spec_overrides() {
+            let mut base = catalog
+                .get(ov.exchange, &ov.symbol, ov.instrument)
+                .unwrap_or(crate::catalog::InstrumentSpec {
+                    exchange: ov.exchange,
+                    symbol: ov.symbol.clone(),
+                    instrument: ov.instrument,
+                    base_asset: ov.base_asset.clone(),
+                    quote_asset: ov.quote_asset.clone(),
+                    price_tick: ov.price_tick,
+                    qty_step: ov.qty_step,
+                    min_qty: ov.min_qty,
+                    min_notional_usd: ov.min_notional_usd,
+                    contract_multiplier: ov.contract_multiplier,
+                    funding_interval_hours: ov.funding_interval_hours,
+                    deposit_enabled: true,
+                    withdraw_enabled: true,
+                    quote_deposit_enabled: true,
+                    quote_withdraw_enabled: true,
+                });
+            base.base_asset = ov.base_asset;
+            base.quote_asset = ov.quote_asset;
+            base.price_tick = ov.price_tick;
+            base.qty_step = ov.qty_step;
+            base.min_qty = ov.min_qty;
+            base.min_notional_usd = ov.min_notional_usd;
+            base.contract_multiplier = ov.contract_multiplier;
+            base.funding_interval_hours = ov.funding_interval_hours;
+            catalog.upsert_spec(base);
+        }
+        if let Some(sub_sync) = fleet.subscription_governor_sync() {
+            let mut cur = sub_governor.config();
+            if let Ok(dt) = serde_json::from_value(serde_json::Value::String(
+                sub_sync.default_depth_tier.clone(),
+            )) {
+                cur.default_depth_tier = dt;
+            }
+            if let Ok(ps) = serde_json::from_value(serde_json::Value::String(
+                sub_sync.default_push_speed.clone(),
+            )) {
+                cur.default_push_speed = ps;
+            }
+            cur.max_streams_per_ws_shard = sub_sync.max_streams_per_ws_shard;
+            cur.subscribe_batch_size = sub_sync.subscribe_batch_size;
+            cur.subscribe_batch_interval_ms = sub_sync.subscribe_batch_interval_ms;
+            cur.auto_prune_unused_topics = sub_sync.auto_prune_unused_topics;
+            sub_governor.update_config(cur);
+        }
 
         let store = MarketStore::new();
+        rule_engine.round_trip_ledger().attach_market_store(store.clone());
         let sim_controller = SimulationController::new();
         let strategy_engine = StrategyEngine::new(config_mgr.clone());
         let risk_engine =
@@ -339,7 +462,8 @@ impl ArbitrageEngine {
             )
         };
         let exchange_ledger =
-            crate::execution::exchange_ledger::ExchangeLedgerStore::new_with_db(Some(db.clone()));
+            crate::execution::exchange_ledger::ExchangeLedgerStore::new_with_db(Some(db.clone()))
+                .with_market_store(store.clone());
         treasury.attach_exchange_ledger(exchange_ledger.clone());
         for ex in ExchangeId::ALL {
             let hydrated_perp = exchange_ledger.signed_perp_positions_by_exchange(ex);
@@ -383,15 +507,43 @@ impl ArbitrageEngine {
         coordinator.attach_oms_accounting(oms.clone());
         coordinator.attach_catalog(catalog.clone());
 
-        // P0-C / §2.2: 启动时无上限加载全部持久化成交与权威资金费，使用 O(N) 批量水合构建规范闭环与实例投影，
-        // 彻底消除 2000 条静默截断与 O(N²) 逐笔落盘停顿。
+        // P0-C / §2.2 / R2-4 #5.1: 启动时按热窗口加载持久化成交与权威资金费；若持久层已恢复终身归档摘要基线，
+        // 则仅将仍在活跃/热保留闭环表 `persisted_rts` 中的记录送入 `CanonicalRoundTripLedger`，严防归档闭环跨重启双倍累加。
         let persisted_rts = db.load_round_trips().unwrap_or_default();
         let persisted_links = db.load_round_trip_execution_links().unwrap_or_default();
-        let persisted_execs = db.load_all_executions_unbounded().unwrap_or_default();
+        let persisted_execs = db.load_hot_executions_for_hydration().unwrap_or_default();
         let persisted_funding = db.load_round_trip_funding_events().unwrap_or_default();
+        let (execs_for_ledger, funding_for_ledger) =
+            if rule_engine.has_restored_archived_summaries() {
+                let retained_rt_ids: std::collections::HashSet<Uuid> =
+                    persisted_rts.iter().map(|rt| rt.round_trip_id).collect();
+                let linked_exec_ids: std::collections::HashSet<Uuid> =
+                    persisted_links.iter().map(|l| l.execution_id).collect();
+                let ledger_ref = rule_engine.round_trip_ledger();
+                let evicted_tombstone_cutoff_ms = ledger_ref.evicted_tombstone_max_ts_ms();
+                let filtered_execs: Vec<ExecutionReport> = persisted_execs
+                    .iter()
+                    .filter(|e| {
+                        retained_rt_ids.contains(&e.round_trip_id)
+                            || (!linked_exec_ids.contains(&e.execution_id)
+                                && !ledger_ref.is_archived_execution_id(&e.execution_id)
+                                && (evicted_tombstone_cutoff_ms <= 0
+                                    || e.timestamp_ms > evicted_tombstone_cutoff_ms))
+                    })
+                    .cloned()
+                    .collect();
+                let filtered_funding: Vec<arb_ledger::AuthoritativeFundingEvent> =
+                    persisted_funding
+                        .into_iter()
+                        .filter(|f| retained_rt_ids.contains(&f.round_trip_id))
+                        .collect();
+                (filtered_execs, filtered_funding)
+            } else {
+                (persisted_execs.clone(), persisted_funding)
+            };
         rule_engine.hydrate_canonical_ledger_batch(
-            &persisted_execs,
-            &persisted_funding,
+            &execs_for_ledger,
+            &funding_for_ledger,
             Some(&account_registry),
         );
         let history_cutover_manifest: Option<crate::types::HistoryCutoverManifest> = db
@@ -399,14 +551,6 @@ impl ArbitrageEngine {
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok());
-        let hydrated_rts = rule_engine.round_trip_ledger().list_round_trips();
-        let hydrated_links = rule_engine.round_trip_ledger().list_execution_links();
-        if persisted_rts.len() != hydrated_rts.len()
-            || persisted_links.len() != hydrated_links.len()
-        {
-            let hydrated_evs = rule_engine.round_trip_ledger().list_funding_events();
-            let _ = db.replace_all_round_trips(&hydrated_rts, &hydrated_links, &hydrated_evs);
-        }
         let mut recent_execs = VecDeque::with_capacity(80);
         for e in persisted_execs.into_iter().rev().take(60) {
             recent_execs.push_back(e);
@@ -524,6 +668,19 @@ impl ArbitrageEngine {
             exec_gate: Arc::new(tokio::sync::Mutex::new(())),
             last_rcu_publish_ms: Arc::new(AtomicI64::new(0)),
             rcu_dirty: Arc::new(AtomicBool::new(true)),
+            boot_epoch_id: format!(
+                "cp-epoch-{}-{}",
+                now_ms,
+                &Uuid::new_v4().simple().to_string()[..12]
+            ),
+            admin_snapshot_seq: Arc::new(AtomicU64::new(1)),
+            last_rcu_snapshot_seq: Arc::new(AtomicU64::new(0)),
+            rcu_publish_lock: Arc::new(parking_lot::Mutex::new(())),
+            scoped_ws_frame_cache: Arc::new(RwLock::new(
+                crate::web::ws_scope::ScopedSnapshotFrameCache::default(),
+            )),
+            attributed_market_cache: Arc::new(RwLock::new(None)),
+            desk_snapshot_seq: Arc::new(AtomicU64::new(1)),
             cached_desk_snapshot_json: Arc::new(RwLock::new(Arc::new(String::new()))),
             strategy_records_cache: Arc::new(RwLock::new(None)),
             history_cutover: Arc::new(RwLock::new(history_cutover_manifest)),
@@ -538,6 +695,8 @@ impl ArbitrageEngine {
         engine
             .kline_trials
             .attach_alert_dispatcher(engine.config_mgr.clone(), engine.alert_mgr.clone());
+        // 启动水合完成后立即同步活跃敞口双腿持仓的节点粘性集合，消除控制面重启窗口孤儿仓位跨节点漂移盲区。
+        engine.fleet.sync_sticky_in_position_instances(&engine);
         let _ = engine.reconcile_subscriptions();
         engine
     }
@@ -822,7 +981,9 @@ impl ArbitrageEngine {
             c.cluster.worker_shards = applied;
             Ok(())
         });
+        let _ = self.fleet.set_target_worker_shards(applied);
         let _ = self.persist_sanitized_runtime_config_atomic();
+        self.fleet.notify_control_change();
 
         let had_running_workers = !self.shard_worker_handles.lock().is_empty();
         if had_running_workers {
@@ -889,7 +1050,7 @@ impl ArbitrageEngine {
         self.dynamic_executor.as_ref()
     }
 
-    /// 执行零提币权限红线下的同账户现货钱包 <-> 永续合约钱包真实内部资金划转。
+    /// 执行零提币权限红线下的同账户现货钱包 <-> 永续合约钱包真实内部资金划转（划转前强制校验无活跃实盘策略租约并发占用该子账户保证金）。
     pub async fn execute_internal_wallet_transfer(
         &self,
         account_id: &str,
@@ -897,6 +1058,18 @@ impl ArbitrageEngine {
         asset: &str,
         amount: Decimal,
     ) -> anyhow::Result<arb_venues::driver::InternalWalletTransferReceipt> {
+        if self.config_mgr.get().execution_mode == ExecutionMode::Live {
+            let active_leases = self
+                .fleet
+                .active_unpaused_live_leases_using_account(account_id);
+            if !active_leases.is_empty() {
+                anyhow::bail!(
+                    "Subaccount '{}' is actively leased by unpaused live strategy instance(s) {:?}; pause new orders or stop the strategy before transferring wallet margin",
+                    account_id,
+                    active_leases
+                );
+            }
+        }
         let acc = self
             .account_registry
             .get(account_id)
@@ -916,6 +1089,7 @@ impl ArbitrageEngine {
         let driver = registry.driver(acc.exchange)?;
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_millis(5000))
             .build()?;
         let sys_cfg = self.config_mgr.get();
@@ -1146,7 +1320,7 @@ impl ArbitrageEngine {
         &self,
     ) -> anyhow::Result<serde_json::Value> {
         let mut versions = self.db.load_config_versions(256)?;
-        versions.sort_by(|a, b| b.version.cmp(&a.version));
+        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
         let mut recovered: Option<(u64, crate::config::AlertsConfig)> = None;
         for rec in &versions {
             let Ok(parsed) = toml::from_str::<crate::config::SystemConfig>(&rec.toml_snapshot)
@@ -1400,15 +1574,58 @@ impl ArbitrageEngine {
         }
     }
 
-    /// 单趟构建大盘快照并同步预序列化管理端与只读观测端共享 `Arc<String>` JSON 帧（RCU 模式），避免双倍盘口克隆与锁竞争。
+    /// 返回控制面当前启动纪元唯一标识。
+    pub fn boot_epoch_id(&self) -> &str {
+        &self.boot_epoch_id
+    }
+
+    /// 返回最近一次通过 RCU 广播发布的管理台快照单调序列号。
+    pub fn last_rcu_snapshot_seq(&self) -> u64 {
+        self.last_rcu_snapshot_seq.load(Ordering::Relaxed)
+    }
+
+    /// 原子分配下一帧只读观测快照顶层单调水位。
+    pub fn next_desk_snapshot_watermark(
+        &self,
+        generated_at_ms: i64,
+    ) -> arb_types::DeskPublicSnapshotWatermark {
+        let seq = self.desk_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        arb_types::DeskPublicSnapshotWatermark {
+            boot_epoch_id: self.boot_epoch_id.clone(),
+            snapshot_seq: seq,
+            generated_at_ms,
+        }
+    }
+
+    /// 单趟构建大盘快照并同步预序列化管理端与只读观测端共享 `Arc<String>` JSON 帧（RCU 模式），
+    /// 通过 `rcu_publish_lock` + `last_rcu_snapshot_seq` 单调水位守卫彻底根除并发慢线程以旧 `snapshot_seq` 倒退覆盖新快照。
     pub fn publish_rcu_snapshot(&self) {
+        let _publish_guard = self.rcu_publish_lock.lock();
         let now_ms = Utc::now().timestamp_millis();
         self.rcu_dirty.store(false, Ordering::Release);
         self.last_rcu_publish_ms.store(now_ms, Ordering::Relaxed);
         let snap = self.dashboard_snapshot();
+        let _ = self.publish_rcu_snapshot_locked(snap, now_ms);
+    }
+
+    /// 尝试发布预先组装的大盘快照帧：若 `snap.snapshot_seq <= last_rcu_snapshot_seq` 则直接拒绝倒退并返回 `false`。
+    pub fn try_publish_rcu_snapshot_frame(&self, snap: DashboardStatePayload) -> bool {
+        let _publish_guard = self.rcu_publish_lock.lock();
+        let now_ms = snap.generated_at_ms.max(Utc::now().timestamp_millis());
+        self.publish_rcu_snapshot_locked(snap, now_ms)
+    }
+
+    fn publish_rcu_snapshot_locked(&self, snap: DashboardStatePayload, now_ms: i64) -> bool {
+        let prev_seq = self.last_rcu_snapshot_seq.load(Ordering::Acquire);
+        if snap.snapshot_seq <= prev_seq {
+            return false;
+        }
         let total_books = snap.books.len();
+        let watermark = self.next_desk_snapshot_watermark(now_ms);
         let mut desk_model =
-            crate::web::desk_read_model::build_desk_public_read_model_from_snapshot(&snap);
+            crate::web::desk_read_model::build_desk_public_read_model_with_watermark(
+                &snap, watermark,
+            );
         if let Ok(mut desk_json) = serde_json::to_string(&desk_model) {
             if desk_json.len() > 2 * 1024 * 1024 {
                 desk_model.books.truncate(60);
@@ -1421,10 +1638,21 @@ impl ArbitrageEngine {
             *self.cached_desk_snapshot_json.write() = Arc::new(desk_json);
         }
         if let Ok(json_frame) = serde_json::to_string(&snap) {
+            self.last_rcu_snapshot_seq
+                .store(snap.snapshot_seq, Ordering::Release);
             self.cluster
                 .rcu_broadcaster
                 .publish_frame(json_frame, total_books);
+            let published_arc = self.cluster.rcu_broadcaster.latest_cached_json();
+            self.scoped_ws_frame_cache.write().bind_published_frame(
+                published_arc,
+                &snap.boot_epoch_id,
+                snap.snapshot_seq,
+                snap.generated_at_ms,
+            );
+            return true;
         }
+        false
     }
 
     /// 返回最近一次发布 RCU 快照帧的毫秒级时间戳，用于定时循环防抖与新连接新鲜度校验。
@@ -1528,6 +1756,7 @@ impl ArbitrageEngine {
                         }
                     }
                     _ = mtm_timer.tick() => {
+                        let _ = engine.rule_engine.flush_dirty_persistence_outbox();
                         let auto_exit_ids = engine.position_mgr.mark_to_market(
                             &engine.store,
                             engine.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
@@ -1568,14 +1797,18 @@ impl ArbitrageEngine {
             .collect();
         let discovered_cycles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
 
-        let (opportunities, caught_panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
-            dirty_symbols,
-            &self.cluster,
-            &discovered_cycles,
-            &self.store,
-            Some(&self.portfolio),
-            now_ms,
-        );
+        let spec_provider = crate::rules::CatalogMarketSpecProvider(self.catalog.clone());
+        let (opportunities, caught_panics) =
+            self.strategy_engine.scan_dirty_batch_with_specs_sandboxed(
+                dirty_symbols,
+                &self.cluster,
+                &discovered_cycles,
+                &self.store,
+                Some(&self.portfolio),
+                None,
+                Some(&spec_provider),
+                now_ms,
+            );
 
         for (sandbox_id, panic_msg) in caught_panics {
             self.alert_mgr.emit(
@@ -1617,9 +1850,12 @@ impl ArbitrageEngine {
         }
 
         // 2. Scan active strategies + any extra enabled SymbolRoutingRule symbols (e.g. ARB/USDT)
-        let mut opportunities = self.strategy_engine.scan_all_with_portfolio(
+        let spec_provider = crate::rules::CatalogMarketSpecProvider(self.catalog.clone());
+        let mut opportunities = self.strategy_engine.scan_all_with_specs(
             &self.store,
             Some(&self.portfolio),
+            None,
+            Some(&spec_provider),
             now_ms,
         );
 
@@ -1639,13 +1875,17 @@ impl ArbitrageEngine {
             if !extra_rule_symbols.is_empty() {
                 let mut ext_spatial = sys_cfg.strategies.spatial.clone();
                 ext_spatial.symbols = extra_rule_symbols;
-                let extra_opps = SpatialArbitrageStrategy::evaluate_with_config(
-                    &ext_spatial,
-                    &self.store,
-                    &sys_cfg.exchanges,
-                    Some(&self.portfolio),
-                    now_ms,
-                );
+                let extra_opps = self
+                    .strategy_engine
+                    .spatial_detector()
+                    .evaluate_config_with_specs(
+                        &ext_spatial,
+                        &self.store,
+                        &sys_cfg.exchanges,
+                        Some(&self.portfolio),
+                        Some(&spec_provider),
+                        now_ms,
+                    );
                 opportunities.extend(extra_opps);
                 opportunities.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));
             }
@@ -1851,7 +2091,7 @@ impl ArbitrageEngine {
                         for l in &opp.legs {
                             if let Some(b) = self.store.get_book(l.exchange, &l.symbol, l.instrument) {
                                 if now_ms.saturating_sub(b.timestamp_ms)
-                                    > sys_cfg.risk.max_book_staleness_ms as i64
+                                    > sys_cfg.risk.max_book_staleness_ms
                                 {
                                     all_books_fresh = false;
                                 }
@@ -1877,11 +2117,16 @@ impl ArbitrageEngine {
                         let health = crate::types::DataHealth {
                             all_books_fresh,
                             max_observed_book_age_ms: 0,
-                            max_allowed_book_age_ms: sys_cfg.risk.max_book_staleness_ms as i64,
+                            max_allowed_book_age_ms: sys_cfg.risk.max_book_staleness_ms,
                             latest_recv_ts_ms: now_ms,
                             fx_rates_valid: opp.legs.iter().all(|l| {
                                 self.store
-                                    .try_venue_quote_to_usdt_rate_at(l.exchange, &l.symbol, now_ms)
+                                    .try_venue_quote_to_usdt_rate_at(
+                                        l.exchange,
+                                        &l.symbol,
+                                        l.instrument,
+                                        now_ms,
+                                    )
                                     .is_some()
                             }),
                             active_regime: crate::types::classify_live_book_regime(&hash_inputs),
@@ -1940,10 +2185,20 @@ impl ArbitrageEngine {
                 ) {
                     let (Some(b_fx), Some(s_fx)) = (
                         self.store
-                            .try_venue_quote_to_usdt_rate_at(buy_leg.exchange, &buy_leg.symbol, now_ms)
+                            .try_venue_quote_to_usdt_rate_at(
+                                buy_leg.exchange,
+                                &buy_leg.symbol,
+                                buy_leg.instrument,
+                                now_ms,
+                            )
                             .filter(|r| *r > Decimal::ZERO),
                         self.store
-                            .try_venue_quote_to_usdt_rate_at(sell_leg.exchange, &sell_leg.symbol, now_ms)
+                            .try_venue_quote_to_usdt_rate_at(
+                                sell_leg.exchange,
+                                &sell_leg.symbol,
+                                sell_leg.instrument,
+                                now_ms,
+                            )
                             .filter(|r| *r > Decimal::ZERO),
                     ) else {
                         continue;
@@ -2007,10 +2262,9 @@ impl ArbitrageEngine {
             if sys_cfg.execution_mode == ExecutionMode::Live && !self.fleet.permits_perp_entry(matched_live_instance_id.as_deref(), &opp) {
                 continue;
             }
-            if self
+            if let Ok((risk_guard, pf_guard)) = self
                 .risk_engine
-                .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
-                .is_ok()
+                .validate_and_reserve_opportunity(&opp, &self.store, &self.portfolio, None, now_ms)
             {
                 if matches!(
                     opp.strategy,
@@ -2035,6 +2289,12 @@ impl ArbitrageEngine {
 
                 let mut report = self.coordinator.execute_opportunity(&opp).await;
                 report.execution_instance_id = matched_live_instance_id.clone();
+                let _ = self.risk_engine.escrow_if_report_ambiguous(
+                    &report,
+                    Vec::new(),
+                    risk_guard,
+                    pf_guard,
+                );
                 if report.status == ExecutionStatus::Filled {
                     if let Some((d_ex, d_asset, d_qty)) = pending_dust {
                         self.oms.record_dust(d_ex, &d_asset, d_qty);
@@ -2107,7 +2367,13 @@ impl ArbitrageEngine {
     }
 
     pub fn record_execution(&self, report: ExecutionReport) {
-        self.audit_store.persist_execution(&report);
+        if !self
+            .rule_engine
+            .is_execution_persisted_or_queued(&report.execution_id)
+        {
+            self.rule_engine
+                .persist_standalone_execution_or_enqueue(&report);
+        }
         self.oms.record_execution_attribution(&report);
         let _ = self.evaluate_protected_nav_drawdown_usd();
         let sys_cfg = self.config_mgr.get();
@@ -2336,6 +2602,7 @@ impl ArbitrageEngine {
         const WS_SNAPSHOT_OPPORTUNITIES_CAP: usize = 30;
         const WS_SNAPSHOT_EXECUTIONS_CAP: usize = 30;
         const WS_SNAPSHOT_PNL_CURVE_CAP: usize = 80;
+        const WS_SNAPSHOT_AUDIT_LOGS_CAP: usize = 50;
 
         let books_cap = self
             .cluster
@@ -2354,19 +2621,25 @@ impl ArbitrageEngine {
         let mut capped_opps = tel.recent_opportunities;
         capped_opps.truncate(WS_SNAPSHOT_OPPORTUNITIES_CAP);
         let mut capped_execs = tel.recent_executions;
-        capped_execs.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+        capped_execs.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
         capped_execs.truncate(WS_SNAPSHOT_EXECUTIONS_CAP);
         let mut capped_pnl_curve = tel.pnl_curve;
         if capped_pnl_curve.len() > WS_SNAPSHOT_PNL_CURVE_CAP {
             let drain_count = capped_pnl_curve.len() - WS_SNAPSHOT_PNL_CURVE_CAP;
             capped_pnl_curve.drain(0..drain_count);
         }
+        let mut capped_audit_logs = self.audit_store.recent_entries();
+        capped_audit_logs.truncate(WS_SNAPSHOT_AUDIT_LOGS_CAP);
 
         let fleet_snap = self.fleet.snapshot(self);
         let (pool_conflicts, account_pool_usage) = self.fleet.pool_conflicts_and_account_usage(self);
         let live_strategies = self.unified_live_monitor_views(&fleet_snap, &pool_conflicts, true);
 
+        let snapshot_seq = self.admin_snapshot_seq.fetch_add(1, Ordering::Relaxed);
         DashboardStatePayload {
+            boot_epoch_id: self.boot_epoch_id.clone(),
+            snapshot_seq,
+            generated_at_ms: now_ms,
             stats,
             risk: self
                 .risk_engine
@@ -2404,6 +2677,7 @@ impl ArbitrageEngine {
             data_lake: self.data_lake.status_snapshot(Utc::now().timestamp_millis()),
             pool_conflicts,
             account_pool_usage,
+            audit_logs: capped_audit_logs,
             history_cutover: self.history_cutover.read().clone(),
         }
     }

@@ -758,7 +758,7 @@ fn compute_strict_trade_through_maker_long_return(
     cur: &SymbolFeatureSnapshot,
     min_ask_seen_5m: f64,
 ) -> f32 {
-    if s.best_bid <= 0.0 || !(min_ask_seen_5m < s.best_bid) {
+    if s.best_bid <= 0.0 || !min_ask_seen_5m.is_finite() || min_ask_seen_5m >= s.best_bid {
         return 0.0;
     }
     let maker_plus_taker_bps = s.perp_maker_fee_bps + s.perp_taker_fee_bps;

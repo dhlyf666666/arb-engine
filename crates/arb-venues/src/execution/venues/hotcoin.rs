@@ -1,7 +1,6 @@
 //! Hotcoin Global SignatureVersion 2 协议适配器：负责 RFC3986 百分号编码、HMAC-Base64 签名、现货/永续发单、订单生命周期查撤与余额解析。
 
 use std::collections::{BTreeMap, HashMap};
-use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -20,9 +19,10 @@ use crate::config::ExchangeEndpointConfig;
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
     accumulate_positive_balance, base_qty_to_contracts, extract_host_from_base_url,
-    is_cex_http200_code_ambiguous, parse_json_decimal, quantize_base_order_with_catalog,
-    quantize_perp_limit_price, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill,
-    VenueOrderResult, VenuePlaceError,
+    extract_venue_order_updated_at_ms, first_positive_json_decimal, is_cex_http200_code_ambiguous,
+    is_within_order_archive_lag_window, parse_json_decimal, quantize_base_order_with_catalog,
+    quantize_perp_limit_price, resolve_fee_asset_or_default, send_order_http,
+    TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult, VenuePlaceError,
 };
 use crate::market::store::MarketStore;
 use crate::types::{
@@ -103,6 +103,120 @@ pub fn format_hotcoin_timestamp(clock_offset_ms: i64, instrument: InstrumentType
 
 fn hotcoin_iso_timestamp(vault: &CredentialVault, instrument: InstrumentType) -> String {
     format_hotcoin_timestamp(vault.active_clock_offset_ms(ExchangeId::Hotcoin), instrument)
+}
+
+/// Hotcoin 现货与永续合约异构订单状态统一解析结果（全局唯一事实源 SSOT）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotcoinParsedOrderStatus {
+    /// 归一化标准状态字符串（如 `"NEW"` / `"PARTIALLY_FILLED"` / `"FILLED"` / `"PENDING_CANCEL"` / `"CANCELED"` / `"REJECTED"`）。
+    pub canonical_status: String,
+    /// 是否为交易所显式确认的满额成交终态（`FILLED`）。
+    pub is_explicit_filled: bool,
+    /// 是否已进入不可逆终态（现货 `4 => PENDING_CANCEL` 撤单在途严格为 `false`）。
+    pub is_terminal: bool,
+    /// 是否处于撤单、拒单、过期或撤单在途态（防 `rem == 0` 被误判为满额成交）。
+    pub is_non_fill_terminal_or_canceling: bool,
+}
+
+/// 统一解析 Hotcoin 现货与永续合约 JSON 整数及字符串订单状态（全局唯一事实源 SSOT）：
+/// - Spot 整数：`2 => FILLED (terminal=true)`, `3 | 5 => CANCELED (terminal=true)`, `4 => PENDING_CANCEL (terminal=false, non_fill_canceling=true)`, `-1 => REJECTED (terminal=true)`；
+/// - Perp 整数：`2 => FILLED (terminal=true)`, `3 | 4 => CANCELED (terminal=true)`, `-1 => REJECTED (terminal=true)`；
+/// - 字符串：完整覆盖 `"FILLED"`, `"CANCELED"`, `"CANCELLED"`, `"EXPIRED"`, `"EXPIRED_IN_MATCH"`, `"PARTIALLY_FILLED_CANCELED"`, `"CLOSED"`, `"DEACTIVATED"`, `"PENDING_CANCEL"`, `"REJECTED"`。
+pub fn parse_hotcoin_order_status(
+    obj: &Value,
+    instrument: InstrumentType,
+) -> HotcoinParsedOrderStatus {
+    if let Some(st_val) = obj.get("status").or_else(|| obj.get("state")) {
+        if let Some(code_i) = st_val
+            .as_i64()
+            .or_else(|| st_val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        {
+            let (label, filled, terminal, non_fill) = match instrument {
+                InstrumentType::Spot => match code_i {
+                    2 => ("FILLED", true, true, false),
+                    3 | 5 | 6 => ("CANCELED", false, true, true),
+                    4 => ("PENDING_CANCEL", false, false, true),
+                    -1 => ("REJECTED", false, true, true),
+                    1 => ("NEW", false, false, false),
+                    _ => ("NEW", false, false, false),
+                },
+                InstrumentType::Perp => match code_i {
+                    2 => ("FILLED", true, true, false),
+                    3 | 4 => ("CANCELED", false, true, true),
+                    -1 => ("REJECTED", false, true, true),
+                    1 => ("PARTIALLY_FILLED", false, false, false),
+                    _ => ("NEW", false, false, false),
+                },
+            };
+            return HotcoinParsedOrderStatus {
+                canonical_status: label.to_string(),
+                is_explicit_filled: filled,
+                is_terminal: terminal,
+                is_non_fill_terminal_or_canceling: non_fill,
+            };
+        }
+        if let Some(s) = st_val.as_str() {
+            let up = s.trim().to_ascii_uppercase();
+            if !up.is_empty() {
+                return match up.as_str() {
+                    "FILLED" => HotcoinParsedOrderStatus {
+                        canonical_status: "FILLED".to_string(),
+                        is_explicit_filled: true,
+                        is_terminal: true,
+                        is_non_fill_terminal_or_canceling: false,
+                    },
+                    "CANCELED"
+                    | "CANCELLED"
+                    | "EXPIRED"
+                    | "EXPIRED_IN_MATCH"
+                    | "PARTIALLY_FILLED_CANCELED"
+                    | "CLOSED"
+                    | "DEACTIVATED" => HotcoinParsedOrderStatus {
+                        canonical_status: up,
+                        is_explicit_filled: false,
+                        is_terminal: true,
+                        is_non_fill_terminal_or_canceling: true,
+                    },
+                    "PENDING_CANCEL" => HotcoinParsedOrderStatus {
+                        canonical_status: "PENDING_CANCEL".to_string(),
+                        is_explicit_filled: false,
+                        is_terminal: false,
+                        is_non_fill_terminal_or_canceling: true,
+                    },
+                    "REJECTED" => HotcoinParsedOrderStatus {
+                        canonical_status: "REJECTED".to_string(),
+                        is_explicit_filled: false,
+                        is_terminal: true,
+                        is_non_fill_terminal_or_canceling: true,
+                    },
+                    "PARTIAL" | "PARTIAL_FILLED" | "PARTIALLY_FILLED" => HotcoinParsedOrderStatus {
+                        canonical_status: "PARTIALLY_FILLED".to_string(),
+                        is_explicit_filled: false,
+                        is_terminal: false,
+                        is_non_fill_terminal_or_canceling: false,
+                    },
+                    "OPEN" | "LIVE" | "SUBMITTED" | "NEW" => HotcoinParsedOrderStatus {
+                        canonical_status: "NEW".to_string(),
+                        is_explicit_filled: false,
+                        is_terminal: false,
+                        is_non_fill_terminal_or_canceling: false,
+                    },
+                    _ => HotcoinParsedOrderStatus {
+                        canonical_status: up,
+                        is_explicit_filled: false,
+                        is_terminal: false,
+                        is_non_fill_terminal_or_canceling: false,
+                    },
+                };
+            }
+        }
+    }
+    HotcoinParsedOrderStatus {
+        canonical_status: "NEW".to_string(),
+        is_explicit_filled: false,
+        is_terminal: false,
+        is_non_fill_terminal_or_canceling: false,
+    }
 }
 
 fn is_hotcoin_spot_code_ok(resp: &Value) -> bool {
@@ -476,6 +590,13 @@ async fn hotcoin_spot_lifecycle(
     let (client, vault) = net;
     let (api_key, secret) = auth;
     let (req, order_id, is_cancel) = target;
+    let clean_order_id = order_id.trim();
+    if clean_order_id.is_empty() || clean_order_id == "hotcoin-spot-live" {
+        anyhow::bail!(
+            "Hotcoin Spot /v1/order/detailById requires valid exchange order id (got '{}')",
+            clean_order_id
+        );
+    }
     let host = extract_host_from_base_url(base_url, "api.hotcoinfin.com");
     if is_cancel {
         let mut cp = BTreeMap::new();
@@ -486,7 +607,7 @@ async fn hotcoin_spot_lifecycle(
             "Timestamp".to_string(),
             hotcoin_iso_timestamp(vault, InstrumentType::Spot),
         );
-        cp.insert("id".to_string(), order_id.to_string());
+        cp.insert("id".to_string(), clean_order_id.to_string());
         let (cq, cs) = sign_hotcoin_v2("POST", &host, "/v1/order/cancel", &cp, secret);
         let _ = client
             .post(format!(
@@ -498,6 +619,24 @@ async fn hotcoin_spot_lifecycle(
             .send()
             .await;
     }
+    query_hotcoin_spot_detail_by_required_id((client, vault), base_url, &host, (api_key, secret), req, clean_order_id).await
+}
+
+/// 凭必选的交易所 `id` 参数调用 Hotcoin `/v1/order/detailById`（严禁在仅知 `clientOrderId` 时调用本接口）。
+async fn query_hotcoin_spot_detail_by_required_id(
+    net: (&Client, &CredentialVault),
+    base_url: &str,
+    host: &str,
+    auth: (&str, &str),
+    req: &OrderRequest,
+    order_id: &str,
+) -> Result<MakerOrderProgress> {
+    let (client, vault) = net;
+    let (api_key, secret) = auth;
+    let clean_id = order_id.trim();
+    if clean_id.is_empty() {
+        anyhow::bail!("Hotcoin /v1/order/detailById missing required 'id' parameter");
+    }
     let mut qp = BTreeMap::new();
     qp.insert("AccessKeyId".to_string(), api_key.to_string());
     qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
@@ -506,8 +645,8 @@ async fn hotcoin_spot_lifecycle(
         "Timestamp".to_string(),
         hotcoin_iso_timestamp(vault, InstrumentType::Spot),
     );
-    qp.insert("id".to_string(), order_id.to_string());
-    let (qq, qs) = sign_hotcoin_v2("GET", &host, "/v1/order/detailById", &qp, secret);
+    qp.insert("id".to_string(), clean_id.to_string());
+    let (qq, qs) = sign_hotcoin_v2("GET", host, "/v1/order/detailById", &qp, secret);
     let resp: Value = client
         .get(format!(
             "{}/v1/order/detailById?{}&Signature={}",
@@ -522,42 +661,118 @@ async fn hotcoin_spot_lifecycle(
     if !is_hotcoin_spot_code_ok(&resp) || !resp["data"].is_object() {
         anyhow::bail!("Hotcoin Spot order detail query failed: {}", resp);
     }
-    let d = &resp["data"];
-    let filled = parse_json_decimal(d.get("filledAmount"));
-    let avg_px = d["filledPrice"]
-        .as_str()
-        .and_then(|s| Decimal::from_str(s).ok())
-        .filter(|p| *p > Decimal::ZERO)
-        .or_else(|| (filled > Decimal::ZERO).then_some(req.limit_price).flatten())
-        .unwrap_or(Decimal::ZERO);
-    let st = d["status"].as_i64().unwrap_or(0);
-    let raw_fee = d
-        .get("fees")
-        .or_else(|| d.get("fee"))
-        .map(|v| parse_json_decimal(Some(v)).abs())
-        .filter(|f| *f > Decimal::ZERO || (filled > Decimal::ZERO && d.get("fees").or_else(|| d.get("fee")).is_some()));
-    let fee_asset = raw_fee.map(|_| {
-        if let Some(asset) = d
-            .get("feeCurrency")
-            .or_else(|| d.get("feeAsset"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-        {
-            return asset;
+    let mut prog = parse_hotcoin_spot_order_obj(&resp["data"], req, clean_id);
+    if prog.filled_qty > Decimal::ZERO
+        && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+    {
+        enrich_hotcoin_spot_progress_trade_ids(
+            net,
+            base_url,
+            host,
+            auth,
+            req,
+            &mut prog,
+        )
+        .await;
+    }
+    crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+    Ok(prog)
+}
+
+fn extract_hotcoin_embedded_trade_ids(d: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["matchResults", "trades", "fills"] {
+        if let Some(arr) = d.get(key).and_then(Value::as_array) {
+            for row in arr {
+                if let Some(tid) = extract_hotcoin_row_trade_id(row) {
+                    if !out.contains(&tid) {
+                        out.push(tid);
+                    }
+                }
+            }
         }
-        crate::types::split_symbol(&req.symbol)
-            .map(|(b, q)| if req.side == Side::Buy { b } else { q }.to_ascii_uppercase())
-            .unwrap_or_else(|| "USDT".to_string())
+    }
+    out
+}
+
+fn extract_hotcoin_row_trade_id(row: &Value) -> Option<String> {
+    row.get("tradeId")
+        .or_else(|| row.get("matchId"))
+        .or_else(|| row.get("dealId"))
+        .or_else(|| row.get("execId"))
+        .or_else(|| row.get("id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+}
+
+fn parse_hotcoin_spot_order_obj(d: &Value, req: &OrderRequest, fallback_id: &str) -> MakerOrderProgress {
+    let ord_id = d
+        .get("id")
+        .or_else(|| d.get("orderId"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| fallback_id.to_string());
+    let st = parse_hotcoin_order_status(d, InstrumentType::Spot);
+    let filled = crate::execution::venues::extract_order_filled_qty_with_remaining_fallback(
+        d,
+        &[
+            "filledAmount",
+            "dealAmount",
+            "executedQty",
+            "executeQty",
+            "filled_qty",
+            "cumExecQty",
+        ],
+        &["count", "amount", "tradeAmount", "origQty"],
+        &["leftCount", "remainAmount", "leavesQty"],
+        st.is_explicit_filled,
+        st.is_non_fill_terminal_or_canceling,
+    );
+    let is_terminal = st.is_terminal;
+    let avg_px = first_positive_json_decimal(d, &["filledPrice", "avgPrice", "dealPrice"]);
+    let resolved_px = if avg_px > Decimal::ZERO {
+        avg_px
+    } else if is_terminal && filled > Decimal::ZERO && req.order_type == OrderType::PostOnly {
+        req.limit_price.unwrap_or(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    };
+    let fee_val = d.get("fees").or_else(|| d.get("fee"));
+    let raw_fee = fee_val
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO || (filled > Decimal::ZERO && fee_val.is_some()));
+    let fee_asset = raw_fee.and_then(|_| {
+        resolve_fee_asset_or_default(
+            d.get("feeCurrency")
+                .or_else(|| d.get("feeAsset"))
+                .and_then(Value::as_str),
+            ExchangeId::Hotcoin,
+            InstrumentType::Spot,
+            req.side,
+            &req.symbol,
+        )
     });
-    Ok(MakerOrderProgress {
-        exchange_order_id: order_id.to_string(),
-        filled_qty: filled,
-        avg_fill_price: avg_px,
-        is_terminal: matches!(st, 3 | 5 | 6),
+    MakerOrderProgress {
+        exchange_order_id: ord_id,
+        filled_qty: filled.normalize(),
+        avg_fill_price: resolved_px,
+        is_terminal,
         reported_fee: raw_fee,
         reported_fee_asset: fee_asset,
-    })
+        trade_ids: extract_hotcoin_embedded_trade_ids(d),
+        venue_updated_at_ms: extract_venue_order_updated_at_ms(d),
+    }
 }
 
 async fn hotcoin_perp_lifecycle(
@@ -623,51 +838,358 @@ async fn hotcoin_perp_lifecycle(
         anyhow::bail!("Hotcoin Perp order query failed: {}", resp);
     }
     let d = resp.get("data").unwrap_or(&resp);
-    let exec_contracts =
-        parse_json_decimal(d.get("filledAmount").or_else(|| d.get("dealAmount")));
+    let st = parse_hotcoin_order_status(d, InstrumentType::Perp);
+    let is_terminal = st.is_terminal;
+    let exec_contracts = crate::execution::venues::extract_order_filled_qty_with_remaining_fallback(
+        d,
+        &[
+            "filledAmount",
+            "dealAmount",
+            "executedQty",
+            "executeQty",
+            "filled_qty",
+            "cumExecQty",
+        ],
+        &["count", "amount", "tradeAmount", "origQty"],
+        &["leftCount", "remainAmount", "leavesQty"],
+        st.is_explicit_filled,
+        st.is_non_fill_terminal_or_canceling,
+    );
     let filled_qty = (exec_contracts * mult).normalize();
-    let avg_px = d
-        .get("avgPrice")
-        .or_else(|| d.get("price"))
-        .and_then(Value::as_str)
-        .and_then(|s| Decimal::from_str(s).ok())
-        .filter(|p| *p > Decimal::ZERO)
-        .or_else(|| (filled_qty > Decimal::ZERO).then_some(req.limit_price).flatten())
-        .unwrap_or(Decimal::ZERO);
-    let st = d.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let raw_avg = first_positive_json_decimal(d, &["filledPrice", "avgPrice", "dealPrice"]);
+    let avg_px = if raw_avg > Decimal::ZERO {
+        raw_avg
+    } else if is_terminal && filled_qty > Decimal::ZERO && req.order_type == OrderType::PostOnly {
+        req.limit_price.unwrap_or(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    };
     let raw_fee = d
         .get("fee")
         .or_else(|| d.get("fees"))
         .map(|v| parse_json_decimal(Some(v)).abs())
         .filter(|f| *f > Decimal::ZERO || (filled_qty > Decimal::ZERO && d.get("fee").or_else(|| d.get("fees")).is_some()));
-    let fee_asset = raw_fee.map(|_| "USDT".to_string());
-    Ok(MakerOrderProgress {
+    let fee_asset = raw_fee.and_then(|_| {
+        resolve_fee_asset_or_default(
+            d.get("feeCurrency")
+                .or_else(|| d.get("feeAsset"))
+                .and_then(Value::as_str),
+            ExchangeId::Hotcoin,
+            InstrumentType::Perp,
+            req.side,
+            &req.symbol,
+        )
+    });
+    let mut prog = MakerOrderProgress {
         exchange_order_id: order_id.to_string(),
         filled_qty,
         avg_fill_price: avg_px,
-        is_terminal: matches!(st, 2 | -1 | 4),
+        is_terminal,
         reported_fee: raw_fee,
         reported_fee_asset: fee_asset,
+        trade_ids: extract_hotcoin_embedded_trade_ids(d),
+        venue_updated_at_ms: extract_venue_order_updated_at_ms(d),
+    };
+    if prog.filled_qty > Decimal::ZERO
+        && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+    {
+        enrich_hotcoin_perp_progress_trade_ids(
+            net,
+            base_url,
+            &host,
+            auth,
+            (&code, mult, req),
+            &mut prog,
+        )
+        .await;
+    }
+    crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+    Ok(prog)
+}
+
+fn hotcoin_row_matches_client_id(row: &Value, clean_cid: &str, raw_cid: &str) -> bool {
+    for key in ["clientOrderId", "clientOid", "client_oid", "client_order_id"] {
+        let Some(v) = row.get(key) else {
+            continue;
+        };
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && (trimmed == clean_cid
+                    || trimmed == raw_cid
+                    || trimmed.replace('-', "") == clean_cid)
+            {
+                return true;
+            }
+        } else if let Some(n) = v.as_i64().map(|x| x.to_string()).or_else(|| v.as_u64().map(|x| x.to_string())) {
+            if n == clean_cid || n == raw_cid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn query_signed_hotcoin_spot_get(
+    client: &Client,
+    endpoint: (&str, &str, &str),
+    auth: (&str, &str, &CredentialVault),
+    extra_params: &[(&str, String)],
+) -> Result<Value> {
+    let (base_url, host, path) = endpoint;
+    let (api_key, secret, vault) = auth;
+    let mut qp = BTreeMap::new();
+    qp.insert("AccessKeyId".to_string(), api_key.to_string());
+    qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+    qp.insert("SignatureVersion".to_string(), "2".to_string());
+    qp.insert(
+        "Timestamp".to_string(),
+        hotcoin_iso_timestamp(vault, InstrumentType::Spot),
+    );
+    for (k, v) in extra_params {
+        qp.insert((*k).to_string(), v.clone());
+    }
+    let (qq, qs) = sign_hotcoin_v2("GET", host, path, &qp, secret);
+    let resp: Value = client
+        .get(format!(
+            "{}{}?{}&Signature={}",
+            base_url,
+            path,
+            qq,
+            hotcoin_percent_encode(&qs)
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(resp)
+}
+
+async fn reconcile_hotcoin_spot_by_client_id(
+    net: (&Client, &CredentialVault),
+    base_url: &str,
+    auth: (&str, &str),
+    req: &OrderRequest,
+    clean_cid: &str,
+    sent_at_ms: i64,
+) -> Result<MakerOrderProgress> {
+    let (client, vault) = net;
+    let (api_key, secret) = auth;
+    let host = extract_host_from_base_url(base_url, "api.hotcoinfin.com");
+    let symbol = to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Spot);
+
+    // 1. 严禁无 `id` 调用 `/v1/order/detailById`！先查当前委托（`type=1`）与历史委托（`type=2`）列表按 `clientOrderId` 匹配
+    for (entrust_type, default_terminal) in [("1", false), ("2", true)] {
+        let resp = query_signed_hotcoin_spot_get(
+            client,
+            (base_url, &host, "/v1/order/entrust"),
+            (api_key, secret, vault),
+            &[
+                ("symbol", symbol.clone()),
+                ("type", entrust_type.to_string()),
+                ("count", "100".to_string()),
+            ],
+        )
+        .await?;
+        if !is_hotcoin_spot_code_ok(&resp) {
+            anyhow::bail!(
+                "Hotcoin Spot /v1/order/entrust(type={}) reconcile failed: {}",
+                entrust_type,
+                resp
+            );
+        }
+        let arr_opt = resp
+            .get("data")
+            .and_then(|d| {
+                d.get("entrutsCur")
+                    .or_else(|| d.get("entrutsHis"))
+                    .or_else(|| d.get("list"))
+                    .or(Some(d))
+            })
+            .and_then(Value::as_array);
+        if let Some(arr) = arr_opt {
+            if let Some(found) = arr
+                .iter()
+                .find(|o| hotcoin_row_matches_client_id(o, clean_cid, &req.client_order_id))
+            {
+                let mut prog = parse_hotcoin_spot_order_obj(found, req, clean_cid);
+                if default_terminal && !prog.is_terminal && found.get("status").is_none() {
+                    prog.is_terminal = true;
+                }
+                // 获得真实数字 `id` 后，若成交均价或手续费尚未回填，可安全携带必选 `id` 参数补查详情
+                if prog.exchange_order_id != clean_cid
+                    && !prog.exchange_order_id.is_empty()
+                    && prog.filled_qty > Decimal::ZERO
+                    && (prog.avg_fill_price <= Decimal::ZERO || prog.reported_fee.is_none())
+                {
+                    if let Ok(detail_prog) = query_hotcoin_spot_detail_by_required_id(
+                        (client, vault),
+                        base_url,
+                        &host,
+                        (api_key, secret),
+                        req,
+                        &prog.exchange_order_id,
+                    )
+                    .await
+                    {
+                        return Ok(detail_prog);
+                    }
+                }
+                if prog.filled_qty > Decimal::ZERO
+                    && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+                {
+                    enrich_hotcoin_spot_progress_trade_ids(
+                        (client, vault),
+                        base_url,
+                        &host,
+                        (api_key, secret),
+                        req,
+                        &mut prog,
+                    )
+                    .await;
+                }
+                crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+                return Ok(prog);
+            }
+        }
+    }
+
+    // 2. 继续检索历史成交列表 `/v1/order/matchresults` 按 `clientOrderId`（或已匹配的委托号）汇总核实，绝不漏记瞬时满成单
+    let match_resp = query_signed_hotcoin_spot_get(
+        client,
+        (base_url, &host, "/v1/order/matchresults"),
+        (api_key, secret, vault),
+        &[("symbol", symbol), ("count", "100".to_string())],
+    )
+    .await?;
+    if !is_hotcoin_spot_code_ok(&match_resp) {
+        anyhow::bail!(
+            "Hotcoin Spot /v1/order/matchresults reconcile failed: {}",
+            match_resp
+        );
+    }
+    if let Some(arr) = match_resp
+        .get("data")
+        .and_then(|d| {
+            d.get("matchResults")
+                .or_else(|| d.get("trades"))
+                .or_else(|| d.get("list"))
+                .or(Some(d))
+        })
+        .and_then(Value::as_array)
+    {
+        let mut total_qty = Decimal::ZERO;
+        let mut total_notional = Decimal::ZERO;
+        let mut total_fee = Decimal::ZERO;
+        let mut common_fee_asset: Option<String> = None;
+        let mut mixed_fee_asset = false;
+        let mut saw_fee = false;
+        let mut matched_oid: Option<String> = None;
+        let mut max_trade_ts: Option<i64> = None;
+        let mut trade_ids = Vec::new();
+        for row in arr {
+            if !hotcoin_row_matches_client_id(row, clean_cid, &req.client_order_id) {
+                continue;
+            }
+            let qty = first_positive_json_decimal(
+                row,
+                &["filledAmount", "dealAmount", "count", "amount"],
+            );
+            let px = first_positive_json_decimal(row, &["filledPrice", "dealPrice", "price"]);
+            if qty > Decimal::ZERO {
+                total_qty += qty;
+                total_notional += qty * px;
+                if let Some(tts) = extract_venue_order_updated_at_ms(row) {
+                    max_trade_ts = Some(max_trade_ts.map_or(tts, |prev| prev.max(tts)));
+                }
+                if let Some(tid) = extract_hotcoin_row_trade_id(row) {
+                    if !trade_ids.contains(&tid) {
+                        trade_ids.push(tid);
+                    }
+                }
+                if matched_oid.is_none() {
+                    matched_oid = row
+                        .get("orderId")
+                        .or_else(|| row.get("entrustId"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        });
+                }
+                if let Some(fv) = row.get("fees").or_else(|| row.get("fee")) {
+                    saw_fee = true;
+                    let f = parse_json_decimal(Some(fv)).abs();
+                    total_fee += f;
+                    if let Some(ccy) = resolve_fee_asset_or_default(
+                        row.get("feeCurrency")
+                            .or_else(|| row.get("feeAsset"))
+                            .and_then(Value::as_str),
+                        ExchangeId::Hotcoin,
+                        InstrumentType::Spot,
+                        req.side,
+                        &req.symbol,
+                    ) {
+                        if let Some(ref ex) = common_fee_asset {
+                            if ex != &ccy {
+                                mixed_fee_asset = true;
+                            }
+                        } else {
+                            common_fee_asset = Some(ccy);
+                        }
+                    } else if f > Decimal::ZERO {
+                        mixed_fee_asset = true;
+                    }
+                }
+            }
+        }
+        if total_qty > Decimal::ZERO {
+            let avg_px = if total_notional > Decimal::ZERO {
+                (total_notional / total_qty).normalize()
+            } else {
+                Decimal::ZERO
+            };
+            let (reported_fee, reported_fee_asset) = match common_fee_asset {
+                Some(ccy) if saw_fee && !mixed_fee_asset => (Some(total_fee), Some(ccy)),
+                _ => (None, None),
+            };
+            let mut prog = MakerOrderProgress {
+                exchange_order_id: matched_oid.unwrap_or_else(|| clean_cid.to_string()),
+                filled_qty: total_qty.normalize(),
+                avg_fill_price: avg_px,
+                is_terminal: true,
+                reported_fee,
+                reported_fee_asset,
+                trade_ids,
+                venue_updated_at_ms: max_trade_ts,
+            };
+            crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+            return Ok(prog);
+        }
+    }
+
+    let within_lag = is_within_order_archive_lag_window(sent_at_ms, Utc::now().timestamp_millis());
+    Ok(MakerOrderProgress {
+        exchange_order_id: clean_cid.to_string(),
+        filled_qty: Decimal::ZERO,
+        avg_fill_price: Decimal::ZERO,
+        is_terminal: !within_lag,
+        reported_fee: None,
+        reported_fee_asset: None,
+        trade_ids: Vec::new(),
+        venue_updated_at_ms: None,
     })
 }
 
-/// 凭 `clientOrderId` / `clientOid` 反查 Hotcoin 超时未知状态订单。
-pub async fn reconcile_hotcoin_by_client_id(
-    client: &Client,
-    vault: &CredentialVault,
-    cfg: &ExchangeEndpointConfig,
-    req: &OrderRequest,
-) -> Result<MakerOrderProgress> {
-    reconcile_hotcoin_by_client_id_with_catalog(None, client, vault, cfg, req).await
-}
-
-/// 凭 `clientOrderId` / `clientOid` 反查 Hotcoin 超时未知状态订单（非 200 网关错误一律抛错返回 `Ambiguous`，绝不误判为零敞口）。
-pub async fn reconcile_hotcoin_by_client_id_with_catalog(
+/// 凭 `clientOrderId` / `clientOid` 反查 Hotcoin 超时未知状态订单（启用 `10s` 归档延迟保护窗，任何接口错误一律抛错保持 `Ambiguous`）。
+pub async fn reconcile_hotcoin_by_client_id_with_catalog_at(
     catalog: Option<&InstrumentCatalog>,
     client: &Client,
     vault: &CredentialVault,
     cfg: &ExchangeEndpointConfig,
     req: &OrderRequest,
+    sent_at_ms: i64,
 ) -> Result<MakerOrderProgress> {
     let creds = vault.get();
     let api_key = creds
@@ -682,85 +1204,15 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
 
     if req.instrument == InstrumentType::Spot {
         let base_url = cfg.spot_rest_url.trim_end_matches('/');
-        let host = extract_host_from_base_url(base_url, "api.hotcoinfin.com");
-        let symbol = to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Spot);
-        let mut qp = BTreeMap::new();
-        qp.insert("AccessKeyId".to_string(), api_key.to_string());
-        qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
-        qp.insert("SignatureVersion".to_string(), "2".to_string());
-        qp.insert(
-            "Timestamp".to_string(),
-            hotcoin_iso_timestamp(vault, InstrumentType::Spot),
-        );
-        qp.insert("symbol".to_string(), symbol);
-        qp.insert("clientOrderId".to_string(), clean_cid.clone());
-        let (qq, qs) = sign_hotcoin_v2("GET", &host, "/v1/order/detailById", &qp, secret);
-        let resp: Value = client
-            .get(format!(
-                "{}/v1/order/detailById?{}&Signature={}",
-                base_url,
-                qq,
-                hotcoin_percent_encode(&qs)
-            ))
-            .send()
-            .await?
-            .json()
-            .await?;
-        if is_hotcoin_spot_code_ok(&resp) {
-            if resp["data"].is_object() {
-                let d = &resp["data"];
-                let ord_id = extract_hotcoin_order_id(&resp, "id", "orderId", &clean_cid);
-                let filled = parse_json_decimal(d.get("filledAmount"));
-                let avg_px = parse_json_decimal(d.get("filledPrice"));
-                let st = d["status"].as_i64().unwrap_or(0);
-                return Ok(MakerOrderProgress {
-                    exchange_order_id: ord_id,
-                    filled_qty: filled,
-                    avg_fill_price: if avg_px > Decimal::ZERO {
-                        avg_px
-                    } else if filled > Decimal::ZERO {
-                        req.limit_price.unwrap_or(Decimal::ZERO)
-                    } else {
-                        Decimal::ZERO
-                    },
-                    is_terminal: matches!(st, 3 | 5 | 6),
-                    reported_fee: d
-                        .get("fees")
-                        .or_else(|| d.get("fee"))
-                        .map(|v| parse_json_decimal(Some(v)).abs())
-                        .filter(|f| *f > Decimal::ZERO),
-                    reported_fee_asset: d
-                        .get("feeCurrency")
-                        .or_else(|| d.get("feeAsset"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_uppercase())
-                        .filter(|s| !s.is_empty()),
-                });
-            }
-            return Ok(MakerOrderProgress {
-                exchange_order_id: clean_cid,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: Decimal::ZERO,
-                is_terminal: true,
-                reported_fee: None,
-                reported_fee_asset: None,
-            });
-        }
-        let msg_lower = resp["msg"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if msg_lower.contains("not exist") || msg_lower.contains("not found") {
-            return Ok(MakerOrderProgress {
-                exchange_order_id: clean_cid,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: Decimal::ZERO,
-                is_terminal: true,
-                reported_fee: None,
-                reported_fee_asset: None,
-            });
-        }
-        anyhow::bail!("Hotcoin Spot reconcile query failed: {}", resp);
+        return reconcile_hotcoin_spot_by_client_id(
+            (client, vault),
+            base_url,
+            (api_key, secret),
+            req,
+            &clean_cid,
+            sent_at_ms,
+        )
+        .await;
     }
 
     let base_url = cfg.perp_rest_url.trim_end_matches('/');
@@ -785,16 +1237,30 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
         .and_then(|d| d.get("list").or(Some(d)))
         .and_then(Value::as_array)
     {
-        if let Some(found) = arr.iter().find(|o| {
-            o.get("clientOid")
-                .and_then(Value::as_str)
-                .is_some_and(|cid| cid == clean_cid)
-        }) {
-            return Ok(parse_hotcoin_perp_order_obj(found, req, &clean_cid, mult));
+        if let Some(found) = arr
+            .iter()
+            .find(|o| hotcoin_row_matches_client_id(o, &clean_cid, &req.client_order_id))
+        {
+            let mut prog = parse_hotcoin_perp_order_obj(found, req, &clean_cid, mult);
+            if prog.filled_qty > Decimal::ZERO
+                && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+            {
+                enrich_hotcoin_perp_progress_trade_ids(
+                    (client, vault),
+                    base_url,
+                    &host,
+                    (api_key, secret),
+                    (&code, mult, req),
+                    &mut prog,
+                )
+                .await;
+            }
+            crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+            return Ok(prog);
         }
     }
 
-    // 2. 活跃挂单未命中绝不等于零成交（IOC/吃单成交即移出活跃列表）！必须继续查询单笔详情与历史终态订单接口
+    // 2. 活跃挂单未命中绝不等于零成交（IOC/吃单成交即移出活跃列表）！继续查询单笔详情与历史终态订单接口
     let detail_path = format!(
         "/api/v1/perpetual/products/{}/order/client/{}",
         code, clean_cid
@@ -814,7 +1280,22 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
                         || d.get("filledAmount").is_some()
                         || d.get("dealAmount").is_some())
             }) {
-                return Ok(parse_hotcoin_perp_order_obj(d, req, &clean_cid, mult));
+                let mut prog = parse_hotcoin_perp_order_obj(d, req, &clean_cid, mult);
+                if prog.filled_qty > Decimal::ZERO
+                    && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+                {
+                    enrich_hotcoin_perp_progress_trade_ids(
+                        (client, vault),
+                        base_url,
+                        &host,
+                        (api_key, secret),
+                        (&code, mult, req),
+                        &mut prog,
+                    )
+                    .await;
+                }
+                crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+                return Ok(prog);
             }
         }
     }
@@ -844,21 +1325,38 @@ pub async fn reconcile_hotcoin_by_client_id_with_catalog(
             hist_resp
         );
     };
-    if let Some(found) = hist_arr.iter().find(|o| {
-        o.get("clientOid")
-            .and_then(Value::as_str)
-            .is_some_and(|cid| cid == clean_cid)
-    }) {
-        return Ok(parse_hotcoin_perp_order_obj(found, req, &clean_cid, mult));
+    if let Some(found) = hist_arr
+        .iter()
+        .find(|o| hotcoin_row_matches_client_id(o, &clean_cid, &req.client_order_id))
+    {
+        let mut prog = parse_hotcoin_perp_order_obj(found, req, &clean_cid, mult);
+        if prog.filled_qty > Decimal::ZERO
+            && (prog.trade_ids.is_empty() || prog.avg_fill_price <= Decimal::ZERO)
+        {
+            enrich_hotcoin_perp_progress_trade_ids(
+                (client, vault),
+                base_url,
+                &host,
+                (api_key, secret),
+                (&code, mult, req),
+                &mut prog,
+            )
+            .await;
+        }
+        crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+        return Ok(prog);
     }
 
+    let within_lag = is_within_order_archive_lag_window(sent_at_ms, Utc::now().timestamp_millis());
     Ok(MakerOrderProgress {
         exchange_order_id: clean_cid,
         filled_qty: Decimal::ZERO,
         avg_fill_price: Decimal::ZERO,
-        is_terminal: true,
+        is_terminal: !within_lag,
         reported_fee: None,
         reported_fee_asset: None,
+        trade_ids: Vec::new(),
+        venue_updated_at_ms: None,
     })
 }
 
@@ -908,34 +1406,224 @@ fn parse_hotcoin_perp_order_obj(
                 .or_else(|| v.as_i64().map(|n| n.to_string()))
         })
         .unwrap_or_else(|| clean_cid.to_string());
-    let exec_c = parse_json_decimal(
-        found
-            .get("filledAmount")
-            .or_else(|| found.get("dealAmount")),
+    let st = parse_hotcoin_order_status(found, InstrumentType::Perp);
+    let exec_c = crate::execution::venues::extract_order_filled_qty_with_remaining_fallback(
+        found,
+        &[
+            "filledAmount",
+            "dealAmount",
+            "executedQty",
+            "executeQty",
+            "filled_qty",
+            "cumExecQty",
+        ],
+        &["count", "amount", "tradeAmount", "origQty"],
+        &["leftCount", "remainAmount", "leavesQty"],
+        st.is_explicit_filled,
+        st.is_non_fill_terminal_or_canceling,
     );
     let filled_qty = (exec_c * mult).normalize();
-    let avg_px = parse_json_decimal(found.get("avgPrice").or_else(|| found.get("price")));
-    let st = found.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let is_terminal = st.is_terminal;
+    let avg_px = first_positive_json_decimal(found, &["filledPrice", "avgPrice", "dealPrice"]);
+    let fee_val = found.get("fee").or_else(|| found.get("fees"));
+    let reported_fee = fee_val
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| *f > Decimal::ZERO || (filled_qty > Decimal::ZERO && fee_val.is_some()));
+    let reported_fee_asset = reported_fee.and_then(|_| {
+        resolve_fee_asset_or_default(
+            found
+                .get("feeCurrency")
+                .or_else(|| found.get("feeAsset"))
+                .and_then(Value::as_str),
+            ExchangeId::Hotcoin,
+            InstrumentType::Perp,
+            req.side,
+            &req.symbol,
+        )
+    });
     MakerOrderProgress {
         exchange_order_id: ord_id,
         filled_qty,
         avg_fill_price: if avg_px > Decimal::ZERO {
             avg_px
-        } else if filled_qty > Decimal::ZERO {
+        } else if is_terminal && filled_qty > Decimal::ZERO && req.order_type == OrderType::PostOnly
+        {
             req.limit_price.unwrap_or(Decimal::ZERO)
         } else {
             Decimal::ZERO
         },
-        is_terminal: matches!(st, 2 | -1 | 4),
-        reported_fee: found
-            .get("fee")
-            .or_else(|| found.get("fees"))
-            .map(|v| parse_json_decimal(Some(v)).abs())
-            .filter(|f| *f > Decimal::ZERO),
-        reported_fee_asset: found
-            .get("fee")
-            .or_else(|| found.get("fees"))
-            .map(|_| "USDT".to_string()),
+        is_terminal,
+        reported_fee,
+        reported_fee_asset,
+        trade_ids: extract_hotcoin_embedded_trade_ids(found),
+        venue_updated_at_ms: extract_venue_order_updated_at_ms(found),
+    }
+}
+
+fn hotcoin_row_matches_order_id(row: &Value, order_id: &str) -> bool {
+    let target = order_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    for key in ["orderId", "entrustId", "order_id"] {
+        let Some(v) = row.get(key) else {
+            continue;
+        };
+        if let Some(s) = v.as_str() {
+            if s.trim() == target {
+                return true;
+            }
+        } else if let Some(n) = v
+            .as_i64()
+            .map(|x| x.to_string())
+            .or_else(|| v.as_u64().map(|x| x.to_string()))
+        {
+            if n == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 当 Hotcoin 现货查单确认有成交但未内嵌逐笔 `matchResults` 时，查询 `/v1/order/matchresults` 按委托号过滤补齐 `trade_ids` 预认领。
+async fn enrich_hotcoin_spot_progress_trade_ids(
+    net: (&Client, &CredentialVault),
+    base_url: &str,
+    host: &str,
+    auth: (&str, &str),
+    req: &OrderRequest,
+    prog: &mut MakerOrderProgress,
+) {
+    let (client, vault) = net;
+    let (api_key, secret) = auth;
+    let symbol = to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Spot);
+    let clean_cid = req.client_order_id.replace('-', "");
+    let Ok(match_resp) = query_signed_hotcoin_spot_get(
+        client,
+        (base_url, host, "/v1/order/matchresults"),
+        (api_key, secret, vault),
+        &[("symbol", symbol), ("count", "100".to_string())],
+    )
+    .await
+    else {
+        return;
+    };
+    if !is_hotcoin_spot_code_ok(&match_resp) {
+        return;
+    }
+    let Some(arr) = match_resp
+        .get("data")
+        .and_then(|d| {
+            d.get("matchResults")
+                .or_else(|| d.get("trades"))
+                .or_else(|| d.get("list"))
+                .or(Some(d))
+        })
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut total_qty = Decimal::ZERO;
+    let mut total_notional = Decimal::ZERO;
+    for row in arr {
+        let oid_ok = hotcoin_row_matches_order_id(row, &prog.exchange_order_id);
+        let cid_ok = !clean_cid.is_empty()
+            && hotcoin_row_matches_client_id(row, &clean_cid, &req.client_order_id);
+        if !oid_ok && !cid_ok {
+            continue;
+        }
+        let qty = first_positive_json_decimal(
+            row,
+            &["filledAmount", "dealAmount", "count", "amount"],
+        );
+        let px = first_positive_json_decimal(row, &["filledPrice", "dealPrice", "price"]);
+        if qty > Decimal::ZERO && px > Decimal::ZERO {
+            total_qty += qty;
+            total_notional += qty * px;
+        }
+        if let Some(tid) = extract_hotcoin_row_trade_id(row) {
+            if !prog.trade_ids.contains(&tid) {
+                prog.trade_ids.push(tid);
+            }
+        }
+    }
+    if prog.avg_fill_price <= Decimal::ZERO
+        && total_qty > Decimal::ZERO
+        && total_notional > Decimal::ZERO
+    {
+        prog.avg_fill_price = (total_notional / total_qty).normalize();
+    }
+}
+
+/// 当 Hotcoin 永续合约查单确认有成交但未内嵌逐笔 `fills` 时，查询 `/api/v1/perpetual/products/{code}/fills` 按委托号过滤补齐 `trade_ids` 预认领。
+async fn enrich_hotcoin_perp_progress_trade_ids(
+    net: (&Client, &CredentialVault),
+    base_url: &str,
+    host: &str,
+    auth: (&str, &str),
+    market: (&str, Decimal, &OrderRequest),
+    prog: &mut MakerOrderProgress,
+) {
+    let (client, vault) = net;
+    let (api_key, secret) = auth;
+    let (code, mult, req) = market;
+    let clean_cid = req.client_order_id.replace('-', "");
+    let fills_path = format!("/api/v1/perpetual/products/{}/fills", code);
+    let Ok(resp) = query_signed_hotcoin_perp_get(
+        client,
+        (base_url, host, &fills_path),
+        (api_key, secret, vault),
+    )
+    .await
+    else {
+        return;
+    };
+    if !is_hotcoin_perp_code_ok(&resp) {
+        return;
+    }
+    let Some(arr) = resp
+        .get("data")
+        .and_then(|d| {
+            d.get("list")
+                .or_else(|| d.get("fills"))
+                .or_else(|| d.get("trades"))
+                .or(Some(d))
+        })
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut total_qty = Decimal::ZERO;
+    let mut total_notional = Decimal::ZERO;
+    for row in arr {
+        let oid_ok = hotcoin_row_matches_order_id(row, &prog.exchange_order_id);
+        let cid_ok = !clean_cid.is_empty()
+            && hotcoin_row_matches_client_id(row, &clean_cid, &req.client_order_id);
+        if !oid_ok && !cid_ok {
+            continue;
+        }
+        let qty = (first_positive_json_decimal(
+            row,
+            &["filledAmount", "dealAmount", "count", "amount"],
+        ) * mult)
+            .normalize();
+        let px = first_positive_json_decimal(row, &["filledPrice", "dealPrice", "price"]);
+        if qty > Decimal::ZERO && px > Decimal::ZERO {
+            total_qty += qty;
+            total_notional += qty * px;
+        }
+        if let Some(tid) = extract_hotcoin_row_trade_id(row) {
+            if !prog.trade_ids.contains(&tid) {
+                prog.trade_ids.push(tid);
+            }
+        }
+    }
+    if prog.avg_fill_price <= Decimal::ZERO
+        && total_qty > Decimal::ZERO
+        && total_notional > Decimal::ZERO
+    {
+        prog.avg_fill_price = (total_notional / total_qty).normalize();
     }
 }
 
@@ -973,4 +1661,103 @@ pub fn parse_hotcoin_balances(resp: &Value) -> Result<HashMap<String, Decimal>> 
         accumulate_positive_balance(&mut out, coin, total);
     }
     Ok(out)
+}
+
+fn extract_hotcoin_perp_item_cash_and_equity(item: &Value) -> Option<(Decimal, Decimal)> {
+    let direct_cash = crate::execution::venues::first_present_json_decimal(
+        item,
+        &["accountBalance", "walletBalance", "total", "balance"],
+    );
+    let avail_opt = crate::execution::venues::first_present_json_decimal(
+        item,
+        &["available", "availableBalance", "free"],
+    );
+    let frozen_opt = crate::execution::venues::first_present_json_decimal(
+        item,
+        &[
+            "frozen",
+            "hold",
+            "positionMargin",
+            "holdMargin",
+            "orderMargin",
+        ],
+    );
+    let cash = if let Some(dc) = direct_cash {
+        dc
+    } else if avail_opt.is_some() || frozen_opt.is_some() {
+        let frozen_sum = parse_json_decimal(item.get("frozen"))
+            + parse_json_decimal(item.get("hold"))
+            + parse_json_decimal(item.get("positionMargin"))
+            + parse_json_decimal(item.get("holdMargin"))
+            + parse_json_decimal(item.get("orderMargin"));
+        avail_opt.unwrap_or(Decimal::ZERO) + frozen_sum.max(frozen_opt.unwrap_or(Decimal::ZERO))
+    } else {
+        return None;
+    };
+    let upnl = crate::execution::venues::first_present_json_decimal(
+        item,
+        &["unrealizedPnl", "unrealisedPnl", "crossUnPnl", "profit"],
+    )
+    .unwrap_or(Decimal::ZERO);
+    let equity = crate::execution::venues::first_present_json_decimal(
+        item,
+        &["marginBalance", "equity", "totalMarginBalance"],
+    )
+    .unwrap_or(cash + upnl);
+    Some((cash, equity))
+}
+
+/// 解析 Hotcoin `/api/v1/perpetual/account` 独立永续合约钱包的已实现美元现金余额（剔除 `uPnL`）与含浮盈总权益。
+pub fn parse_hotcoin_perp_cash_and_equity_usd(resp: &Value) -> Result<(Decimal, Decimal)> {
+    if let Some(code_val) = resp.get("code") {
+        let ok = matches!(code_val.as_i64(), Some(0 | 200))
+            || matches!(code_val.as_str(), Some("0" | "200"));
+        if !ok {
+            anyhow::bail!("Hotcoin perpetual account query rejected: {}", resp);
+        }
+    }
+    let Some(data) = resp.get("data") else {
+        anyhow::bail!("Hotcoin perpetual account response missing data: {}", resp);
+    };
+    let arr_opt = data
+        .as_array()
+        .or_else(|| data.get("assets").and_then(Value::as_array))
+        .or_else(|| data.get("wallet").and_then(Value::as_array))
+        .or_else(|| data.get("list").and_then(Value::as_array));
+    if let Some(items) = arr_opt {
+        let mut cash_sum = Decimal::ZERO;
+        let mut eq_sum = Decimal::ZERO;
+        for item in items {
+            let coin = item
+                .get("currency")
+                .or_else(|| item.get("coin"))
+                .or_else(|| item.get("symbol"))
+                .or_else(|| item.get("shortName"))
+                .or_else(|| item.get("asset"))
+                .and_then(Value::as_str)
+                .unwrap_or("USDT")
+                .trim()
+                .to_ascii_uppercase();
+            if !matches!(coin.as_str(), "USDT" | "USDC" | "USD") {
+                continue;
+            }
+            if let Some((c, e)) = extract_hotcoin_perp_item_cash_and_equity(item) {
+                cash_sum += c;
+                eq_sum += e;
+            }
+        }
+        return Ok((cash_sum, eq_sum));
+    }
+    if data.is_object() {
+        if let Some((cash, eq)) = extract_hotcoin_perp_item_cash_and_equity(data) {
+            return Ok((cash, eq));
+        }
+        if data.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok((Decimal::ZERO, Decimal::ZERO));
+        }
+    }
+    anyhow::bail!(
+        "Hotcoin perpetual account response missing recognized balance fields: {}",
+        resp
+    )
 }

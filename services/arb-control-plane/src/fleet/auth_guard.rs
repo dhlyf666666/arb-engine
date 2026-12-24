@@ -75,6 +75,14 @@ impl ClusterFleetCoordinator {
             return sync;
         };
         let mut seal_failed = node_id.trim().is_empty() || self.cluster_secret.trim().is_empty();
+        if let Err(err) = rt.enforce_worker_trading_only_keys() {
+            tracing::error!(
+                node_id = %node_id,
+                error = %err,
+                "Fail-closed: blocked non-TradingOnlyAgent or Hyperliquid L1 master wallet key from worker sealing"
+            );
+            seal_failed = true;
+        }
         let mut seal_opt = |opt: &mut Option<String>| {
             if let Some(ref raw) = *opt {
                 if !raw.trim().is_empty() && !raw.starts_with("cseal:v2:") {

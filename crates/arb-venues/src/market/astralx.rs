@@ -49,6 +49,10 @@ pub enum ParsedAstralxWsFrame {
     Ping(i64),
     Pong(i64),
     OrderBook(OrderBookSnapshot),
+    InvalidOrderBook {
+        symbol: String,
+        reason: &'static str,
+    },
     Funding {
         symbol: String,
         funding_rate: Decimal,
@@ -192,13 +196,19 @@ fn parse_astralx_ws_frame_fast(
             let mut asks = parse_levels(data_obj.get("a").and_then(Value::as_array), qty_mult);
             let mut bids = parse_levels(data_obj.get("b").and_then(Value::as_array), qty_mult);
             if asks.is_empty() || bids.is_empty() {
-                return None;
+                return Some(ParsedAstralxWsFrame::InvalidOrderBook {
+                    symbol,
+                    reason: "astralx_depth_empty_side",
+                });
             }
 
             bids.sort_by_key(|x| std::cmp::Reverse(x.price));
             asks.sort_by_key(|x| x.price);
             if bids[0].price >= asks[0].price {
-                return None;
+                return Some(ParsedAstralxWsFrame::InvalidOrderBook {
+                    symbol,
+                    reason: "astralx_depth_crossed",
+                });
             }
 
             bids.truncate(50);
@@ -255,6 +265,9 @@ fn dispatch_astralx_text_frame(
         Some(ParsedAstralxWsFrame::Ping(ping_ts)) => return Some(ping_ts),
         Some(ParsedAstralxWsFrame::OrderBook(book)) => {
             store.update_book(book);
+        }
+        Some(ParsedAstralxWsFrame::InvalidOrderBook { symbol, reason }) => {
+            store.invalidate_book(ExchangeId::Astralx, &symbol, instrument, reason);
         }
         Some(ParsedAstralxWsFrame::Funding {
             symbol,

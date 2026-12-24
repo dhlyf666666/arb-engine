@@ -1171,12 +1171,8 @@ fn make_default_astralx_spec(
     }
 }
 
-/// 同步 Hyperliquid L1 公开 `meta` 全量永续合约（1 小时整点结算资金费）与 `spotMeta` 原生链上现货目录。
-async fn fetch_hyperliquid_catalog(http: &Client) -> Result<FetchedVenueCatalog> {
-    let mut specs = fetch_hyperliquid_perp_specs(http).await?;
-    if let Ok(mut spot_specs) = fetch_hyperliquid_spot_specs(http).await {
-        specs.append(&mut spot_specs);
-    }
+/// 构造 Hyperliquid L1 原生现货与合约公共结算/核心资产钱包状态（补齐 `USDC`、`USDT`（`USDT0`）、`USDH` 与 `HYPE`）。
+pub(crate) fn default_hyperliquid_public_wallets() -> HashMap<String, AssetWalletStatus> {
     let mut pub_wallets = HashMap::new();
     pub_wallets.insert(
         "USDC".to_string(),
@@ -1192,6 +1188,26 @@ async fn fetch_hyperliquid_catalog(http: &Client) -> Result<FetchedVenueCatalog>
         },
     );
     pub_wallets.insert(
+        "USDT".to_string(),
+        AssetWalletStatus {
+            exchange: ExchangeId::Hyperliquid,
+            asset: "USDT".to_string(),
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            open_chains: vec!["HyperEVM".to_string()],
+        },
+    );
+    pub_wallets.insert(
+        "USDH".to_string(),
+        AssetWalletStatus {
+            exchange: ExchangeId::Hyperliquid,
+            asset: "USDH".to_string(),
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            open_chains: vec!["HyperEVM".to_string()],
+        },
+    );
+    pub_wallets.insert(
         "HYPE".to_string(),
         AssetWalletStatus {
             exchange: ExchangeId::Hyperliquid,
@@ -1201,6 +1217,16 @@ async fn fetch_hyperliquid_catalog(http: &Client) -> Result<FetchedVenueCatalog>
             open_chains: vec!["HyperEVM".to_string()],
         },
     );
+    pub_wallets
+}
+
+/// 同步 Hyperliquid L1 公开 `meta` 全量永续合约（1 小时整点结算资金费）与 `spotMeta` 原生链上现货目录。
+async fn fetch_hyperliquid_catalog(http: &Client) -> Result<FetchedVenueCatalog> {
+    let mut specs = fetch_hyperliquid_perp_specs(http).await?;
+    if let Ok(mut spot_specs) = fetch_hyperliquid_spot_specs(http).await {
+        specs.append(&mut spot_specs);
+    }
+    let pub_wallets = default_hyperliquid_public_wallets();
     let wallets = merge_wallets_into_specs(ExchangeId::Hyperliquid, &mut specs, pub_wallets);
     Ok(FetchedVenueCatalog {
         specs,
@@ -1258,20 +1284,13 @@ async fn fetch_hyperliquid_perp_specs(http: &Client) -> Result<Vec<InstrumentSpe
     Ok(out)
 }
 
-async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpec>> {
-    let val: Value = http
-        .post("https://api.hyperliquid.xyz/info")
-        .json(&json!({ "type": "spotMeta" }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+/// 从 Hyperliquid `spotMeta` 响应解析标准现货币对规格（统一经 `canonical_hl_spot_token` 将 `UBTC/UETH/USOL/USDT0` 归一化为 `BTC/ETH/SOL/USDT`）。
+pub(crate) fn parse_hyperliquid_spot_specs_from_meta(val: &Value) -> Vec<InstrumentSpec> {
     let Some(tokens) = val["tokens"].as_array() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let Some(universe) = val["universe"].as_array() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let mut token_map: HashMap<u64, (String, u32)> = HashMap::with_capacity(tokens.len());
     for t in tokens {
@@ -1287,15 +1306,20 @@ async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpe
         };
         if pair_tokens.len() < 2 {
             continue;
-        };
+        }
         let (Some(b_idx), Some(q_idx)) = (pair_tokens[0].as_u64(), pair_tokens[1].as_u64()) else {
             continue;
         };
-        let (Some((base, sz_dec)), Some((quote, _))) =
+        let (Some((raw_base, sz_dec)), Some((raw_quote, _))) =
             (token_map.get(&b_idx), token_map.get(&q_idx))
         else {
             continue;
         };
+        let base = crate::execution::venues::hyperliquid::canonical_hl_spot_token(raw_base);
+        let quote = crate::execution::venues::hyperliquid::canonical_hl_spot_token(raw_quote);
+        if base.is_empty() || quote.is_empty() || base == quote {
+            continue;
+        }
         let qty_step = Decimal::new(1, *sz_dec).normalize();
         // Hyperliquid L1 官方现货价格小数位上限严格为 `8 - szDecimals`
         let px_dec = 8u32.saturating_sub(*sz_dec);
@@ -1304,8 +1328,8 @@ async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpe
             exchange: ExchangeId::Hyperliquid,
             symbol: format!("{}/{}", base, quote),
             instrument: InstrumentType::Spot,
-            base_asset: base.clone(),
-            quote_asset: quote.clone(),
+            base_asset: base,
+            quote_asset: quote,
             price_tick,
             qty_step,
             min_qty: qty_step,
@@ -1318,5 +1342,18 @@ async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpe
             quote_withdraw_enabled: true,
         });
     }
-    Ok(out)
+    out
+}
+
+async fn fetch_hyperliquid_spot_specs(http: &Client) -> Result<Vec<InstrumentSpec>> {
+    let val: Value = http
+        .post("https://api.hyperliquid.xyz/info")
+        .json(&json!({ "type": "spotMeta" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    crate::execution::venues::hyperliquid::cache_hyperliquid_spot_meta(&val, true);
+    Ok(parse_hyperliquid_spot_specs_from_meta(&val))
 }

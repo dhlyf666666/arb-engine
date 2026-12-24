@@ -39,6 +39,7 @@ impl ExchangeExecutor for ScriptedExecutor {
             let fill_px = dec!(2000);
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -69,6 +70,7 @@ impl ExchangeExecutor for ScriptedExecutor {
         match behavior {
             ScriptedLegBehavior::Fill(qty, px) => LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -91,6 +93,7 @@ impl ExchangeExecutor for ScriptedExecutor {
             },
             ScriptedLegBehavior::AmbiguousTimeoutThenReconcile(_) => LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -108,7 +111,7 @@ impl ExchangeExecutor for ScriptedExecutor {
                 certainty: OrderDeliveryCertainty::AmbiguousTimeout,
                 exchange_order_id: None,
                 error: Some("HTTP transport timeout".to_string()),
-                latency_us: 3500_000,
+                latency_us: 3_500_000,
                 execution_microstructure: None,
             },
         }
@@ -188,6 +191,8 @@ async fn ambiguous_timeout_reconciled_as_filled_prevents_bogus_rollback() {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })),
         rollback_orders: Mutex::new(Vec::new()),
     });
@@ -210,6 +215,8 @@ async fn ambiguous_timeout_reconciled_as_zero_exposure_safely_rolls_back() {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })),
         rollback_orders: Mutex::new(Vec::new()),
     });
@@ -262,7 +269,7 @@ struct SequenceProbeExecutor {
     probes: Mutex<Vec<Option<MakerOrderProgress>>>,
     cancel_returns_none: bool,
     query_resp: Option<MakerOrderProgress>,
-    rollback_fill_override: Option<Decimal>,
+    rollback_fill_override: Mutex<Option<Decimal>>,
     leg0_fill: (Decimal, Decimal, Decimal),
     leg1_fill_opt: Option<(Decimal, Decimal)>,
     dispatched: Mutex<Vec<OrderRequest>>,
@@ -273,9 +280,20 @@ impl ExchangeExecutor for SequenceProbeExecutor {
     async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
         self.dispatched.lock().push(req.clone());
         if req.is_rollback {
-            let filled = self.rollback_fill_override.unwrap_or(req.quantity);
+            let filled = {
+                let mut budget_opt = self.rollback_fill_override.lock();
+                match *budget_opt {
+                    Some(ref mut rem_liquidity) => {
+                        let take = (*rem_liquidity).min(req.quantity).max(Decimal::ZERO);
+                        *rem_liquidity = (*rem_liquidity - take).max(Decimal::ZERO);
+                        take
+                    }
+                    None => req.quantity,
+                }
+            };
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -304,6 +322,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
         if req.order_type == OrderType::PostOnly {
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -330,6 +349,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             let actual_fill = if qty >= req.quantity { req.quantity } else { qty };
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -355,6 +375,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             if qty <= Decimal::ZERO {
                 return LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -379,6 +400,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             let actual_fill = if qty >= req.quantity { req.quantity } else { qty };
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -402,6 +424,7 @@ impl ExchangeExecutor for SequenceProbeExecutor {
         }
         LegExecutionResult {
             leg_index,
+            client_order_id: req.client_order_id.clone(),
             exchange: req.exchange,
             symbol: req.symbol,
             instrument: req.instrument,
@@ -447,6 +470,8 @@ impl ExchangeExecutor for SequenceProbeExecutor {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })
     }
 
@@ -476,6 +501,8 @@ async fn ambiguous_resolver_survives_first_probe_replica_lag_without_bogus_rollb
                 is_terminal: true,
                 reported_fee: None,
                 reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: None,
             }),
             Some(MakerOrderProgress {
                 exchange_order_id: "okx-lagged-fill".into(),
@@ -484,11 +511,13 @@ async fn ambiguous_resolver_survives_first_probe_replica_lag_without_bogus_rollb
                 is_terminal: true,
                 reported_fee: None,
                 reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: None,
             }),
         ]),
         cancel_returns_none: false,
         query_resp: None,
-        rollback_fill_override: None,
+        rollback_fill_override: Mutex::new(None),
         leg0_fill: (dec!(1.0), dec!(2000), Decimal::ZERO),
         leg1_fill_opt: None,
         dispatched: Mutex::new(Vec::new()),
@@ -528,8 +557,10 @@ async fn maker_cancel_vs_fill_race_queries_final_fill_and_executes_anchor_hedge(
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         }),
-        rollback_fill_override: None,
+        rollback_fill_override: Mutex::new(None),
         leg0_fill: (dec!(1.0), dec!(2000), Decimal::ZERO),
         leg1_fill_opt: Some((dec!(1.0), dec!(2005))),
         dispatched: Mutex::new(Vec::new()),
@@ -560,29 +591,45 @@ async fn partial_rollback_marks_rollback_failed_and_micro_residual_routes_to_dus
         probes: Mutex::new(Vec::new()),
         cancel_returns_none: false,
         query_resp: None,
-        rollback_fill_override: Some(dec!(0.4)),
+        rollback_fill_override: Mutex::new(Some(dec!(0.4))),
         leg0_fill: (dec!(1.0), dec!(2000), Decimal::ZERO),
         leg1_fill_opt: Some((Decimal::ZERO, Decimal::ZERO)),
         dispatched: Mutex::new(Vec::new()),
     });
     let sys = SystemConfig::default();
     let risk = RiskEngine::new(sys.risk.clone(), ExecutionMode::Paper);
+    let pos_mgr = PositionManager::new_in_memory();
     let coord = ExecutionCoordinator::new_with_manager(
-        exec_partial_rb,
+        exec_partial_rb.clone(),
         risk.clone(),
         MarketStore::new(),
         ConfigManager::new(sys.clone(), None),
     );
+    coord.attach_position_manager(pos_mgr.clone());
     let rep_fail = coord.execute_opportunity(&sample_two_leg_opp()).await;
     assert_eq!(rep_fail.status, ExecutionStatus::RollbackFailed);
     assert!(risk.is_circuit_breaker_active());
+    // 验证薄盘口执行了最多 3 轮递进价格保护带（±50 -> ±100 -> ±150 bps）IOC 扫单，并将残余 0.6 ETH 显式登记为 Degraded 孤腿持仓 + 局部只减仓冻结！
+    let rb_reqs: Vec<OrderRequest> = exec_partial_rb
+        .dispatched
+        .lock()
+        .iter()
+        .filter(|r| r.is_rollback)
+        .cloned()
+        .collect();
+    assert_eq!(rb_reqs.len(), 3, "must attempt all 3 stepped IOC collar rounds on thin book");
+    assert!(rb_reqs[0].limit_price.unwrap() > rb_reqs[1].limit_price.unwrap());
+    assert!(rb_reqs[1].limit_price.unwrap() > rb_reqs[2].limit_price.unwrap());
+    assert_eq!(pos_mgr.degraded_positions_count(), 1);
+    assert_eq!(pos_mgr.all_directional_positions()[0].base_qty, dec!(0.6));
+    assert!(risk.is_scope_frozen_reduce_only(None, ExchangeId::Binance, "ETH/USDT"));
 
     // 微残差 $4.0（0.002 ETH @ $2000 < $5.5 MIN_NOTIONAL）：自动记入 OmsAccountingEngine 碎股池且保持 Filled 零熔断
     let exec_dust = Arc::new(SequenceProbeExecutor {
         probes: Mutex::new(Vec::new()),
         cancel_returns_none: false,
         query_resp: None,
-        rollback_fill_override: None,
+        rollback_fill_override: Mutex::new(None),
         leg0_fill: (dec!(1.000), dec!(2000), Decimal::ZERO),
         leg1_fill_opt: Some((dec!(0.998), dec!(2005))),
         dispatched: Mutex::new(Vec::new()),
@@ -621,6 +668,7 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
             if req.is_rollback {
                 return LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -645,6 +693,7 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
             if leg_index == 0 {
                 return LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -669,6 +718,7 @@ async fn sequential_triangular_tracks_post_fee_asset_flow_and_unwinds_post_fee_q
             // Leg 1 模拟失败，同时检验传入的 SOL 买单数量及后续针对 Leg 0 净持仓 0.999 ETH 的回滚量
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -806,18 +856,19 @@ async fn cross_quote_partial_fill_trims_base_delta_with_bounded_collar_and_sell_
         .execute_opportunity_for_instance(&opp, Some("inst-cross-btc".into()))
         .await;
     assert_eq!(report.status, ExecutionStatus::Filled);
-    let rbs = exec.rollback_orders.lock();
-    assert_eq!(
-        rbs.len(),
-        1,
-        "BTC/USDT vs BTC/USDC partial fill MUST trim 0.80 BTC residual delta!"
-    );
-    assert_eq!(rbs[0].symbol, "BTC/USDC");
-    assert_eq!(rbs[0].side, Side::Buy);
-    assert_eq!(rbs[0].quantity, dec!(0.80));
-    assert_eq!(rbs[0].order_type, OrderType::IocLimit);
-    assert!(rbs[0].limit_price.unwrap() > dec!(95050));
-    drop(rbs);
+    {
+        let rbs = exec.rollback_orders.lock();
+        assert_eq!(
+            rbs.len(),
+            1,
+            "BTC/USDT vs BTC/USDC partial fill MUST trim 0.80 BTC residual delta!"
+        );
+        assert_eq!(rbs[0].symbol, "BTC/USDC");
+        assert_eq!(rbs[0].side, Side::Buy);
+        assert_eq!(rbs[0].quantity, dec!(0.80));
+        assert_eq!(rbs[0].order_type, OrderType::IocLimit);
+        assert!(rbs[0].limit_price.unwrap() > dec!(95050));
+    }
 
     // 验证 OrderFsmRegistry 完整登记了双腿及配平单终态
     let fsm0 = coord.order_fsm().get("cid-cross-0").expect("leg 0 in OrderFsm");
@@ -831,7 +882,7 @@ async fn cross_quote_partial_fill_trims_base_delta_with_bounded_collar_and_sell_
         probes: Mutex::new(Vec::new()),
         cancel_returns_none: false,
         query_resp: None,
-        rollback_fill_override: None,
+        rollback_fill_override: Mutex::new(None),
         leg0_fill: (dec!(0.998), dec!(2000), Decimal::ZERO), // Buy filled 0.998 ETH
         leg1_fill_opt: Some((dec!(1.000), dec!(2005))),       // Sell filled 1.000 ETH (Sell over-fill by 0.002 ETH = $4)
         dispatched: Mutex::new(Vec::new()),
@@ -866,6 +917,7 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
             self.seen_requests.lock().push(req.clone());
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -946,4 +998,300 @@ async fn single_leg_passive_maker_dispatches_post_only_and_gtx_rejects_never_tri
     let snap = risk.status_snapshot();
     assert!(!snap.circuit_breaker_active);
     assert_eq!(snap.consecutive_failures, 0);
+}
+
+/// 验证薄盘口分档流动性下 3 轮递进价格保护带（`±50 -> ±100 -> ±150 bps`）IOC 回滚：
+/// 第 1 轮（50 bps）部分成交 0.4 ETH、第 2 轮（100 bps）部分成交 0.35 ETH、第 3 轮（150 bps）吃尽剩余 0.25 ETH -> 完整收敛为 `RolledBack` 零裸敞口！
+#[tokio::test]
+async fn stepped_three_round_ioc_rollback_sweeps_thin_book_tiers_to_zero_residual() {
+    struct ThinBookSteppedExecutor {
+        rollback_round_fills: Mutex<Vec<Decimal>>,
+        rollback_reqs: Mutex<Vec<OrderRequest>>,
+    }
+
+    #[async_trait]
+    impl ExchangeExecutor for ThinBookSteppedExecutor {
+        async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+            if req.is_rollback {
+                self.rollback_reqs.lock().push(req.clone());
+                let mut q = self.rollback_round_fills.lock();
+                let fill = if q.is_empty() {
+                    Decimal::ZERO
+                } else {
+                    q.remove(0).min(req.quantity)
+                };
+                return LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id.clone(),
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: fill,
+                    avg_fill_price: req.limit_price.unwrap_or(dec!(1980)),
+                    fee_usd: dec!(0.2),
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: fill > Decimal::ZERO,
+                    is_rollback: true,
+                    certainty: if fill > Decimal::ZERO {
+                        OrderDeliveryCertainty::Confirmed
+                    } else {
+                        OrderDeliveryCertainty::RejectedZeroExposure
+                    },
+                    exchange_order_id: Some("rb-step".into()),
+                    error: (fill <= Decimal::ZERO).then(|| "thin book".into()),
+                    latency_us: 80,
+                    execution_microstructure: None,
+                };
+            }
+            if leg_index == 0 {
+                LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id.clone(),
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: dec!(1.0),
+                    avg_fill_price: dec!(2000),
+                    fee_usd: dec!(0.4),
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: true,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some("entry-0".into()),
+                    error: None,
+                    latency_us: 70,
+                    execution_microstructure: None,
+                }
+            } else {
+                LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id.clone(),
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: Decimal::ZERO,
+                    fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: false,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::RejectedZeroExposure,
+                    exchange_order_id: None,
+                    error: Some("IOC miss".into()),
+                    latency_us: 70,
+                    execution_microstructure: None,
+                }
+            }
+        }
+    }
+
+    let exec = Arc::new(ThinBookSteppedExecutor {
+        rollback_round_fills: Mutex::new(vec![dec!(0.40), dec!(0.35), dec!(0.25)]),
+        rollback_reqs: Mutex::new(Vec::new()),
+    });
+    let sys = SystemConfig::default();
+    let risk = RiskEngine::new(sys.risk.clone(), ExecutionMode::Paper);
+    let pos_mgr = PositionManager::new_in_memory();
+    let wal = ExecutionCrashWal::new_in_memory();
+    let coord = ExecutionCoordinator::new_with_manager(
+        exec.clone(),
+        risk.clone(),
+        MarketStore::new(),
+        ConfigManager::new(sys, None),
+    );
+    coord.attach_position_manager(pos_mgr.clone());
+    coord.attach_crash_wal(wal.clone());
+
+    let mut opp = sample_two_leg_opp();
+    opp.legs[0].instrument = InstrumentType::Perp;
+    opp.legs[1].instrument = InstrumentType::Perp;
+
+    let rep = coord.execute_opportunity(&opp).await;
+    assert_eq!(rep.status, ExecutionStatus::RolledBack);
+    assert_eq!(rep.rollback_results.len(), 3);
+    let rbs = exec.rollback_reqs.lock();
+    assert_eq!(rbs.len(), 3);
+    assert_eq!(rbs[0].quantity, dec!(1.0));
+    assert_eq!(rbs[1].quantity, dec!(0.60));
+    assert_eq!(rbs[2].quantity, dec!(0.25));
+    // 卖单回滚限价从 -50 bps (1990) -> -100 bps (1980) -> -150 bps (1970) 严格阶梯递进
+    assert_eq!(rbs[0].limit_price, Some(dec!(1990)));
+    assert_eq!(rbs[1].limit_price, Some(dec!(1980)));
+    assert_eq!(rbs[2].limit_price, Some(dec!(1970)));
+    assert_eq!(pos_mgr.degraded_positions_count(), 0);
+    assert!(!risk.is_scope_frozen_reduce_only(None, ExchangeId::Binance, "ETH/USDT"));
+    assert!(wal.list_inflight_intents().is_empty());
+}
+
+#[tokio::test]
+async fn r3_stamp_instance_effective_leverage_persists_into_crash_wal_and_ambiguous_reconcile_before_dispatch()
+{
+    struct WalLeverageInspectExecutor {
+        wal: ExecutionCrashWal,
+        observed_wal_leverages: Mutex<Vec<Decimal>>,
+        observed_reconcile_leverages: Mutex<Vec<Decimal>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExchangeExecutor for WalLeverageInspectExecutor {
+        async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+            for rec in self.wal.list_inflight_intents() {
+                for l in &rec.legs {
+                    self.observed_wal_leverages.lock().push(l.effective_leverage);
+                }
+                for rb in &rec.rollback_legs {
+                    self.observed_wal_leverages
+                        .lock()
+                        .push(rb.effective_leverage);
+                }
+            }
+            if leg_index == 0 && !req.is_rollback {
+                return LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id,
+                    exchange: req.exchange,
+                    account_id: None,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: Decimal::ZERO,
+                    fee_usd: Decimal::ZERO,
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    quote_to_usd_fx: None,
+                    success: false,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::AmbiguousTimeout,
+                    exchange_order_id: None,
+                    error: Some("timeout".into()),
+                    latency_us: 100,
+                    execution_microstructure: None,
+                };
+            }
+            LegExecutionResult {
+                leg_index,
+                client_order_id: req.client_order_id,
+                exchange: req.exchange,
+                account_id: None,
+                symbol: req.symbol,
+                instrument: req.instrument,
+                side: req.side,
+                requested_qty: req.quantity,
+                filled_qty: if req.is_rollback {
+                    req.quantity
+                } else {
+                    Decimal::ZERO
+                },
+                avg_fill_price: if req.is_rollback {
+                    dec!(2000)
+                } else {
+                    Decimal::ZERO
+                },
+                fee_usd: Decimal::ZERO,
+                authoritative_fee_usd: None,
+                fee_in_base_qty: Decimal::ZERO,
+                quote_to_usd_fx: Some(Decimal::ONE),
+                success: req.is_rollback,
+                is_rollback: req.is_rollback,
+                certainty: if req.is_rollback {
+                    OrderDeliveryCertainty::Confirmed
+                } else {
+                    OrderDeliveryCertainty::RejectedZeroExposure
+                },
+                exchange_order_id: Some("rb-1".into()),
+                error: None,
+                latency_us: 100,
+                execution_microstructure: None,
+            }
+        }
+
+        async fn reconcile_ambiguous_order(
+            &self,
+            req: &OrderRequest,
+            _sent_at_ms: i64,
+        ) -> Option<MakerOrderProgress> {
+            self.observed_reconcile_leverages
+                .lock()
+                .push(req.effective_leverage);
+            Some(MakerOrderProgress {
+                exchange_order_id: "bn-perp-10x".into(),
+                filled_qty: req.quantity,
+                avg_fill_price: dec!(2000),
+                is_terminal: true,
+                reported_fee: None,
+                reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: None,
+            })
+        }
+    }
+
+    let wal = ExecutionCrashWal::new_in_memory();
+    let exec = Arc::new(WalLeverageInspectExecutor {
+        wal: wal.clone(),
+        observed_wal_leverages: Mutex::new(Vec::new()),
+        observed_reconcile_leverages: Mutex::new(Vec::new()),
+    });
+    let sys = SystemConfig::default();
+    let risk = RiskEngine::new(sys.risk.clone(), ExecutionMode::Paper);
+    let store = MarketStore::new();
+    let now_ms = Utc::now().timestamp_millis();
+    store.update_book(crate::types::OrderBookSnapshot {
+        exchange: ExchangeId::Binance,
+        symbol: "ETH/USDT".into(),
+        instrument: InstrumentType::Perp,
+        bids: vec![crate::types::PriceLevel::new(dec!(2000), dec!(10))],
+        asks: vec![crate::types::PriceLevel::new(dec!(2001), dec!(10))],
+        timestamp_ms: now_ms,
+        sequence: 1,
+        source: crate::types::FeedSource::Simulated,
+    });
+    let coord = ExecutionCoordinator::new_with_manager(
+        exec.clone(),
+        risk,
+        store,
+        ConfigManager::new(sys, None),
+    );
+    coord.attach_crash_wal(wal);
+    coord.set_instance_target_leverage("inst-10x", dec!(10));
+
+    let mut opp = sample_two_leg_opp();
+    opp.legs[0].instrument = InstrumentType::Perp;
+    opp.legs[1].instrument = InstrumentType::Perp;
+
+    let rep = coord
+        .execute_opportunity_for_instance(&opp, Some("inst-10x".to_string()))
+        .await;
+    assert_eq!(rep.status, ExecutionStatus::RolledBack);
+
+    let wal_levs = exec.observed_wal_leverages.lock().clone();
+    assert!(!wal_levs.is_empty());
+    assert!(
+        wal_levs.iter().all(|&l| l == dec!(10)),
+        "Every Perp OrderRequest persisted in Crash-WAL (intent + rollback) MUST carry 10x leverage, never 1x: {:?}",
+        wal_levs
+    );
+    let rec_levs = exec.observed_reconcile_leverages.lock().clone();
+    assert_eq!(
+        rec_levs,
+        vec![dec!(10)],
+        "resolve_ambiguous_leg_outcome MUST pass stamped 10x req to reconcile_ambiguous_order"
+    );
 }

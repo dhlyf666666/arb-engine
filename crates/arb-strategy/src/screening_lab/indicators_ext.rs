@@ -402,7 +402,7 @@ pub(crate) fn mfi(series: &CandleSeries, period: usize) -> Vec<f64> {
     for i in 0..n {
         tp[i] = (series.high[i] + series.low[i] + series.close[i]) / 3.0;
     }
-    for i in period..n {
+    for (i, slot) in out.iter_mut().enumerate().take(n).skip(period) {
         let mut pos_mf = 0.0;
         let mut neg_mf = 0.0;
         for j in (i + 1 - period)..=i {
@@ -414,10 +414,10 @@ pub(crate) fn mfi(series: &CandleSeries, period: usize) -> Vec<f64> {
             }
         }
         if neg_mf <= 1e-12 {
-            out[i] = if pos_mf <= 1e-12 { 50.0 } else { 100.0 };
+            *slot = if pos_mf <= 1e-12 { 50.0 } else { 100.0 };
         } else {
             let mr = pos_mf / neg_mf;
-            out[i] = 100.0 - (100.0 / (1.0 + mr));
+            *slot = 100.0 - (100.0 / (1.0 + mr));
         }
     }
     out
@@ -430,7 +430,7 @@ pub(crate) fn cmf(series: &CandleSeries, period: usize) -> Vec<f64> {
     if period == 0 || n < period {
         return out;
     }
-    for i in (period - 1)..n {
+    for (i, slot) in out.iter_mut().enumerate().take(n).skip(period - 1) {
         let mut mfv_sum = 0.0;
         let mut vol_sum = 0.0;
         for j in (i + 1 - period)..=i {
@@ -445,7 +445,7 @@ pub(crate) fn cmf(series: &CandleSeries, period: usize) -> Vec<f64> {
             vol_sum += v;
         }
         if vol_sum > 1e-12 {
-            out[i] = (mfv_sum / vol_sum).clamp(-1.0, 1.0);
+            *slot = (mfv_sum / vol_sum).clamp(-1.0, 1.0);
         }
     }
     out

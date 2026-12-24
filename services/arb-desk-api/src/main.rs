@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cleanup_handle = state.spawn_periodic_cleanup_task(shutdown_rx.clone());
     let sync_handle = spawn_sanitized_telemetry_poller(state.clone(), shutdown_rx);
     let app = build_desk_router(state);
 
@@ -77,5 +78,6 @@ async fn main() -> Result<()> {
     .await?;
 
     let _ = sync_handle.await;
+    let _ = cleanup_handle.await;
     Ok(())
 }

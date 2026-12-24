@@ -76,6 +76,7 @@ pub async fn upsert_account(
         Ok(acc) => {
             engine.sync_registry_credentials_to_vault();
             let (added, removed) = engine.reconcile_subscriptions();
+            engine.fleet.notify_control_change();
             engine.audit_store.record(
                 sess.username,
                 "accounts",
@@ -97,17 +98,19 @@ pub async fn upsert_account(
             let bg_has_key = acc.has_api_key;
             tokio::spawn(async move {
                 let _ = bg_engine.probe_account_region(&bg_acc_id).await;
-                // 保存后立即按新凭证执行鉴权与实时费率读取（不跳过 60s 冷却窗），余额同步独立并行进行。
-                tokio::join!(
-                    bg_engine
-                        .account_registry
-                        .verify_account_credential_report(&bg_acc_id),
-                    bg_engine.sync_live_exchange_balances()
-                );
+                // 保存后立即按新凭证执行鉴权与零提币核验，核验完成后强制闭环刷新金库、订阅与集群下发。
+                let _ = bg_engine
+                    .account_registry
+                    .verify_account_credential_report(&bg_acc_id)
+                    .await;
+                bg_engine.sync_registry_credentials_to_vault();
+                let _ = bg_engine.reconcile_subscriptions();
+                bg_engine.fleet.notify_control_change();
+                bg_engine.sync_account_fees_to_runtime_and_workers();
+                bg_engine.sync_live_exchange_balances().await;
                 if bg_has_key {
                     let _ = bg_engine.sync_exchange_catalog(Some(bg_exchange)).await;
                 }
-                bg_engine.sync_account_fees_to_runtime_and_workers();
                 bg_engine.publish_rcu_snapshot();
             });
             (
@@ -170,6 +173,8 @@ pub async fn delete_account(
     let deleted = engine.account_registry.delete(&account_id);
     engine.sync_registry_credentials_to_vault();
     let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     let bg_engine = engine.clone();
     tokio::spawn(async move {
         bg_engine.sync_live_exchange_balances().await;
@@ -245,6 +250,9 @@ pub async fn diagnose_account(
                             }
                         }
                     };
+                    engine.sync_registry_credentials_to_vault();
+                    let _ = engine.reconcile_subscriptions();
+                    engine.fleet.notify_control_change();
                     engine.sync_account_fees_to_runtime_and_workers();
                     engine.publish_rcu_snapshot();
                     Json(json!({
@@ -445,6 +453,10 @@ fn persist_saved_account_verify_result(
             bg_engine.sync_live_exchange_balances().await;
         });
     }
+    engine.sync_registry_credentials_to_vault();
+    let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.sync_account_fees_to_runtime_and_workers();
     engine.publish_rcu_snapshot();
 }
 
@@ -660,8 +672,30 @@ pub async fn upsert_catalog_spec(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    let override_sync = arb_types::CatalogSpecOverrideSync {
+        exchange: spec.exchange,
+        symbol: spec.symbol.clone(),
+        instrument: spec.instrument,
+        base_asset: spec.base_asset.clone(),
+        quote_asset: spec.quote_asset.clone(),
+        price_tick: spec.price_tick,
+        qty_step: spec.qty_step,
+        min_qty: spec.min_qty,
+        min_notional_usd: spec.min_notional_usd,
+        contract_multiplier: spec.contract_multiplier,
+        funding_interval_hours: spec.funding_interval_hours,
+    };
+    if let Err(err) = engine.fleet.upsert_catalog_spec_override(override_sync) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
     engine.catalog.upsert_spec(spec.clone());
     let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "catalog",
@@ -792,6 +826,8 @@ pub async fn set_wallet_transfer_status(
         req.deposit_enabled,
         req.withdraw_enabled,
     );
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "catalog",

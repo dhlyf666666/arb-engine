@@ -498,6 +498,7 @@ impl InstrumentCatalog {
     /// 初始化交易对与币种目录：先写入内置兜底规格，再从持久化钩子加载各交易所最新同步快照。
     pub fn new_with_hook(db: Option<Arc<dyn CatalogPersistHook>>) -> Self {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .build()
             .expect("http client");

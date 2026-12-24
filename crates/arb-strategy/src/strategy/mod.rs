@@ -179,6 +179,8 @@ impl StrategyEngine {
             portfolio,
             quant_engine,
             spec_provider,
+            instance_params: None,
+            instance_order_notional_usd: None,
             now_ms,
         };
 
@@ -280,6 +282,8 @@ impl StrategyEngine {
             portfolio,
             quant_engine,
             spec_provider,
+            instance_params: None,
+            instance_order_notional_usd: None,
             now_ms,
         };
 

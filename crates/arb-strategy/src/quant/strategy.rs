@@ -15,7 +15,9 @@ use uuid::Uuid;
 use crate::config::ExchangesConfig;
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
-use crate::plugin::{quantize_leg_price, quantize_leg_qty_floor, MarketSpecProvider};
+use crate::plugin::{
+    quantize_leg_price, quantize_leg_qty_floor, validate_strict_market_spec, MarketSpecProvider,
+};
 use crate::quant::feature_store::QuantFeatureCollector;
 use crate::quant::ml_trainer::{
     extract_ml_features_from_snapshot, QuantAutoTrainer, QuantGbdtModel,
@@ -48,35 +50,35 @@ pub(super) fn compute_risk_budget_notional_usd(sl_bps: f64) -> f64 {
 }
 /// Hyperliquid 链上强平瀑布与拥挤反转策略在中市值合约前 5 档盘口下的严格 L2 VWAP 最低探测名义金额（美元，严禁回退 BBO；下游实盘租约缩放阶段会按策略真实 `order_notional_usd` 二次穿透复核）。
 const MIN_HL_CASCADE_L2_NOTIONAL_USD: f64 = 100.0;
-pub(super) const CROSS_STABLE_QUANT_FX_CUSHION_BPS: f32 = 0.5;
+pub(super) const CROSS_STABLE_QUANT_FX_CUSHION_BPS: Decimal = dec!(0.50);
 const OBI_ZSCORE_THRESHOLD: f32 = 2.15;
 const OBI_MIN_1M_MOVE_BPS: f32 = 14.0;
 const OBI_BOOK_RATIO_THRESHOLD: f32 = 0.24;
-const OBI_MIN_NET_BPS: f32 = 5.0;
+const OBI_MIN_NET_BPS_DEC: Decimal = dec!(5.0);
 const BREAKOUT_VOL_MULT: f32 = 2.0;
 const BREAKOUT_MIN_5M_MOVE_BPS: f32 = 18.0;
 const BREAKOUT_OBI_CONFIRM: f32 = 0.14;
 const BREAKOUT_MAX_CROWDED_FUNDING_BPS: f32 = 5.0;
-const BREAKOUT_MIN_NET_BPS: f32 = 6.0;
+const BREAKOUT_MIN_NET_BPS_DEC: Decimal = dec!(6.0);
 const CASCADE_FLUSH_MIN_1M_MOVE_BPS: f32 = 16.0;
 const CASCADE_FLUSH_MIN_OI_DROP_PCT: f32 = 0.60;
 const CASCADE_FLUSH_OBI_ABSORB: f32 = 0.15;
 const CASCADE_CROWDED_HOURLY_FUNDING_BPS: f32 = 0.90;
 const CASCADE_CROWDED_5M_OI_BUILD_PCT: f32 = 0.80;
 const CASCADE_CROWDED_1M_REVERSAL_BPS: f32 = 8.0;
-const CASCADE_MIN_NET_BPS: f32 = 5.0;
+const CASCADE_MIN_NET_BPS_DEC: Decimal = dec!(5.0);
 const SNAPBACK_MIN_POST_FUNDING_MINS: f32 = 0.08;
 const SNAPBACK_MAX_POST_FUNDING_MINS: f32 = 3.50;
 const SNAPBACK_MIN_8H_FUNDING_BPS: f32 = 5.0;
 const SNAPBACK_MIN_1H_HL_FUNDING_BPS: f32 = 1.5;
 const SNAPBACK_MIN_OFI_CONFIRM: f32 = 0.18;
 const SNAPBACK_MIN_15S_MOVE_BPS: f32 = 3.5;
-const SNAPBACK_MIN_NET_BPS: f32 = 5.0;
+const SNAPBACK_MIN_NET_BPS_DEC: Decimal = dec!(5.0);
 const OFI_LEAD_LAG_MIN_BASIS_BPS: f32 = 6.0;
 const OFI_LEAD_LAG_MIN_COMPOSITE_OFI: f32 = 0.26;
 const OFI_LEAD_LAG_STRONG_OFI: f32 = 0.48;
 const OFI_LEAD_LAG_MIN_VAMP_BPS: f32 = 0.40;
-const OFI_LEAD_LAG_MIN_NET_BPS: f32 = 5.0;
+const OFI_LEAD_LAG_MIN_NET_BPS_DEC: Decimal = dec!(5.0);
 const ML_MAX_SIGNALS_PER_CYCLE: usize = 2;
 const ML_MIN_NET_FLOOR_BPS: f32 = 4.0;
 const MAX_OPEN_PAPER_TICKETS: usize = 512;
@@ -95,6 +97,8 @@ struct PaperMarkoutTicket {
     legs: Vec<PlannedLeg>,
     /// 复用唯一 `ExitPlan` 决定 TP/SL/超时，彻底消除 Paper 与 OMS 四套周期分裂。
     exit_plan: Option<ExitPlan>,
+    /// 单调棘轮维护的持仓期历史最高扣费净浮盈（bps），供 Chandelier 追踪止盈真实触发。
+    peak_net_bps: Decimal,
     /// 被动 Maker 票据在未触发真实穿价成交前保持 `false`，到期未成交直接作废不计假收益。
     is_passive_maker: bool,
     passive_filled: bool,
@@ -122,37 +126,50 @@ struct QuantEngineInner {
     outcome_collector: Option<QuantFeatureCollector>,
 }
 
-/// 经真实多档 L2 VWAP 穿透与交易规格步长校验后的量化执行报价（含开仓与平仓双侧 L2 深度冲击，P0 #4）。
-pub(super) struct QuantExecVenueQuote {
+/// 经真实多档 L2 VWAP 穿透与交易规格步长校验后的定点量化执行报价（含开仓与平仓双侧 L2 深度冲击，全边界 `Decimal` 定点精度）。
+pub(crate) struct QuantExecVenueQuote {
     pub(super) exchange: ExchangeId,
     pub(super) limit_px_dec: Decimal,
     pub(super) avg_px_dec: Decimal,
     pub(super) qty_dec: Decimal,
     pub(super) quote_fx_dec: Decimal,
-    pub(super) fee_bps: f32,
-    pub(super) spread_bps: f32,
-    pub(super) tick_drag_bps: f32,
+    pub(super) fee_bps: Decimal,
+    pub(super) spread_bps: Decimal,
+    pub(super) tick_drag_bps: Decimal,
     /// 开仓穿透多档相对 BBO 的额外 L2 VWAP 滑点（bps）。
-    pub(super) entry_vwap_impact_bps: f32,
+    pub(super) entry_vwap_impact_bps: Decimal,
     /// 反向平仓穿透多档相对 BBO 的额外 L2 VWAP 滑点（bps）。
-    pub(super) exit_vwap_impact_bps: f32,
+    pub(super) exit_vwap_impact_bps: Decimal,
 }
 
-/// 由 `QuantExecVenueQuote` 构造唯一 `RoundTripCost` 成本账单（含开平仓双边费、点差、双侧 L2 VWAP 冲击、资金费、FX 与 tick 损耗）。
+impl QuantExecVenueQuote {
+    /// 计算单所 Taker 开平仓全口径摩擦成本（`2×手续费 + 盘口点差 + 开平仓双侧 L2 VWAP 冲击 + Tick 损耗 + 汇率缓冲`），供最优净边际选所器比较。
+    #[inline]
+    pub(super) fn round_trip_friction_bps(&self, fx_cushion_bps: Decimal) -> Decimal {
+        (self.fee_bps * dec!(2))
+            + self.spread_bps.max(Decimal::ZERO)
+            + self.entry_vwap_impact_bps.max(Decimal::ZERO)
+            + self.exit_vwap_impact_bps.max(Decimal::ZERO)
+            + self.tick_drag_bps.max(Decimal::ZERO)
+            + fx_cushion_bps.max(Decimal::ZERO)
+    }
+}
+
+/// 由 `QuantExecVenueQuote` 构造唯一 `RoundTripCost` 定点成本账单（含开平仓双边费、点差、双侧 L2 VWAP 冲击、资金费、FX 与 tick 损耗）。
 pub(super) fn build_taker_round_trip_cost(
     quote: &QuantExecVenueQuote,
-    fx_bps: f32,
-    funding_drag_bps: f32,
+    fx_bps: Decimal,
+    funding_drag_bps: Decimal,
 ) -> RoundTripCost {
     RoundTripCost {
-        entry_fee_bps: f64_to_dec(quote.fee_bps as f64, 2),
-        exit_fee_bps: f64_to_dec(quote.fee_bps as f64, 2),
-        entry_vwap_impact_bps: f64_to_dec(quote.entry_vwap_impact_bps.max(0.0) as f64, 2),
-        exit_vwap_impact_bps: f64_to_dec(quote.exit_vwap_impact_bps.max(0.0) as f64, 2),
-        spread_crossing_bps: f64_to_dec(quote.spread_bps.max(0.0) as f64, 2),
-        funding_or_carry_drag_bps: f64_to_dec(funding_drag_bps.max(0.0) as f64, 2),
-        fx_cushion_bps: f64_to_dec(fx_bps.max(0.0) as f64, 2),
-        tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps.max(0.0) as f64, 2),
+        entry_fee_bps: quote.fee_bps.max(Decimal::ZERO).round_dp(4),
+        exit_fee_bps: quote.fee_bps.max(Decimal::ZERO).round_dp(4),
+        entry_vwap_impact_bps: quote.entry_vwap_impact_bps.max(Decimal::ZERO).round_dp(4),
+        exit_vwap_impact_bps: quote.exit_vwap_impact_bps.max(Decimal::ZERO).round_dp(4),
+        spread_crossing_bps: quote.spread_bps.max(Decimal::ZERO).round_dp(4),
+        funding_or_carry_drag_bps: funding_drag_bps.max(Decimal::ZERO).round_dp(4),
+        fx_cushion_bps: fx_bps.max(Decimal::ZERO).round_dp(4),
+        tick_lot_drag_bps: quote.tick_drag_bps.max(Decimal::ZERO).round_dp(4),
         adverse_selection_bps: Decimal::ZERO,
     }
 }
@@ -356,6 +373,8 @@ impl QuantAlphaEngine {
             exchanges,
             portfolio,
             spec_provider,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms,
         };
         let (snapshots, signals) = self.advance_cycle_locked(&mut g, symbols, &ranging_ctx);
@@ -400,12 +419,14 @@ impl QuantAlphaEngine {
             exchanges,
             portfolio,
             spec_provider,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms,
         };
         self.evaluate_for_algorithm_in_context(algo, symbols, &ranging_ctx)
     }
 
-    /// 支持注入账户实时合约库存（供 A-S 库存偏斜做市与动态网格饱和抑制读取）及交易规格目录的单插件量化评估入口。
+    /// 支持注入账户实时合约库存（供 A-S 库存偏斜做市与动态网格饱和抑制读取）、实例级覆盖参数及交易规格目录的单插件量化评估入口。
     pub(crate) fn evaluate_for_algorithm_in_context(
         &self,
         algo: AlgorithmId,
@@ -415,16 +436,20 @@ impl QuantAlphaEngine {
         let Some(bit) = quant_algo_bit(algo) else {
             return Vec::new();
         };
+        let has_instance_override = ctx.instance_order_notional_usd.is_some()
+            || ctx.instance_min_net_spread_bps.is_some();
         let mut g = self.inner.lock();
         let cycle_due = g.last_eval_ms == 0
             || ctx.now_ms.saturating_sub(g.last_eval_ms) >= FEATURE_SAMPLE_INTERVAL_MS - 200;
-        if cycle_due {
+        if cycle_due || has_instance_override {
             let _ = self.advance_cycle_locked(&mut g, symbols, ctx);
         }
-        if (g.consumed_plugin_mask & bit) != 0 {
+        if !has_instance_override && (g.consumed_plugin_mask & bit) != 0 {
             return Vec::new();
         }
-        g.consumed_plugin_mask |= bit;
+        if !has_instance_override {
+            g.consumed_plugin_mask |= bit;
+        }
         g.last_cycle_signals
             .iter()
             .filter(|opp| opp.resolved_algorithm() == algo)
@@ -438,8 +463,7 @@ impl QuantAlphaEngine {
         symbols: &[String],
         ctx: &RangingEvalContext<'_>,
     ) -> (Vec<SymbolFeatureSnapshot>, Vec<ArbitrageOpportunity>) {
-        let (store, exchanges, spec_provider, now_ms) =
-            (ctx.store, ctx.exchanges, ctx.spec_provider, ctx.now_ms);
+        let (store, exchanges, now_ms) = (ctx.store, ctx.exchanges, ctx.now_ms);
         g.last_eval_ms = now_ms;
         g.consumed_plugin_mask = 0;
         self.settle_due_tickets_locked(g, store, now_ms);
@@ -453,18 +477,18 @@ impl QuantAlphaEngine {
             g.latest_features.insert(snap.symbol.clone(), snap.clone());
         }
 
+        // 严格物理时间因果门禁：若 GBDT 模型训练截止时刻晚于当前评估时刻（未来模型），强制屏蔽以阻断回测前视泄漏。
         let active_ml = g
             .ml_trainer
             .as_ref()
             .and_then(|t| t.active_model())
-            .or_else(|| self.remote_model.load_full());
+            .or_else(|| self.remote_model.load_full())
+            .filter(|m| m.is_causal_at(now_ms));
         let mut signals = Vec::new();
         if let Some(xs_opp) = evaluate_cross_sectional_momentum(
             &snapshots,
             &g.tracker,
-            store,
-            spec_provider,
-            now_ms,
+            ctx,
         ) {
             signals.push(xs_opp);
         }
@@ -485,9 +509,7 @@ impl QuantAlphaEngine {
                 continue;
             }
             if snap.has_l2_depth() {
-                if let Some(obi_opp) =
-                    evaluate_micro_obi_reversal(snap, store, spec_provider, now_ms)
-                {
+                if let Some(obi_opp) = evaluate_micro_obi_reversal(snap, ctx) {
                     let first_side = obi_opp.legs.first().map_or(Side::Buy, |l| l.side);
                     let against_waterfall = store
                         .detect_adverse_toxic_jump(
@@ -502,29 +524,17 @@ impl QuantAlphaEngine {
                     }
                 }
             }
-            if let Some(brk_opp) =
-                evaluate_volatility_breakout(snap, store, spec_provider, now_ms)
-            {
+            if let Some(brk_opp) = evaluate_volatility_breakout(snap, ctx) {
                 signals.push(brk_opp);
             }
             if snap.has_l2_depth() {
-                if let Some(hl_opp) = evaluate_onchain_liquidation_cascade(
-                    snap,
-                    store,
-                    exchanges,
-                    spec_provider,
-                    now_ms,
-                ) {
+                if let Some(hl_opp) = evaluate_onchain_liquidation_cascade_ctx(snap, ctx) {
                     signals.push(hl_opp);
                 }
-                if let Some(snap_opp) =
-                    evaluate_post_funding_snapback(snap, store, exchanges, spec_provider, now_ms)
-                {
+                if let Some(snap_opp) = evaluate_post_funding_snapback_ctx(snap, ctx) {
                     signals.push(snap_opp);
                 }
-                if let Some(ofi_opp) =
-                    evaluate_ofi_lead_lag_alpha(snap, store, exchanges, spec_provider, now_ms)
-                {
+                if let Some(ofi_opp) = evaluate_ofi_lead_lag_alpha_ctx(snap, ctx) {
                     signals.push(ofi_opp);
                 }
             }
@@ -554,13 +564,7 @@ impl QuantAlphaEngine {
                 .cloned()
                 .collect();
             if !l2_snaps.is_empty() {
-                signals.extend(evaluate_gbdt_ml_signals(
-                    &l2_snaps,
-                    ml_model,
-                    store,
-                    spec_provider,
-                    now_ms,
-                ));
+                signals.extend(evaluate_gbdt_ml_signals(&l2_snaps, ml_model, ctx));
             }
         }
         g.last_cycle_signals = signals.clone();
@@ -581,6 +585,7 @@ impl QuantAlphaEngine {
             .as_ref()
             .and_then(|t| t.active_model())
             .or_else(|| self.remote_model.load_full())
+            .filter(|m| m.is_causal_at(now_ms))
         else {
             return false;
         };
@@ -650,6 +655,7 @@ impl QuantAlphaEngine {
             round_trip_fees_bps: actual_round_trip_fees_bps.max(0.0),
             legs: filled_legs,
             exit_plan,
+            peak_net_bps: Decimal::ZERO,
             is_passive_maker: false,
             passive_filled: true,
             passive_expire_at_ms: filled_at_ms,
@@ -711,6 +717,7 @@ impl QuantAlphaEngine {
             round_trip_fees_bps: fee_only_bps.max(0.0),
             legs: opp.legs.clone(),
             exit_plan,
+            peak_net_bps: Decimal::ZERO,
             is_passive_maker: is_passive,
             passive_filled: !is_passive,
             passive_expire_at_ms: opp.detected_at_ms + 30_000,
@@ -875,10 +882,11 @@ impl QuantAlphaEngine {
                 (Some(gross_bps), Some(plan)) => {
                     let gross_dec = f64_to_dec(gross_bps, 2);
                     let net_dec = f64_to_dec(gross_bps - ticket.round_trip_fees_bps, 2);
+                    ticket.peak_net_bps = ticket.peak_net_bps.max(net_dec);
                     let held_ms = now_ms
                         .saturating_sub(ticket.due_at_ms.saturating_sub(plan.max_hold_ms))
                         .max(0);
-                    plan.evaluate_directional_net_barrier(gross_dec, net_dec, held_ms)
+                    plan.evaluate_directional_net_barrier(gross_dec, ticket.peak_net_bps, held_ms)
                         .is_some()
                 }
                 _ => now_ms >= ticket.due_at_ms,
@@ -972,54 +980,82 @@ fn did_passive_ticket_trade_through(ticket: &PaperMarkoutTicket, store: &MarketS
     }
 }
 
+/// 按各腿真实入场美元名义本金精确加权（即配对套利中的 $\frac{1}{1+\beta}$ 与 $\frac{\beta}{1+\beta}$）计算多腿总美元损益与总名义基点，
+/// 彻底根治 $\beta \neq 1$ 时按 `0.5/0.5` 等权平均凭空算出假毛利的失真。
 fn compute_ticket_exit_gross_bps(ticket: &PaperMarkoutTicket, store: &MarketStore) -> Option<f64> {
     if ticket.legs.is_empty() {
         return None;
     }
-    let weight = 1.0 / (ticket.legs.len() as f64);
-    let mut weighted_bps = 0.0f64;
+    let mut total_entry_usd = Decimal::ZERO;
+    let mut total_pnl_usd = Decimal::ZERO;
     for leg in &ticket.legs {
-        let entry_px = decimal_to_f64(leg.expected_price);
-        if entry_px <= 0.0 {
+        if leg.expected_price <= Decimal::ZERO || leg.quantity <= Decimal::ZERO {
             return None;
         }
         let book = store.get_book(leg.exchange, &leg.symbol, leg.instrument)?;
-        let leg_bps = match leg.side {
+        let fx = store
+            .try_venue_quote_to_usdt_rate_at(
+                leg.exchange,
+                &leg.symbol,
+                leg.instrument,
+                book.timestamp_ms,
+            )
+            .unwrap_or(Decimal::ONE)
+            .max(Decimal::ZERO);
+        if fx <= Decimal::ZERO {
+            return None;
+        }
+        let entry_px_usd = leg.expected_price * fx;
+        let leg_entry_usd = leg.quantity * entry_px_usd;
+        let leg_pnl_usd = match leg.side {
             Side::Buy => {
                 let exit_fill = book.vwap_sell_base(leg.quantity)?;
-                let exit_bid = decimal_to_f64(exit_fill.avg_price);
-                ((exit_bid - entry_px) / entry_px) * BPS_SCALE_F64
+                let exit_px_usd = exit_fill.avg_price * fx;
+                leg.quantity * (exit_px_usd - entry_px_usd)
             }
             Side::Sell => {
                 let exit_fill = book.vwap_buy_base(leg.quantity)?;
-                let exit_ask = decimal_to_f64(exit_fill.avg_price);
-                ((entry_px - exit_ask) / entry_px) * BPS_SCALE_F64
+                let exit_px_usd = exit_fill.avg_price * fx;
+                leg.quantity * (entry_px_usd - exit_px_usd)
             }
         };
-        weighted_bps += leg_bps * weight;
+        total_entry_usd += leg_entry_usd;
+        total_pnl_usd += leg_pnl_usd;
     }
-    Some(weighted_bps)
+    if total_entry_usd <= Decimal::ZERO {
+        return None;
+    }
+    let gross_bps_dec = (total_pnl_usd / total_entry_usd) * dec!(10000);
+    gross_bps_dec.to_f64()
 }
 
-/// 严格 L2 VWAP 深度校验报价：若盘口过期、汇率脱锚或 L2 深度不足以吃满目标名义金额，立即 Fail-Closed 返回 `None`（绝不静默回退第 1 档 BBO！）。
+/// 严格多档 L2 VWAP 深度校验报价：强制校验 `book.has_multi_level_l2()`，若缺乏多档 L2、盘口过期、汇率脱锚或深度不足以吃满目标名义金额，立即 Fail-Closed 返回 `None`。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn quote_venue_perp_leg_strict(
     exchange: ExchangeId,
     symbol: &str,
     side: Side,
     notional_usd: f64,
-    fee_bps: f32,
+    fee_bps: Decimal,
     store: &MarketStore,
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<QuantExecVenueQuote> {
     let book = store.get_fresh_strategy_book(exchange, symbol, InstrumentType::Perp, now_ms, false)?;
+    if !book.has_multi_level_l2() {
+        return None;
+    }
     let fx_dec = store
-        .try_venue_quote_to_usdt_rate_at(exchange, symbol, now_ms)
+        .try_venue_quote_to_usdt_rate_at(exchange, symbol, InstrumentType::Perp, now_ms)
         .filter(|v| *v > Decimal::ZERO)?;
     let notional_dec = Decimal::from_f64(notional_usd).filter(|v| *v > Decimal::ZERO)?;
     let native_notional = notional_dec / fx_dec;
     let spec = match spec_provider {
-        Some(p) => Some(p.market_spec(exchange, symbol, InstrumentType::Perp)?),
+        Some(p) => Some(validate_strict_market_spec(p.market_spec(
+            exchange,
+            symbol,
+            InstrumentType::Perp,
+        )?)?),
         None => None,
     };
 
@@ -1056,14 +1092,11 @@ pub(super) fn quote_venue_perp_leg_strict(
             (q, exact, impact_bps)
         }
     };
-    // 反向平仓深度穿透与纯 BBO 未观测冲击核算（Fail-Closed：若对侧盘口不足或超过 50% BBO 安全占比直接拒单）。
     let (_, exit_impact_dec) = book.quote_executable_base(
         side.opposite(),
         qty,
         crate::types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
     )?;
-    let entry_vwap_impact_bps = entry_impact_dec.to_f32()?;
-    let exit_vwap_impact_bps = exit_impact_dec.to_f32()?;
 
     let (q_limit_px, tick_drag_px) =
         quantize_leg_price(fill.worst_price, side, false, spec)?;
@@ -1073,16 +1106,16 @@ pub(super) fn quote_venue_perp_leg_strict(
     }
     let tick_drag_bps = if fill.avg_price > Decimal::ZERO {
         ((tick_drag_px / fill.avg_price) * dec!(10000))
-            .to_f32()
-            .unwrap_or(0.0)
+            .max(Decimal::ZERO)
+            .round_dp(4)
     } else {
-        0.0
+        Decimal::ZERO
     };
     let spread_bps = book
         .spread_bps()
-        .and_then(|d| d.to_f32())
-        .unwrap_or(0.0)
-        .max(0.0);
+        .unwrap_or(Decimal::ZERO)
+        .max(Decimal::ZERO)
+        .round_dp(4);
 
     Some(QuantExecVenueQuote {
         exchange,
@@ -1090,11 +1123,11 @@ pub(super) fn quote_venue_perp_leg_strict(
         avg_px_dec: fill.avg_price,
         qty_dec: qty,
         quote_fx_dec: fx_dec,
-        fee_bps,
+        fee_bps: fee_bps.max(Decimal::ZERO).round_dp(4),
         spread_bps,
         tick_drag_bps,
-        entry_vwap_impact_bps,
-        exit_vwap_impact_bps,
+        entry_vwap_impact_bps: entry_impact_dec.max(Decimal::ZERO).round_dp(4),
+        exit_vwap_impact_bps: exit_impact_dec.max(Decimal::ZERO).round_dp(4),
     })
 }
 
@@ -1105,13 +1138,14 @@ fn quote_primary_perp_leg(
     store: &MarketStore,
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
-) -> Option<(QuantExecVenueQuote, f32)> {
+) -> Option<(QuantExecVenueQuote, Decimal)> {
+    let fee_dec = f64_to_dec(s.perp_taker_fee_bps as f64, 4);
     let quote = quote_venue_perp_leg_strict(
         s.primary_exchange,
         &s.symbol,
         side,
         notional_usd,
-        s.perp_taker_fee_bps,
+        fee_dec,
         store,
         spec_provider,
         now_ms,
@@ -1119,19 +1153,19 @@ fn quote_primary_perp_leg(
     let fx_cushion = if venue_settles_in_usdc(s.primary_exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
-        0.0
+        Decimal::ZERO
     };
     Some((quote, fx_cushion))
 }
 
-/// 慢频日线级横截面统计套利 (`quant_xs:`): 基于 BTC Beta 中性化多日特质残差 Z-Score 与 OU 半衰期（纯 BBO 兼容，零 L2 依赖，严守 `净边际 > 2× 保守成本`）。
+/// 慢频日线级横截面统计套利 (`quant_xs:`): 基于 BTC Beta 中性化多日特质残差 Z-Score 与 OU 半衰期，
+/// 统一以双腿总部署毛名义本金 `total_usd = long_usd + short_usd` 为唯一分母折算 `gross_bps / cost_bps / net_bps`。
 fn evaluate_cross_sectional_momentum(
     snapshots: &[SymbolFeatureSnapshot],
     tracker: &RollingFeatureTracker,
-    store: &MarketStore,
-    spec_provider: Option<&dyn MarketSpecProvider>,
-    now_ms: i64,
+    ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
+    let (store, spec_provider, now_ms) = (ctx.store, ctx.spec_provider, ctx.now_ms);
     let btc_snap = snapshots
         .iter()
         .find(|s| s.symbol == "BTC/USDT")
@@ -1198,54 +1232,72 @@ fn evaluate_cross_sectional_momentum(
             max_notional_usd: dec!(1600),
         },
     )?;
-    let leg_notional = (budgeted_total_usd.to_f64()? * 0.5).max(100.0);
+    let total_budget_f64 = ctx.resolve_notional_usd(budgeted_total_usd.to_f64()?);
+    let leg_notional = (total_budget_f64 * 0.5).max(50.0);
     let (long_q, long_fx_bps) =
         quote_primary_perp_leg(long_s, Side::Buy, leg_notional, store, spec_provider, now_ms)?;
     let (short_q, short_fx_bps) =
         quote_primary_perp_leg(short_s, Side::Sell, leg_notional, store, spec_provider, now_ms)?;
-
-    let long_fund_8h = if long_s.funding_rate_bps.is_finite() {
-        long_s.funding_rate_bps as f64
-    } else {
-        0.0
-    };
-    let short_fund_8h = if short_s.funding_rate_bps.is_finite() {
-        short_s.funding_rate_bps as f64
-    } else {
-        0.0
-    };
-    let funding_drag_bps = ((long_fund_8h - short_fund_8h) * (hold_hrs / 8.0)).max(0.0);
-    let capital_drag_bps = (800.0 * hold_hrs) / 8760.0;
-
-    let cost = RoundTripCost {
-        entry_fee_bps: f64_to_dec((long_q.fee_bps + short_q.fee_bps) as f64, 2),
-        exit_fee_bps: f64_to_dec((long_q.fee_bps + short_q.fee_bps) as f64, 2),
-        entry_vwap_impact_bps: f64_to_dec(
-            (long_q.entry_vwap_impact_bps + short_q.entry_vwap_impact_bps) as f64,
-            2,
-        ),
-        exit_vwap_impact_bps: f64_to_dec(
-            (long_q.exit_vwap_impact_bps + short_q.exit_vwap_impact_bps) as f64,
-            2,
-        ),
-        spread_crossing_bps: f64_to_dec((long_q.spread_bps + short_q.spread_bps) as f64, 2),
-        funding_or_carry_drag_bps: f64_to_dec(funding_drag_bps + capital_drag_bps, 2),
-        fx_cushion_bps: f64_to_dec((long_fx_bps + short_fx_bps) as f64, 2),
-        tick_lot_drag_bps: f64_to_dec((long_q.tick_drag_bps + short_q.tick_drag_bps) as f64, 2),
-        adverse_selection_bps: Decimal::ZERO,
-    };
-    let raw_reversion_bps =
-        0.60 * ((-long_res.residual_dev_bps).max(0.0) + short_res.residual_dev_bps.max(0.0));
-    let gross_dec = f64_to_dec((raw_reversion_bps as f64).clamp(0.0, 400.0), 2);
-    let net_dec = (gross_dec - cost.total_bps()).round_dp(2);
-    if !cost.passes_conservative_net_edge_gate(net_dec) {
+    let long_usd = long_q.qty_dec * long_q.avg_px_dec * long_q.quote_fx_dec;
+    let short_usd = short_q.qty_dec * short_q.avg_px_dec * short_q.quote_fx_dec;
+    let total_usd = long_usd + short_usd;
+    if total_usd <= Decimal::ZERO {
         return None;
     }
 
-    let total_notional = ((long_q.qty_dec * long_q.avg_px_dec * long_q.quote_fx_dec)
-        + (short_q.qty_dec * short_q.avg_px_dec * short_q.quote_fx_dec))
-        .round_dp(2);
-    let net_bps = net_dec.to_f32()?;
+    let w_long = long_usd / total_usd;
+    let w_short = short_usd / total_usd;
+    let hold_periods_8h = f64_to_dec(hold_hrs / 8.0, 6);
+    let long_fund_8h = if long_s.funding_rate_bps.is_finite() {
+        f64_to_dec(long_s.funding_rate_bps as f64, 4)
+    } else {
+        Decimal::ZERO
+    };
+    let short_fund_8h = if short_s.funding_rate_bps.is_finite() {
+        f64_to_dec(short_s.funding_rate_bps as f64, 4)
+    } else {
+        Decimal::ZERO
+    };
+    let funding_drag_bps =
+        ((w_long * long_fund_8h - w_short * short_fund_8h) * hold_periods_8h).max(Decimal::ZERO);
+    let capital_drag_bps = f64_to_dec((800.0 * hold_hrs) / 8760.0, 4);
+
+    let entry_fee_bps = (w_long * long_q.fee_bps + w_short * short_q.fee_bps).round_dp(4);
+    let cost = RoundTripCost {
+        entry_fee_bps,
+        exit_fee_bps: entry_fee_bps,
+        entry_vwap_impact_bps: (w_long * long_q.entry_vwap_impact_bps
+            + w_short * short_q.entry_vwap_impact_bps)
+            .round_dp(4),
+        exit_vwap_impact_bps: (w_long * long_q.exit_vwap_impact_bps
+            + w_short * short_q.exit_vwap_impact_bps)
+            .round_dp(4),
+        spread_crossing_bps: (w_long * long_q.spread_bps + w_short * short_q.spread_bps)
+            .round_dp(4),
+        funding_or_carry_drag_bps: (funding_drag_bps + capital_drag_bps).round_dp(4),
+        fx_cushion_bps: (w_long * long_fx_bps + w_short * short_fx_bps).round_dp(4),
+        tick_lot_drag_bps: (w_long * long_q.tick_drag_bps + w_short * short_q.tick_drag_bps)
+            .round_dp(4),
+        adverse_selection_bps: Decimal::ZERO,
+    };
+    let long_rev_bps =
+        f64_to_dec(((0.60 * (-long_res.residual_dev_bps).max(0.0)) as f64).clamp(0.0, 400.0), 4);
+    let short_rev_bps =
+        f64_to_dec(((0.60 * short_res.residual_dev_bps.max(0.0)) as f64).clamp(0.0, 400.0), 4);
+    let expected_gross_usd = (long_usd * long_rev_bps + short_usd * short_rev_bps) / dec!(10000);
+    let gross_dec = ((expected_gross_usd / total_usd) * dec!(10000)).round_dp(4);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if !cost.passes_conservative_net_edge_gate(net_dec) {
+        return None;
+    }
+    if let Some(min_override) = ctx.instance_min_net_spread_bps {
+        if net_dec < min_override {
+            return None;
+        }
+    }
+
+    let total_notional = total_usd.round_dp(4);
     let ou_hl_ms = Some((avg_half_life_hrs * 3_600_000.0) as i64);
     let exit_plan = Some(ExitPlan::derive_slow_pair_with_half_life(
         net_dec,
@@ -1265,16 +1317,16 @@ fn evaluate_cross_sectional_momentum(
             long_s.primary_exchange.as_str()
         ),
         summary: format!(
-            "[慢频BTC中性截面套利] Long {} (Z={:+.2}) / Short {} (Z={:+.2}, HL={:.1}h, net={:.1}bps)",
+            "[慢频BTC中性截面套利] Long {} (Z={:+.2}) / Short {} (Z={:+.2}, HL={:.1}h, net={:.2}bps)",
             long_s.symbol,
             long_res.residual_zscore,
             short_s.symbol,
             short_res.residual_zscore,
             avg_half_life_hrs,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd: total_notional,
@@ -1308,9 +1360,7 @@ fn evaluate_cross_sectional_momentum(
 /// 规则量化策略 2 (`quant_obi:`): 微观盘口失衡与短时超调均值回归（无 `14 bps` 保底钳位、薄盘口严格阻断）。
 fn evaluate_micro_obi_reversal(
     s: &SymbolFeatureSnapshot,
-    store: &MarketStore,
-    spec_provider: Option<&dyn MarketSpecProvider>,
-    now_ms: i64,
+    ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
     if !s.has_full_5m_bars() {
         return None;
@@ -1332,27 +1382,25 @@ fn evaluate_micro_obi_reversal(
     } else {
         (Side::Sell, "short", "超买卖墙压制做空")
     };
-    let notional_target = compute_risk_budget_notional_usd(28.0);
+    let notional_target = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(28.0));
     let (quote, fx_bps) = quote_primary_perp_leg(
         s,
         side,
         notional_target,
-        store,
-        spec_provider,
-        now_ms,
+        ctx.store,
+        ctx.spec_provider,
+        ctx.now_ms,
     )?;
     let raw_overshoot_bps = (s.zscore_5m.abs() * s.realized_vol_5m_bps).max(s.ret_1m_bps.abs());
-    let gross_bps = (raw_overshoot_bps * 0.48).clamp(0.0, 80.0);
-    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = gross_bps - cost_bps;
-    if net_bps < OBI_MIN_NET_BPS {
+    let gross_dec = f64_to_dec(((raw_overshoot_bps * 0.48) as f64).clamp(0.0, 80.0), 4);
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(OBI_MIN_NET_BPS_DEC) {
         return None;
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantObiReversal,
         net_dec,
@@ -1378,10 +1426,10 @@ fn evaluate_micro_obi_reversal(
             quote.limit_px_dec.normalize(),
             s.zscore_5m,
             s.obi_top10,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1394,7 +1442,7 @@ fn evaluate_micro_obi_reversal(
             quote.limit_px_dec,
             quote.qty_dec,
         )],
-        detected_at_ms: now_ms,
+        detected_at_ms: ctx.now_ms,
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
@@ -1405,9 +1453,7 @@ fn evaluate_micro_obi_reversal(
 /// 规则量化策略 3 (`quant_breakout:`): 波动率通道突破 CTA 策略（无 `15 bps` 虚假保底钳位）。
 fn evaluate_volatility_breakout(
     s: &SymbolFeatureSnapshot,
-    store: &MarketStore,
-    spec_provider: Option<&dyn MarketSpecProvider>,
-    now_ms: i64,
+    ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
     if !s.has_full_5m_bars() {
         return None;
@@ -1431,26 +1477,24 @@ fn evaluate_volatility_breakout(
     } else {
         (Side::Sell, "short", "向下跌破通道做空")
     };
-    let notional_target = compute_risk_budget_notional_usd(32.0);
+    let notional_target = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(32.0));
     let (quote, fx_bps) = quote_primary_perp_leg(
         s,
         side,
         notional_target,
-        store,
-        spec_provider,
-        now_ms,
+        ctx.store,
+        ctx.spec_provider,
+        ctx.now_ms,
     )?;
-    let gross_bps = (s.ret_5m_bps.abs() * 0.55).clamp(0.0, 95.0);
-    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = gross_bps - cost_bps;
-    if net_bps < BREAKOUT_MIN_NET_BPS {
+    let gross_dec = f64_to_dec(((s.ret_5m_bps.abs() * 0.55) as f64).clamp(0.0, 95.0), 4);
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(BREAKOUT_MIN_NET_BPS_DEC) {
         return None;
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantVolBreakout,
         net_dec,
@@ -1476,10 +1520,10 @@ fn evaluate_volatility_breakout(
             quote.limit_px_dec.normalize(),
             s.ret_5m_bps,
             s.consensus_venues.max(1),
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1492,7 +1536,7 @@ fn evaluate_volatility_breakout(
             quote.limit_px_dec,
             quote.qty_dec,
         )],
-        detected_at_ms: now_ms,
+        detected_at_ms: ctx.now_ms,
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
@@ -1506,6 +1550,41 @@ pub fn evaluate_onchain_liquidation_cascade(
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
+    now_ms: i64,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_onchain_liquidation_cascade_inner(
+        s,
+        store,
+        exchanges,
+        spec_provider,
+        None,
+        CASCADE_MIN_NET_BPS_DEC,
+        now_ms,
+    )
+}
+
+fn evaluate_onchain_liquidation_cascade_ctx(
+    s: &SymbolFeatureSnapshot,
+    ctx: &RangingEvalContext<'_>,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_onchain_liquidation_cascade_inner(
+        s,
+        ctx.store,
+        ctx.exchanges,
+        ctx.spec_provider,
+        ctx.instance_order_notional_usd.and_then(|d| d.to_f64()),
+        ctx.resolve_min_net_bps(CASCADE_MIN_NET_BPS_DEC),
+        ctx.now_ms,
+    )
+}
+
+fn evaluate_onchain_liquidation_cascade_inner(
+    s: &SymbolFeatureSnapshot,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    spec_provider: Option<&dyn MarketSpecProvider>,
+    notional_override: Option<f64>,
+    min_net_bps: Decimal,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
     if !s.has_hl_onchain() {
@@ -1542,22 +1621,29 @@ pub fn evaluate_onchain_liquidation_cascade(
         return None;
     };
 
-    let quote = quote_hyperliquid_cascade_leg(s, side, store, exchanges, spec_provider, now_ms)?;
+    let quote = quote_hyperliquid_cascade_leg(
+        s,
+        side,
+        notional_override,
+        store,
+        exchanges,
+        spec_provider,
+        now_ms,
+    )?;
     let fx_cushion = if venue_settles_in_usdc(quote.exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
-        0.0
+        Decimal::ZERO
     };
-    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = raw_gross_bps - cost_bps;
-    if net_bps < CASCADE_MIN_NET_BPS {
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let gross_dec = f64_to_dec(raw_gross_bps as f64, 4);
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if net_dec < min_net_bps {
         return None;
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantHlCascade,
         net_dec,
@@ -1584,10 +1670,10 @@ pub fn evaluate_onchain_liquidation_cascade(
             s.hl_oi_change_1m_pct,
             s.hl_hourly_funding_bps,
             s.hl_oracle_premium_bps,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1614,6 +1700,7 @@ pub fn evaluate_onchain_liquidation_cascade(
 fn quote_hyperliquid_cascade_leg(
     s: &SymbolFeatureSnapshot,
     side: Side,
+    notional_override: Option<f64>,
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
@@ -1623,10 +1710,19 @@ fn quote_hyperliquid_cascade_leg(
     if !hl_cfg.enabled {
         return None;
     }
-    let hl_fee = exchanges
-        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
-        .to_f32()
-        .unwrap_or(4.5);
+    let hl_fee = exchanges.fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false);
+    if let Some(target_n) = notional_override.filter(|v| *v > 0.0) {
+        return quote_venue_perp_leg_strict(
+            ExchangeId::Hyperliquid,
+            &s.symbol,
+            side,
+            target_n,
+            hl_fee,
+            store,
+            spec_provider,
+            now_ms,
+        );
+    }
     quote_venue_perp_leg_strict(
         ExchangeId::Hyperliquid,
         &s.symbol,
@@ -1651,21 +1747,23 @@ fn quote_hyperliquid_cascade_leg(
     })
 }
 
-/// 选择执行交易所并强制校验完整 L2 VWAP 深度（任何候选所若深度不足均不得回退 BBO，两者均不足时严格 Fail-Closed 返回 `None`）。
+/// 选择执行交易所并强制校验完整多档 L2 VWAP 深度（综合手续费、点差、双侧 L2 VWAP 冲击与价格偏离挑选净成本更优交易所）。
 fn select_fx_aware_exec_venue(
     s: &SymbolFeatureSnapshot,
     side: Side,
+    notional_usd: f64,
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
     now_ms: i64,
 ) -> Option<QuantExecVenueQuote> {
+    let primary_fee_dec = f64_to_dec(s.perp_taker_fee_bps as f64, 4);
     let primary_quote = quote_venue_perp_leg_strict(
         s.primary_exchange,
         &s.symbol,
         side,
-        DEFAULT_QUANT_NOTIONAL_USD,
-        s.perp_taker_fee_bps,
+        notional_usd,
+        primary_fee_dec,
         store,
         spec_provider,
         now_ms,
@@ -1674,15 +1772,12 @@ fn select_fx_aware_exec_venue(
     if !exchanges.get(ExchangeId::Hyperliquid).enabled {
         return primary_quote;
     }
-    let hl_fee = exchanges
-        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
-        .to_f32()
-        .unwrap_or(4.5);
+    let hl_fee = exchanges.fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false);
     let Some(hl_quote) = quote_venue_perp_leg_strict(
         ExchangeId::Hyperliquid,
         &s.symbol,
         side,
-        DEFAULT_QUANT_NOTIONAL_USD,
+        notional_usd,
         hl_fee,
         store,
         spec_provider,
@@ -1693,13 +1788,28 @@ fn select_fx_aware_exec_venue(
 
     if s.primary_exchange != ExchangeId::Hyperliquid {
         if let Some(ref fb) = primary_quote {
-            let hl_exec_usd = decimal_to_f64(hl_quote.avg_px_dec * hl_quote.quote_fx_dec);
-            let fb_exec_usd = decimal_to_f64(fb.avg_px_dec * fb.quote_fx_dec);
+            let hl_exec_usd = hl_quote.avg_px_dec * hl_quote.quote_fx_dec;
+            let fb_exec_usd = fb.avg_px_dec * fb.quote_fx_dec;
+            if fb_exec_usd <= Decimal::ZERO {
+                return Some(hl_quote);
+            }
             let adverse_bps = match side {
-                Side::Buy => ((hl_exec_usd - fb_exec_usd) / fb_exec_usd.max(1e-9)) * BPS_SCALE_F64,
-                Side::Sell => ((fb_exec_usd - hl_exec_usd) / fb_exec_usd.max(1e-9)) * BPS_SCALE_F64,
+                Side::Buy => ((hl_exec_usd - fb_exec_usd) / fb_exec_usd) * dec!(10000),
+                Side::Sell => ((fb_exec_usd - hl_exec_usd) / fb_exec_usd) * dec!(10000),
             };
-            if adverse_bps > 4.0 {
+            let hl_fx = if venue_settles_in_usdc(ExchangeId::Hyperliquid, &s.symbol) {
+                CROSS_STABLE_QUANT_FX_CUSHION_BPS
+            } else {
+                Decimal::ZERO
+            };
+            let fb_fx = if venue_settles_in_usdc(fb.exchange, &s.symbol) {
+                CROSS_STABLE_QUANT_FX_CUSHION_BPS
+            } else {
+                Decimal::ZERO
+            };
+            let hl_total = hl_quote.round_trip_friction_bps(hl_fx) + adverse_bps;
+            let fb_total = fb.round_trip_friction_bps(fb_fx);
+            if adverse_bps > dec!(4.0) || hl_total > fb_total {
                 return primary_quote;
             }
         }
@@ -1710,6 +1820,7 @@ fn select_fx_aware_exec_venue(
 fn quote_hyperliquid_laggard_perp_leg(
     s: &SymbolFeatureSnapshot,
     side: Side,
+    notional_override: Option<f64>,
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
@@ -1718,15 +1829,15 @@ fn quote_hyperliquid_laggard_perp_leg(
     if !exchanges.get(ExchangeId::Hyperliquid).enabled {
         return None;
     }
-    let hl_fee = exchanges
-        .fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false)
-        .to_f32()
-        .unwrap_or(4.5);
+    let hl_fee = exchanges.fee_bps_for(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp, false);
+    let target_n = notional_override
+        .filter(|v| *v > 0.0)
+        .unwrap_or(MIN_HL_CASCADE_L2_NOTIONAL_USD);
     quote_venue_perp_leg_strict(
         ExchangeId::Hyperliquid,
         &s.symbol,
         side,
-        MIN_HL_CASCADE_L2_NOTIONAL_USD,
+        target_n,
         hl_fee,
         store,
         spec_provider,
@@ -1740,6 +1851,41 @@ pub fn evaluate_post_funding_snapback(
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
+    now_ms: i64,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_post_funding_snapback_inner(
+        s,
+        store,
+        exchanges,
+        spec_provider,
+        None,
+        SNAPBACK_MIN_NET_BPS_DEC,
+        now_ms,
+    )
+}
+
+fn evaluate_post_funding_snapback_ctx(
+    s: &SymbolFeatureSnapshot,
+    ctx: &RangingEvalContext<'_>,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_post_funding_snapback_inner(
+        s,
+        ctx.store,
+        ctx.exchanges,
+        ctx.spec_provider,
+        ctx.instance_order_notional_usd.and_then(|d| d.to_f64()),
+        ctx.resolve_min_net_bps(SNAPBACK_MIN_NET_BPS_DEC),
+        ctx.now_ms,
+    )
+}
+
+fn evaluate_post_funding_snapback_inner(
+    s: &SymbolFeatureSnapshot,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    spec_provider: Option<&dyn MarketSpecProvider>,
+    notional_override: Option<f64>,
+    min_net_bps: Decimal,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
     let in_post_window = s.minutes_since_last_funding >= SNAPBACK_MIN_POST_FUNDING_MINS
@@ -1765,10 +1911,21 @@ pub fn evaluate_post_funding_snapback(
     } else {
         return None;
     };
+    let target_notional = notional_override
+        .filter(|v| *v > 0.0)
+        .unwrap_or(DEFAULT_QUANT_NOTIONAL_USD);
     let quote = if primary_crowded {
-        select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?
+        select_fx_aware_exec_venue(s, side, target_notional, store, exchanges, spec_provider, now_ms)?
     } else {
-        quote_hyperliquid_laggard_perp_leg(s, side, store, exchanges, spec_provider, now_ms)?
+        quote_hyperliquid_laggard_perp_leg(
+            s,
+            side,
+            notional_override,
+            store,
+            exchanges,
+            spec_provider,
+            now_ms,
+        )?
     };
     let equiv_8h_bps = if quote.exchange == ExchangeId::Hyperliquid {
         (s.hl_hourly_funding_bps.abs() * 4.0).max(if primary_crowded {
@@ -1779,22 +1936,21 @@ pub fn evaluate_post_funding_snapback(
     } else {
         s.funding_rate_bps.abs()
     };
-    let raw_gross_bps = (equiv_8h_bps * 1.6 + s.ret_15s_bps.abs() * 0.70).clamp(0.0, 75.0);
+    let gross_dec =
+        f64_to_dec(((equiv_8h_bps * 1.6 + s.ret_15s_bps.abs() * 0.70) as f64).clamp(0.0, 75.0), 4);
     let fx_cushion = if venue_settles_in_usdc(quote.exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
-        0.0
+        Decimal::ZERO
     };
-    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = raw_gross_bps - cost_bps;
-    if net_bps < SNAPBACK_MIN_NET_BPS {
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if net_dec < min_net_bps {
         return None;
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantFundingSnapback,
         net_dec,
@@ -1821,10 +1977,10 @@ pub fn evaluate_post_funding_snapback(
             s.minutes_since_last_funding,
             equiv_8h_bps,
             s.ofi_top5_norm,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1851,6 +2007,41 @@ pub fn evaluate_ofi_lead_lag_alpha(
     store: &MarketStore,
     exchanges: &ExchangesConfig,
     spec_provider: Option<&dyn MarketSpecProvider>,
+    now_ms: i64,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_ofi_lead_lag_alpha_inner(
+        s,
+        store,
+        exchanges,
+        spec_provider,
+        None,
+        OFI_LEAD_LAG_MIN_NET_BPS_DEC,
+        now_ms,
+    )
+}
+
+fn evaluate_ofi_lead_lag_alpha_ctx(
+    s: &SymbolFeatureSnapshot,
+    ctx: &RangingEvalContext<'_>,
+) -> Option<ArbitrageOpportunity> {
+    evaluate_ofi_lead_lag_alpha_inner(
+        s,
+        ctx.store,
+        ctx.exchanges,
+        ctx.spec_provider,
+        ctx.instance_order_notional_usd.and_then(|d| d.to_f64()),
+        ctx.resolve_min_net_bps(OFI_LEAD_LAG_MIN_NET_BPS_DEC),
+        ctx.now_ms,
+    )
+}
+
+fn evaluate_ofi_lead_lag_alpha_inner(
+    s: &SymbolFeatureSnapshot,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    spec_provider: Option<&dyn MarketSpecProvider>,
+    notional_override: Option<f64>,
+    min_net_bps: Decimal,
     now_ms: i64,
 ) -> Option<ArbitrageOpportunity> {
     if !s.has_full_5m_bars() || !s.has_btc_lead_1m() || s.zscore_5m.abs() > 2.4 {
@@ -1890,10 +2081,21 @@ pub fn evaluate_ofi_lead_lag_alpha(
         return None;
     };
 
+    let target_notional = notional_override
+        .filter(|v| *v > 0.0)
+        .unwrap_or(DEFAULT_QUANT_NOTIONAL_USD);
     let quote = if is_pure_ofi {
-        select_fx_aware_exec_venue(s, side, store, exchanges, spec_provider, now_ms)?
+        select_fx_aware_exec_venue(s, side, target_notional, store, exchanges, spec_provider, now_ms)?
     } else {
-        quote_hyperliquid_laggard_perp_leg(s, side, store, exchanges, spec_provider, now_ms)?
+        quote_hyperliquid_laggard_perp_leg(
+            s,
+            side,
+            notional_override,
+            store,
+            exchanges,
+            spec_provider,
+            now_ms,
+        )?
     };
     let lag_bonus = if quote.exchange == ExchangeId::Hyperliquid {
         match side {
@@ -1903,24 +2105,24 @@ pub fn evaluate_ofi_lead_lag_alpha(
     } else {
         0.0
     };
-    let raw_gross_bps =
-        (lag_bonus * 0.75 + composite_ofi.abs() * 14.0 + s.vamp_pressure_bps.abs() * 2.0)
-            .clamp(0.0, 72.0);
+    let gross_dec = f64_to_dec(
+        ((lag_bonus * 0.75 + composite_ofi.abs() * 14.0 + s.vamp_pressure_bps.abs() * 2.0) as f64)
+            .clamp(0.0, 72.0),
+        4,
+    );
     let fx_cushion = if venue_settles_in_usdc(quote.exchange, &s.symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
-        0.0
+        Decimal::ZERO
     };
-    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = raw_gross_bps - cost_bps;
-    if net_bps < OFI_LEAD_LAG_MIN_NET_BPS {
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
+    if net_dec < min_net_bps {
         return None;
     }
 
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(raw_gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantOfiLeadLag,
         net_dec,
@@ -1947,10 +2149,10 @@ pub fn evaluate_ofi_lead_lag_alpha(
             composite_ofi,
             s.vamp_pressure_bps,
             s.hl_vs_binance_basis_bps,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1971,14 +2173,15 @@ pub fn evaluate_ofi_lead_lag_alpha(
     })
 }
 
-/// 机器学习自进化策略 4 (`quant_ml:`): 使用通过去簇样本外显著性门禁的 GBDT 模型推理 15m 扣费净收益。
+/// 机器学习自进化策略 4 (`quant_ml:`): 使用通过去簇样本外显著性门禁且满足评估时刻因果律的 GBDT 模型推理 15m 扣费净收益。
 fn evaluate_gbdt_ml_signals(
     snapshots: &[SymbolFeatureSnapshot],
     model: &QuantGbdtModel,
-    store: &MarketStore,
-    spec_provider: Option<&dyn MarketSpecProvider>,
-    now_ms: i64,
+    ctx: &RangingEvalContext<'_>,
 ) -> Vec<ArbitrageOpportunity> {
+    if !model.is_causal_at(ctx.now_ms) {
+        return Vec::new();
+    }
     let min_thr = model.entry_threshold_bps.max(ML_MIN_NET_FLOOR_BPS);
     let mut ranked: Vec<(&SymbolFeatureSnapshot, Side, f32)> = Vec::new();
     for s in snapshots {
@@ -2000,7 +2203,7 @@ fn evaluate_gbdt_ml_signals(
         .into_iter()
         .take(ML_MAX_SIGNALS_PER_CYCLE)
         .filter_map(|(s, side, pred_net_bps)| {
-            build_ml_opportunity(s, side, pred_net_bps, model, store, spec_provider, now_ms)
+            build_ml_opportunity(s, side, pred_net_bps, model, ctx)
         })
         .collect()
 }
@@ -2010,38 +2213,38 @@ fn build_ml_opportunity(
     side: Side,
     pred_net_bps: f32,
     model: &QuantGbdtModel,
-    store: &MarketStore,
-    spec_provider: Option<&dyn MarketSpecProvider>,
-    now_ms: i64,
+    ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
     let (dir_key, dir_zh) = match side {
         Side::Buy => ("long", "GBDT预测做多"),
         Side::Sell => ("short", "GBDT预测做空"),
     };
+    let target_notional = ctx.resolve_notional_usd(DEFAULT_QUANT_NOTIONAL_USD);
     let (quote, fx_bps) = quote_primary_perp_leg(
         s,
         side,
-        DEFAULT_QUANT_NOTIONAL_USD,
-        store,
-        spec_provider,
-        now_ms,
+        target_notional,
+        ctx.store,
+        ctx.spec_provider,
+        ctx.now_ms,
     )?;
-    let cost = build_taker_round_trip_cost(&quote, fx_bps, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let raw_net_bps = pred_net_bps
+    let cost = build_taker_round_trip_cost(&quote, fx_bps, Decimal::ZERO);
+    let cost_total_dec = cost.total_bps();
+    let pred_net_dec = f64_to_dec(pred_net_bps as f64, 4);
+    let raw_net_dec = (pred_net_dec
         - fx_bps
         - quote.tick_drag_bps
         - quote.entry_vwap_impact_bps
-        - quote.exit_vwap_impact_bps;
-    let min_thr = model.entry_threshold_bps.max(ML_MIN_NET_FLOOR_BPS);
-    if raw_net_bps < min_thr {
+        - quote.exit_vwap_impact_bps)
+        .round_dp(4);
+    let default_min_thr = f64_to_dec(model.entry_threshold_bps.max(ML_MIN_NET_FLOOR_BPS) as f64, 4);
+    let min_thr_dec = ctx.resolve_min_net_bps(default_min_thr);
+    if raw_net_dec < min_thr_dec {
         return None;
     }
-    let net_bps = raw_net_bps.min(160.0);
-    let gross_bps = net_bps + cost_bps;
+    let net_dec = raw_net_dec.min(dec!(160.0));
+    let gross_dec = (net_dec + cost_total_dec).round_dp(4);
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
     let exit_plan = ExitPlan::derive_for_opportunity(
         AlgorithmId::QuantMlGbdt,
         net_dec,
@@ -2067,10 +2270,10 @@ fn build_ml_opportunity(
             dir_zh,
             quote.limit_px_dec.normalize(),
             model.oos_win_rate_pct,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -2083,7 +2286,7 @@ fn build_ml_opportunity(
             quote.limit_px_dec,
             quote.qty_dec,
         )],
-        detected_at_ms: now_ms,
+        detected_at_ms: ctx.now_ms,
         intent_kind: OpportunityIntentKind::Entry,
         exit_plan,
         cost_breakdown: Some(cost),
@@ -2115,18 +2318,24 @@ mod tests {
         qty: Decimal,
         ts_ms: i64,
     ) -> OrderBookSnapshot {
+        let step = ((ask_px - bid_px).abs() / dec!(2)).max(dec!(0.0001));
+        let per_lvl = (qty / dec!(5)).normalize();
         OrderBookSnapshot {
             exchange,
             symbol: symbol.to_string(),
             instrument: InstrumentType::Perp,
-            bids: vec![PriceLevel {
-                price: bid_px,
-                quantity: qty,
-            }],
-            asks: vec![PriceLevel {
-                price: ask_px,
-                quantity: qty,
-            }],
+            bids: (0..5i64)
+                .map(|i| PriceLevel {
+                    price: (bid_px - step * Decimal::from(i)).max(dec!(0.0001)),
+                    quantity: per_lvl,
+                })
+                .collect(),
+            asks: (0..5i64)
+                .map(|i| PriceLevel {
+                    price: ask_px + step * Decimal::from(i),
+                    quantity: per_lvl,
+                })
+                .collect(),
             timestamp_ms: ts_ms,
             sequence: 1,
             source: FeedSource::LiveWs,
@@ -2363,5 +2572,173 @@ mod tests {
             // composite_ofi = 0.8275 -> 0.8275*14 + 1.5*2 = 14.585 bps (无 10.6*0.75 = 7.95 bps 虚增)
             assert!(bn_opp.raw_spread_bps <= dec!(15.0));
         }
+    }
+
+    #[test]
+    fn wave2a_paper_markout_ticket_beta_1_8_eliminates_equal_weight_fake_profit() {
+        let now_ms = 1_783_000_000_000i64;
+        let store = MarketStore::new();
+        // 入场：Long $1,000 OP @ $2.00 (500 OP) + Short $1,800 ARB @ $1.00 (1,800 ARB)，beta = 1.8，总部署毛名义本金 = $2,800
+        let ticket = PaperMarkoutTicket {
+            algo_key: "quant_pair_mr",
+            route_key: "quant_pair_mr:OP/USDT:ARB/USDT:long_a".to_string(),
+            due_at_ms: now_ms + 300_000,
+            notional_usd: 2_800.0,
+            round_trip_fees_bps: 10.0,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "OP/USDT".to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    expected_price: dec!(2.00),
+                    quantity: dec!(500),
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ExchangeId::Binance,
+                    symbol: "ARB/USDT".to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: dec!(1.00),
+                    quantity: dec!(1800),
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+            ],
+            exit_plan: None,
+            peak_net_bps: Decimal::ZERO,
+            is_passive_maker: false,
+            passive_filled: true,
+            passive_expire_at_ms: now_ms,
+        };
+
+        // 1. 横盘 0 波动：Long OP 平仓卖入 bid=2.00（bid=2.00 < ask=2.0002），Short ARB 平仓买入 ask=1.00（bid=0.9998 < ask=1.00）
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "OP/USDT",
+            dec!(2.00),
+            dec!(2.0002),
+            dec!(10_000),
+            now_ms + 60_000,
+        ));
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "ARB/USDT",
+            dec!(0.9998),
+            dec!(1.00),
+            dec!(10_000),
+            now_ms + 60_000,
+        ));
+        let flat_bps = compute_ticket_exit_gross_bps(&ticket, &store).unwrap();
+        assert!(
+            flat_bps.abs() < 1e-9,
+            "Flat market at beta=1.8 must produce exact 0.0 bps gross PnL, got {}",
+            flat_bps
+        );
+
+        // 2. 纯大盘 beta=1.8 中性同向波动：OP 平仓卖入 bid=2.036 (+1.8% => +$18.00)，ARB 平仓买入 ask=1.010 (+1.0% => -$18.00)
+        //    旧 0.5/0.5 等权错误公式会凭空算出 0.5*180 + 0.5*(-100) = +40 bps 假毛利；真实美元净和严格为 $0.00 (0.0 bps)！
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "OP/USDT",
+            dec!(2.036),
+            dec!(2.0362),
+            dec!(10_000),
+            now_ms + 120_000,
+        ));
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "ARB/USDT",
+            dec!(1.0098),
+            dec!(1.010),
+            dec!(10_000),
+            now_ms + 120_000,
+        ));
+        let beta_neutral_bps = compute_ticket_exit_gross_bps(&ticket, &store).unwrap();
+        assert!(
+            beta_neutral_bps.abs() < 1e-6,
+            "Market-neutral 1.8x/1.0x beta move (+$18 OP - $18 ARB = $0) must yield 0.0 bps, never +40 bps fake profit: got {}",
+            beta_neutral_bps
+        );
+    }
+
+    #[test]
+    fn r2_paper_markout_ticket_ratchets_peak_net_bps_and_triggers_chandelier_trailing_stop() {
+        let now_ms = 1_783_000_000_000i64;
+        let store = MarketStore::new();
+        let engine = QuantAlphaEngine::default();
+        let plan = ExitPlan::derive_for_opportunity(
+            AlgorithmId::QuantOiFundingSqueeze,
+            dec!(60.0),
+            None,
+            dec!(10.0),
+        )
+        .expect("swing exit plan with trailing activation 48 bps / retrace 20 bps");
+
+        {
+            let mut g = engine.inner.lock();
+            g.open_tickets.push_back(PaperMarkoutTicket {
+                algo_key: "quant_oi_squeeze",
+                route_key: "quant_oi_squeeze:SOL/USDT:long".to_string(),
+                due_at_ms: now_ms + 5_400_000,
+                notional_usd: 1_000.0,
+                round_trip_fees_bps: 10.0,
+                legs: vec![PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "SOL/USDT".to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    expected_price: dec!(100.00),
+                    quantity: dec!(10),
+                    client_order_id: None,
+                    reduce_only: false,
+                }],
+                exit_plan: Some(plan),
+                peak_net_bps: Decimal::ZERO,
+                is_passive_maker: false,
+                passive_filled: true,
+                passive_expire_at_ms: now_ms,
+            });
+        }
+
+        // 第 1 拍：价格冲高至 bid=100.70 -> gross=+70 bps, net=+60 bps >= activation(48 bps)，尚未回撤不平仓，但棘轮记录 peak_net_bps = +60 bps
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            dec!(100.70),
+            dec!(100.72),
+            dec!(500),
+            now_ms + 10_000,
+        ));
+        let (_, stats1) = engine.paper_verification_snapshot(&store, now_ms + 10_000);
+        let sq1 = stats1
+            .iter()
+            .find(|s| s.algorithm_key == "quant_oi_squeeze")
+            .unwrap();
+        assert_eq!(sq1.open_tickets, 1);
+        assert_eq!(sq1.closed_trades, 0);
+
+        // 第 2 拍：价格回落至 bid=100.45 -> gross=+45 bps, net=+35 bps <= 60 - max(20, 60*0.36=21.6) = 38.4 bps -> 触发 Chandelier TRAILING_STOP 锁定利润！
+        store.update_book(make_perp_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            dec!(100.45),
+            dec!(100.47),
+            dec!(500),
+            now_ms + 20_000,
+        ));
+        let (_, stats2) = engine.paper_verification_snapshot(&store, now_ms + 20_000);
+        let sq2 = stats2
+            .iter()
+            .find(|s| s.algorithm_key == "quant_oi_squeeze")
+            .unwrap();
+        assert_eq!(sq2.open_tickets, 0);
+        assert_eq!(sq2.closed_trades, 1);
+        assert_eq!(sq2.winning_trades, 1);
     }
 }

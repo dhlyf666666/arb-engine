@@ -242,6 +242,20 @@ fn apply_binance_book_ticker(
     ) else {
         return false;
     };
+    if bid_p <= Decimal::ZERO
+        || bid_q <= Decimal::ZERO
+        || ask_p <= Decimal::ZERO
+        || ask_q <= Decimal::ZERO
+        || bid_p >= ask_p
+    {
+        store.invalidate_book(
+            ExchangeId::Binance,
+            symbol,
+            instrument,
+            "binance_bbo_empty_or_crossed",
+        );
+        return false;
+    }
     let ts_ms = resolve_venue_event_timestamp_ms(bt.event_time, now_ms);
     store.update_bbo(BboUpdate {
         exchange: ExchangeId::Binance,
@@ -286,11 +300,17 @@ fn apply_binance_depth(
             )
         }
     };
-    if bids.is_empty() || asks.is_empty() {
-        return false;
-    }
     bids.sort_by_key(|a| std::cmp::Reverse(a.price));
     asks.sort_by_key(|a| a.price);
+    if bids.is_empty() || asks.is_empty() || bids[0].price >= asks[0].price {
+        store.invalidate_book(
+            ExchangeId::Binance,
+            symbol,
+            instrument,
+            "binance_depth_empty_or_crossed",
+        );
+        return false;
+    }
     let ts_ms = resolve_venue_event_timestamp_ms(evt_ts, now_ms);
     store.update_book(OrderBookSnapshot {
         exchange: ExchangeId::Binance,
@@ -638,9 +658,10 @@ async fn poll_worker_binance_funding_fallback(
     }
     let client = reqwest::Client::builder()
         .tcp_nodelay(true)
-        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
         .build()
-        .unwrap_or_default();
+        .expect("binance funding fallback http client");
     let url = format!(
         "{}/fapi/v1/premiumIndex",
         perp_rest_url.trim_end_matches('/')

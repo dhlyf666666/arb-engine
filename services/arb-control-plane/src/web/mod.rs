@@ -411,7 +411,15 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         )
         .route(
             "/api/admin/instances",
-            get(enterprise::list_instances).put(enterprise::upsert_instance),
+            get(enterprise::list_instances)
+                .post(enterprise::create_instance_api)
+                .put(enterprise::upsert_instance),
+        )
+        .route(
+            "/api/admin/rules/instances",
+            get(enterprise::list_instances)
+                .post(enterprise::create_instance_api)
+                .put(enterprise::upsert_instance),
         )
         .route(
             "/api/admin/instances/:id",
@@ -788,6 +796,16 @@ async fn api_toggle_strategy(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ControlAck {
+                ok: false,
+                message: "Live Mode Safety Gate: legacy single-node strategy toggle is prohibited while execution_mode is 'live'; govern persistent StrategyInstances via /api/admin/instances".to_string(),
+            }),
+        )
+            .into_response();
+    }
     engine
         .strategy_engine
         .set_enabled(req.strategy, req.enabled);
@@ -1088,6 +1106,15 @@ async fn ws_handler(
         .into_response()
 }
 
+/// 带 5 秒硬超时保护的前端 WebSocket 帧发送器，防止慢消费者或僵尸半开连接永久阻塞推送协程。
+async fn send_ws_frame_with_timeout(socket: &mut WebSocket, msg: Message) -> bool {
+    const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// 处理客户端在已建立的 WebSocket 上发来的视图切换或关闭消息；返回 `false` 表示连接应正常终止。
 async fn handle_client_ws_incoming(
     incoming: Option<Result<Message, axum::Error>>,
@@ -1102,10 +1129,18 @@ async fn handle_client_ws_incoming(
             };
             cursor.switch_view(next_view);
             let latest = engine.cluster.rcu_broadcaster.latest_cached_json();
-            if let Some(payload) = cursor.build_immediate_frame(&latest) {
-                return socket.send(Message::Text(payload)).await.is_ok();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(payload) = cursor.build_immediate_frame_cached(
+                &latest,
+                &engine.scoped_ws_frame_cache,
+                now_ms,
+            ) {
+                return send_ws_frame_with_timeout(socket, Message::Text(payload.to_string())).await;
             }
             true
+        }
+        Some(Ok(Message::Ping(payload))) => {
+            send_ws_frame_with_timeout(socket, Message::Pong(payload)).await
         }
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
         _ => true,
@@ -1147,19 +1182,24 @@ async fn stream_dashboard_ws(
     let mut cursor = ws_scope::WsScopedCursor::new(initial_view);
 
     let initial = engine.cluster.rcu_broadcaster.latest_cached_json();
-    let frame_age_ms = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_sub(engine.last_rcu_publish_ms());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let frame_age_ms = now_ms.saturating_sub(engine.last_rcu_publish_ms());
     if initial.is_empty() || frame_age_ms > 1_500 {
         engine.publish_rcu_snapshot();
     }
     let first_frame = engine.cluster.rcu_broadcaster.latest_cached_json();
-    if let Some(payload) = cursor.build_immediate_frame(&first_frame) {
-        if socket.send(Message::Text(payload)).await.is_err() {
+    if let Some(payload) = cursor.build_immediate_frame_cached(
+        &first_frame,
+        &engine.scoped_ws_frame_cache,
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        if !send_ws_frame_with_timeout(&mut socket, Message::Text(payload.to_string())).await {
             return;
         }
     }
 
+    let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(1));
+    heartbeat_ticker.tick().await;
     let fallback_ms = engine.config_mgr.get().server.ws_push_interval_ms.max(200) * 3;
     let mut fallback_ticker = tokio::time::interval(Duration::from_millis(fallback_ms));
     fallback_ticker.tick().await;
@@ -1168,7 +1208,7 @@ async fn stream_dashboard_ws(
         tokio::select! {
             rev = rev_rx.recv() => {
                 if is_ws_session_revoked(rev, &sess, &engine) {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_ws_frame_with_timeout(&mut socket, Message::Close(None)).await;
                     break;
                 }
             }
@@ -1182,8 +1222,25 @@ async fn stream_dashboard_ws(
                     break;
                 }
                 let frame = Arc::clone(&rcu_sub.rx.borrow_and_update());
-                if let Some(payload) = cursor.build_periodic_frame(&frame) {
-                    if socket.send(Message::Text(payload)).await.is_err() {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(payload) = cursor.build_periodic_frame_cached(
+                    &frame,
+                    &engine.scoped_ws_frame_cache,
+                    now_ms,
+                ) {
+                    if !send_ws_frame_with_timeout(&mut socket, Message::Text(payload.to_string())).await {
+                        break;
+                    }
+                }
+            }
+            _ = heartbeat_ticker.tick() => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(hb) = cursor.build_idle_heartbeat_if_due(
+                    engine.boot_epoch_id(),
+                    engine.last_rcu_snapshot_seq().max(1),
+                    now_ms,
+                ) {
+                    if !send_ws_frame_with_timeout(&mut socket, Message::Text(hb.to_string())).await {
                         break;
                     }
                 }

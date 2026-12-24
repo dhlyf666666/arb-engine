@@ -739,13 +739,23 @@ mod tests {
             net_short_15m_bps: 14.0,
             ..Default::default()
         };
-        let p1 =
-            append_rows_to_daily_parquet(&tmp_dir, "2026-12-14", 1, &mut cursor, &[r1.clone()])
-                .unwrap();
+        let p1 = append_rows_to_daily_parquet(
+            &tmp_dir,
+            "2026-12-14",
+            1,
+            &mut cursor,
+            std::slice::from_ref(&r1),
+        )
+        .unwrap();
         let p1_size_before = fs::metadata(&p1).unwrap().len();
-        let p2 =
-            append_rows_to_daily_parquet(&tmp_dir, "2026-12-14", 1, &mut cursor, &[r2.clone()])
-                .unwrap();
+        let p2 = append_rows_to_daily_parquet(
+            &tmp_dir,
+            "2026-12-14",
+            1,
+            &mut cursor,
+            std::slice::from_ref(&r2),
+        )
+        .unwrap();
         assert_ne!(p1, p2);
         assert_eq!(fs::metadata(&p1).unwrap().len(), p1_size_before);
 

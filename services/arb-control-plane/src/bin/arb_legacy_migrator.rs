@@ -645,7 +645,7 @@ async fn stream_export_table_to_gzip(
     while let Some(line) = stream.try_next().await? {
         writeln!(writer, "{line}")?;
         exported += 1;
-        if exported % 50_000 == 0 {
+        if exported.is_multiple_of(50_000) {
             println!("  [STREAM EXPORT] {table}: {exported}/{total_rows}");
         }
     }
@@ -795,7 +795,7 @@ async fn run_finalize_zero_legacy(pool: &PgPool, out_dir: &std::path::Path) -> R
             .execute(pool)
             .await?;
             migrated_opps += ids.len() as u64;
-            if migrated_opps % 10_000 == 0 || migrated_opps == total_opps as u64 {
+            if migrated_opps.is_multiple_of(10_000) || migrated_opps == total_opps as u64 {
                 println!("  [OPP V2] migrated {migrated_opps}/{total_opps}");
             }
         }

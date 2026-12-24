@@ -7,7 +7,9 @@ pub mod public_history;
 pub mod schema;
 pub mod spooler;
 
-pub use archiver::{inspect_parquet_rows, ArchiverCycleReport, LakeArchiver};
+pub use archiver::{
+    inspect_parquet_rows, probe_filesystem_used_pct, ArchiverCycleReport, LakeArchiver,
+};
 pub use oss_client::{compute_crc64_ecma_decimal, sha256_hex_bytes, OssClient, OssConfig, OssUploadReceipt};
 pub use public_history::{
     HistoryHarvestConfig, HistoryHarvestReport, PublicHistoryHarvester, DEFAULT_HARVEST_COINS,

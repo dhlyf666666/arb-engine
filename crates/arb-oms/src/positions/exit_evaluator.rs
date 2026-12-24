@@ -107,8 +107,10 @@ impl PositionManager {
                 pos.current_perp_price = ask.price;
             }
         }
-        let long_fx = store.venue_quote_to_usdt_rate(pos.exchange, &pos.symbol);
-        let short_fx = store.venue_quote_to_usdt_rate(short_venue, &pos.symbol);
+        let long_fx =
+            store.venue_quote_to_usdt_rate(pos.exchange, &pos.symbol, pos.long_instrument);
+        let short_fx =
+            store.venue_quote_to_usdt_rate(short_venue, &pos.symbol, InstrumentType::Perp);
         let cur_long_usdt = pos.current_spot_price * long_fx;
         let cur_short_usdt = pos.current_perp_price * short_fx;
         if cur_long_usdt > Decimal::ZERO {
@@ -218,10 +220,15 @@ impl PositionManager {
         };
         let now_ms = Utc::now().timestamp_millis();
         let long_fx = s
-            .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, pos.long_instrument, now_ms)
             .filter(|v| *v > Decimal::ZERO)?;
         let short_fx = s
-            .try_venue_quote_to_usdt_rate_at(pos.short_venue(), &pos.symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                pos.short_venue(),
+                &pos.symbol,
+                InstrumentType::Perp,
+                now_ms,
+            )
             .filter(|v| *v > Decimal::ZERO)?;
         Some((long_fx, short_fx))
     }
@@ -395,7 +402,7 @@ impl PositionManager {
                 - pos.total_fees_usd)
                 .round_dp(4);
             total_collected += payout;
-            let _ = self.persist_position(pos);
+            self.persist_position_logged(pos, "settle_funding_interval");
         }
 
         total_collected.round_dp(4)
@@ -441,7 +448,7 @@ impl PositionManager {
                     pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
                         - pos.total_fees_usd)
                         .round_dp(4);
-                    let _ = self.persist_position(pos);
+                    self.persist_position_logged(pos, "sync_authoritative_funding_from_ledger");
                 }
             }
         }
@@ -559,20 +566,23 @@ impl PositionManager {
         let long_unwind_qty = self.resolve_long_unwind_qty(&pos, portfolio_opt);
         let (sell_long_req, cover_perp_req) =
             self.build_hedged_exit_requests(&pos, long_unwind_qty, store);
-        if let Err(err) = self.persist_exit_wal_record(
-            position_id,
-            pos.opening_strategy_ids.first().cloned(),
-            if pos.is_funding() {
-                StrategyKind::FundingRate
-            } else {
-                StrategyKind::Spatial
-            },
-            pos.algorithm,
-            &pos.position_archetype,
-            pos.scoped_accounts.clone(),
-            vec![sell_long_req.clone(), cover_perp_req.clone()],
-            now_ms,
-        ) {
+        if let Err(err) = self
+            .persist_exit_wal_record_async(
+                position_id,
+                pos.opening_strategy_ids.first().cloned(),
+                if pos.is_funding() {
+                    StrategyKind::FundingRate
+                } else {
+                    StrategyKind::Spatial
+                },
+                pos.algorithm,
+                &pos.position_archetype,
+                pos.scoped_accounts.clone(),
+                vec![sell_long_req.clone(), cover_perp_req.clone()],
+                now_ms,
+            )
+            .await
+        {
             self.restore_hedged_closing_to_open(position_id);
             return Err(err);
         }
@@ -628,13 +638,24 @@ impl PositionManager {
                     store,
                 )
                 .await;
-            return Err(self.transition_failed_unwind_state(
+            let any_ambiguous = spot_res.is_ambiguous()
+                || perp_res.is_ambiguous()
+                || rehedge_opt
+                    .as_ref()
+                    .is_some_and(LegExecutionResult::is_ambiguous);
+            let err = self.transition_failed_unwind_state(
                 position_id,
                 pos,
+                long_unwind_qty,
                 &spot_res,
                 &perp_res,
                 rehedge_opt.as_ref(),
-            ));
+                any_ambiguous,
+            );
+            if !any_ambiguous {
+                self.complete_exit_wal_clean_async(position_id).await;
+            }
+            return Err(err);
         }
 
         let close_reason = reason.into();
@@ -659,9 +680,11 @@ impl PositionManager {
             if let Some(slot) = guard.iter_mut().find(|p| p.id == position_id) {
                 *slot = pos.clone();
             }
+            Self::prune_closed_hedged_positions_locked(&mut guard);
         }
-        let _ = self.persist_position(&pos);
-        self.complete_exit_wal_clean(position_id);
+        self.persist_position_logged(&pos, "close_position_with_vault_closed");
+        self.clear_hedged_reduce_only_freezes_if_no_degraded(&pos);
+        self.complete_exit_wal_clean_async(position_id).await;
         let close_report = Self::build_close_execution_report(
             &pos,
             spot_res,
@@ -673,7 +696,7 @@ impl PositionManager {
     }
 
     #[inline]
-    fn latest_long_price(pos: &HedgedPosition) -> Decimal {
+    pub(super) fn latest_long_price(pos: &HedgedPosition) -> Decimal {
         if pos.current_spot_price > Decimal::ZERO {
             pos.current_spot_price
         } else {
@@ -682,7 +705,7 @@ impl PositionManager {
     }
 
     #[inline]
-    fn latest_short_price(pos: &HedgedPosition) -> Decimal {
+    pub(super) fn latest_short_price(pos: &HedgedPosition) -> Decimal {
         if pos.current_perp_price > Decimal::ZERO {
             pos.current_perp_price
         } else {
@@ -699,7 +722,7 @@ impl PositionManager {
             })
         };
         if let Some(p) = updated {
-            let _ = self.persist_position(&p);
+            self.persist_position_logged(&p, "restore_hedged_closing_to_open");
         }
     }
 
@@ -745,6 +768,7 @@ impl PositionManager {
             short_ref_px,
             collar_bps,
         );
+        let eff_lev = pos.leverage.max(Decimal::ONE);
         let sell_long_req = OrderRequest {
             client_order_id: crate::execution::next_neutral_client_order_id('x'),
             exchange: pos.exchange,
@@ -757,6 +781,7 @@ impl PositionManager {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: pos.long_instrument == InstrumentType::Perp,
+            effective_leverage: eff_lev,
         };
         let cover_perp_req = OrderRequest {
             client_order_id: crate::execution::next_neutral_client_order_id('x'),
@@ -770,6 +795,7 @@ impl PositionManager {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: true,
+            effective_leverage: eff_lev,
         };
         (sell_long_req, cover_perp_req)
     }
@@ -858,18 +884,39 @@ impl PositionManager {
             decision_expected_price: None,
             is_rollback: true,
             reduce_only: false,
+            effective_leverage: pos.leverage.max(Decimal::ONE),
         };
-        Some(
-            Self::execute_scoped_exit_leg(
-                executor,
-                store,
-                vault,
-                &pos.scoped_accounts,
-                2,
-                rehedge_req,
-            )
-            .await,
+        let sent_ms = Utc::now().timestamp_millis();
+        // 发包前必须先将重对冲单落盘至 Exit Crash-WAL `rollback_legs`，防止进程崩溃重启后在不知已重对冲的情况下误卖另一腿留下裸敞口！
+        if let Err(err) = self
+            .persist_exit_wal_rollback_async(pos.id, &rehedge_req, sent_ms)
+            .await
+        {
+            error!(
+                position_id = %pos.id,
+                error = %err,
+                "Fail-Closed: failed to persist rehedge rollback leg to Crash-WAL before dispatch"
+            );
+            return None;
+        }
+        let rehedge_scope = pos
+            .scoped_accounts
+            .get(&rehedge_ex)
+            .map(String::as_str)
+            .unwrap_or("venue-default");
+        let inst_ref = pos.opening_strategy_ids.first().map(String::as_str);
+        self.register_exit_in_fsm(rehedge_scope, inst_ref, &rehedge_req, sent_ms);
+        let res = Self::execute_scoped_exit_leg(
+            executor,
+            store,
+            vault,
+            &pos.scoped_accounts,
+            2,
+            rehedge_req.clone(),
         )
+        .await;
+        self.update_exit_in_fsm(&rehedge_req, &res);
+        Some(res)
     }
 
     fn acquire_closing_lock(&self, position_id: Uuid) -> anyhow::Result<HedgedPosition> {
@@ -889,6 +936,12 @@ impl PositionManager {
                         position_id
                     );
                 }
+                PositionStatus::Degraded => {
+                    anyhow::bail!(
+                        "Hedged position {} is in Degraded single-leg residual state; dual-leg unwind blocked to prevent opening naked counter-leg",
+                        position_id
+                    );
+                }
                 PositionStatus::ManualInterventionRequired => {
                     anyhow::bail!(
                         "Hedged position {} is locked in ManualInterventionRequired; automatic re-close blocked",
@@ -900,27 +953,57 @@ impl PositionManager {
                 }
             }
         };
-        let _ = self.persist_position(&locked);
+        if let Err(err) = self.persist_position(&locked) {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            error!(
+                position_id = %position_id,
+                error = %err,
+                "Failed to persist Closing lock for HedgedPosition; rolling back to Open"
+            );
+            let mut guard = self.positions.write();
+            if let Some(slot) = guard.iter_mut().find(|p| p.id == position_id) {
+                slot.status = PositionStatus::Open;
+            }
+            return Err(err);
+        }
         Ok(locked)
     }
 
-    fn resolve_long_unwind_qty(
+    /// 按仓位绑定的显式子账户作用域精确读取扣除在途卖单冻结后的真实可用现货余额并向下对齐步长，彻底根除误读全所汇总余额触发 `-2010` 拒单。
+    pub(super) fn resolve_spot_sell_unwind_qty(
         &self,
-        pos: &HedgedPosition,
+        exchange: ExchangeId,
+        symbol: &str,
+        scoped_accounts: &BTreeMap<ExchangeId, String>,
+        nominal_base_qty: Decimal,
         portfolio_opt: Option<&AccountPortfolio>,
     ) -> Decimal {
-        let mut target_qty = pos.base_qty;
-        if pos.long_instrument == InstrumentType::Spot {
-            if let (Some(pf), Some((base, _))) = (portfolio_opt, crate::types::split_symbol(&pos.symbol)) {
-                let avail = pf.spot_balance(pos.exchange, base);
-                let fee_floor = pos.base_qty * SPOT_FEE_CLAMP_FLOOR_RATIO;
-                if avail > Decimal::ZERO && avail < pos.base_qty && avail >= fee_floor {
-                    target_qty = avail;
-                }
+        let mut target_qty = nominal_base_qty;
+        if let (Some(pf), Some((base, _))) = (portfolio_opt, crate::types::split_symbol(symbol)) {
+            let raw_acc = scoped_accounts
+                .get(&exchange)
+                .map(String::as_str)
+                .unwrap_or("");
+            let eff_acc = if raw_acc.trim().is_empty()
+                || CredentialVault::is_default_account_sentinel(exchange, raw_acc)
+            {
+                ""
+            } else {
+                raw_acc.trim()
+            };
+            let avail = pf.available_spot_balance_for_account(eff_acc, exchange, base);
+            let is_hydrated_sub =
+                !eff_acc.is_empty() && pf.is_subaccount_hydrated(eff_acc, exchange);
+            let fee_floor = nominal_base_qty * SPOT_FEE_CLAMP_FLOOR_RATIO;
+            if avail > Decimal::ZERO
+                && avail < nominal_base_qty
+                && (is_hydrated_sub || avail >= fee_floor)
+            {
+                target_qty = avail;
             }
         }
         if let Some(ref cat) = *self.catalog.read() {
-            if let Some(spec) = cat.get(pos.exchange, &pos.symbol, pos.long_instrument) {
+            if let Some(spec) = cat.get(exchange, symbol, InstrumentType::Spot) {
                 let floored = spec.floor_base_qty(target_qty);
                 if floored > Decimal::ZERO {
                     return floored;
@@ -930,13 +1013,42 @@ impl PositionManager {
         target_qty.normalize()
     }
 
+    /// 解析对冲组合多头腿退场数量（现货多头按绑定子账户真实可用余额步长向下截断，永续多头按合约步长对齐）。
+    fn resolve_long_unwind_qty(
+        &self,
+        pos: &HedgedPosition,
+        portfolio_opt: Option<&AccountPortfolio>,
+    ) -> Decimal {
+        if pos.long_instrument == InstrumentType::Spot {
+            return self.resolve_spot_sell_unwind_qty(
+                pos.exchange,
+                &pos.symbol,
+                &pos.scoped_accounts,
+                pos.base_qty,
+                portfolio_opt,
+            );
+        }
+        if let Some(ref cat) = *self.catalog.read() {
+            if let Some(spec) = cat.get(pos.exchange, &pos.symbol, pos.long_instrument) {
+                let floored = spec.floor_base_qty(pos.base_qty);
+                if floored > Decimal::ZERO {
+                    return floored;
+                }
+            }
+        }
+        pos.base_qty.normalize()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn transition_failed_unwind_state(
         &self,
         position_id: Uuid,
         mut pos: HedgedPosition,
+        long_unwind_qty: Decimal,
         spot_res: &LegExecutionResult,
         perp_res: &LegExecutionResult,
         rehedge_res: Option<&LegExecutionResult>,
+        any_ambiguous: bool,
     ) -> anyhow::Error {
         let both_confirmed_zero = !spot_res.success
             && !perp_res.success
@@ -952,6 +1064,14 @@ impl PositionManager {
                 spot_res.error, perp_res.error
             ));
         } else {
+            let long_full =
+                spot_res.success && (spot_res.filled_qty + EXIT_FILL_EPSILON >= long_unwind_qty);
+            let eff_long_closed = if long_full {
+                pos.base_qty
+            } else {
+                spot_res.filled_qty.max(Decimal::ZERO)
+            };
+            let short_closed = perp_res.filled_qty.max(Decimal::ZERO);
             let rehedged_long = rehedge_res
                 .filter(|r| r.success && r.side == Side::Buy)
                 .map(|r| r.filled_qty)
@@ -961,14 +1081,34 @@ impl PositionManager {
                 .map(|r| r.filled_qty)
                 .unwrap_or(Decimal::ZERO);
             let unclosed_long =
-                (pos.base_qty - spot_res.filled_qty + rehedged_long).max(Decimal::ZERO);
+                (pos.base_qty - eff_long_closed + rehedged_long).max(Decimal::ZERO);
             let unclosed_short =
-                (pos.base_qty - perp_res.filled_qty + rehedged_short).max(Decimal::ZERO);
+                (pos.base_qty - short_closed + rehedged_short).max(Decimal::ZERO);
             let rehedge_fee = rehedge_res.map(|r| r.fee_usd).unwrap_or(Decimal::ZERO);
-            pos.base_qty = unclosed_long.max(unclosed_short).normalize();
             pos.total_fees_usd =
                 (pos.total_fees_usd + spot_res.fee_usd + perp_res.fee_usd + rehedge_fee)
                     .round_dp(4);
+
+            // 若无任何未决未知单且重对冲未能配平（残留单边或不对称敞口），立即将残余腿转换为 `DirectionalLivePosition(Degraded)` 交由后台逃生通道持续减仓，原 `HedgedPosition` 闭合归档！
+            if !any_ambiguous && (unclosed_long - unclosed_short).abs() > EXIT_FILL_EPSILON {
+                let reason = format!(
+                    "CONVERTED_TO_DEGRADED_DIRECTIONAL_ESCAPE: asymmetric unwind residual transferred to escape channel (unclosed_long={}, unclosed_short={})",
+                    unclosed_long, unclosed_short
+                );
+                let _ = self.convert_hedged_residual_legs_to_degraded_directional(
+                    pos,
+                    unclosed_long,
+                    unclosed_short,
+                    reason,
+                );
+                return anyhow::anyhow!(
+                    "Asymmetric unwind residual converted to Degraded DirectionalLivePosition for escape unwind (unclosed_long={}, unclosed_short={})",
+                    unclosed_long,
+                    unclosed_short
+                );
+            }
+
+            pos.base_qty = unclosed_long.max(unclosed_short).normalize();
             pos.status = PositionStatus::ManualInterventionRequired;
             pos.close_reason = Some(format!(
                 "MANUAL_INTERVENTION_REQUIRED: asymmetric unwind halted (long_filled={}, unclosed_long={}, short_filled={}, unclosed_short={}, rehedged={})",
@@ -986,7 +1126,7 @@ impl PositionManager {
                 *slot = pos.clone();
             }
         }
-        let _ = self.persist_position(&pos);
+        self.persist_position_logged(&pos, "transition_failed_unwind_state");
         anyhow::anyhow!(
             "Dual-leg position unwind failed and locked to ManualInterventionRequired (spot_ok={}, perp_ok={})",
             spot_res.success,

@@ -80,6 +80,7 @@ pub fn resolve_token_session(
             return Ok(UserSession {
                 session_id: "sid-service-token".to_string(),
                 token: String::new(),
+                token_hmac_sha256: String::new(),
                 username: "service_automation".to_string(),
                 display_name: "Automation Service Token".to_string(),
                 role: UserRole::SuperAdmin,
@@ -894,6 +895,16 @@ pub async fn settle_funding_handler(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    if engine.config_mgr.get().execution_mode == ExecutionMode::Live {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "Live Mode Safety Gate: synthetic 8h funding settlement is prohibited in Live mode; funding cashflows are reconciled exclusively from venue settlement ledgers"
+            })),
+        )
+            .into_response();
+    }
     let collected = engine.settle_open_funding();
     engine.audit_store.record(
         sess.username,
@@ -933,10 +944,10 @@ pub async fn execute_rebalance_handler(
 
     if engine.config_mgr.get().execution_mode == ExecutionMode::Live {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
-                "error": "On-chain withdrawals are disabled by trade-only API key security policy; execute transfer on exchange sub-account portal"
+                "error": "Live Mode Safety Gate: synthetic portfolio rebalance & on-chain withdrawals are prohibited in Live mode; execute manual transfers on exchange portal and register in-flight NAV guard via /api/admin/treasury/transfer"
             })),
         )
             .into_response();
@@ -1032,7 +1043,15 @@ pub async fn import_toml_config(
 
     match engine.config_mgr.import_toml(&payload.toml, false) {
         Ok((ver, updated)) => {
+            engine.sync_registry_credentials_to_vault();
+            let has_registry_live_creds = engine.account_registry.list().iter().any(|acc| {
+                acc.enabled
+                    && acc.environment != crate::accounts::AccountEnvironment::LocalPaper
+                    && acc.has_api_credentials()
+                    && !acc.withdraw_permission_warning
+            });
             if updated.execution_mode == ExecutionMode::Live
+                && !has_registry_live_creds
                 && !engine.credential_vault.masked_status().any_live_ready
             {
                 let reverted_ver = engine
@@ -1138,7 +1157,64 @@ pub async fn get_credentials_status(
     if let Err(err) = resolve_request_session(&headers, &engine) {
         return err.into_response();
     }
-    Json(engine.credential_vault.masked_status()).into_response()
+    Json(build_registry_backed_masked_credential_status(&engine)).into_response()
+}
+
+/// 合并内存金库与 `AccountRegistry` 的脱敏密钥配置状态（确保 Default-Closed 待核验账户在后台 UI 可见脱敏掩码，同时绝不把未核验明文密钥装入 `CredentialVault`）。
+fn build_registry_backed_masked_credential_status(
+    engine: &ArbitrageEngine,
+) -> crate::execution::live::CredentialsStatusSnapshot {
+    let mut status = engine.credential_vault.masked_status();
+    let accounts = engine.account_registry.list();
+    for ex in ExchangeId::ALL {
+        let Some(acc) = accounts
+            .iter()
+            .find(|a| a.exchange == ex && a.enabled && a.has_api_credentials())
+        else {
+            continue;
+        };
+        let masked = acc.api_key_masked.clone();
+        match ex {
+            ExchangeId::Binance if !status.binance_configured => {
+                status.binance_configured = true;
+                if !masked.is_empty() {
+                    status.binance_key_masked = masked;
+                }
+            }
+            ExchangeId::Okx if !status.okx_configured => {
+                status.okx_configured = true;
+                if !masked.is_empty() {
+                    status.okx_key_masked = masked;
+                }
+            }
+            ExchangeId::Bybit if !status.bybit_configured => {
+                status.bybit_configured = true;
+                if !masked.is_empty() {
+                    status.bybit_key_masked = masked;
+                }
+            }
+            ExchangeId::Astralx if !status.astralx_configured => {
+                status.astralx_configured = true;
+                if !masked.is_empty() {
+                    status.astralx_key_masked = masked;
+                }
+            }
+            ExchangeId::Hotcoin if !status.hotcoin_configured => {
+                status.hotcoin_configured = true;
+                if !masked.is_empty() {
+                    status.hotcoin_key_masked = masked;
+                }
+            }
+            ExchangeId::Hyperliquid if !status.hyperliquid_configured => {
+                status.hyperliquid_configured = true;
+                if !masked.is_empty() {
+                    status.hyperliquid_key_masked = masked;
+                }
+            }
+            _ => {}
+        }
+    }
+    status
 }
 
 pub async fn update_credentials(
@@ -1158,15 +1234,199 @@ pub async fn update_credentials(
             .into_response();
     }
 
+    // 收口旧内存金库路由至统一持久化 `AccountRegistry`（Write-Through 落盘 + Hyperliquid L1 主钥物理阻断 + 集群通知）
+    type LegacyCredentialMutation = (
+        ExchangeId,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
     let cleared = payload.clear_exchange;
-    engine.credential_vault.update(payload);
-    let status = engine.credential_vault.masked_status();
+    let mutations: [LegacyCredentialMutation; 6] = [
+        (
+            ExchangeId::Binance,
+            payload.binance_key.clone(),
+            payload.binance_secret.clone(),
+            None,
+            cleared == Some(ExchangeId::Binance),
+        ),
+        (
+            ExchangeId::Okx,
+            payload.okx_key.clone(),
+            payload.okx_secret.clone(),
+            payload.okx_passphrase.clone(),
+            cleared == Some(ExchangeId::Okx),
+        ),
+        (
+            ExchangeId::Bybit,
+            payload.bybit_key.clone(),
+            payload.bybit_secret.clone(),
+            None,
+            cleared == Some(ExchangeId::Bybit),
+        ),
+        (
+            ExchangeId::Astralx,
+            payload.astralx_key.clone(),
+            payload.astralx_secret.clone(),
+            None,
+            cleared == Some(ExchangeId::Astralx),
+        ),
+        (
+            ExchangeId::Hotcoin,
+            payload.hotcoin_key.clone(),
+            payload.hotcoin_secret.clone(),
+            None,
+            cleared == Some(ExchangeId::Hotcoin),
+        ),
+        (
+            ExchangeId::Hyperliquid,
+            payload.hyperliquid_key.clone(),
+            payload.hyperliquid_secret.clone(),
+            None,
+            cleared == Some(ExchangeId::Hyperliquid),
+        ),
+    ];
+
+    let mut touched_account_ids: Vec<String> = Vec::new();
+    for (ex, raw_k, raw_s, raw_p, clear_this) in mutations {
+        let has_input = clear_this
+            || raw_k.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || raw_s.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || raw_p.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_input {
+            continue;
+        }
+        let existing = engine
+            .account_registry
+            .primary_for_exchange(ex)
+            .or_else(|| {
+                engine
+                    .account_registry
+                    .list()
+                    .into_iter()
+                    .find(|a| a.exchange == ex)
+            });
+        let default_fees = crate::execution::live::default_venue_fee_profile(ex);
+        let upsert_req = crate::accounts::UpsertAccountPayload {
+            account_id: existing
+                .as_ref()
+                .map(|a| a.account_id.clone())
+                .unwrap_or_else(|| format!("{}-primary", ex.as_str())),
+            label: existing
+                .as_ref()
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| format!("{} Primary Vault Account", ex.as_str().to_uppercase())),
+            exchange: ex,
+            enabled: existing.as_ref().map(|a| a.enabled).unwrap_or(true),
+            environment: existing
+                .as_ref()
+                .map(|a| {
+                    if clear_this {
+                        crate::accounts::AccountEnvironment::LocalPaper
+                    } else if a.environment == crate::accounts::AccountEnvironment::LocalPaper {
+                        crate::accounts::AccountEnvironment::Mainnet
+                    } else {
+                        a.environment
+                    }
+                })
+                .unwrap_or(if clear_this {
+                    crate::accounts::AccountEnvironment::LocalPaper
+                } else {
+                    crate::accounts::AccountEnvironment::Mainnet
+                }),
+            margin_mode: existing
+                .as_ref()
+                .map(|a| a.margin_mode)
+                .unwrap_or(crate::accounts::AccountMarginMode::UnifiedTradingAccount),
+            vip_tier: existing
+                .as_ref()
+                .map(|a| a.vip_tier.clone())
+                .unwrap_or_else(|| "VIP0".to_string()),
+            spot_maker_bps: existing
+                .as_ref()
+                .map(|a| a.spot_maker_bps)
+                .unwrap_or_else(|| default_fees.spot_maker_bps.unwrap_or(Decimal::TEN)),
+            spot_taker_bps: existing
+                .as_ref()
+                .map(|a| a.spot_taker_bps)
+                .unwrap_or_else(|| default_fees.spot_taker_bps.unwrap_or(Decimal::TEN)),
+            perp_maker_bps: existing
+                .as_ref()
+                .map(|a| a.perp_maker_bps)
+                .unwrap_or_else(|| default_fees.perp_maker_bps.unwrap_or(Decimal::TWO)),
+            perp_taker_bps: existing
+                .as_ref()
+                .map(|a| a.perp_taker_bps)
+                .unwrap_or_else(|| default_fees.perp_taker_bps.unwrap_or(Decimal::from(5))),
+            platform_token_fee_discount: existing
+                .as_ref()
+                .is_some_and(|a| a.platform_token_fee_discount),
+            max_orders_per_sec: existing.as_ref().map(|a| a.max_orders_per_sec).unwrap_or(10),
+            rest_weight_per_min: existing
+                .as_ref()
+                .map(|a| a.rest_weight_per_min)
+                .unwrap_or(1200),
+            raw_api_key: raw_k,
+            raw_api_secret: raw_s,
+            raw_passphrase: raw_p,
+            clear_credentials: clear_this,
+        };
+        match engine
+            .account_registry
+            .upsert_cas(upsert_req, existing.as_ref().map(|a| a.version))
+        {
+            Ok(acc) => {
+                if !clear_this && acc.has_api_credentials() {
+                    touched_account_ids.push(acc.account_id);
+                }
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(ex) = cleared {
+        let clear_payload = UpdateCredentialsPayload {
+            clear_exchange: Some(ex),
+            ..Default::default()
+        };
+        engine.credential_vault.update(clear_payload);
+    }
+    // 严禁直接调用 credential_vault.update(payload) 绕过 Default-Closed 注入未核验明文密钥！
+    engine.sync_registry_credentials_to_vault();
+    let _ = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
+    if !touched_account_ids.is_empty() {
+        let bg_engine = engine.clone();
+        tokio::spawn(async move {
+            for acc_id in touched_account_ids {
+                let _ = bg_engine.probe_account_region(&acc_id).await;
+                let _ = bg_engine
+                    .account_registry
+                    .verify_account_credential_report(&acc_id)
+                    .await;
+            }
+            bg_engine.sync_registry_credentials_to_vault();
+            let _ = bg_engine.reconcile_subscriptions();
+            bg_engine.fleet.notify_control_change();
+            bg_engine.sync_account_fees_to_runtime_and_workers();
+            bg_engine.publish_rcu_snapshot();
+        });
+    }
+    let status = build_registry_backed_masked_credential_status(&engine);
 
     let summary = if let Some(ex) = cleared {
-        format!("Cleared API credentials for {}", ex)
+        format!("Cleared persisted API credentials for {}", ex)
     } else {
         format!(
-            "Updated exchange API credentials (configured: binance={}, okx={}, bybit={}, astralx={}, hotcoin={}, hyperliquid={})",
+            "Persisted exchange API credentials via unified AccountRegistry (binance={}, okx={}, bybit={}, astralx={}, hotcoin={}, hyperliquid={})",
             status.binance_configured,
             status.okx_configured,
             status.bybit_configured,
@@ -1187,7 +1447,8 @@ pub async fn update_credentials(
     Json(json!({
         "ok": true,
         "credentials": status,
-        "message": "Exchange API credentials updated in memory vault"
+        "accounts": engine.account_registry.list(),
+        "message": "Exchange API credentials persisted via unified AccountRegistry governance"
     }))
     .into_response()
 }

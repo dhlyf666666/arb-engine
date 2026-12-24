@@ -319,7 +319,7 @@ pub struct CostEstimate {
     pub fx_p90_bps: Decimal,
 }
 
-/// 往返成本查询单腿描述符。
+/// 往返成本查询单腿描述符（携带组合成本聚合权重 `leg_weight` 与单腿规模桶查询金额 `leg_notional_usd`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostLegQuery {
     pub exchange: ExchangeId,
@@ -329,6 +329,103 @@ pub struct CostLegQuery {
     pub entry_order_type: OrderType,
     pub exit_order_type: OrderType,
     pub round_trip: bool,
+    /// 该腿在组合总成本 `bps` 中的聚合权重（`PositionLifecycle::Pair` 按 $w_i = N_i / \sum_j N_j$ 且 $\sum w_i = 1$；其余生命周期为 `1`）。
+    pub leg_weight: Decimal,
+    /// 该腿单独用于 `NotionalBucket::classify` 的美元名义规模（为 `0` 时按 `estimate_round_trip` 传入的基准名义额 $\times$ `leg_weight` 计算）。
+    pub leg_notional_usd: Decimal,
+}
+
+impl CostLegQuery {
+    /// 构造单边名义权重为 `1` 的标准成本查询腿（单腿规模桶由调用方传入或与机会名义金额一致）。
+    pub fn unweighted(
+        exchange: ExchangeId,
+        symbol: impl Into<String>,
+        instrument: InstrumentType,
+        entry_side: Side,
+        entry_order_type: OrderType,
+        exit_order_type: OrderType,
+        round_trip: bool,
+    ) -> Self {
+        Self {
+            exchange,
+            symbol: symbol.into(),
+            instrument,
+            entry_side,
+            entry_order_type,
+            exit_order_type,
+            round_trip,
+            leg_weight: Decimal::ONE,
+            leg_notional_usd: Decimal::ZERO,
+        }
+    }
+}
+
+/// 为候选机会构建跨模块统一的成本桶查询描述符列表（全局唯一 SSOT，供 `EmpiricalCostTable`、`CalibratedEdgeProducer` 与确定性回测共享）：
+/// - 对 `PositionLifecycle::Pair`：按各腿真实名义额计算归一化权重 $w_i = N_i / \sum_j N_j$（保证 $\sum_i w_i = 1$）与单腿桶查询金额 `leg_notional_usd = opp.notional_usd * w_i`；
+/// - 对 `Hedged / Directional / None`：`leg_weight = 1`、`leg_notional_usd = opp.notional_usd`（单边经济名义本金分母下多腿摩擦累加）。
+pub fn build_opportunity_cost_leg_queries(opp: &ArbitrageOpportunity) -> Vec<CostLegQuery> {
+    if opp.legs.is_empty() {
+        return Vec::new();
+    }
+    let algo = opp.resolved_algorithm();
+    let lifecycle = opp.effective_position_lifecycle();
+    let is_round_trip = lifecycle != PositionLifecycle::None;
+    let is_pair = lifecycle == PositionLifecycle::Pair;
+
+    let leg_raw_notionals: Vec<Decimal> = if is_pair {
+        opp.legs
+            .iter()
+            .map(|l| (l.expected_price * l.quantity).max(Decimal::ZERO))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let total_pair_notional: Decimal = leg_raw_notionals.iter().copied().sum();
+    if is_pair && (total_pair_notional <= Decimal::ZERO || leg_raw_notionals.contains(&Decimal::ZERO))
+    {
+        // Pair 策略任一腿名义额非法或缺失时返回空切片，触发下游 estimate_round_trip Fail-Closed 返回 None
+        return Vec::new();
+    }
+
+    let mut running_weight_sum = Decimal::ZERO;
+    let last_idx = opp.legs.len().saturating_sub(1);
+
+    opp.legs
+        .iter()
+        .enumerate()
+        .map(|(idx, leg)| {
+            let entry_order_type = if algo.is_single_leg_passive_maker()
+                || (algo.is_maker_first_hedge() && idx == 0)
+            {
+                OrderType::PostOnly
+            } else {
+                OrderType::IocLimit
+            };
+            let leg_weight = if is_pair {
+                if idx == last_idx {
+                    (Decimal::ONE - running_weight_sum).max(Decimal::ZERO)
+                } else {
+                    let w = leg_raw_notionals[idx] / total_pair_notional;
+                    running_weight_sum += w;
+                    w
+                }
+            } else {
+                Decimal::ONE
+            };
+            let leg_notional_usd = opp.notional_usd * leg_weight;
+            CostLegQuery {
+                exchange: leg.exchange,
+                symbol: leg.symbol.clone(),
+                instrument: leg.instrument,
+                entry_side: leg.side,
+                entry_order_type,
+                exit_order_type: OrderType::IocLimit,
+                round_trip: is_round_trip,
+                leg_weight,
+                leg_notional_usd,
+            }
+        })
+        .collect()
 }
 
 mod buckets_as_vec {
@@ -685,27 +782,6 @@ impl EmpiricalCostTable {
         )
     }
 
-    /// 历史 v2 格式成本表签名负载（仅用于重启水合时区分旧合成表与密码学篡改）。
-    pub fn legacy_v2_seal_signing_payload(&self) -> String {
-        let prov = self.provenance.as_ref();
-        let origin_tag = match prov.map(|p| p.origin) {
-            Some(CostTableOrigin::LiveExecutionHarvest) => "live_execution_harvest",
-            Some(CostTableOrigin::ConservativePublicPrior) => "conservative_public_prior",
-            None => "none",
-        };
-        format!(
-            "arb_cost_seal_v2|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.version,
-            self.canonical_sha256(),
-            origin_tag,
-            prov.map_or_else(String::new, |p| p.harvest_run_id.to_string()),
-            prov.map_or(0, |p| p.source_execution_count),
-            prov.map_or("", |p| p.source_execution_ids_sha256.as_str()),
-            prov.map_or(0, |p| p.harvested_at_ms),
-            prov.map_or(Decimal::ONE, |p| p.conservative_multiplier.normalize()),
-        )
-    }
-
     /// 从观测迭代器流式构建确定性经验成本表（内部使用定点数紧凑序列大幅降低峰值内存）。
     pub fn from_observation_stream<I: IntoIterator<Item = CostObservation>>(
         version: impl Into<String>,
@@ -735,7 +811,7 @@ impl EmpiricalCostTable {
         )
     }
 
-    /// 查询多腿组合在给定规模下的往返成本估计（任意腿缺失、样本不足或表已过期即 Fail-Closed 返回 `None`）。
+    /// 查询多腿组合在给定规模下的往返成本估计（按每腿各自的 `leg_notional_usd` 查桶并按 `leg_weight` 加权汇总；任意腿缺失、样本不足或表已过期即 Fail-Closed 返回 `None`）。
     pub fn estimate_round_trip(
         &self,
         legs: &[CostLegQuery],
@@ -749,7 +825,6 @@ impl EmpiricalCostTable {
         {
             return None;
         }
-        let bucket = NotionalBucket::classify(notional_usd)?;
         let min_req = self.min_samples_required.max(1);
         let mut min_n = u32::MAX;
         let mut p50 = Decimal::ZERO;
@@ -761,6 +836,17 @@ impl EmpiricalCostTable {
         let mut fx_p90 = Decimal::ZERO;
 
         for leg in legs {
+            if leg.leg_weight <= Decimal::ZERO {
+                return None;
+            }
+            let eff_leg_notional = if leg.leg_notional_usd > Decimal::ZERO {
+                leg.leg_notional_usd
+            } else {
+                notional_usd * leg.leg_weight
+            };
+            let bucket = NotionalBucket::classify(eff_leg_notional)?;
+            let w = leg.leg_weight;
+
             let entry_key = CostBucketKey::new(
                 leg.exchange,
                 &leg.symbol,
@@ -774,13 +860,13 @@ impl EmpiricalCostTable {
                 return None;
             }
             min_n = min_n.min(entry_stats.sample_n);
-            p50 += entry_stats.p50_bps;
-            p90 += entry_stats.p90_bps;
-            p99 += entry_stats.p99_bps;
-            fee_p90 += entry_stats.fee_p90_bps;
-            spr_p90 += entry_stats.spread_impact_p90_bps;
-            slip_p90 += entry_stats.slippage_p90_bps;
-            fx_p90 += entry_stats.fx_p90_bps;
+            p50 += entry_stats.p50_bps * w;
+            p90 += entry_stats.p90_bps * w;
+            p99 += entry_stats.p99_bps * w;
+            fee_p90 += entry_stats.fee_p90_bps * w;
+            spr_p90 += entry_stats.spread_impact_p90_bps * w;
+            slip_p90 += entry_stats.slippage_p90_bps * w;
+            fx_p90 += entry_stats.fx_p90_bps * w;
 
             if leg.round_trip {
                 let exit_key = CostBucketKey::new(
@@ -796,13 +882,13 @@ impl EmpiricalCostTable {
                     return None;
                 }
                 min_n = min_n.min(exit_stats.sample_n);
-                p50 += exit_stats.p50_bps;
-                p90 += exit_stats.p90_bps;
-                p99 += exit_stats.p99_bps;
-                fee_p90 += exit_stats.fee_p90_bps;
-                spr_p90 += exit_stats.spread_impact_p90_bps;
-                slip_p90 += exit_stats.slippage_p90_bps;
-                fx_p90 += exit_stats.fx_p90_bps;
+                p50 += exit_stats.p50_bps * w;
+                p90 += exit_stats.p90_bps * w;
+                p99 += exit_stats.p99_bps * w;
+                fee_p90 += exit_stats.fee_p90_bps * w;
+                spr_p90 += exit_stats.spread_impact_p90_bps * w;
+                slip_p90 += exit_stats.slippage_p90_bps * w;
+                fx_p90 += exit_stats.fx_p90_bps * w;
             }
         }
 
@@ -899,31 +985,7 @@ impl EmpiricalCostTable {
         opp: &mut ArbitrageOpportunity,
         now_ms: i64,
     ) -> Option<CostEstimate> {
-        let algo = opp.resolved_algorithm();
-        let is_round_trip = opp.effective_position_lifecycle() != PositionLifecycle::None;
-        let queries: Vec<CostLegQuery> = opp
-            .legs
-            .iter()
-            .enumerate()
-            .map(|(idx, leg)| {
-                let entry_order_type = if algo.is_single_leg_passive_maker()
-                    || (algo.is_maker_first_hedge() && idx == 0)
-                {
-                    OrderType::PostOnly
-                } else {
-                    OrderType::IocLimit
-                };
-                CostLegQuery {
-                    exchange: leg.exchange,
-                    symbol: leg.symbol.clone(),
-                    instrument: leg.instrument,
-                    entry_side: leg.side,
-                    entry_order_type,
-                    exit_order_type: OrderType::IocLimit,
-                    round_trip: is_round_trip,
-                }
-            })
-            .collect();
+        let queries = build_opportunity_cost_leg_queries(opp);
         let est = self.estimate_round_trip(&queries, opp.notional_usd, now_ms)?;
         opp.cost_estimate = Some(est.clone());
         opp.estimated_cost_bps = est.p90_bps;
@@ -1000,30 +1062,36 @@ mod tests {
         }
 
         let table = EmpiricalCostTable::from_observations("emp_cost_v1", now_ms + 3_600_000, 20, &obs);
-        let bn_q = CostLegQuery {
-            exchange: ExchangeId::Binance,
-            symbol: "SOL/USDT".into(),
-            instrument: InstrumentType::Perp,
-            entry_side: Side::Buy,
-            entry_order_type: OrderType::IocLimit,
-            exit_order_type: OrderType::IocLimit,
-            round_trip: true,
-        };
+        let bn_q = CostLegQuery::unweighted(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            Side::Buy,
+            OrderType::IocLimit,
+            OrderType::IocLimit,
+            true,
+        );
         let hl_q = CostLegQuery {
             exchange: ExchangeId::Hyperliquid,
             ..bn_q.clone()
         };
 
         // 1. P50 <= P90 <= P99 单调成立
-        let bn_est = table.estimate_round_trip(&[bn_q.clone()], dec!(100), now_ms).expect("bn est");
+        let bn_est = table
+            .estimate_round_trip(std::slice::from_ref(&bn_q), dec!(100), now_ms)
+            .expect("bn est");
         assert!(bn_est.p50_bps <= bn_est.p90_bps && bn_est.p90_bps <= bn_est.p99_bps);
         assert_eq!(bn_est.sample_n, 25);
 
         // 2. 样本不足的大桶 -> Fail-Closed None
-        assert!(table.estimate_round_trip(&[bn_q.clone()], dec!(2000), now_ms).is_none());
+        assert!(table
+            .estimate_round_trip(std::slice::from_ref(&bn_q), dec!(2000), now_ms)
+            .is_none());
 
         // 3. 过期成本表 -> Fail-Closed None
-        assert!(table.estimate_round_trip(&[bn_q.clone()], dec!(100), now_ms + 3_600_000).is_none());
+        assert!(table
+            .estimate_round_trip(std::slice::from_ref(&bn_q), dec!(100), now_ms + 3_600_000)
+            .is_none());
 
         // 4. 选所按净 EV：即使 HL 名义费率更低，Binance 因总 P90 成本更低胜出
         let (best_ex, best_net, _) = table
@@ -1061,6 +1129,7 @@ mod tests {
             success: true,
             is_rollback: false,
             certainty: OrderDeliveryCertainty::Confirmed,
+            client_order_id: "coid-cost-1".into(),
             exchange_order_id: Some("ord-1".into()),
             error: None,
             latency_us: 1200,
@@ -1115,5 +1184,139 @@ mod tests {
         assert_eq!(maker_obs.half_spread_bps, Decimal::ZERO);
         assert_eq!(maker_obs.vwap_impact_bps, dec!(2.0));
         assert_ne!(maker_obs.key, taker_obs.key);
+    }
+
+    #[test]
+    fn r2_pair_stat_arb_cost_ssot_uses_per_leg_notional_bucket_and_beta_weights() {
+        use crate::lifecycle::OpportunityIntentKind;
+        use crate::order::CURRENT_SCHEMA_VERSION;
+        use crate::strategy::{AlgorithmId, PlannedLeg, StrategyKind};
+
+        let now_ms = 1_780_000_000_000i64;
+        let mut obs = Vec::new();
+        // 仅填充 Medium500 ($250.01..=$1000) 与 Small100 ($50.01..=$250)，故意不填 Standard2000 ($1000.01..=$5000)！
+        // BTC/USDT Medium500 单边 6.0 bps -> 往返 12.0 bps；ETH/USDT Small100 单边 9.0 bps -> 往返 18.0 bps；ETH/USDT Medium500 单边 7.0 bps -> 往返 14.0 bps。
+        for _ in 0..25 {
+            for side in [Side::Buy, Side::Sell] {
+                obs.push(CostObservation {
+                    key: CostBucketKey::new(
+                        ExchangeId::Binance,
+                        "BTC/USDT",
+                        InstrumentType::Perp,
+                        side,
+                        OrderType::IocLimit,
+                        NotionalBucket::Medium500,
+                    ),
+                    timestamp_ms: now_ms,
+                    explicit_fee_bps: dec!(5.0),
+                    half_spread_bps: dec!(0.6),
+                    vwap_impact_bps: dec!(0.4),
+                    realization_slippage_bps: Decimal::ZERO,
+                    fx_drag_bps: Decimal::ZERO,
+                });
+                obs.push(CostObservation {
+                    key: CostBucketKey::new(
+                        ExchangeId::Binance,
+                        "ETH/USDT",
+                        InstrumentType::Perp,
+                        side,
+                        OrderType::IocLimit,
+                        NotionalBucket::Medium500,
+                    ),
+                    timestamp_ms: now_ms,
+                    explicit_fee_bps: dec!(5.0),
+                    half_spread_bps: dec!(1.2),
+                    vwap_impact_bps: dec!(0.8),
+                    realization_slippage_bps: Decimal::ZERO,
+                    fx_drag_bps: Decimal::ZERO,
+                });
+                obs.push(CostObservation {
+                    key: CostBucketKey::new(
+                        ExchangeId::Binance,
+                        "ETH/USDT",
+                        InstrumentType::Perp,
+                        side,
+                        OrderType::IocLimit,
+                        NotionalBucket::Small100,
+                    ),
+                    timestamp_ms: now_ms,
+                    explicit_fee_bps: dec!(5.0),
+                    half_spread_bps: dec!(2.5),
+                    vwap_impact_bps: dec!(1.5),
+                    realization_slippage_bps: Decimal::ZERO,
+                    fx_drag_bps: Decimal::ZERO,
+                });
+            }
+        }
+        let table =
+            EmpiricalCostTable::from_observations("pair_cost_v1", now_ms + 3_600_000, 20, &obs);
+
+        // 1. 等权配对：总名义 $1,200 = $600 BTC + $600 ETH（若误按 $1,200 查 Standard2000 会返回 None，若无权重相加会虚增为 26 bps）
+        let mut equal_pair = ArbitrageOpportunity {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            algorithm: AlgorithmId::QuantPairMeanReversion,
+            route_key: "pair:BTC-ETH".into(),
+            summary: "Pair MR".into(),
+            raw_spread_bps: dec!(30.0),
+            estimated_cost_bps: Decimal::ZERO,
+            factor_score_bps: Decimal::ZERO,
+            notional_usd: dec!(1200),
+            edge_estimate: None,
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "BTC/USDT".into(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    expected_price: dec!(60000),
+                    quantity: dec!(0.01), // $600
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ExchangeId::Binance,
+                    symbol: "ETH/USDT".into(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: dec!(3000),
+                    quantity: dec!(0.20), // $600
+                    client_order_id: None,
+                    reduce_only: false,
+                },
+            ],
+            detected_at_ms: now_ms,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
+            cost_estimate: None,
+        };
+        let queries = build_opportunity_cost_leg_queries(&equal_pair);
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].leg_weight + queries[1].leg_weight, Decimal::ONE);
+        assert_eq!(queries[0].leg_notional_usd, dec!(600));
+        assert_eq!(queries[1].leg_notional_usd, dec!(600));
+        let est = table
+            .apply_to_opportunity(&mut equal_pair, now_ms)
+            .expect("Pair $600+$600 must hit Medium500 buckets");
+        // 0.5 * 12.0 + 0.5 * 14.0 = 13.0 bps -> $1,200 * 13 bps = $1.56 == $600*12bps ($0.72) + $600*14bps ($0.84)
+        assert_eq!(est.p90_bps, dec!(13.0));
+
+        // 2. 非对称 Beta 权重配对：总名义 $1,000 = $800 BTC (Medium500: 12 bps) + $200 ETH (Small100: 18 bps)
+        let mut beta_pair = equal_pair.clone();
+        beta_pair.notional_usd = dec!(1000);
+        beta_pair.legs[0].expected_price = dec!(80000);
+        beta_pair.legs[0].quantity = dec!(0.01); // $800 (w=0.8)
+        beta_pair.legs[1].expected_price = dec!(2000);
+        beta_pair.legs[1].quantity = dec!(0.10); // $200 (w=0.2)
+        let beta_est = table
+            .apply_to_opportunity(&mut beta_pair, now_ms)
+            .expect("Asymmetric beta pair must classify $800->Medium500 and $200->Small100");
+        // 0.8 * 12.0 + 0.2 * 18.0 = 9.6 + 3.6 = 13.2 bps -> $1,000 * 13.2 bps = $1.32 == $800*12bps ($0.96) + $200*18bps ($0.36)
+        assert_eq!(beta_est.p90_bps, dec!(13.2));
     }
 }

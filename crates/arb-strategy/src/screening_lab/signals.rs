@@ -399,8 +399,13 @@ fn eval_core_r1_r3(
             let touched_hi = (lb_start..=t).any(|i| bundle.series.high[i] >= bundle.bb20_2.upper[i]);
             let mut out = BarSignalDecision::flat(format!("BB[{lo:.1}/{up:.1}] · K={k_now:.1} D={d_now:.1} · ADX={adx_v:.1}"));
             out.atr_val = atr_d;
-            if pos_dir == 1 && (close >= mid && matches!(tp_mode, Signal1TpMode::Mid) || close >= up) { out.force_exit = true; }
-            else if pos_dir == -1 && (close <= mid && matches!(tp_mode, Signal1TpMode::Mid) || close <= lo) { out.force_exit = true; }
+            let hit_long_tp = pos_dir == 1
+                && ((close >= mid && matches!(tp_mode, Signal1TpMode::Mid)) || close >= up);
+            let hit_short_tp = pos_dir == -1
+                && ((close <= mid && matches!(tp_mode, Signal1TpMode::Mid)) || close <= lo);
+            if hit_long_tp || hit_short_tp {
+                out.force_exit = true;
+            }
             if adx_v < *adx_max {
                 if touched_lo && k_prev <= d_prev && k_now > d_now && k_now < *oversold {
                     out.entry_dir = 1;

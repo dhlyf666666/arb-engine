@@ -8,10 +8,21 @@ pub(super) enum AsymmetricDeltaOutcome {
     MicroDustRouted(String),
     SubLotResidualAlert(String),
     Trimmed {
-        result: LegExecutionResult,
+        results: Vec<LegExecutionResult>,
         spread_pnl_usd: Decimal,
         fully_trimmed: bool,
     },
+}
+
+/// 有界阶梯递进 IOC 紧急回滚/残差配平执行汇总（最多 3 轮：`±50 -> ±100 -> ±150 bps`）。
+pub(super) struct SteppedEmergencyUnwindOutcome {
+    pub rollback_results: Vec<LegExecutionResult>,
+    pub remaining_qty: Decimal,
+    pub total_unwind_fees_usd: Decimal,
+    pub total_spread_pnl_usd: Decimal,
+    pub encountered_ambiguous: bool,
+    pub missing_collar_price: bool,
+    pub wal_error: Option<anyhow::Error>,
 }
 
 impl ExecutionCoordinator {
@@ -53,8 +64,9 @@ impl ExecutionCoordinator {
                 if self.stamp_reconciled_fill(req, &mut res, prog) {
                     return res;
                 }
-                // 无任何合法价格来源时保持 AmbiguousTimeout Fail-Closed，严禁伪造 $1.00 成交价！
-                break;
+                // 非 PostOnly 尚缺真实成交均价时继续下一轮退避探针，若耗尽仍为 0 则保持 AmbiguousTimeout 交由 ambiguous_escrow 跨周期托管！
+                consecutive_terminal_zero_probes = 0;
+                continue;
             }
 
             if prog.is_terminal {
@@ -91,7 +103,8 @@ impl ExecutionCoordinator {
         res
     }
 
-    /// 将对账确认的成交事实回填至 `LegExecutionResult` 与 `OrderFsmRegistry`；若完全缺失有效成交价、限价与盘口参考价，严格返回 `false`（Fail-Closed，绝不伪造 `Decimal::ONE` `$1.00`！）。
+    /// 将对账确认的成交事实回填至 `LegExecutionResult` 与 `OrderFsmRegistry`；
+    /// 非 `PostOnly` 订单缺失真实成交均价（`avg_fill_price <= 0`）时严禁用激进滑点保护限价 `req.limit_price` 或陈旧盘口替代，严格返回 `false` 保持 `AmbiguousTimeout` 直至真实均价回填。
     fn stamp_reconciled_fill(
         &self,
         req: &OrderRequest,
@@ -100,20 +113,15 @@ impl ExecutionCoordinator {
     ) -> bool {
         let resolved_px_opt = if prog.avg_fill_price > Decimal::ZERO {
             Some(prog.avg_fill_price)
+        } else if req.order_type == OrderType::PostOnly {
+            req.limit_price.filter(|p| *p > Decimal::ZERO)
         } else {
-            req.limit_price
-                .filter(|p| *p > Decimal::ZERO)
-                .or_else(|| {
-                    self.store
-                        .get_book(req.exchange, &req.symbol, req.instrument)
-                        .and_then(|b| b.mid_price())
-                        .filter(|p| *p > Decimal::ZERO)
-                })
+            None
         };
         let Some(fill_px) = resolved_px_opt else {
-            error!(
-                "[OMS FAIL-CLOSED] Reconciled fill on {} {} client_order_id={} has 0 avg_fill_price, None limit_price, and missing MarketStore book — refusing to fabricate $1.00 price!",
-                req.exchange, req.symbol, req.client_order_id
+            warn!(
+                "[OMS ZERO-PRICE GUARD] Reconciled fill on {} {} ({:?}) client_order_id={} has filled_qty={} but 0 avg_fill_price — keeping AmbiguousTimeout until real trade fill price arrives",
+                req.exchange, req.symbol, req.order_type, req.client_order_id, prog.filled_qty
             );
             return false;
         };
@@ -126,7 +134,13 @@ impl ExecutionCoordinator {
         };
         let now_ms = Utc::now().timestamp_millis();
         let notional_usd = self
-            .quote_notional_to_usd(req.exchange, &req.symbol, prog.filled_qty * fill_px, now_ms)
+            .quote_notional_to_usd(
+                req.exchange,
+                &req.symbol,
+                req.instrument,
+                prog.filled_qty * fill_px,
+                now_ms,
+            )
             .unwrap_or(Decimal::ZERO);
         res.filled_qty = prog.filled_qty.normalize();
         res.avg_fill_price = fill_px.normalize();
@@ -134,7 +148,7 @@ impl ExecutionCoordinator {
         if res.quote_to_usd_fx.is_none() {
             res.quote_to_usd_fx = self
                 .store
-                .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, now_ms)
+                .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, req.instrument, now_ms)
                 .filter(|r| *r > Decimal::ZERO);
         }
         res.authoritative_fee_usd =
@@ -142,20 +156,15 @@ impl ExecutionCoordinator {
                 .resolve_reported_fee_usd(crate::market::store::ReportedFillFeeInput {
                     exchange: req.exchange,
                     symbol: &req.symbol,
+                    instrument: req.instrument,
                     filled_qty: res.filled_qty,
                     avg_fill_price: res.avg_fill_price,
                     reported_fee: prog.reported_fee,
                     reported_fee_asset: prog.reported_fee_asset.as_deref(),
                     now_ms,
                 });
-        res.fee_in_base_qty = if req.instrument == InstrumentType::Spot
-            && req.side == Side::Buy
-            && fee_rate > Decimal::ZERO
-        {
-            (prog.filled_qty * fee_rate).normalize()
-        } else {
-            Decimal::ZERO
-        };
+        res.fee_in_base_qty =
+            Self::compute_reconciled_spot_buy_fee_in_base(req, res.filled_qty, fee_rate, &prog);
         res.success = true;
         res.certainty = OrderDeliveryCertainty::Confirmed;
         res.exchange_order_id = Some(prog.exchange_order_id.clone());
@@ -223,6 +232,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 over_res.exchange,
                 &over_res.symbol,
+                over_res.instrument,
                 residual_qty * ref_px,
                 ctx.now_ms,
             )
@@ -237,6 +247,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 over_res.exchange,
                 &over_res.symbol,
+                over_res.instrument,
                 target_trim_qty * ref_px,
                 ctx.now_ms,
             )
@@ -257,46 +268,175 @@ impl ExecutionCoordinator {
             );
         }
 
-        let Some(trim_req) =
-            self.build_bounded_emergency_rollback_request(over_leg, target_trim_qty, ref_px)
-        else {
-            return AsymmetricDeltaOutcome::SubLotResidualAlert(format!(
-                "[COLLAR_PRICE_UNAVAILABLE: {} {} residual {} halted without blind market sweep]",
-                over_res.exchange, over_res.symbol, target_trim_qty
-            ));
-        };
+        warn!(
+            "[ASYMMETRIC PARTIAL FILL] Leg 0 net {} vs Leg 1 net {}; trimming excess {} on {} via stepped bounded IocLimit",
+            net0, net1, target_trim_qty, over_res.exchange
+        );
+        let unwind = self
+            .execute_stepped_emergency_unwind(
+                ctx,
+                over_idx,
+                over_leg,
+                over_res,
+                target_trim_qty,
+                ref_px,
+            )
+            .await;
 
-        let trim_sent_ms = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &trim_req, trim_sent_ms) {
+        if let Some(err) = unwind.wal_error {
             error!(error = %err, "Failed to persist residual trim order in Crash-WAL before dispatch");
             return AsymmetricDeltaOutcome::SubLotResidualAlert(format!(
                 "[WAL_WRITE_FAILED_BEFORE_TRIM: {err}]"
             ));
         }
+        if unwind.missing_collar_price && unwind.rollback_results.is_empty() {
+            return AsymmetricDeltaOutcome::SubLotResidualAlert(format!(
+                "[COLLAR_PRICE_UNAVAILABLE: {} {} residual {} halted without blind market sweep]",
+                over_res.exchange, over_res.symbol, target_trim_qty
+            ));
+        }
 
-        warn!(
-            "[ASYMMETRIC PARTIAL FILL] Leg 0 net {} vs Leg 1 net {}; trimming excess {} on {} via bounded IocLimit {:?}",
-            net0, net1, target_trim_qty, over_res.exchange, trim_req.limit_price
-        );
-        let raw_trim = self
-            .dispatch_tracked_order(ctx.instance_id, over_idx, trim_req.clone(), trim_sent_ms)
-            .await;
-        let trim_res = self
-            .resolve_ambiguous_leg_outcome(&trim_req, raw_trim, trim_sent_ms)
-            .await;
-        self.record_leg_outcome(&trim_res, Utc::now().timestamp_millis());
-        let fully_trimmed = trim_res.success
-            && !trim_res.is_ambiguous()
-            && (trim_res.filled_qty + RESIDUAL_DELTA_TOLERANCE_QTY >= target_trim_qty);
-        let spread_pnl_usd = if trim_res.success && trim_res.filled_qty > Decimal::ZERO {
-            self.compute_unwind_spread_usd(over_res, &trim_res, trim_res.filled_qty, ctx.now_ms)
-        } else {
-            Decimal::ZERO
-        };
+        let fully_trimmed = !unwind.encountered_ambiguous
+            && unwind.remaining_qty <= RESIDUAL_DELTA_TOLERANCE_QTY;
+        if !fully_trimmed && !unwind.encountered_ambiguous {
+            self.register_unhedged_degraded_residual(ctx, over_leg, over_res, unwind.remaining_qty);
+        }
         AsymmetricDeltaOutcome::Trimmed {
-            result: trim_res,
-            spread_pnl_usd,
+            results: unwind.rollback_results,
+            spread_pnl_usd: unwind.total_spread_pnl_usd,
             fully_trimmed,
+        }
+    }
+
+    /// 在紧急滑点上限（`±150 bps`）内执行最多 3 轮阶梯价格保护带（`±50 -> ±100 -> ±150 bps`）`OrderType::IocLimit` 扫单回滚：
+    /// - 每轮发包前均先异步组提交落盘 `rollback_legs` WAL；
+    /// - 任一轮遇到 `Ambiguous` 立即停火防双倍翻仓；
+    /// - 薄盘口部分成交后剩余量跌破交易所最小名义金额/步长时自动转入微残差路由收敛。
+    pub(super) async fn execute_stepped_emergency_unwind(
+        &self,
+        ctx: &ExecCycleContext<'_>,
+        leg_index: usize,
+        leg: &PlannedLeg,
+        entry_res: &LegExecutionResult,
+        initial_target_qty: Decimal,
+        ref_px: Decimal,
+    ) -> SteppedEmergencyUnwindOutcome {
+        let mut remaining_qty = initial_target_qty;
+        let mut rollback_results = Vec::with_capacity(EMERGENCY_STEPPED_COLLAR_SCHEDULE_BPS.len());
+        let mut total_unwind_fees_usd = Decimal::ZERO;
+        let mut total_spread_pnl_usd = Decimal::ZERO;
+        let (min_qty, min_notional_usd) = self.venue_min_order_thresholds(
+            entry_res.exchange,
+            &entry_res.symbol,
+            entry_res.instrument,
+        );
+
+        for (round, &collar_bps) in EMERGENCY_STEPPED_COLLAR_SCHEDULE_BPS.iter().enumerate() {
+            let step_qty = self.quantize_qty_for_venue(
+                entry_res.exchange,
+                &entry_res.symbol,
+                entry_res.instrument,
+                remaining_qty,
+            );
+            let step_notional_usd = self
+                .quote_notional_to_usd(
+                    entry_res.exchange,
+                    &entry_res.symbol,
+                    entry_res.instrument,
+                    step_qty * ref_px,
+                    Utc::now().timestamp_millis(),
+                )
+                .unwrap_or(Decimal::ZERO);
+
+            if step_qty <= Decimal::ZERO
+                || (round > 0
+                    && (step_qty < min_qty
+                        || (step_notional_usd > Decimal::ZERO
+                            && step_notional_usd < min_notional_usd)))
+            {
+                if remaining_qty > Decimal::ZERO {
+                    let _ = self.route_untradeable_residual(
+                        entry_res,
+                        remaining_qty,
+                        step_notional_usd,
+                        min_notional_usd,
+                    );
+                }
+                remaining_qty = Decimal::ZERO;
+                break;
+            }
+
+            let Some(mut rb_req) =
+                self.build_stepped_emergency_rollback_request(leg, step_qty, ref_px, collar_bps)
+            else {
+                return SteppedEmergencyUnwindOutcome {
+                    rollback_results,
+                    remaining_qty,
+                    total_unwind_fees_usd,
+                    total_spread_pnl_usd,
+                    encountered_ambiguous: false,
+                    missing_collar_price: true,
+                    wal_error: None,
+                };
+            };
+            self.stamp_instance_effective_leverage(ctx.instance_id, &mut rb_req);
+
+            let sent_ms = Utc::now().timestamp_millis();
+            if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb_req, sent_ms).await {
+                return SteppedEmergencyUnwindOutcome {
+                    rollback_results,
+                    remaining_qty,
+                    total_unwind_fees_usd,
+                    total_spread_pnl_usd,
+                    encountered_ambiguous: false,
+                    missing_collar_price: false,
+                    wal_error: Some(err),
+                };
+            }
+
+            let raw_rb = self
+                .dispatch_tracked_order(ctx.instance_id, leg_index, rb_req.clone(), sent_ms)
+                .await;
+            let rb_res = self
+                .resolve_ambiguous_leg_outcome(&rb_req, raw_rb, sent_ms)
+                .await;
+            self.record_leg_outcome(&rb_res, Utc::now().timestamp_millis());
+
+            total_unwind_fees_usd += rb_res.fee_usd;
+            let is_ambig = rb_res.is_ambiguous();
+            if rb_res.success && rb_res.filled_qty > Decimal::ZERO {
+                let filled = rb_res.filled_qty.min(remaining_qty);
+                total_spread_pnl_usd +=
+                    self.compute_unwind_spread_usd(entry_res, &rb_res, filled, ctx.now_ms);
+                remaining_qty = (remaining_qty - filled).max(Decimal::ZERO);
+            }
+            rollback_results.push(rb_res);
+
+            if is_ambig {
+                return SteppedEmergencyUnwindOutcome {
+                    rollback_results,
+                    remaining_qty,
+                    total_unwind_fees_usd,
+                    total_spread_pnl_usd,
+                    encountered_ambiguous: true,
+                    missing_collar_price: false,
+                    wal_error: None,
+                };
+            }
+            if remaining_qty <= RESIDUAL_DELTA_TOLERANCE_QTY {
+                remaining_qty = Decimal::ZERO;
+                break;
+            }
+        }
+
+        SteppedEmergencyUnwindOutcome {
+            rollback_results,
+            remaining_qty,
+            total_unwind_fees_usd,
+            total_spread_pnl_usd,
+            encountered_ambiguous: false,
+            missing_collar_price: false,
+            wal_error: None,
         }
     }
 
@@ -364,8 +504,14 @@ impl ExecutionCoordinator {
             Side::Buy => (unwind_res.avg_fill_price - entry_res.avg_fill_price) * qty,
             Side::Sell => (entry_res.avg_fill_price - unwind_res.avg_fill_price) * qty,
         };
-        self.quote_notional_to_usd(entry_res.exchange, &entry_res.symbol, raw_diff, now_ms)
-            .unwrap_or(Decimal::ZERO)
+        self.quote_notional_to_usd(
+            entry_res.exchange,
+            &entry_res.symbol,
+            entry_res.instrument,
+            raw_diff,
+            now_ms,
+        )
+        .unwrap_or(Decimal::ZERO)
     }
 
     pub(super) async fn execute_live_funding_maker_hedge(
@@ -413,19 +559,22 @@ impl ExecutionCoordinator {
         let rtt_diff = rtt0.abs_diff(rtt1);
 
         if !is_live || rtt_diff < HIGH_LATENCY_ASYMMETRY_THRESHOLD_MS {
-            let req0 = self.build_edge_bounded_taker_request(
+            let mut req0 = self.build_edge_bounded_taker_request(
                 leg0,
                 leg0.quantity,
                 ctx.opp.effective_ranking_bps(),
                 false,
             );
-            let req1 = self.build_edge_bounded_taker_request(
+            self.stamp_instance_effective_leverage(ctx.instance_id, &mut req0);
+            let mut req1 = self.build_edge_bounded_taker_request(
                 leg1,
                 leg1.quantity,
                 ctx.opp.effective_ranking_bps(),
                 false,
             );
-            self.persist_wal_intent(ctx, vec![req0.clone(), req1.clone()])?;
+            self.stamp_instance_effective_leverage(ctx.instance_id, &mut req1);
+            self.persist_wal_intent(ctx, vec![req0.clone(), req1.clone()])
+                .await?;
             let (res0, res1) = tokio::join!(
                 self.dispatch_tracked_order(ctx.instance_id, 0, req0.clone(), ctx.now_ms),
                 self.dispatch_tracked_order(ctx.instance_id, 1, req1.clone(), ctx.now_ms),
@@ -456,25 +605,27 @@ impl ExecutionCoordinator {
             (1usize, leg1, 0usize, leg0)
         };
 
-        let slow_req = self.build_edge_bounded_taker_request(
+        let mut slow_req = self.build_edge_bounded_taker_request(
             slow_leg,
             slow_leg.quantity,
             ctx.opp.effective_ranking_bps(),
             true,
         );
-        let pre_fast_req = self.build_edge_bounded_taker_request(
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut slow_req);
+        let mut pre_fast_req = self.build_edge_bounded_taker_request(
             fast_leg,
             fast_leg.quantity,
             ctx.opp.effective_ranking_bps(),
             false,
         );
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut pre_fast_req);
         let fast_cid = pre_fast_req.client_order_id.clone();
         let wal_legs = if leg0_is_slower {
             vec![slow_req.clone(), pre_fast_req]
         } else {
             vec![pre_fast_req, slow_req.clone()]
         };
-        self.persist_wal_intent(ctx, wal_legs)?;
+        self.persist_wal_intent(ctx, wal_legs).await?;
 
         let slow_req_exec = slow_req.clone();
         let slow_fut =
@@ -490,6 +641,7 @@ impl ExecutionCoordinator {
             let mut fast_req =
                 self.build_adaptive_taker_request(fast_leg, fast_leg.quantity, false, true);
             fast_req.client_order_id = fast_cid;
+            self.stamp_instance_effective_leverage(ctx.instance_id, &mut fast_req);
             let fast_done = if !slow_done.success && slow_done.is_confirmed_zero_exposure() {
                 Self::build_aborted_fast_leg_result(
                     fast_idx,
@@ -515,6 +667,7 @@ impl ExecutionCoordinator {
         let mut fast_req =
             self.build_adaptive_taker_request(fast_leg, fast_leg.quantity, false, true);
         fast_req.client_order_id = fast_cid;
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut fast_req);
         let fast_sent_ms = Utc::now().timestamp_millis();
         let (slow_done, fast_done) = tokio::join!(
             slow_fut,
@@ -534,6 +687,7 @@ impl ExecutionCoordinator {
     ) -> LegExecutionResult {
         LegExecutionResult {
             leg_index,
+            client_order_id: leg.client_order_id.clone().unwrap_or_default(),
             exchange: leg.exchange,
             account_id: None,
             symbol: leg.symbol.clone(),
@@ -662,14 +816,15 @@ impl ExecutionCoordinator {
                 note = format!("{} [PAUSE_STRATEGY_ALERT] {}", note, alert_note);
             }
             AsymmetricDeltaOutcome::Trimmed {
-                result: trim_res,
+                results: trim_results,
                 spread_pnl_usd: trim_spread_usd,
                 fully_trimmed,
             } => {
-                total_fees += trim_res.fee_usd;
-                realized_pnl += trim_spread_usd - trim_res.fee_usd;
-                let is_ambig = trim_res.is_ambiguous();
-                rollback_results.push(trim_res);
+                let trim_fees: Decimal = trim_results.iter().map(|r| r.fee_usd).sum();
+                total_fees += trim_fees;
+                realized_pnl += trim_spread_usd - trim_fees;
+                let is_ambig = trim_results.iter().any(|r| r.is_ambiguous());
+                rollback_results.extend(trim_results);
                 if !fully_trimmed {
                     if is_ambig {
                         self.risk.trip_circuit_breaker(
@@ -677,7 +832,7 @@ impl ExecutionCoordinator {
                         );
                     } else {
                         self.risk.record_execution_failure(
-                            "Bounded ±150bps IocLimit residual delta trim unfillable",
+                            "Stepped bounded ±150bps IocLimit residual delta trim unfillable",
                         );
                     }
                     return ctx.report(
@@ -687,11 +842,11 @@ impl ExecutionCoordinator {
                         total_fees,
                         vec![res0, res1],
                         rollback_results,
-                        "[PAUSE_STRATEGY_ALERT] Asymmetric partial fill residual trim incomplete within ±150bps IocLimit collar",
+                        "[PAUSE_STRATEGY_ALERT] Asymmetric partial fill residual trim incomplete after stepped ±150bps IocLimit collar; registered Degraded orphan leg",
                     );
                 }
                 note =
-                    "Asymmetric partial fills hedged; residual delta auto-trimmed within bounded IocLimit collar"
+                    "Asymmetric partial fills hedged; residual delta auto-trimmed within stepped bounded IocLimit collar"
                         .to_string();
             }
         }
@@ -745,6 +900,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 filled_res.exchange,
                 &filled_res.symbol,
+                filled_res.instrument,
                 target_unwind_qty * ref_px,
                 ctx.now_ms,
             )
@@ -782,9 +938,22 @@ impl ExecutionCoordinator {
             );
         }
 
-        let Some(rb_req) =
-            self.build_bounded_emergency_rollback_request(filled_leg, target_unwind_qty, ref_px)
-        else {
+        let unwind = self
+            .execute_stepped_emergency_unwind(
+                ctx,
+                filled_res.leg_index,
+                filled_leg,
+                filled_res,
+                target_unwind_qty,
+                ref_px,
+            )
+            .await;
+
+        if let Some(err) = unwind.wal_error {
+            return self.fail_closed_on_wal_error(ctx, err);
+        }
+        if unwind.missing_collar_price && unwind.rollback_results.is_empty() {
+            self.register_unhedged_degraded_residual(ctx, filled_leg, filled_res, target_unwind_qty);
             self.risk
                 .trip_circuit_breaker("Emergency rollback reference price missing");
             return ctx.report(
@@ -794,37 +963,14 @@ impl ExecutionCoordinator {
                 filled_res.fee_usd,
                 vec![res0, res1],
                 Vec::new(),
-                "[PAUSE_STRATEGY_ALERT] Missing reference BBO for bounded rollback collar",
+                "[PAUSE_STRATEGY_ALERT] Missing reference BBO for bounded rollback collar; registered Degraded orphan leg",
             );
-        };
-
-        let rb_sent_ms = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb_req, rb_sent_ms) {
-            return self.fail_closed_on_wal_error(ctx, err);
         }
 
-        let raw_rb = self
-            .dispatch_tracked_order(
-                ctx.instance_id,
-                filled_res.leg_index,
-                rb_req.clone(),
-                rb_sent_ms,
-            )
-            .await;
-        let rb_res = self
-            .resolve_ambiguous_leg_outcome(&rb_req, raw_rb, rb_sent_ms)
-            .await;
-        self.record_leg_outcome(&rb_res, Utc::now().timestamp_millis());
-        let rb_ok = rb_res.success
-            && !rb_res.is_ambiguous()
-            && (rb_res.filled_qty + RESIDUAL_DELTA_TOLERANCE_QTY >= target_unwind_qty);
-        let total_fees = filled_res.fee_usd + rb_res.fee_usd;
-        let realized_pnl = if rb_res.success && rb_res.filled_qty > Decimal::ZERO {
-            self.compute_unwind_spread_usd(filled_res, &rb_res, rb_res.filled_qty, ctx.now_ms)
-                - total_fees
-        } else {
-            -total_fees
-        };
+        let rb_ok = !unwind.encountered_ambiguous
+            && unwind.remaining_qty <= RESIDUAL_DELTA_TOLERANCE_QTY;
+        let total_fees = filled_res.fee_usd + unwind.total_unwind_fees_usd;
+        let realized_pnl = unwind.total_spread_pnl_usd - total_fees;
         let failed_idx = failed_res.leg_index;
         let failed_err = failed_res
             .error
@@ -842,25 +988,37 @@ impl ExecutionCoordinator {
                 realized_pnl,
                 total_fees,
                 vec![res0, res1],
-                vec![rb_res],
+                unwind.rollback_results,
                 format!(
-                    "Leg {} failed ({}); bounded ±150bps IocLimit unwind on {} completed to neutralize delta",
+                    "Leg {} failed ({}); stepped bounded ±150bps IocLimit unwind on {} completed to neutralize delta",
                     failed_idx, failed_err, filled_ex
                 ),
             );
         }
 
-        error!("CRITICAL: Bounded ±150bps emergency rollback order failed or incomplete!");
+        if !unwind.encountered_ambiguous {
+            self.register_unhedged_degraded_residual(
+                ctx,
+                filled_leg,
+                filled_res,
+                unwind.remaining_qty,
+            );
+        }
+        error!(
+            remaining_unhedged_qty = %unwind.remaining_qty,
+            rounds = unwind.rollback_results.len(),
+            "CRITICAL: Stepped bounded ±150bps emergency rollback incomplete; registered Degraded orphan leg & Reduce-Only freeze!"
+        );
         self.risk
-            .trip_circuit_breaker("Bounded ±150bps emergency rollback unwind failed");
+            .trip_circuit_breaker("Stepped bounded ±150bps emergency rollback unwind incomplete");
         ctx.report(
             ExecutionStatus::RollbackFailed,
             ctx.opp.notional_usd,
             realized_pnl,
             total_fees,
             vec![res0, res1],
-            vec![rb_res],
-            "[PAUSE_STRATEGY_ALERT] CRITICAL: Both leg and bounded ±150bps IocLimit rollback failed; strategy paused & circuit breaker engaged",
+            unwind.rollback_results,
+            "[PAUSE_STRATEGY_ALERT] CRITICAL: Stepped ±150bps IocLimit rollback exhausted with residual delta; registered Degraded orphan leg & frozen scope Reduce-Only",
         )
     }
 
@@ -890,6 +1048,7 @@ impl ExecutionCoordinator {
         let Some(buy_cost_usd) = self.quote_notional_to_usd(
             buy_res.exchange,
             &buy_res.symbol,
+            buy_res.instrument,
             buy_res.avg_fill_price * qty,
             now_ms,
         ) else {
@@ -898,6 +1057,7 @@ impl ExecutionCoordinator {
         let Some(sell_proceeds_usd) = self.quote_notional_to_usd(
             sell_res.exchange,
             &sell_res.symbol,
+            sell_res.instrument,
             sell_res.avg_fill_price * qty,
             now_ms,
         ) else {

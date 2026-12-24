@@ -56,6 +56,19 @@ impl ExchangeId {
             ExchangeId::Hyperliquid => "Hyperliquid",
         }
     }
+
+    /// 判断该交易所账户是否采用现货与永续共享同一统一保证金现金池（穷尽全变体匹配，新增交易所编译期强制显式归类）。
+    pub const fn is_unified_cash_pool(self) -> bool {
+        match self {
+            Self::Okx | Self::Bybit => true,
+            Self::Binance | Self::Hyperliquid | Self::Astralx | Self::Hotcoin => false,
+        }
+    }
+
+    /// 判断该交易所账户是否具备物理隔离的独立合约钱包（与 `is_unified_cash_pool` 严格互补）。
+    pub const fn has_physically_isolated_perp_wallet(self) -> bool {
+        !self.is_unified_cash_pool()
+    }
 }
 
 impl fmt::Display for ExchangeId {

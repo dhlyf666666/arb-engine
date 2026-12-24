@@ -192,6 +192,9 @@ pub struct StrategyInstance {
     /// K 线信号策略专用附加档案（套利与微观量化策略为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kline_profile: Option<KlineInstanceProfile>,
+    /// 策略实例自定义算法参数字典（非空时随 `WorkerRuntimeConfigSync.instance_params` 下发执行节点注入 `StrategyPluginEvalContext`）。
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub params: serde_json::Value,
 }
 
 impl Default for StrategyInstance {
@@ -239,6 +242,7 @@ impl Default for StrategyInstance {
             model_expires_at_ms: None,
             kline_live_seal: None,
             kline_profile: None,
+            params: serde_json::Value::Null,
         }
     }
 }
@@ -707,10 +711,29 @@ pub(super) struct InstanceRuntimeAccumulator {
     rolled_back_trades_count: u64,
     rejected_trades_count: u64,
     seen_execution_ids: std::collections::HashSet<uuid::Uuid>,
+    seen_execution_order: std::collections::VecDeque<uuid::Uuid>,
     last_execution_at_ms: Option<i64>,
     last_gate_notice: Option<StrategyGateNotice>,
     recent_candidates: std::collections::VecDeque<crate::types::ArbitrageOpportunity>,
     recent_executions: std::collections::VecDeque<crate::types::ExecutionReport>,
+}
+
+impl InstanceRuntimeAccumulator {
+    /// 以有界 FIFO 窗口（4,096 条）幂等登记成交 ID，杜绝 7×24 长跑去重集合无界膨胀 OOM。
+    fn mark_execution_seen_bounded(&mut self, exec_id: uuid::Uuid) -> bool {
+        if !self.seen_execution_ids.insert(exec_id) {
+            return false;
+        }
+        self.seen_execution_order.push_back(exec_id);
+        while self.seen_execution_order.len()
+            > crate::persistence::cloud_sql::HOT_CLOSED_HISTORY_CAP
+        {
+            if let Some(evicted) = self.seen_execution_order.pop_front() {
+                self.seen_execution_ids.remove(&evicted);
+            }
+        }
+        true
+    }
 }
 
 /// 面向管理台与观测台的策略实例运行实况详情视图（包含运行节点、目标所延迟、胜率、已平仓盈亏、手续费盈亏、在途浮盈及成交候选流水）。
@@ -826,20 +849,25 @@ impl RuleAndInstanceEngine {
         self.instances.read().get(instance_id).cloned()
     }
 
-    /// 切换指定策略实例的启停状态并立即持久化；若管理员重新启动已触发亏损保护的策略，自动重置熔断标志并锚定新保护周期盈亏基线。
-    pub fn set_instance_enabled(
+    /// Write-Through 强一致切换指定策略实例的启停状态：唯有持久层事务提交成功后才更新内存实例缓存；
+    /// 写库失败或 CAS 冲突时原样返回错误且绝不提前推进内存版本号，彻底封死重启复活漏洞。
+    pub fn try_set_instance_enabled(
         &self,
         instance_id: &str,
         enabled: bool,
-    ) -> Option<StrategyInstance> {
+    ) -> anyhow::Result<Option<StrategyInstance>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let updated = {
-            let mut guard = self.instances.write();
+            let guard = self.instances.read();
             let max_seq = guard
                 .values()
                 .map(|x| x.activated_at_ms)
                 .max()
                 .unwrap_or(0);
-            let inst = guard.get_mut(instance_id)?;
+            let Some(prev) = guard.get(instance_id) else {
+                return Ok(None);
+            };
+            let mut inst = prev.clone();
             if enabled
                 && (inst.loss_guard_tripped
                     || (inst.max_loss_usd > Decimal::ZERO
@@ -851,55 +879,98 @@ impl RuleAndInstanceEngine {
                 inst.loss_guard_tripped_at_ms = None;
             }
             if enabled && !inst.enabled {
-                inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
+                inst.activated_at_ms = now_ms.max(max_seq + 1);
             }
             if !enabled {
                 inst.pause_new_orders = false;
+                inst.pause_new_orders_cause = None;
             }
             inst.enabled = enabled;
+            // 领域层封条收口：启用实盘/金丝雀策略且未处于只平不开态时，强制校验 K 线准入封条与已绑定实盘模型封条
+            if enabled
+                && !inst.pause_new_orders
+                && matches!(
+                    inst.stage,
+                    InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+                )
+            {
+                let is_kline_oms = inst
+                    .instance_id
+                    .starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+                    || inst.kline_live_seal.is_some();
+                if is_kline_oms || inst.approved_model_hash.is_some() {
+                    if let Some(((zh, en), _)) =
+                        self.diagnose_live_model_admission_candidate(&inst, now_ms)
+                    {
+                        anyhow::bail!("Fail-Closed: {zh} ({en})");
+                    }
+                }
+            }
             inst.version = inst.version.max(1).saturating_add(1);
-            inst.clone()
+            inst
         };
-        self.persist_instance(&updated);
-        Some(updated)
+        self.persist_instance(&updated)?;
+        self.instances
+            .write()
+            .insert(updated.instance_id.clone(), updated.clone());
+        Ok(Some(updated))
     }
 
-    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并记录精确触发原因（绑定 `ConservativePublicPrior` 且越过 Canary 边界时强制保持隔离）。
+    /// 切换指定策略实例的启停状态并立即持久化；若持久层写入或封条核验失败则保持原状态并返回 `None`（Fail-Closed）。
+    pub fn set_instance_enabled(
+        &self,
+        instance_id: &str,
+        enabled: bool,
+    ) -> Option<StrategyInstance> {
+        self.try_set_instance_enabled(instance_id, enabled)
+            .ok()
+            .flatten()
+    }
+
+    /// Write-Through 切换指定策略实例的「暂停新单 · 仅维护存量」模式并记录精确触发原因：
+    /// 当 `pause_new_orders == false` 解除暂停且策略处于 `CanaryLive` / `ProductionLive` 时，
+    /// 强制在领域层核验 `KlineLiveAdmissionSeal`（及有效成本表版本）或 `approved_model_hash` 实盘校准封条，失效/过期一律返回 `Err` 拒绝解封！
     pub fn set_instance_pause_new_orders_with_cause(
         &self,
         instance_id: &str,
         pause_new_orders: bool,
         cause: Option<PauseNewOrdersCause>,
-    ) -> Option<StrategyInstance> {
+    ) -> anyhow::Result<Option<StrategyInstance>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let updated = {
-            let mut guard = self.instances.write();
-            let inst = guard.get_mut(instance_id)?;
-            let prior_violates_canary = self.instance_bound_to_public_prior(inst)
-                && (inst.stage == InstanceLifecycleStage::ProductionLive
-                    || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
-            if prior_violates_canary {
-                inst.pause_new_orders = true;
-                inst.pause_new_orders_cause = Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-            } else if pause_new_orders {
+            let guard = self.instances.read();
+            let Some(prev) = guard.get(instance_id) else {
+                return Ok(None);
+            };
+            let mut inst = prev.clone();
+            if pause_new_orders {
                 inst.pause_new_orders = true;
                 inst.pause_new_orders_cause = cause.or(Some(PauseNewOrdersCause::OperatorManual));
             } else {
+                if let Some(((zh, en), _)) =
+                    self.diagnose_live_model_admission_candidate(&inst, now_ms)
+                {
+                    anyhow::bail!("Fail-Closed: {zh} ({en})");
+                }
                 inst.pause_new_orders = false;
                 inst.pause_new_orders_cause = None;
             }
             inst.version = inst.version.max(1).saturating_add(1);
-            inst.clone()
+            inst
         };
-        self.persist_instance(&updated);
-        Some(updated)
+        self.persist_instance(&updated)?;
+        self.instances
+            .write()
+            .insert(updated.instance_id.clone(), updated.clone());
+        Ok(Some(updated))
     }
 
-    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并默认标记为操作员手动触发。
+    /// 切换指定策略实例的「暂停新单 · 仅维护存量」模式并默认标记为操作员手动触发（解除暂停时强制执行领域层准入封条核验）。
     pub fn set_instance_pause_new_orders(
         &self,
         instance_id: &str,
         pause_new_orders: bool,
-    ) -> Option<StrategyInstance> {
+    ) -> anyhow::Result<Option<StrategyInstance>> {
         self.set_instance_pause_new_orders_with_cause(
             instance_id,
             pause_new_orders,
@@ -907,13 +978,12 @@ impl RuleAndInstanceEngine {
         )
     }
 
-    /// 诊断实盘阶段实例（`CanaryLive` / `ProductionLive`）的模型准入封条健康状态，不合规时返回 `(原因, 解决办法)` 双语文案。
-    pub fn diagnose_live_model_admission(
+    /// 对候选策略实例执行统一的实盘准入封条与成本表完整性诊断（供 `diagnose_live_model_admission`、`set_instance_pause_new_orders_with_cause`、`try_set_instance_enabled` 与 `upsert_instance_cas` 共享单一事实源）。
+    pub fn diagnose_live_model_admission_candidate(
         &self,
-        instance_id: &str,
+        inst: &StrategyInstance,
         now_ms: i64,
     ) -> Option<((String, String), (String, String))> {
-        let inst = self.get_instance(instance_id)?;
         let is_live_stage = matches!(
             inst.stage,
             InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
@@ -921,8 +991,12 @@ impl RuleAndInstanceEngine {
         if !is_live_stage {
             return None;
         }
-        if inst.kline_live_seal.is_some() {
-            return self.verify_instance_kline_live_seal(&inst, now_ms).err();
+        if inst
+            .instance_id
+            .starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+            || inst.kline_live_seal.is_some()
+        {
+            return self.verify_instance_kline_live_seal(inst, now_ms).err();
         }
         let Some(ref model_hash) = inst.approved_model_hash else {
             return Some((
@@ -936,16 +1010,37 @@ impl RuleAndInstanceEngine {
                 ),
             ));
         };
-        let model_valid = {
+        let model_and_cost_valid = {
             let vs = self.validation_store.read();
-            vs.get_model(model_hash)
-                .is_some_and(|m| !m.revoked && m.valid_until_ms > now_ms)
+            vs.get_model(model_hash).is_some_and(|m| {
+                let Some(algo) = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key())
+                else {
+                    return false;
+                };
+                let cost_ver = inst
+                    .approved_cost_model_version
+                    .as_deref()
+                    .unwrap_or(&m.cost_model_version);
+                let cost_ok = vs.get_cost_table(cost_ver).is_some_and(|tbl| {
+                    !tbl.revoked
+                        && tbl.validate_integrity(now_ms).is_ok()
+                        && self.verify_cost_table_provenance_seal(tbl).is_ok()
+                });
+                !m.revoked
+                    && m.valid_until_ms > now_ms
+                    && cost_ok
+                    && m.strategy_code_sha256 == arb_strategy::strategy_code_fingerprint(algo)
+                    && m.runtime_strategy_cfg_sha256
+                        == self.current_runtime_strategy_cfg_sha256(algo)
+                    && m.strategy_params_hash
+                        == arb_types::compute_strategy_params_hash(algo, inst.min_net_spread_bps)
+            })
         };
-        if !model_valid {
+        if !model_and_cost_valid {
             return Some((
                 (
-                    "绑定的实盘校准模型封条已过期或已被撤销，安全门禁已自动锁定为只平不开".to_string(),
-                    "Bound live validation model seal is expired or revoked; locked in close-only mode".to_string(),
+                    "绑定的实盘校准模型封条或成本表已过期、已被撤销或参数指纹失配，安全门禁已自动锁定为只平不开".to_string(),
+                    "Bound live validation model seal or cost table is expired, revoked, or drifted; locked in close-only mode".to_string(),
                 ),
                 (
                     "请重新执行最新样本外校准更新模型封条；若准备下线，待持仓清空后点击「仅停用策略」".to_string(),
@@ -953,7 +1048,7 @@ impl RuleAndInstanceEngine {
                 ),
             ));
         }
-        let prior_violates = self.instance_bound_to_public_prior(&inst)
+        let prior_violates = self.instance_bound_to_public_prior(inst)
             && (inst.stage == InstanceLifecycleStage::ProductionLive
                 || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD);
         if prior_violates {
@@ -971,7 +1066,17 @@ impl RuleAndInstanceEngine {
         None
     }
 
-    /// 原子触发指定策略实例的单策略亏损保护熔断并持久化；仅在首次从 `enabled=true` 翻转为停跑时返回 `Some`。
+    /// 诊断实盘阶段实例（`CanaryLive` / `ProductionLive`）的模型准入封条健康状态，不合规时返回 `(原因, 解决办法)` 双语文案。
+    pub fn diagnose_live_model_admission(
+        &self,
+        instance_id: &str,
+        now_ms: i64,
+    ) -> Option<((String, String), (String, String))> {
+        let inst = self.get_instance(instance_id)?;
+        self.diagnose_live_model_admission_candidate(&inst, now_ms)
+    }
+
+    /// 原子触发指定策略实例的单策略亏损保护熔断并 Write-Through 持久化；仅在首次从 `enabled=true` 翻转为停跑时返回 `Some`。
     pub fn trip_instance_loss_guard(
         &self,
         instance_id: &str,
@@ -979,40 +1084,41 @@ impl RuleAndInstanceEngine {
         now_ms: i64,
     ) -> Option<StrategyInstance> {
         let updated = {
-            let mut guard = self.instances.write();
-            let inst = guard.get_mut(instance_id)?;
-            if !inst.enabled {
+            let guard = self.instances.read();
+            let prev = guard.get(instance_id)?;
+            if !prev.enabled {
                 return None;
             }
+            let mut inst = prev.clone();
             inst.enabled = false;
             inst.pause_new_orders = true;
             inst.loss_guard_tripped = true;
             inst.loss_guard_reason = Some(reason);
             inst.loss_guard_tripped_at_ms = Some(now_ms);
             inst.version = inst.version.max(1).saturating_add(1);
-            inst.clone()
+            inst
         };
-        self.persist_instance(&updated);
+        self.persist_instance(&updated).ok()?;
+        self.instances
+            .write()
+            .insert(updated.instance_id.clone(), updated.clone());
         Some(updated)
     }
 
-    pub fn upsert_instance(&self, inst: StrategyInstance) -> StrategyInstance {
-        self.upsert_instance_cas(inst, None)
-            .expect("unconditional upsert_instance without expected_version cannot fail CAS")
-    }
-
-    /// 带乐观锁（CAS）版本号核验的策略实例新增/更新接口；并发版本过期时返回 `CasVersionConflictError`。
+    /// 带乐观锁（CAS）版本号核验与 Write-Through 强一致持久化的策略实例新增/更新接口：
+    /// 唯有持久层事务提交成功后才写入本地内存 `self.instances`，彻底根除写库失败后内存版本号提前偷跑毒化。
     pub fn upsert_instance_cas(
         &self,
         mut inst: StrategyInstance,
         expected_version: Option<u64>,
-    ) -> Result<StrategyInstance, crate::persistence::CasVersionConflictError> {
+    ) -> anyhow::Result<StrategyInstance> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         inst.normalize_account_roles(None);
         if inst.target_leverage <= Decimal::ZERO {
             inst.target_leverage = inst.archetype.default_optimal_leverage();
         }
         {
-            let mut guard = self.instances.write();
+            let guard = self.instances.read();
             let max_seq = guard
                 .values()
                 .map(|x| x.activated_at_ms)
@@ -1034,11 +1140,14 @@ impl RuleAndInstanceEngine {
                 inst.loss_guard_tripped = prev.loss_guard_tripped;
                 inst.loss_guard_reason = prev.loss_guard_reason.clone();
                 inst.loss_guard_tripped_at_ms = prev.loss_guard_tripped_at_ms;
+                if inst.params.is_null() && !prev.params.is_null() {
+                    inst.params = prev.params.clone();
+                }
 
                 if inst.enabled && prev.enabled && prev.activated_at_ms > 0 {
                     inst.activated_at_ms = prev.activated_at_ms;
                 } else if inst.enabled && (!prev.enabled || inst.activated_at_ms <= 0) {
-                    inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
+                    inst.activated_at_ms = now_ms.max(max_seq + 1);
                 }
                 if !inst.enabled {
                     inst.pause_new_orders = false;
@@ -1050,7 +1159,6 @@ impl RuleAndInstanceEngine {
                 } else if !inst.pause_new_orders {
                     inst.pause_new_orders_cause = None;
                 }
-                // 仅当策略此前处于停用状态（`!prev.enabled`）且操作员显式重新启用（`inst.enabled`）时，才重置本轮亏损保护基线
                 if !prev.enabled
                     && inst.enabled
                     && (prev.loss_guard_tripped
@@ -1071,59 +1179,60 @@ impl RuleAndInstanceEngine {
                             id: inst.instance_id.clone(),
                             expected: exp,
                             actual: 0,
-                        });
+                        }
+                        .into());
                     }
                 }
                 if inst.enabled && inst.activated_at_ms <= 0 {
-                    inst.activated_at_ms = chrono::Utc::now().timestamp_millis().max(max_seq + 1);
+                    inst.activated_at_ms = now_ms.max(max_seq + 1);
                 }
                 1
             };
-            if self.instance_bound_to_public_prior(&inst)
-                && (inst.stage == InstanceLifecycleStage::ProductionLive
-                    || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
-            {
-                inst.pause_new_orders = true;
-                inst.pause_new_orders_cause = Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-            }
+            let is_kline_oms = inst
+                .instance_id
+                .starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+                || inst.kline_live_seal.is_some();
             if matches!(
                 inst.stage,
                 InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
             ) {
-                if let Some(ref mh) = inst.approved_model_hash {
-                    let vs = self.validation_store.read();
-                    let params_match = vs.get_model(mh).is_some_and(|m| {
-                        let Some(algo) = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key()) else {
-                            return false;
-                        };
-                        !m.revoked
-                            && m.strategy_code_sha256 == arb_strategy::strategy_code_fingerprint(algo)
-                            && m.runtime_strategy_cfg_sha256
-                                == self.current_runtime_strategy_cfg_sha256(algo)
-                            && m.strategy_params_hash
-                                == arb_types::compute_strategy_params_hash(algo, inst.min_net_spread_bps)
-                    });
-                    if !params_match {
-                        inst.pause_new_orders = true;
-                        inst.pause_new_orders_cause =
-                            Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
+                if is_kline_oms {
+                    if inst.enabled && !inst.pause_new_orders {
+                        if let Err(((zh, en), _)) =
+                            self.verify_instance_kline_live_seal(&inst, now_ms)
+                        {
+                            anyhow::bail!("Fail-Closed: {zh} ({en})");
+                        }
                     }
+                } else if (inst.approved_model_hash.is_some()
+                    || self.instance_bound_to_public_prior(&inst))
+                    && self
+                        .diagnose_live_model_admission_candidate(&inst, now_ms)
+                        .is_some()
+                {
+                    inst.pause_new_orders = true;
+                    inst.pause_new_orders_cause =
+                        Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
                 }
             }
             inst.version = next_ver;
-            guard.insert(inst.instance_id.clone(), inst.clone());
         }
-        self.persist_instance(&inst);
+        self.persist_instance(&inst)?;
+        self.instances
+            .write()
+            .insert(inst.instance_id.clone(), inst.clone());
         Ok(inst)
     }
 
     pub fn delete_instance(&self, instance_id: &str) -> bool {
+        if let Some(ref store) = self.db {
+            if store.delete_instance(instance_id).is_err() {
+                return false;
+            }
+        }
         let removed = self.instances.write().remove(instance_id).is_some();
         if removed {
             self.runtime_acc.write().remove(instance_id);
-            if let Some(ref store) = self.db {
-                let _ = store.delete_instance(instance_id);
-            }
         }
         removed
     }
@@ -1136,30 +1245,255 @@ impl RuleAndInstanceEngine {
         }
     }
 
-    /// 严格从 `CanonicalRoundTripLedger` 只读投影物化策略实例卡片的成交笔数、净盈亏、高水位与连亏计数，
-    /// 并在 `evaluate_survival_rule = true` 时执行连亏/回撤存活规则降级与持久化落盘。
+    /// 查询指定策略实例在 `CanonicalRoundTripLedger` 单一事实源中的终身归档损益摘要。
+    pub fn archived_instance_summary(
+        &self,
+        instance_id: &str,
+    ) -> Option<arb_ledger::ArchivedInstanceLedgerSummary> {
+        self.round_trip_ledger.archived_instance_summary(instance_id)
+    }
+
+    /// 判断当前引擎是否已从持久层水合非空的终身归档基线（含实例摘要、账户小时桶切片或幂等事件墓碑）。
+    pub fn has_restored_archived_summaries(&self) -> bool {
+        self.round_trip_ledger.has_archived_baseline()
+    }
+
+    /// 计算指定策略实例叠加终身归档摘要后的精确规范投影。
+    pub fn project_instance(&self, instance_id: &str) -> arb_ledger::InstanceCanonicalProjection {
+        self.round_trip_ledger.project_instance(instance_id)
+    }
+
+    /// 计算全部策略实例叠加终身归档摘要后的精确规范投影。
+    pub fn project_all_instances(
+        &self,
+    ) -> std::collections::BTreeMap<String, arb_ledger::InstanceCanonicalProjection> {
+        self.round_trip_ledger.project_all_instances()
+    }
+
+    /// 返回当前待重试的原子成交+闭环脏写信箱深度（有界上限 `4,096`）。
+    pub fn dirty_persistence_outbox_len(&self) -> usize {
+        self.dirty_persistence_outbox.lock().len()
+    }
+
+    /// 判断指定 `execution_id` 是否已由规范账本通道成功原子持久化，或已进入有界脏写重试信箱等待重放。
+    pub fn is_execution_persisted_or_queued(&self, execution_id: &uuid::Uuid) -> bool {
+        if self.persisted_exec_tracker.lock().contains(execution_id) {
+            return true;
+        }
+        self.dirty_persistence_outbox
+            .lock()
+            .iter()
+            .any(|b| &b.exec.execution_id == execution_id)
+    }
+
+    /// 排空重放有界脏写重试信箱（在每次新成交、对账周期与 1s 后台节拍自动触发）；遇到持久层仍不可用时将剩余批次原序保留待下次重试。
+    pub fn flush_dirty_persistence_outbox(&self) -> usize {
+        let Some(ref store) = self.db else {
+            self.dirty_persistence_outbox.lock().clear();
+            return 0;
+        };
+        let pending: Vec<super::DirtyLedgerPersistenceBundle> = {
+            let mut guard = self.dirty_persistence_outbox.lock();
+            if guard.is_empty() {
+                return 0;
+            }
+            guard.drain(..).collect()
+        };
+        let mut flushed = 0usize;
+        let mut iter = pending.into_iter();
+        while let Some(bundle) = iter.next() {
+            match store.persist_execution_and_round_trip(
+                &bundle.exec,
+                bundle.rt.as_ref(),
+                bundle.link.as_ref(),
+            ) {
+                Ok(()) => {
+                    self.persisted_exec_tracker
+                        .lock()
+                        .mark(bundle.exec.execution_id);
+                    flushed += 1;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        execution_id = %bundle.exec.execution_id,
+                        error = %err,
+                        "Retry of dirty execution+round-trip bundle failed; preserving bounded outbox for next tick"
+                    );
+                    let mut guard = self.dirty_persistence_outbox.lock();
+                    let mut requeue: std::collections::VecDeque<super::DirtyLedgerPersistenceBundle> =
+                        std::collections::VecDeque::new();
+                    requeue.push_back(bundle);
+                    for rest in iter {
+                        requeue.push_back(rest);
+                    }
+                    for newer in guard.drain(..) {
+                        if let Some(existing) = requeue
+                            .iter_mut()
+                            .find(|b| b.exec.execution_id == newer.exec.execution_id)
+                        {
+                            *existing = newer;
+                        } else {
+                            while requeue.len() >= super::DIRTY_LEDGER_OUTBOX_CAP {
+                                requeue.pop_front();
+                            }
+                            requeue.push_back(newer);
+                        }
+                    }
+                    *guard = requeue;
+                    break;
+                }
+            }
+        }
+        flushed
+    }
+
+    fn enqueue_dirty_persistence_bundle(&self, bundle: super::DirtyLedgerPersistenceBundle) {
+        let mut guard = self.dirty_persistence_outbox.lock();
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|b| b.exec.execution_id == bundle.exec.execution_id)
+        {
+            let keep_link = bundle.link.clone().or_else(|| existing.link.clone());
+            let keep_rt = bundle.rt.clone().or_else(|| existing.rt.clone());
+            *existing = super::DirtyLedgerPersistenceBundle {
+                exec: bundle.exec,
+                rt: keep_rt,
+                link: keep_link,
+            };
+            return;
+        }
+        while guard.len() >= super::DIRTY_LEDGER_OUTBOX_CAP {
+            guard.pop_front();
+        }
+        guard.push_back(bundle);
+    }
+
+    /// 单事务原子落盘 `(ExecutionReport, CanonicalRoundTrip, RoundTripExecutionLink)`；若持久层瞬断失败则进入有界（`<= 4,096`）脏写重试信箱。
+    pub(super) fn persist_execution_bundle_or_enqueue(
+        &self,
+        exec: &crate::types::ExecutionReport,
+        rt: Option<arb_ledger::CanonicalRoundTrip>,
+        link: Option<arb_ledger::RoundTripExecutionLink>,
+    ) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        match store.persist_execution_and_round_trip(exec, rt.as_ref(), link.as_ref()) {
+            Ok(()) => {
+                self.persisted_exec_tracker.lock().mark(exec.execution_id);
+            }
+            Err(err) => {
+                tracing::error!(
+                    execution_id = %exec.execution_id,
+                    round_trip_id = %exec.round_trip_id,
+                    error = %err,
+                    "Atomic persist_execution_with_round_trip failed; queued into bounded retry outbox"
+                );
+                self.enqueue_dirty_persistence_bundle(super::DirtyLedgerPersistenceBundle {
+                    exec: exec.clone(),
+                    rt,
+                    link,
+                });
+            }
+        }
+    }
+
+    /// 为未经过实例归因通道的独立成交回报执行单事务持久化，失败时同样入队有界重试信箱。
+    pub fn persist_standalone_execution_or_enqueue(&self, exec: &crate::types::ExecutionReport) {
+        let _ = self.flush_dirty_persistence_outbox();
+        self.persist_execution_bundle_or_enqueue(exec, None, None);
+    }
+
+    /// 手动将常驻 `Closed` 闭环裁剪至指定上限 `max_closed`，并在单一数据库事务内原子落盘归档快照与精准删除已驱逐闭环 ID。
+    pub fn evict_closed_round_trips_to_cap(&self, max_closed: usize) -> usize {
+        let evicted = self.round_trip_ledger.evict_closed_round_trips_to_cap(max_closed);
+        if evicted > 0 {
+            self.persist_archived_summaries_if_changed(true);
+        }
+        evicted
+    }
+
+    /// 检测 `CanonicalRoundTripLedger` 归档代数与待清理驱逐队列：
+    /// - 日常滑窗驱逐（`prune_evicted_from_db == true`）走单事务原子 `archive_and_prune_round_trips`，绝不调用全表 `replace_all_round_trips`！
+    /// - 若持久层事务失败，自动将未删 `evicted_ids` 放回待清理队列供下次重试，跨重启绝不抹除在途/亏损闭环、绝不双倍累加归档损益。
+    pub(super) fn persist_archived_summaries_if_changed(&self, prune_evicted_from_db: bool) {
+        let Some(ref store) = self.db else {
+            let _ = self.round_trip_ledger.drain_pending_evicted_round_trip_ids();
+            return;
+        };
+        let cur_gen = self.round_trip_ledger.archived_generation();
+        let prev_gen = self
+            .last_persisted_archived_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let evicted_ids = if prune_evicted_from_db {
+            self.round_trip_ledger.drain_pending_evicted_round_trip_ids()
+        } else {
+            let _ = self.round_trip_ledger.drain_pending_evicted_round_trip_ids();
+            Vec::new()
+        };
+        if cur_gen == prev_gen && evicted_ids.is_empty() {
+            return;
+        }
+        let snap = self.round_trip_ledger.export_archived_snapshot();
+        let Ok(raw) = serde_json::to_string(&snap) else {
+            if !evicted_ids.is_empty() {
+                self.round_trip_ledger
+                    .requeue_pending_evicted_round_trip_ids(evicted_ids);
+            }
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let persist_res = if prune_evicted_from_db {
+            store.archive_and_prune_round_trips(now_ms, &raw, &evicted_ids)
+        } else {
+            store.upsert_governance_state_json(
+                super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY,
+                now_ms,
+                &raw,
+            )
+        };
+        match persist_res {
+            Ok(()) => {
+                self.last_persisted_archived_generation
+                    .store(cur_gen, std::sync::atomic::Ordering::Release);
+            }
+            Err(err) => {
+                let count = evicted_ids.len();
+                if !evicted_ids.is_empty() {
+                    self.round_trip_ledger
+                        .requeue_pending_evicted_round_trip_ids(evicted_ids);
+                }
+                tracing::error!(
+                    evicted_count = count,
+                    error = %err,
+                    "Write-Through archive_and_prune_round_trips failed; re-queued evicted round-trip IDs for atomic retry"
+                );
+            }
+        }
+    }
+
+    /// 严格从 `CanonicalRoundTripLedger`（叠加持久化终身归档基线）只读投影物化策略实例卡片的成交笔数、净盈亏、高水位与连亏计数：
+    /// - 每笔实盘成交更新派生展示统计仅更新内存运行投影，绝不每笔递增治理 CAS `version` 或同步写库！
+    /// - 唯有触发 `SURVIVAL_RULE_AUTO_DECOMMISSION` 真实改变治理状态（`stage` / `pause_new_orders` / `loss_guard_tripped`）时才先落盘后更新治理版本。
     pub fn sync_instance_from_canonical_projection(
         &self,
         instance_id: &str,
         evaluate_survival_rule: bool,
     ) {
-        let proj = self.round_trip_ledger.project_instance(instance_id);
-        let to_persist = {
+        let proj = self.project_instance(instance_id);
+        let governance_candidate = {
             let mut guard = self.instances.write();
             let Some(inst) = guard.get_mut(instance_id) else {
                 return;
             };
-            let changed = inst.trades_count != proj.trades_count
-                || inst.realized_pnl_usd != proj.realized_pnl_usd
-                || inst.peak_realized_pnl_usd != proj.peak_realized_pnl_usd
-                || inst.consecutive_losing_trades != proj.consecutive_losing_trades;
             inst.trades_count = proj.trades_count;
             inst.realized_pnl_usd = proj.realized_pnl_usd;
             inst.peak_realized_pnl_usd = proj.peak_realized_pnl_usd;
             inst.consecutive_losing_trades = proj.consecutive_losing_trades;
 
-            let mut tripped_now = false;
-            if evaluate_survival_rule {
+            if !evaluate_survival_rule {
+                None
+            } else {
                 let is_live_stage = matches!(
                     inst.stage,
                     InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
@@ -1177,96 +1511,144 @@ impl RuleAndInstanceEngine {
                     && inst.consecutive_losing_trades >= inst.max_consecutive_losing_trades;
                 let dd_hit = dd_limit_usd > Decimal::ZERO && dd_usd >= dd_limit_usd;
                 if is_live_stage && (streak_hit || dd_hit) {
-                    inst.stage = InstanceLifecycleStage::ShadowPaper;
-                    inst.pause_new_orders = true;
-                    inst.loss_guard_tripped = true;
-                    inst.loss_guard_tripped_at_ms = Some(chrono::Utc::now().timestamp_millis());
-                    inst.loss_guard_reason = Some(format!(
+                    let mut cand = inst.clone();
+                    cand.stage = InstanceLifecycleStage::ShadowPaper;
+                    cand.pause_new_orders = true;
+                    cand.loss_guard_tripped = true;
+                    cand.loss_guard_tripped_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                    cand.loss_guard_reason = Some(format!(
                         "SURVIVAL_RULE_AUTO_DECOMMISSION: streak={}/{}, drawdown=${:.2}/${:.2}",
                         inst.consecutive_losing_trades,
                         inst.max_consecutive_losing_trades,
                         dd_usd,
                         dd_limit_usd
                     ));
-                    tripped_now = true;
+                    cand.version = inst.version.max(1).saturating_add(1);
+                    Some(cand)
+                } else {
+                    None
                 }
             }
-            if changed || tripped_now {
-                inst.version = inst.version.max(1).saturating_add(1);
-                Some(inst.clone())
-            } else {
-                None
-            }
         };
-        if let Some(saved) = to_persist {
-            self.persist_instance(&saved);
+        if let Some(cand) = governance_candidate {
+            match self.persist_instance(&cand) {
+                Ok(()) => {
+                    self.instances
+                        .write()
+                        .insert(cand.instance_id.clone(), cand);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        instance_id = %cand.instance_id,
+                        error = %err,
+                        "Write-Through persist_instance failed in SURVIVAL_RULE_AUTO_DECOMMISSION; keeping governance version untouched"
+                    );
+                }
+            }
         }
     }
 
-    /// 幂等写入交易所权威资金费现金流事件到规范闭环账本、持久化并重算所属策略实例只读投影。
+    /// 幂等写入交易所权威资金费现金流事件到规范闭环账本、持久化并重算所属策略实例只读投影（命中已归档事件墓碑时返回 `Ok(None)` 零重入库）。
     pub fn ingest_authoritative_funding_event(
         &self,
         ev: arb_ledger::AuthoritativeFundingEvent,
         evaluate_survival_rule: bool,
-    ) -> Result<arb_ledger::CanonicalRoundTrip, arb_ledger::LedgerIngestError> {
+    ) -> Result<Option<arb_ledger::CanonicalRoundTrip>, arb_ledger::LedgerIngestError> {
         let inst_id = ev.instance_id.clone();
-        let rt = self.round_trip_ledger.ingest_funding_event(ev.clone())?;
+        let Some(rt) = self.round_trip_ledger.ingest_funding_event(ev.clone())? else {
+            return Ok(None);
+        };
         if let Some(ref store) = self.db {
-            let _ = store.upsert_round_trip_funding_event(&rt, &ev);
+            if let Err(err) = store.upsert_round_trip_funding_event(&rt, &ev) {
+                tracing::error!(
+                    round_trip_id = %rt.round_trip_id,
+                    exchange_event_id = %ev.exchange_event_id,
+                    error = %err,
+                    "Write-Through upsert_round_trip_funding_event failed in ingest_authoritative_funding_event"
+                );
+            }
         }
+        self.persist_archived_summaries_if_changed(true);
         if !inst_id.is_empty() && inst_id != arb_ledger::round_trip::UNATTRIBUTED_INSTANCE_ID {
             self.sync_instance_from_canonical_projection(&inst_id, evaluate_survival_rule);
         }
-        Ok(rt)
+        Ok(Some(rt))
     }
 
-    /// 幂等写入交易所结算流水解析出的权威资金费记录，自动归属至开仓或已平仓闭环（无主事件隔离为 `Ambiguous`）。
+    /// 幂等写入交易所结算流水解析出的权威资金费记录，自动归属至开仓或已平仓闭环（命中已归档事件墓碑时返回 `Ok(None)` 跳过，绝不误判 `Ambiguous`）。
     pub fn ingest_exchange_funding_record(
         &self,
         account_id: &str,
         rec: &arb_ledger::ExchangeFundingRecord,
         evaluate_survival_rule: bool,
     ) -> Result<
-        (
+        Option<(
             arb_ledger::CanonicalRoundTrip,
             arb_ledger::AuthoritativeFundingEvent,
-        ),
+        )>,
         arb_ledger::LedgerIngestError,
     > {
-        let (rt, ev) = self
+        let Some((rt, ev)) = self
             .round_trip_ledger
-            .ingest_exchange_funding_record(account_id, rec)?;
+            .ingest_exchange_funding_record(account_id, rec)?
+        else {
+            return Ok(None);
+        };
         if let Some(ref store) = self.db {
-            let _ = store.upsert_round_trip_funding_event(&rt, &ev);
+            if let Err(err) = store.upsert_round_trip_funding_event(&rt, &ev) {
+                tracing::error!(
+                    round_trip_id = %rt.round_trip_id,
+                    exchange_event_id = %ev.exchange_event_id,
+                    error = %err,
+                    "Write-Through upsert_round_trip_funding_event failed in ingest_exchange_funding_record"
+                );
+            }
         }
+        self.persist_archived_summaries_if_changed(true);
         if !rt.instance_id.is_empty()
             && rt.instance_id != arb_ledger::round_trip::UNATTRIBUTED_INSTANCE_ID
         {
             self.sync_instance_from_canonical_projection(&rt.instance_id, evaluate_survival_rule);
         }
-        Ok((rt, ev))
+        Ok(Some((rt, ev)))
     }
 
-    /// 交易所结算对账超容差（`reconciliation_break`）时冻结受影响实例的新开仓权限并持久化。
+    /// 交易所结算对账超容差（`reconciliation_break`）时冻结受影响实例的新开仓权限：
+    /// 严格遵守「先构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」。
     pub fn freeze_instances_on_reconciliation_break(&self, instance_ids: &[String], reason: &str) {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut to_persist = Vec::new();
-        {
-            let mut guard = self.instances.write();
+        let candidates: Vec<StrategyInstance> = {
+            let guard = self.instances.read();
+            let mut list = Vec::new();
             for inst_id in instance_ids {
-                if let Some(inst) = guard.get_mut(inst_id) {
-                    inst.pause_new_orders = true;
-                    inst.pause_new_orders_cause =
+                if let Some(prev) = guard.get(inst_id) {
+                    let mut cand = prev.clone();
+                    cand.pause_new_orders = true;
+                    cand.pause_new_orders_cause =
                         Some(PauseNewOrdersCause::ReconciliationDriftFreeze);
-                    inst.loss_guard_reason = Some(reason.to_string());
-                    inst.loss_guard_tripped_at_ms = Some(now_ms);
-                    inst.version = inst.version.max(1).saturating_add(1);
-                    to_persist.push(inst.clone());
+                    cand.loss_guard_reason = Some(reason.to_string());
+                    cand.loss_guard_tripped_at_ms = Some(now_ms);
+                    cand.version = prev.version.max(1).saturating_add(1);
+                    list.push(cand);
                 }
             }
-        }
-        for inst in to_persist {
-            self.persist_instance(&inst);
+            list
+        };
+        for cand in candidates {
+            match self.persist_instance(&cand) {
+                Ok(()) => {
+                    self.instances
+                        .write()
+                        .insert(cand.instance_id.clone(), cand);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        instance_id = %cand.instance_id,
+                        error = %err,
+                        "Write-Through persist_instance failed in freeze_instances_on_reconciliation_break; keeping memory untouched"
+                    );
+                }
+            }
         }
     }
 
@@ -1277,6 +1659,8 @@ impl RuleAndInstanceEngine {
         funding_events: &[arb_ledger::AuthoritativeFundingEvent],
         from_ms: Option<i64>,
     ) -> Result<arb_ledger::LedgerRebuildReport, arb_ledger::LedgerIngestError> {
+        self.last_persisted_archived_generation
+            .store(0, std::sync::atomic::Ordering::Release);
         let (known_algos, inst_ids) = {
             let guard = self.instances.read();
             let mut algos = std::collections::BTreeMap::new();
@@ -1297,22 +1681,52 @@ impl RuleAndInstanceEngine {
                 from_ms,
             },
         )?;
+        let cur_gen = self.round_trip_ledger.archived_generation();
+        let archived_snap = self.round_trip_ledger.export_archived_snapshot();
+        let archived_snapshot_json = serde_json::to_string(&archived_snap).map_err(|err| {
+            arb_ledger::LedgerIngestError::PersistenceFailure {
+                reason: format!("failed to serialize archived ledger snapshot: {err}"),
+            }
+        })?;
+        let _ = self.round_trip_ledger.drain_pending_evicted_round_trip_ids();
         if let Some(ref store) = self.db {
             let rts = self.round_trip_ledger.list_round_trips();
             let links = self.round_trip_ledger.list_execution_links();
             let evs = self.round_trip_ledger.list_funding_events();
-            let _ = store.replace_all_round_trips(&rts, &links, &evs);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            store
+                .replace_all_round_trips(now_ms, &rts, &links, &evs, &archived_snapshot_json)
+                .map_err(|err| arb_ledger::LedgerIngestError::PersistenceFailure {
+                    reason: err.to_string(),
+                })?;
         }
+        self.last_persisted_archived_generation
+            .store(cur_gen, std::sync::atomic::Ordering::Release);
         for id in inst_ids {
             self.sync_instance_from_canonical_projection(&id, false);
         }
         Ok(report)
     }
 
-    /// 清空全部策略实例的内存运行态候选信号与成交缓存（在管理员重置历史遥测时同步调用）。
+    /// 清空全部策略实例的内存运行态候选信号、规范闭环账本与已持久化归档基线（在管理员重置历史遥测时同步调用）。
     pub fn clear_runtime_telemetry(&self) {
         self.runtime_acc.write().clear();
         self.round_trip_ledger.clear();
+        self.dirty_persistence_outbox.lock().clear();
+        self.persisted_exec_tracker.lock().clear();
+        self.last_persisted_archived_generation
+            .store(0, std::sync::atomic::Ordering::Release);
+        if let Some(ref store) = self.db {
+            if let Ok(raw) =
+                serde_json::to_string(&arb_ledger::ArchivedRoundTripLedgerSnapshot::default())
+            {
+                let _ = store.upsert_governance_state_json(
+                    super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY,
+                    chrono::Utc::now().timestamp_millis(),
+                    &raw,
+                );
+            }
+        }
     }
 
     /// 将捕获到的候选套利信号归因到所有符合「算法 × 币对 × 绑定交易所范围」的策略实例，记录最近候选差价、历史峰值及是否跨过开单净利门槛。
@@ -1384,7 +1798,7 @@ impl RuleAndInstanceEngine {
         let is_new_execution = {
             let mut acc_guard = self.runtime_acc.write();
             let entry = acc_guard.entry(instance_id.to_string()).or_default();
-            if !entry.seen_execution_ids.insert(exec.execution_id) {
+            if !entry.mark_execution_seen_bounded(exec.execution_id) {
                 false
             } else {
                 match exec.status {
@@ -1419,6 +1833,7 @@ impl RuleAndInstanceEngine {
             }
         };
         if is_new_execution {
+            let _ = self.flush_dirty_persistence_outbox();
             let default_algo = self
                 .instances
                 .read()
@@ -1428,14 +1843,31 @@ impl RuleAndInstanceEngine {
             if canonical_exec.execution_instance_id.is_none() {
                 canonical_exec.execution_instance_id = Some(instance_id.to_string());
             }
-            if let Ok(Some((rt, link))) = self
+            match self
                 .round_trip_ledger
                 .ingest_execution(&canonical_exec, default_algo)
             {
-                if let Some(ref store) = self.db {
-                    let _ = store.upsert_round_trip(&rt, Some(&link));
+                Ok(Some((rt, link))) => {
+                    self.persist_execution_bundle_or_enqueue(
+                        &canonical_exec,
+                        Some(rt),
+                        Some(link),
+                    );
+                }
+                Ok(None) => {
+                    self.persist_execution_bundle_or_enqueue(&canonical_exec, None, None);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        instance_id = %instance_id,
+                        execution_id = %canonical_exec.execution_id,
+                        error = %err,
+                        "CanonicalRoundTripLedger rejected execution in record_instance_execution; persisting raw execution record"
+                    );
+                    self.persist_execution_bundle_or_enqueue(&canonical_exec, None, None);
                 }
             }
+            self.persist_archived_summaries_if_changed(true);
             self.sync_instance_from_canonical_projection(instance_id, update_pnl_counter);
         }
     }
@@ -1490,10 +1922,87 @@ impl RuleAndInstanceEngine {
             normalized_execs.push(copy);
         }
 
+        // 统一冷启动水合三步严格序：
+        // Step 1: 在内存中一次性批量水合 `CanonicalRoundTripLedger`（超出 4,096 条的 `Closed` 闭环自动折入归档快照与驱逐队列，活跃 `Open` 闭环 100% 驻留）；
         let _ = self
             .round_trip_ledger
             .hydrate_batch(&normalized_execs, funding_events, &algo_by_rt);
-        let projections = self.round_trip_ledger.project_all_instances();
+
+        if let Some(ref store) = self.db {
+            // Step 2: 在执行任何归档裁剪与热窗口收口之前，先把所有当前驻留闭环（含 `T = 1` 跨日 `Open` 闭环与热保留 `Closed` 闭环）及其关联成交链接增量回补至持久层并钉住！
+            let persisted_rts = store.load_round_trips().unwrap_or_default();
+            let persisted_links = store.load_round_trip_execution_links().unwrap_or_default();
+            let hydrated_rts = self.round_trip_ledger.list_round_trips();
+            let hydrated_links = self.round_trip_ledger.list_execution_links();
+            if persisted_rts.len() != hydrated_rts.len()
+                || persisted_links.len() != hydrated_links.len()
+            {
+                let existing_rt_ids: std::collections::HashSet<uuid::Uuid> =
+                    persisted_rts.iter().map(|r| r.round_trip_id).collect();
+                let existing_link_exec_ids: std::collections::HashSet<uuid::Uuid> =
+                    persisted_links.iter().map(|l| l.execution_id).collect();
+                let rt_map: std::collections::HashMap<uuid::Uuid, &arb_ledger::CanonicalRoundTrip> =
+                    hydrated_rts.iter().map(|r| (r.round_trip_id, r)).collect();
+                let mut missing_links: Vec<arb_ledger::RoundTripExecutionLink> = Vec::new();
+                let mut needed_rt_ids: std::collections::HashSet<uuid::Uuid> =
+                    std::collections::HashSet::new();
+                for lk in &hydrated_links {
+                    if !existing_link_exec_ids.contains(&lk.execution_id)
+                        && rt_map.contains_key(&lk.round_trip_id)
+                    {
+                        missing_links.push(lk.clone());
+                        needed_rt_ids.insert(lk.round_trip_id);
+                    }
+                }
+                for rt in &hydrated_rts {
+                    if !existing_rt_ids.contains(&rt.round_trip_id) {
+                        needed_rt_ids.insert(rt.round_trip_id);
+                    }
+                }
+                let missing_rts: Vec<arb_ledger::CanonicalRoundTrip> = hydrated_rts
+                    .iter()
+                    .filter(|r| needed_rt_ids.contains(&r.round_trip_id))
+                    .cloned()
+                    .collect();
+                if !missing_rts.is_empty() || !missing_links.is_empty() {
+                    if let Err(err) = store.batch_upsert_round_trips(&missing_rts, &missing_links) {
+                        tracing::error!(
+                            rts_count = missing_rts.len(),
+                            links_count = missing_links.len(),
+                            error = %err,
+                            "Failed to batch-backfill canonical round-trips during startup hydration"
+                        );
+                    }
+                }
+            }
+
+            // Step 3: 单事务原子落盘归档基线（即使 `closed_total <= 4,096` 且 `evicted_ids` 为空，只要持久层尚无 `archived_instance_ledger_summaries` 基线即落盘封口），
+            //         随后在 `CloudSqlPool` 与 `EmbeddedRedbBackend` 上统一执行 `enforce_hot_history_bounds()` 将内存热成交严格收口至 `pinned_exec_ids ∪ latest 4,096`！
+            self.persist_archived_summaries_if_changed(true);
+            if matches!(
+                store.load_governance_state_json(super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY),
+                Ok(None)
+            ) {
+                let snap = self.round_trip_ledger.export_archived_snapshot();
+                if let Ok(raw) = serde_json::to_string(&snap) {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    if let Err(err) = store.upsert_governance_state_json(
+                        super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY,
+                        now_ms,
+                        &raw,
+                    ) {
+                        tracing::error!(
+                            error = %err,
+                            "Failed to seal initial archived_instance_ledger_summaries baseline during startup hydration"
+                        );
+                    }
+                }
+            }
+            store.enforce_hot_history_bounds();
+        } else {
+            self.persist_archived_summaries_if_changed(true);
+        }
+        let projections = self.project_all_instances();
         {
             let mut guard = self.instances.write();
             for (inst_id, inst) in guard.iter_mut() {
@@ -1526,7 +2035,7 @@ impl RuleAndInstanceEngine {
                 continue;
             };
             let entry = acc_guard.entry(iid.to_string()).or_default();
-            if !entry.seen_execution_ids.insert(exec.execution_id) {
+            if !entry.mark_execution_seen_bounded(exec.execution_id) {
                 continue;
             }
             match exec.status {
@@ -1574,13 +2083,11 @@ impl RuleAndInstanceEngine {
         if updated.is_empty() {
             return 0;
         }
+        let _ = self.flush_dirty_persistence_outbox();
         let mut touched_instances: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for (rep, rt) in &updated {
-            if let Some(ref store) = self.db {
-                let _ = store.insert_execution(rep);
-                let _ = store.upsert_round_trip(rt, None);
-            }
+            self.persist_execution_bundle_or_enqueue(rep, Some(rt.clone()), None);
             if !rt.instance_id.is_empty()
                 && rt.instance_id != arb_ledger::round_trip::UNATTRIBUTED_INSTANCE_ID
             {
@@ -1614,11 +2121,16 @@ impl RuleAndInstanceEngine {
             }
         }
         if leased_ids.is_some() {
-            if let Ok(Some((rt, link))) = self.round_trip_ledger.ingest_execution(exec, None) {
-                if let Some(ref store) = self.db {
-                    let _ = store.upsert_round_trip(&rt, Some(&link));
+            let _ = self.flush_dirty_persistence_outbox();
+            match self.round_trip_ledger.ingest_execution(exec, None) {
+                Ok(Some((rt, link))) => {
+                    self.persist_execution_bundle_or_enqueue(exec, Some(rt), Some(link));
+                }
+                Ok(None) | Err(_) => {
+                    self.persist_execution_bundle_or_enqueue(exec, None, None);
                 }
             }
+            self.persist_archived_summaries_if_changed(true);
             return;
         }
         let mut candidates: Vec<StrategyInstance> = self
@@ -1637,10 +2149,17 @@ impl RuleAndInstanceEngine {
         });
         if let Some(best) = candidates.first() {
             self.record_instance_execution(&best.instance_id, exec, update_pnl_counter);
-        } else if let Ok(Some((rt, link))) = self.round_trip_ledger.ingest_execution(exec, None) {
-            if let Some(ref store) = self.db {
-                let _ = store.upsert_round_trip(&rt, Some(&link));
+        } else {
+            let _ = self.flush_dirty_persistence_outbox();
+            match self.round_trip_ledger.ingest_execution(exec, None) {
+                Ok(Some((rt, link))) => {
+                    self.persist_execution_bundle_or_enqueue(exec, Some(rt), Some(link));
+                }
+                Ok(None) | Err(_) => {
+                    self.persist_execution_bundle_or_enqueue(exec, None, None);
+                }
             }
+            self.persist_archived_summaries_if_changed(true);
         }
     }
 
@@ -1676,7 +2195,7 @@ impl RuleAndInstanceEngine {
         insts
             .into_iter()
             .map(|inst| {
-                let proj = self.round_trip_ledger.project_instance(&inst.instance_id);
+                let proj = self.project_instance(&inst.instance_id);
                 Self::assemble_single_monitor_view(inst, &acc_guard, &proj, registry, fleet)
             })
             .collect()
@@ -1691,7 +2210,7 @@ impl RuleAndInstanceEngine {
     ) -> Option<InstanceLiveMonitorView> {
         let inst = self.instances.read().get(instance_id).cloned()?;
         let acc_guard = self.runtime_acc.read();
-        let proj = self.round_trip_ledger.project_instance(&inst.instance_id);
+        let proj = self.project_instance(&inst.instance_id);
         Some(Self::assemble_single_monitor_view(
             inst, &acc_guard, &proj, registry, fleet,
         ))
@@ -1880,6 +2399,7 @@ mod instance_accounting_tests {
     ) -> crate::types::LegExecutionResult {
         crate::types::LegExecutionResult {
             leg_index,
+            client_order_id: format!("cid-{leg_index}"),
             exchange: ExchangeId::Binance,
             symbol: symbol.to_string(),
             instrument: InstrumentType::Perp,
@@ -1902,6 +2422,7 @@ mod instance_accounting_tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_exec(
         exec_id: Uuid,
         opp_id: Uuid,
@@ -1972,7 +2493,7 @@ mod instance_accounting_tests {
             enabled: true,
             ..StrategyInstance::default()
         };
-        engine.upsert_instance(inst);
+        engine.upsert_instance_cas(inst, None).unwrap();
 
         // 1. 仅 1 笔在途开仓（尚未平仓）=> 胜率必须 Fail-Closed 为 None，不把开仓手续费错算成亏损平仓
         let open_id = Uuid::new_v4();
@@ -2047,7 +2568,7 @@ mod instance_accounting_tests {
             enabled: true,
             ..StrategyInstance::default()
         };
-        engine.upsert_instance(inst);
+        engine.upsert_instance_cas(inst, None).unwrap();
 
         let group_id = Uuid::new_v4();
         let mut entry = mk_exec(
@@ -2120,7 +2641,7 @@ mod instance_accounting_tests {
             enabled: true,
             ..StrategyInstance::default()
         };
-        engine.upsert_instance(inst);
+        engine.upsert_instance_cas(inst, None).unwrap();
 
         let p1 = Uuid::new_v4();
         let p2 = Uuid::new_v4();
@@ -2180,5 +2701,223 @@ mod instance_accounting_tests {
         assert_eq!(v.closed_pnl_usd, dec!(0.0000));
         assert_eq!(v.cumulative_fees_usd, dec!(0.0400));
         assert_eq!(v.fee_pnl_usd, dec!(-0.0400));
+    }
+
+    /// R4 终审对抗回归（第 4 组）：
+    /// 1) 归档事务失败后在第 4,097 笔闭环处冷重启，最老第 1 笔亏损闭环（`-$250.00`）100% 零丢失，且冷启动水合当场单事务原子落盘归档基线并从 DB 裁剪至 4,096 条；
+    /// 2) `rebuild_canonical_ledger_from_history` 在持久层故障时显式返回 `Err(LedgerIngestError::PersistenceFailure)`（零 `let _ =` 吞错），恢复后单事务原子更新闭环表与归档摘要。
+    #[test]
+    fn r4_failed_archive_tx_restart_at_4097_preserves_oldest_losing_round_trip_and_rebuild_propagates_db_error()
+    {
+        let tmp_dir = std::env::temp_dir().join(format!("arb_r4_cp_4097_{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let inst_id = "inst-4097-loss-audit";
+        let base_ts: i64 = 1_780_000_000_000;
+
+        let make_atomic_closed_exec = |idx: usize, pnl_usd: Decimal| -> ExecutionReport {
+            let rt_id = Uuid::new_v4();
+            let (buy_px, sell_px) = (dec!(1000), dec!(1000) + pnl_usd);
+            ExecutionReport {
+                schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+                execution_instance_id: Some(inst_id.to_string()),
+                execution_id: Uuid::new_v4(),
+                opportunity_id: rt_id,
+                round_trip_id: rt_id,
+                execution_role: arb_types::ExecutionRole::Atomic,
+                cost_model_version: None,
+                strategy: StrategyKind::Spatial,
+                summary: format!("rt #{idx}"),
+                status: ExecutionStatus::Filled,
+                notional_usd: dec!(1000),
+                calibrated_ev_usd: Some(pnl_usd),
+                realized_pnl_usd: pnl_usd,
+                total_fees_usd: Decimal::ZERO,
+                leg_results: vec![
+                    arb_types::LegExecutionResult {
+                        leg_index: 0,
+                        client_order_id: format!("cid-b-{idx}"),
+                        account_id: Some("bn-main".into()),
+                        exchange: ExchangeId::Binance,
+                        symbol: "ETH/USDT".into(),
+                        instrument: arb_types::InstrumentType::Perp,
+                        side: arb_types::Side::Buy,
+                        requested_qty: Decimal::ONE,
+                        filled_qty: Decimal::ONE,
+                        avg_fill_price: buy_px,
+                        fee_usd: Decimal::ZERO,
+                        authoritative_fee_usd: Some(Decimal::ZERO),
+                        fee_in_base_qty: Decimal::ZERO,
+                        quote_to_usd_fx: Some(Decimal::ONE),
+                        success: true,
+                        is_rollback: false,
+                        certainty: arb_types::OrderDeliveryCertainty::Confirmed,
+                        exchange_order_id: Some(format!("oid-b-{idx}")),
+                        error: None,
+                        latency_us: 100,
+                        execution_microstructure: None,
+                    },
+                    arb_types::LegExecutionResult {
+                        leg_index: 1,
+                        client_order_id: format!("cid-s-{idx}"),
+                        account_id: Some("okx-main".into()),
+                        exchange: ExchangeId::Okx,
+                        symbol: "ETH/USDT".into(),
+                        instrument: arb_types::InstrumentType::Perp,
+                        side: arb_types::Side::Sell,
+                        requested_qty: Decimal::ONE,
+                        filled_qty: Decimal::ONE,
+                        avg_fill_price: sell_px,
+                        fee_usd: Decimal::ZERO,
+                        authoritative_fee_usd: Some(Decimal::ZERO),
+                        fee_in_base_qty: Decimal::ZERO,
+                        quote_to_usd_fx: Some(Decimal::ONE),
+                        success: true,
+                        is_rollback: false,
+                        certainty: arb_types::OrderDeliveryCertainty::Confirmed,
+                        exchange_order_id: Some(format!("oid-s-{idx}")),
+                        error: None,
+                        latency_us: 100,
+                        execution_microstructure: None,
+                    },
+                ],
+                rollback_results: Vec::new(),
+                total_latency_us: 200,
+                timestamp_ms: base_ts + (idx as i64) * 10,
+                notes: String::new(),
+            }
+        };
+
+        let mut all_execs = Vec::with_capacity(4_097);
+        let shared_store = crate::persistence::RelationalStore::new_in_memory().unwrap();
+        {
+            let engine1 = RuleAndInstanceEngine::new_with_db(Some(shared_store.clone()));
+            engine1
+                .upsert_instance_cas(
+                    StrategyInstance {
+                        instance_id: inst_id.to_string(),
+                        name: "4097 Loss Conservation Audit".to_string(),
+                        archetype: StrategyArchetype::PerpSpatialTaker,
+                        stage: InstanceLifecycleStage::ShadowPaper,
+                        enabled: true,
+                        ..StrategyInstance::default()
+                    },
+                    None,
+                )
+                .unwrap();
+
+            // 第 1 笔为大额亏损闭环 `-$250.00`，第 2..=4096 笔每笔 `+$1.00`（合计 `-$250 + $4,095 = +$3,845.00`）
+            let rt1_loss = make_atomic_closed_exec(1, dec!(-250.00));
+            shared_store.insert_execution(&rt1_loss).unwrap();
+            engine1.record_instance_execution(inst_id, &rt1_loss, false);
+            all_execs.push(rt1_loss);
+
+            for idx in 2..=4_096 {
+                let ex = make_atomic_closed_exec(idx, dec!(1.00));
+                shared_store.insert_execution(&ex).unwrap();
+                engine1.record_instance_execution(inst_id, &ex, false);
+                all_execs.push(ex);
+            }
+            assert_eq!(shared_store.load_round_trips().unwrap().len(), 4_096);
+
+            // 在第 4,097 笔（`+$5.00`）触发滑窗驱逐归档时注入治理写事务失败：
+            // `insert_execution` 与 `upsert_round_trip` 均已写入持久层（存有 4,097 条未裁剪闭环），而 `archive_and_prune_round_trips` 失败退出！
+            shared_store.inject_governance_write_failures(1);
+            let rt_4097 = make_atomic_closed_exec(4_097, dec!(5.00));
+            shared_store.insert_execution(&rt_4097).unwrap();
+            engine1.record_instance_execution(inst_id, &rt_4097, false);
+            all_execs.push(rt_4097);
+
+            assert_eq!(
+                shared_store.load_round_trips().unwrap().len(),
+                4_097,
+                "Failed archive tx must leave all 4,097 round-trips intact in persistence before crash"
+            );
+            assert!(
+                shared_store
+                    .load_governance_state_json(super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY)
+                    .unwrap()
+                    .is_none(),
+                "Archived summary must remain uncommitted when archive tx fails"
+            );
+        }
+
+        // 模拟进程冷重启：基于同一持久层新建全新 `RuleAndInstanceEngine` 实例并执行冷启动 `hydrate_canonical_ledger_batch`
+        {
+            assert_eq!(shared_store.load_round_trips().unwrap().len(), 4_097);
+            let persisted_execs = shared_store.load_hot_executions_for_hydration().unwrap();
+            assert_eq!(persisted_execs.len(), 4_097);
+
+            let engine2 = RuleAndInstanceEngine::new_with_db(Some(shared_store.clone()));
+            engine2.hydrate_canonical_ledger_batch(&persisted_execs, &[], None);
+
+            let inst_after = engine2
+                .list_instances()
+                .into_iter()
+                .find(|i| i.instance_id == inst_id)
+                .unwrap();
+            // 终身总笔数严格为 4,097，总净盈亏严格为 `-$250 + $4,095 + $5 = +$3,850.00`（最老亏损 `-$250` 零丢失！）
+            assert_eq!(inst_after.trades_count, 4_097);
+            assert_eq!(
+                inst_after.realized_pnl_usd,
+                dec!(3850.00),
+                "Cold restart at 4,097th round-trip MUST preserve oldest -$250.00 losing round-trip #1!"
+            );
+            // 且启动水合已当场单事务原子落盘归档基线并将持久层闭环表裁剪回 4,096 条！
+            assert_eq!(
+                shared_store.load_round_trips().unwrap().len(),
+                4_096,
+                "hydrate_canonical_ledger_batch MUST atomically archive & prune evicted round-trips from DB on boot"
+            );
+            let raw_arch = shared_store
+                .load_governance_state_json(super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY)
+                .unwrap()
+                .expect("archived_instance_ledger_summaries persisted on boot");
+            let arch_snap: arb_ledger::ArchivedRoundTripLedgerSnapshot =
+                serde_json::from_str(&raw_arch).unwrap();
+            let summary = arch_snap.summaries.get(inst_id).unwrap();
+            assert_eq!(summary.closed_round_trips_count, 1);
+            assert_eq!(summary.realized_pnl_usd, dec!(-250.00));
+
+            // 验证 `rebuild_canonical_ledger_from_history` 遇持久层故障时显式返回 `PersistenceFailure`（绝不吞错），恢复后单事务成功
+            shared_store.inject_governance_write_failures(1);
+            let err_res = engine2.rebuild_canonical_ledger_from_history(&all_execs, &[], None);
+            assert!(
+                matches!(
+                    err_res,
+                    Err(arb_ledger::LedgerIngestError::PersistenceFailure { .. })
+                ),
+                "rebuild_canonical_ledger_from_history MUST propagate PersistenceFailure, got: {err_res:?}"
+            );
+            let ok_rep = engine2
+                .rebuild_canonical_ledger_from_history(&all_execs, &[], None)
+                .unwrap();
+            assert_eq!(ok_rep.closed_count, 4_097);
+            assert_eq!(shared_store.load_round_trips().unwrap().len(), 4_096);
+
+            // 同时在真实磁盘 `redb` 验证 `replace_all_round_trips` 单写事务原子持久化闭环与归档摘要
+            let disk_store = crate::persistence::RelationalStore::open(Some(&tmp_dir)).unwrap();
+            let rts_sample = engine2.round_trip_ledger().list_round_trips();
+            disk_store
+                .replace_all_round_trips(
+                    base_ts + 99_999,
+                    &rts_sample[..4],
+                    &[],
+                    &[],
+                    &raw_arch,
+                )
+                .unwrap();
+            drop(disk_store);
+            let disk_reopened = crate::persistence::RelationalStore::open(Some(&tmp_dir)).unwrap();
+            assert_eq!(disk_reopened.load_round_trips().unwrap().len(), 4);
+            assert_eq!(
+                disk_reopened
+                    .load_governance_state_json(super::ARCHIVED_LEDGER_SUMMARIES_STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(raw_arch.as_str())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

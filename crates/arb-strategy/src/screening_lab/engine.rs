@@ -24,6 +24,9 @@ const MAX_EQUITY_CURVE_POINTS: usize = 96;
 const MAX_RECENT_TRADES: usize = 80;
 const CURVE_KEEP_TOP_N: usize = 64;
 
+/// 跨资产篮子候选策略最新因果信号评估结果：`(最新已闭合K线时间戳, 摘要说明, 可选(目标做多币对, 目标做空币对))`。
+pub type LatestBasketSignalOutcome = (i64, String, Option<(Option<String>, Option<String>)>);
+
 /// 前向模拟试跑单轮同步上下文（同时提供 `1h`/`4h` 已闭合 K 线与实时价，保障多周期共振与跨币种家族同源执行）。
 pub struct ForwardTrialMarketContext<'a> {
     pub candles_by_key: &'a HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
@@ -144,7 +147,7 @@ impl BacktestMetricsObserver {
             }
         }
         self.prev_bar_equity = cur_eq;
-        if bar_idx % self.sample_step == 0 || bar_idx + 1 == self.total_bars {
+        if bar_idx.is_multiple_of(self.sample_step) || bar_idx + 1 == self.total_bars {
             let bench_eq =
                 (self.initial_capital_usd * bench_close_px / self.first_bench_px).round_dp(4);
             self.curve.push(EquityCurvePoint {
@@ -495,6 +498,73 @@ impl KlineScreeningEngine {
         (res, ledger.clone(), obs.all_closed_trades)
     }
 
+    /// 评估跨资产候选策略（`CrossSectionalPair` / `MultiAssetRotation`）在给定截止时刻前的最新严格因果截面排名摘要与目标多空币对。
+    /// 仅读取 `bar.close_ts_ms <= as_of_close_ts_ms` 且满足周期新鲜度门禁的已收盘 K 线，存在缺棒时严禁越界读取未来 K 线。
+    pub fn evaluate_latest_basket_signal(
+        candidate: &KlineStrategyCandidate,
+        candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
+        as_of_close_ts_ms: i64,
+    ) -> LatestBasketSignalOutcome {
+        let series_vec = collect_basket_series(candidate, candles_by_key);
+        let timeline = build_causal_basket_timeline(&series_vec, Some(as_of_close_ts_ms));
+        let Some(&(_, cur_close_ts)) = timeline.last() else {
+            return (0, "篮子K线样本为空".to_string(), None);
+        };
+        let tf_ms = candidate.timeframe.duration_ms().max(1);
+        match &candidate.params {
+            StrategyParamSpec::CrossSectionalPair { lookback_bars, .. } => {
+                let scored =
+                    rank_basket_momentum_causal(&series_vec, cur_close_ts, *lookback_bars, tf_ms);
+                if scored.len() < 2 {
+                    return (
+                        cur_close_ts,
+                        format!("跨币配对因果预热或新鲜度不足 ({}/2)", scored.len()),
+                        None,
+                    );
+                }
+                let long_sym = series_vec[scored[0].0].0.to_string();
+                let short_sym = series_vec[scored[scored.len() - 1].0].0.to_string();
+                let summary = format!(
+                    "强 {} ({:+.2}%) / 弱 {} ({:+.2}%)",
+                    long_sym.replace("/USDT", ""),
+                    scored[0].1,
+                    short_sym.replace("/USDT", ""),
+                    scored[scored.len() - 1].1
+                );
+                (cur_close_ts, summary, Some((Some(long_sym), Some(short_sym))))
+            }
+            StrategyParamSpec::MultiAssetRotation {
+                lookback_bars,
+                momentum_floor_pct,
+                ..
+            } => {
+                let scored =
+                    rank_basket_momentum_causal(&series_vec, cur_close_ts, *lookback_bars, tf_ms);
+                if scored.is_empty() {
+                    return (
+                        cur_close_ts,
+                        "多币轮动因果预热或新鲜度不足".to_string(),
+                        None,
+                    );
+                }
+                let top_sym = series_vec[scored[0].0].0.to_string();
+                let floor_f = momentum_floor_pct.to_f64().unwrap_or(0.0);
+                let chosen = if scored[0].1 >= floor_f {
+                    Some(top_sym.clone())
+                } else {
+                    None
+                };
+                let summary = format!(
+                    "轮动领涨 {} ({:+.2}%)",
+                    top_sym.replace("/USDT", ""),
+                    scored[0].1
+                );
+                (cur_close_ts, summary, Some((chosen, None)))
+            }
+            _ => (cur_close_ts, String::new(), None),
+        }
+    }
+
     fn evaluate_pair_candidate(
         cand: &KlineStrategyCandidate,
         candles_by_key: &HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>>,
@@ -512,32 +582,47 @@ impl KlineScreeningEngine {
         };
         let mut ledger = init_ledger_from_run_config(cand, cfg);
         let series_vec = collect_basket_series(cand, candles_by_key);
-        let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-        if series_vec.len() < 2 || min_len <= lookback + 2 {
+        let tf_ms = cand.timeframe.duration_ms().max(1);
+        let timeline = build_causal_basket_timeline(&series_vec, None);
+        let Some(&(first_open_ts, first_close_ts)) = timeline.first() else {
+            let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+            return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
+        };
+        let _ = first_open_ts;
+        let min_active_close_ts = first_close_ts.saturating_add(((lookback + 1) as i64) * tf_ms);
+        if series_vec.len() < 2
+            || timeline.len() <= lookback + 2
+            || timeline.last().is_none_or(|&(_, c_ts)| c_ts <= min_active_close_ts)
+        {
             let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
             return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
         }
-        let first_avg = basket_avg_px(&series_vec, 0, true);
-        let mut obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, min_len, first_avg);
+        let first_avg = basket_avg_px_causal(&series_vec, first_close_ts, tf_ms, true);
+        let mut obs =
+            BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, timeline.len(), first_avg);
         let mut f_cursors = vec![0usize; series_vec.len()];
-        ledger.last_funding_accrued_ms = series_vec[0].1[lookback].close_ts_ms;
+        ledger.last_funding_accrued_ms = min_active_close_ts.saturating_sub(tf_ms);
         ledger.bars_processed_count = 0;
 
-        for t in (lookback + 1)..min_len {
-            step_pair_closed_bar(
+        for (step_idx, &(open_ts, close_ts)) in timeline.iter().enumerate() {
+            if close_ts < min_active_close_ts {
+                continue;
+            }
+            step_pair_closed_bar_causal(
                 &mut ledger,
                 &series_vec,
                 funding_by_symbol,
                 &mut f_cursors,
-                t,
+                (step_idx, open_ts, close_ts, tf_ms),
                 lookback,
                 rebalance,
                 side_weight,
                 Some(&mut obs),
             );
         }
+        let last_close_ts = timeline.last().map(|&(_, c)| c).unwrap_or(first_close_ts);
         let oos_bench = if obs.oos_start_bench > Decimal::ZERO {
-            ((basket_avg_px(&series_vec, min_len - 1, false) - obs.oos_start_bench)
+            ((basket_avg_px_causal(&series_vec, last_close_ts, tf_ms, false) - obs.oos_start_bench)
                 / obs.oos_start_bench)
                 * dec!(100)
         } else {
@@ -570,24 +655,37 @@ impl KlineScreeningEngine {
         };
         let mut ledger = init_ledger_from_run_config(cand, cfg);
         let series_vec = collect_basket_series(cand, candles_by_key);
-        let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-        if series_vec.len() < 2 || min_len <= lookback + 2 {
+        let tf_ms = cand.timeframe.duration_ms().max(1);
+        let timeline = build_causal_basket_timeline(&series_vec, None);
+        let Some(&(_, first_close_ts)) = timeline.first() else {
+            let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
+            return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
+        };
+        let min_active_close_ts = first_close_ts.saturating_add(((lookback + 1) as i64) * tf_ms);
+        if series_vec.len() < 2
+            || timeline.len() <= lookback + 2
+            || timeline.last().is_none_or(|&(_, c_ts)| c_ts <= min_active_close_ts)
+        {
             let obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, 0, Decimal::ONE);
             return (finalize_screening_result(cand, &ledger, &obs, Decimal::ZERO, cfg), ledger, Vec::new());
         }
-        let first_avg = basket_avg_px(&series_vec, 0, true);
-        let mut obs = BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, min_len, first_avg);
+        let first_avg = basket_avg_px_causal(&series_vec, first_close_ts, tf_ms, true);
+        let mut obs =
+            BacktestMetricsObserver::new(cfg.initial_capital_usd, split_ts, timeline.len(), first_avg);
         let mut f_cursors = vec![0usize; series_vec.len()];
-        ledger.last_funding_accrued_ms = series_vec[0].1[lookback].close_ts_ms;
+        ledger.last_funding_accrued_ms = min_active_close_ts.saturating_sub(tf_ms);
         ledger.bars_processed_count = 0;
 
-        for t in (lookback + 1)..min_len {
-            step_rotation_closed_bar(
+        for (step_idx, &(open_ts, close_ts)) in timeline.iter().enumerate() {
+            if close_ts < min_active_close_ts {
+                continue;
+            }
+            step_rotation_closed_bar_causal(
                 &mut ledger,
                 &series_vec,
                 funding_by_symbol,
                 &mut f_cursors,
-                t,
+                (step_idx, open_ts, close_ts, tf_ms),
                 lookback,
                 rebalance,
                 floor_pct,
@@ -595,8 +693,9 @@ impl KlineScreeningEngine {
                 Some(&mut obs),
             );
         }
+        let last_close_ts = timeline.last().map(|&(_, c)| c).unwrap_or(first_close_ts);
         let oos_bench = if obs.oos_start_bench > Decimal::ZERO {
-            ((basket_avg_px(&series_vec, min_len - 1, false) - obs.oos_start_bench)
+            ((basket_avg_px_causal(&series_vec, last_close_ts, tf_ms, false) - obs.oos_start_bench)
                 / obs.oos_start_bench)
                 * dec!(100)
         } else {
@@ -674,7 +773,7 @@ fn enforce_trial_drawdown_circuit_breaker(
     ledger: &mut KlineTrialLedgerState,
     close_px_map: &HashMap<String, Decimal>,
     ts_ms: i64,
-    mut obs: Option<&mut BacktestMetricsObserver>,
+    obs: Option<&mut BacktestMetricsObserver>,
 ) -> bool {
     if !ledger.enabled
         || ledger.circuit_broken
@@ -686,7 +785,7 @@ fn enforce_trial_drawdown_circuit_breaker(
         "回撤达 {:.2}% >= {:.2}% 自动强平并熔断",
         ledger.current_drawdown_pct, ledger.max_drawdown_circuit_breaker_pct
     );
-    force_flatten_trial_with_sink(ledger, close_px_map, ts_ms, &reason, obs.as_deref_mut());
+    force_flatten_trial_with_sink(ledger, close_px_map, ts_ms, &reason, obs);
     ledger.pending_exit = false;
     ledger.pending_entry = None;
     ledger.pending_pair_rebalance = None;
@@ -806,38 +905,34 @@ fn step_single_closed_bar(
     }
 }
 
+/// 按严格因果 `close_ts_ms` 时间戳（而非裸数组下标 `t`）推进跨币配对单根闭合 K 线状态转移，彻底阻断多币缺棒时的未来 K 线前视偏差。
 #[allow(clippy::too_many_arguments)]
-fn step_pair_closed_bar(
+fn step_pair_closed_bar_causal(
     ledger: &mut KlineTrialLedgerState,
     series_vec: &[(&str, &[OhlcvCandle])],
     funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
     f_cursors: &mut [usize],
-    t: usize,
+    bar_clock: (usize, i64, i64, i64),
     lookback: usize,
     rebalance: usize,
     side_weight: Decimal,
     mut obs: Option<&mut BacktestMetricsObserver>,
 ) {
-    let open_ts = series_vec[0].1[t].open_ts_ms;
-    let close_ts = series_vec[0].1[t].close_ts_ms;
-    let mut open_px_map = HashMap::with_capacity(series_vec.len());
-    let mut close_px_map = HashMap::with_capacity(series_vec.len());
-    for (sym, bars) in series_vec {
-        open_px_map.insert((*sym).to_string(), bars[t].open);
-        close_px_map.insert((*sym).to_string(), bars[t].close);
-    }
+    let (step_idx, open_ts, close_ts, tf_ms) = bar_clock;
+    let (exact_open_map, causal_flatten_open_map, causal_close_map) =
+        collect_causal_basket_prices(series_vec, close_ts, tf_ms);
     if let Some(o) = obs.as_deref_mut() {
-        let bench_open = basket_avg_px(series_vec, t, true);
-        o.on_bar_open(ledger, close_ts, &open_px_map, bench_open);
+        let bench_open = basket_avg_px_causal(series_vec, close_ts, tf_ms, true);
+        o.on_bar_open(ledger, close_ts, &causal_flatten_open_map, bench_open);
     }
 
     if ledger.enabled && !ledger.circuit_broken {
         let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
-        // 1. t 开盘执行挂起的配对强弱调仓（平旧双腿 + 开新双腿）
+        // 1. 当前 Bar 开盘执行挂起的配对强弱调仓（仅当新双腿均存在当前时刻精确已收盘 Bar 时建新仓，绝不借用未来 Bar 开盘价）
         if let Some((long_sym, short_sym)) = ledger.pending_pair_rebalance.take() {
             force_flatten_trial_with_sink(
                 ledger,
-                &open_px_map,
+                &causal_flatten_open_map,
                 open_ts,
                 "定期强弱调仓",
                 obs.as_deref_mut(),
@@ -846,9 +941,11 @@ fn step_pair_closed_bar(
             if !ledger.pause_new_orders
                 && leg_notional >= ledger.min_notional_usd
                 && long_sym != short_sym
+                && exact_open_map.contains_key(&long_sym)
+                && exact_open_map.contains_key(&short_sym)
             {
                 for (sym, dir) in [(&long_sym, 1i8), (&short_sym, -1i8)] {
-                    if let Some(&open_px) = open_px_map.get(sym) {
+                    if let Some(&open_px) = exact_open_map.get(sym) {
                         let px = adverse_fill_px(open_px, dir, slip_frac);
                         let mut dec = BarSignalDecision::flat(String::new());
                         dec.entry_dir = dir;
@@ -858,27 +955,37 @@ fn step_pair_closed_bar(
                 }
             }
         }
-        // 2. 结算 (open_ts, close_ts] 内各持仓腿资金费率（按 bar.close 计价，8 位小数）
-        accrue_basket_funding(ledger, series_vec, funding_by_symbol, f_cursors, t, close_ts);
-        // 3. 收盘价计算调仓周期排名并挂起至 t+1 开盘执行
-        let scored = rank_basket_momentum(series_vec, t, lookback);
-        ledger.latest_indicator_summary = format!(
-            "强 {} ({:+.2}%) / 弱 {} ({:+.2}%)",
-            series_vec[scored[0].0].0.replace("/USDT", ""),
-            scored[0].1,
-            series_vec[scored[scored.len() - 1].0].0.replace("/USDT", ""),
-            scored[scored.len() - 1].1
+        // 2. 结算 (open_ts, close_ts] 内各持仓腿资金费率（严格读取 close_ts_ms <= close_ts 的因果收盘价）
+        accrue_basket_funding_causal(
+            ledger,
+            series_vec,
+            funding_by_symbol,
+            f_cursors,
+            open_ts,
+            close_ts,
+            tf_ms,
         );
-        let seq = ledger.bars_processed_count;
-        if seq % rebalance == 0 {
-            ledger.pending_pair_rebalance = Some((
-                series_vec[scored[0].0].0.to_string(),
-                series_vec[scored[scored.len() - 1].0].0.to_string(),
-            ));
+        // 3. 收盘价计算严格因果调仓周期排名并挂起至下一根 Bar 开盘执行
+        let scored = rank_basket_momentum_causal(series_vec, close_ts, lookback, tf_ms);
+        if scored.len() >= 2 {
+            ledger.latest_indicator_summary = format!(
+                "强 {} ({:+.2}%) / 弱 {} ({:+.2}%)",
+                series_vec[scored[0].0].0.replace("/USDT", ""),
+                scored[0].1,
+                series_vec[scored[scored.len() - 1].0].0.replace("/USDT", ""),
+                scored[scored.len() - 1].1
+            );
+            let seq = ledger.bars_processed_count;
+            if seq.is_multiple_of(rebalance) {
+                ledger.pending_pair_rebalance = Some((
+                    series_vec[scored[0].0].0.to_string(),
+                    series_vec[scored[scored.len() - 1].0].0.to_string(),
+                ));
+            }
         }
         // 4. 收盘价 MTM 与回撤硬熔断
         for pos in &mut ledger.positions {
-            if let Some(&px) = close_px_map.get(&pos.symbol) {
+            if let Some(&px) = causal_close_map.get(&pos.symbol) {
                 pos.last_price = px;
                 pos.unrealized_pnl_usd =
                     ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction))
@@ -886,58 +993,59 @@ fn step_pair_closed_bar(
             }
         }
         ledger.recompute_equity_and_drawdown();
-        enforce_trial_drawdown_circuit_breaker(ledger, &close_px_map, close_ts, obs.as_deref_mut());
+        enforce_trial_drawdown_circuit_breaker(
+            ledger,
+            &causal_close_map,
+            close_ts,
+            obs.as_deref_mut(),
+        );
     }
 
     ledger.last_evaluated_bar_close_ms = close_ts;
     ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
     if let Some(o) = obs {
-        let bench_close = basket_avg_px(series_vec, t, false);
-        o.on_bar_close(ledger, t, close_ts, bench_close);
+        let bench_close = basket_avg_px_causal(series_vec, close_ts, tf_ms, false);
+        o.on_bar_close(ledger, step_idx, close_ts, bench_close);
     }
 }
 
+/// 按严格因果 `close_ts_ms` 时间戳推进多币种动态轮动单根闭合 K 线状态转移，缺棒时绝不越界读取未来 K 线。
 #[allow(clippy::too_many_arguments)]
-fn step_rotation_closed_bar(
+fn step_rotation_closed_bar_causal(
     ledger: &mut KlineTrialLedgerState,
     series_vec: &[(&str, &[OhlcvCandle])],
     funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
     f_cursors: &mut [usize],
-    t: usize,
+    bar_clock: (usize, i64, i64, i64),
     lookback: usize,
     rebalance: usize,
     floor_pct: f64,
     alloc_w: Decimal,
     mut obs: Option<&mut BacktestMetricsObserver>,
 ) {
-    let open_ts = series_vec[0].1[t].open_ts_ms;
-    let close_ts = series_vec[0].1[t].close_ts_ms;
-    let mut open_px_map = HashMap::with_capacity(series_vec.len());
-    let mut close_px_map = HashMap::with_capacity(series_vec.len());
-    for (sym, bars) in series_vec {
-        open_px_map.insert((*sym).to_string(), bars[t].open);
-        close_px_map.insert((*sym).to_string(), bars[t].close);
-    }
+    let (step_idx, open_ts, close_ts, tf_ms) = bar_clock;
+    let (exact_open_map, causal_flatten_open_map, causal_close_map) =
+        collect_causal_basket_prices(series_vec, close_ts, tf_ms);
     if let Some(o) = obs.as_deref_mut() {
-        let bench_open = basket_avg_px(series_vec, t, true);
-        o.on_bar_open(ledger, close_ts, &open_px_map, bench_open);
+        let bench_open = basket_avg_px_causal(series_vec, close_ts, tf_ms, true);
+        o.on_bar_open(ledger, close_ts, &causal_flatten_open_map, bench_open);
     }
 
     if ledger.enabled && !ledger.circuit_broken {
         let slip_frac = ledger.slippage_bps / BPS_DIVISOR;
-        // 1. t 开盘执行挂起的多币种轮动目标
+        // 1. 当前 Bar 开盘执行挂起的多币种轮动目标
         if let Some(pending_target) = ledger.pending_rotation_target.take() {
             if ledger.positions.first().map(|p| &p.symbol) != pending_target.as_ref() {
                 force_flatten_trial_with_sink(
                     ledger,
-                    &open_px_map,
+                    &causal_flatten_open_map,
                     open_ts,
                     "多币种动态轮动调仓",
                     obs.as_deref_mut(),
                 );
                 if !ledger.pause_new_orders {
                     if let Some(sym) = pending_target {
-                        if let Some(&open_px) = open_px_map.get(&sym) {
+                        if let Some(&open_px) = exact_open_map.get(&sym) {
                             let px = adverse_fill_px(open_px, 1, slip_frac);
                             let mut dec = BarSignalDecision::flat(String::new());
                             dec.entry_dir = 1;
@@ -948,25 +1056,35 @@ fn step_rotation_closed_bar(
                 }
             }
         }
-        // 2. 结算资金费率（按 bar.close 计价，8 位小数）
-        accrue_basket_funding(ledger, series_vec, funding_by_symbol, f_cursors, t, close_ts);
-        // 3. 收盘价计算轮动领涨标的并挂起至 t+1 开盘执行
-        let scored = rank_basket_momentum(series_vec, t, lookback);
-        let top_sym = series_vec[scored[0].0].0;
-        ledger.latest_indicator_summary =
-            format!("轮动领涨 {} ({:+.2}%)", top_sym.replace("/USDT", ""), scored[0].1);
-        let seq = ledger.bars_processed_count;
-        if seq % rebalance == 0 {
-            let target_sym = if scored[0].1 >= floor_pct {
-                Some(top_sym.to_string())
-            } else {
-                None
-            };
-            ledger.pending_rotation_target = Some(target_sym);
+        // 2. 结算资金费率（严格使用因果已收盘 Bar）
+        accrue_basket_funding_causal(
+            ledger,
+            series_vec,
+            funding_by_symbol,
+            f_cursors,
+            open_ts,
+            close_ts,
+            tf_ms,
+        );
+        // 3. 收盘价计算严格因果轮动领涨标的并挂起至下一根 Bar 开盘执行
+        let scored = rank_basket_momentum_causal(series_vec, close_ts, lookback, tf_ms);
+        if !scored.is_empty() {
+            let top_sym = series_vec[scored[0].0].0;
+            ledger.latest_indicator_summary =
+                format!("轮动领涨 {} ({:+.2}%)", top_sym.replace("/USDT", ""), scored[0].1);
+            let seq = ledger.bars_processed_count;
+            if seq.is_multiple_of(rebalance) {
+                let target_sym = if scored[0].1 >= floor_pct {
+                    Some(top_sym.to_string())
+                } else {
+                    None
+                };
+                ledger.pending_rotation_target = Some(target_sym);
+            }
         }
         // 4. 收盘价 MTM 与回撤硬熔断
         for pos in &mut ledger.positions {
-            if let Some(&px) = close_px_map.get(&pos.symbol) {
+            if let Some(&px) = causal_close_map.get(&pos.symbol) {
                 pos.last_price = px;
                 pos.unrealized_pnl_usd =
                     ((px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction))
@@ -974,24 +1092,30 @@ fn step_rotation_closed_bar(
             }
         }
         ledger.recompute_equity_and_drawdown();
-        enforce_trial_drawdown_circuit_breaker(ledger, &close_px_map, close_ts, obs.as_deref_mut());
+        enforce_trial_drawdown_circuit_breaker(
+            ledger,
+            &causal_close_map,
+            close_ts,
+            obs.as_deref_mut(),
+        );
     }
 
     ledger.last_evaluated_bar_close_ms = close_ts;
     ledger.bars_processed_count = ledger.bars_processed_count.saturating_add(1);
     if let Some(o) = obs {
-        let bench_close = basket_avg_px(series_vec, t, false);
-        o.on_bar_close(ledger, t, close_ts, bench_close);
+        let bench_close = basket_avg_px_causal(series_vec, close_ts, tf_ms, false);
+        o.on_bar_close(ledger, step_idx, close_ts, bench_close);
     }
 }
 
-fn accrue_basket_funding(
+fn accrue_basket_funding_causal(
     ledger: &mut KlineTrialLedgerState,
     series_vec: &[(&str, &[OhlcvCandle])],
     funding_by_symbol: &HashMap<String, Vec<HourlyFundingSample>>,
     f_cursors: &mut [usize],
-    t: usize,
+    frame_open_ts: i64,
     close_ts: i64,
+    tf_ms: i64,
 ) {
     for (i, (sym, bars)) in series_vec.iter().enumerate() {
         let Some(pos) = ledger.positions.iter().find(|p| p.symbol == *sym) else {
@@ -999,14 +1123,16 @@ fn accrue_basket_funding(
         };
         let qty = pos.quantity;
         let dir = Decimal::from(pos.direction);
+        let mark_close = causal_latest_bar_at(bars, close_ts, tf_ms * 2)
+            .map(|b| b.close)
+            .unwrap_or(pos.last_price);
         let Some(f_list) = funding_by_symbol.get(*sym) else {
             continue;
         };
         while f_cursors[i] < f_list.len() && f_list[f_cursors[i]].timestamp_ms <= close_ts {
             let s = &f_list[f_cursors[i]];
-            if s.timestamp_ms > bars[t].open_ts_ms && s.timestamp_ms > ledger.last_funding_accrued_ms
-            {
-                let cf = -(qty * bars[t].close * s.hourly_rate * dir);
+            if s.timestamp_ms > frame_open_ts && s.timestamp_ms > ledger.last_funding_accrued_ms {
+                let cf = -(qty * mark_close * s.hourly_rate * dir);
                 ledger.funding_net_usd += cf.round_dp(8);
             }
             f_cursors[i] += 1;
@@ -1026,43 +1152,46 @@ fn step_pair_forward_trial(ledger: &mut KlineTrialLedgerState, ctx: &ForwardTria
     };
     let symbols = ledger.symbols.clone();
     let series_vec = collect_basket_series_by_symbols(&symbols, ledger.timeframe, ctx.candles_by_key);
-    let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-    if series_vec.len() < 2 || min_len == 0 {
+    let tf_ms = ledger.timeframe.duration_ms().max(1);
+    let timeline = build_causal_basket_timeline(&series_vec, Some(ctx.now_ms));
+    let Some(&(_, first_close_ts)) = timeline.first() else {
+        return;
+    };
+    if series_vec.len() < 2 {
         return;
     }
     ledger.last_synced_at_ms = ctx.now_ms;
-    if min_len <= lookback + 1 {
-        let last_ts = series_vec[0].1[min_len - 1].close_ts_ms;
-        ledger.last_evaluated_bar_close_ms = last_ts;
-        ledger.last_funding_accrued_ms = last_ts;
-        ledger.latest_indicator_summary = format!("回看 {lookback}h 数据预热中 ({min_len}/{})", lookback + 2);
+    let min_active_close_ts = first_close_ts.saturating_add(((lookback + 1) as i64) * tf_ms);
+    let latest_close_ts = timeline.last().map(|&(_, c)| c).unwrap_or(first_close_ts);
+    if timeline.len() <= lookback + 1 || latest_close_ts < min_active_close_ts {
+        ledger.last_evaluated_bar_close_ms = latest_close_ts;
+        ledger.last_funding_accrued_ms = latest_close_ts;
+        ledger.latest_indicator_summary =
+            format!("回看 {lookback}h 数据预热中 ({}/{})", timeline.len(), lookback + 2);
         return;
     }
     let prev_eval_ts = ledger.last_evaluated_bar_close_ms;
-    let latest_close_ts = series_vec[0].1[min_len - 1].close_ts_ms;
     if prev_eval_ts > 0 && latest_close_ts <= prev_eval_ts {
         return;
     }
-    let start_t = if prev_eval_ts == 0 {
+    let start_close_ts = if prev_eval_ts == 0 {
         // 实盘/模拟盘在历史样本已完整时新部署，仅锚定最新闭合 bar 不回填历史。
-        let last_t = min_len - 1;
-        ledger.last_funding_accrued_ms = series_vec[0].1[last_t.saturating_sub(1)].close_ts_ms;
-        last_t
+        ledger.last_funding_accrued_ms = latest_close_ts.saturating_sub(tf_ms);
+        latest_close_ts
     } else {
-        lookback + 1
+        min_active_close_ts
     };
     let mut f_cursors = vec![0usize; series_vec.len()];
-    for t in start_t..min_len {
-        let ts = series_vec[0].1[t].close_ts_ms;
-        if prev_eval_ts > 0 && ts <= prev_eval_ts {
+    for (step_idx, &(open_ts, close_ts)) in timeline.iter().enumerate() {
+        if close_ts < start_close_ts || (prev_eval_ts > 0 && close_ts <= prev_eval_ts) {
             continue;
         }
-        step_pair_closed_bar(
+        step_pair_closed_bar_causal(
             ledger,
             &series_vec,
             ctx.funding_by_symbol,
             &mut f_cursors,
-            t,
+            (step_idx, open_ts, close_ts, tf_ms),
             lookback,
             rebalance,
             side_weight,
@@ -1091,42 +1220,45 @@ fn step_rotation_forward_trial(
     };
     let symbols = ledger.symbols.clone();
     let series_vec = collect_basket_series_by_symbols(&symbols, ledger.timeframe, ctx.candles_by_key);
-    let min_len = series_vec.iter().map(|(_, b)| b.len()).min().unwrap_or(0);
-    if series_vec.len() < 2 || min_len == 0 {
+    let tf_ms = ledger.timeframe.duration_ms().max(1);
+    let timeline = build_causal_basket_timeline(&series_vec, Some(ctx.now_ms));
+    let Some(&(_, first_close_ts)) = timeline.first() else {
+        return;
+    };
+    if series_vec.len() < 2 {
         return;
     }
     ledger.last_synced_at_ms = ctx.now_ms;
-    if min_len <= lookback + 1 {
-        let last_ts = series_vec[0].1[min_len - 1].close_ts_ms;
-        ledger.last_evaluated_bar_close_ms = last_ts;
-        ledger.last_funding_accrued_ms = last_ts;
-        ledger.latest_indicator_summary = format!("回看 {lookback}h 数据预热中 ({min_len}/{})", lookback + 2);
+    let min_active_close_ts = first_close_ts.saturating_add(((lookback + 1) as i64) * tf_ms);
+    let latest_close_ts = timeline.last().map(|&(_, c)| c).unwrap_or(first_close_ts);
+    if timeline.len() <= lookback + 1 || latest_close_ts < min_active_close_ts {
+        ledger.last_evaluated_bar_close_ms = latest_close_ts;
+        ledger.last_funding_accrued_ms = latest_close_ts;
+        ledger.latest_indicator_summary =
+            format!("回看 {lookback}h 数据预热中 ({}/{})", timeline.len(), lookback + 2);
         return;
     }
     let prev_eval_ts = ledger.last_evaluated_bar_close_ms;
-    let latest_close_ts = series_vec[0].1[min_len - 1].close_ts_ms;
     if prev_eval_ts > 0 && latest_close_ts <= prev_eval_ts {
         return;
     }
-    let start_t = if prev_eval_ts == 0 {
-        let last_t = min_len - 1;
-        ledger.last_funding_accrued_ms = series_vec[0].1[last_t.saturating_sub(1)].close_ts_ms;
-        last_t
+    let start_close_ts = if prev_eval_ts == 0 {
+        ledger.last_funding_accrued_ms = latest_close_ts.saturating_sub(tf_ms);
+        latest_close_ts
     } else {
-        lookback + 1
+        min_active_close_ts
     };
     let mut f_cursors = vec![0usize; series_vec.len()];
-    for t in start_t..min_len {
-        let ts = series_vec[0].1[t].close_ts_ms;
-        if prev_eval_ts > 0 && ts <= prev_eval_ts {
+    for (step_idx, &(open_ts, close_ts)) in timeline.iter().enumerate() {
+        if close_ts < start_close_ts || (prev_eval_ts > 0 && close_ts <= prev_eval_ts) {
             continue;
         }
-        step_rotation_closed_bar(
+        step_rotation_closed_bar_causal(
             ledger,
             &series_vec,
             ctx.funding_by_symbol,
             &mut f_cursors,
-            t,
+            (step_idx, open_ts, close_ts, tf_ms),
             lookback,
             rebalance,
             floor_pct,
@@ -1157,29 +1289,117 @@ fn collect_basket_series_by_symbols<'a>(
     out
 }
 
-fn basket_avg_px(series_vec: &[(&str, &[OhlcvCandle])], t: usize, use_open: bool) -> Decimal {
-    if series_vec.is_empty() {
-        return Decimal::ONE;
+/// 合并多币种已收盘 K 线序列的因果时间轴 `(open_ts_ms, close_ts_ms)`（按 `close_ts_ms` 严格升序去重，可选按 `max_close_ts_ms` 物理截断）。
+fn build_causal_basket_timeline(
+    series_vec: &[(&str, &[OhlcvCandle])],
+    max_close_ts_ms: Option<i64>,
+) -> Vec<(i64, i64)> {
+    let mut timeline: Vec<(i64, i64)> = Vec::new();
+    for (_, bars) in series_vec {
+        let cut = match max_close_ts_ms {
+            Some(limit) => bars.partition_point(|b| b.close_ts_ms <= limit),
+            None => bars.len(),
+        };
+        for bar in &bars[..cut] {
+            timeline.push((bar.open_ts_ms, bar.close_ts_ms));
+        }
     }
-    let sum: Decimal = series_vec
-        .iter()
-        .map(|(_, b)| if use_open { b[t].open } else { b[t].close })
-        .sum();
-    sum / Decimal::from(series_vec.len() as u64)
+    timeline.sort_unstable_by_key(|&(_, c)| c);
+    timeline.dedup_by_key(|pair| pair.1);
+    timeline
 }
 
-fn rank_basket_momentum(
+/// 二分检索 `bar.close_ts_ms == target_close_ts` 的精确同刻已收盘 K 线（缺棒时返回 `None`，绝不顺延至未来 K 线）。
+fn causal_exact_bar_at(bars: &[OhlcvCandle], target_close_ts: i64) -> Option<&OhlcvCandle> {
+    let cut = bars.partition_point(|b| b.close_ts_ms <= target_close_ts);
+    let cand = bars.get(cut.checked_sub(1)?)?;
+    (cand.close_ts_ms == target_close_ts).then_some(cand)
+}
+
+/// 二分检索 `bar.close_ts_ms <= cur_close_ts` 且年龄不超过 `max_staleness_ms` 的最新因果已收盘 K 线。
+fn causal_latest_bar_at(
+    bars: &[OhlcvCandle],
+    cur_close_ts: i64,
+    max_staleness_ms: i64,
+) -> Option<&OhlcvCandle> {
+    let cut = bars.partition_point(|b| b.close_ts_ms <= cur_close_ts);
+    let cand = bars.get(cut.checked_sub(1)?)?;
+    (cur_close_ts.saturating_sub(cand.close_ts_ms) <= max_staleness_ms).then_some(cand)
+}
+
+/// 提取当前闭合时刻各币种的因果价格视图：`(精确同刻开盘价表, 含新鲜回退的平仓参考开盘价表, 因果收盘估值表)`。
+fn collect_causal_basket_prices(
     series_vec: &[(&str, &[OhlcvCandle])],
-    t: usize,
+    cur_close_ts: i64,
+    tf_ms: i64,
+) -> (
+    HashMap<String, Decimal>,
+    HashMap<String, Decimal>,
+    HashMap<String, Decimal>,
+) {
+    let mut exact_open = HashMap::with_capacity(series_vec.len());
+    let mut flatten_open = HashMap::with_capacity(series_vec.len());
+    let mut causal_close = HashMap::with_capacity(series_vec.len());
+    for (sym, bars) in series_vec {
+        if let Some(exact) = causal_exact_bar_at(bars, cur_close_ts) {
+            exact_open.insert((*sym).to_string(), exact.open);
+            flatten_open.insert((*sym).to_string(), exact.open);
+            causal_close.insert((*sym).to_string(), exact.close);
+        } else if let Some(prev) = causal_latest_bar_at(bars, cur_close_ts, tf_ms * 2) {
+            flatten_open.insert((*sym).to_string(), prev.close);
+            causal_close.insert((*sym).to_string(), prev.close);
+        }
+    }
+    (exact_open, flatten_open, causal_close)
+}
+
+fn basket_avg_px_causal(
+    series_vec: &[(&str, &[OhlcvCandle])],
+    cur_close_ts: i64,
+    tf_ms: i64,
+    use_open: bool,
+) -> Decimal {
+    let mut sum = Decimal::ZERO;
+    let mut count = 0u64;
+    for (_, bars) in series_vec {
+        if let Some(exact) = causal_exact_bar_at(bars, cur_close_ts) {
+            sum += if use_open { exact.open } else { exact.close };
+            count += 1;
+        } else if let Some(prev) = causal_latest_bar_at(bars, cur_close_ts, tf_ms * 2) {
+            sum += prev.close;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        Decimal::ONE
+    } else {
+        sum / Decimal::from(count)
+    }
+}
+
+/// 严格按 `close_ts_ms <= cur_close_ts` 时间戳对齐计算篮子各资产回看动量排名：
+/// 1. 当前最新 K 线必须满足 `cur_close_ts - b_now.close_ts_ms <= tf_ms`（新鲜度门禁）；
+/// 2. 历史锚点 K 线必须满足 `b_prev.close_ts_ms <= cur_close_ts - lookback * tf_ms` 且滞后不超过 `2 * tf_ms`；
+/// 3. 缺棒或历史不足的币种直接跳过，绝对禁止按裸数组下标 `b[t]` 读取未来 K 线。
+fn rank_basket_momentum_causal(
+    series_vec: &[(&str, &[OhlcvCandle])],
+    cur_close_ts: i64,
     lookback: usize,
+    tf_ms: i64,
 ) -> Vec<(usize, f64)> {
+    let anchor_target_ts = cur_close_ts.saturating_sub((lookback.max(1) as i64) * tf_ms);
     let mut scored: Vec<(usize, f64)> = series_vec
         .iter()
         .enumerate()
-        .map(|(idx, (_, b))| {
-            let p0 = b[t - lookback].close.to_f64().unwrap_or(1.0).max(1e-9);
-            let p1 = b[t].close.to_f64().unwrap_or(p0);
-            (idx, (p1 - p0) / p0 * 100.0)
+        .filter_map(|(idx, (_, bars))| {
+            let cur_bar = causal_latest_bar_at(bars, cur_close_ts, tf_ms)?;
+            let prev_bar = causal_latest_bar_at(bars, anchor_target_ts, tf_ms * 2)?;
+            if prev_bar.close_ts_ms >= cur_bar.close_ts_ms {
+                return None;
+            }
+            let p0 = prev_bar.close.to_f64()?.max(1e-9);
+            let p1 = cur_bar.close.to_f64()?;
+            Some((idx, (p1 - p0) / p0 * 100.0))
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1396,8 +1616,10 @@ fn resolve_trial_intrabar_on_closed_bar(
                     pos.quantity = new_qty;
                     pos.notional_usd = (new_qty * pos.entry_price).round_dp(4);
                     pos.ladder_filled_rungs = pos.ladder_filled_rungs.saturating_add(1);
-                    ledger.fees_paid_usd +=
+                    let rung_fee =
                         (rung_px * rung_qty * ledger.maker_fee_bps / BPS_DIVISOR).round_dp(8);
+                    pos.entry_fee_usd += rung_fee;
+                    ledger.fees_paid_usd += rung_fee;
                 } else {
                     remaining.push((rung_px, rung_qty));
                 }
@@ -1465,7 +1687,8 @@ fn open_trial_virtual_position(
     };
     let first_notional = total_notional / Decimal::from(rungs);
     let qty = first_notional / exec_px;
-    ledger.fees_paid_usd += (first_notional * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(8);
+    let first_entry_fee = (first_notional * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(8);
+    ledger.fees_paid_usd += first_entry_fee;
     let mut ladder_pending = Vec::new();
     if rungs > 1 && decision.atr_val > Decimal::ZERO {
         for i in 1..rungs {
@@ -1495,6 +1718,7 @@ fn open_trial_virtual_position(
         opened_bar_close_ms: bar_close_ms,
         ladder_filled_rungs: 1,
         ladder_pending,
+        entry_fee_usd: first_entry_fee,
         unrealized_pnl_usd: Decimal::ZERO,
     });
 }
@@ -1531,9 +1755,12 @@ fn record_closed_trial_trade_with_sink(
     reason: &str,
     obs: Option<&mut BacktestMetricsObserver>,
 ) {
+    // `pos.entry_price` 与 `exit_px` 已由 `adverse_fill_px` 同时扣除开平仓双边不利滑点；
+    // 单笔 `fee_usd` 与 `net_pnl_usd` 同步合并扣除开仓（含阶梯补仓）手续费与平仓手续费，确保逐笔 `net_pnl_usd` 之和与账本净利严格守恒。
     let gross = (exit_px - pos.entry_price) * pos.quantity * Decimal::from(pos.direction);
     let exit_fee = (exit_px * pos.quantity * ledger.taker_fee_bps / BPS_DIVISOR).round_dp(8);
-    let net = gross - exit_fee;
+    let total_trade_fee = pos.entry_fee_usd + exit_fee;
+    let net = gross - total_trade_fee;
     ledger.realized_pnl_usd += gross;
     ledger.fees_paid_usd += exit_fee;
     ledger.trades_count += 1;
@@ -1549,7 +1776,7 @@ fn record_closed_trial_trade_with_sink(
         quantity: pos.quantity,
         notional_usd: pos.notional_usd,
         gross_pnl_usd: gross,
-        fee_usd: exit_fee,
+        fee_usd: total_trade_fee,
         net_pnl_usd: net,
         opened_at_ms: pos.opened_at_ms,
         closed_at_ms: now_ms,

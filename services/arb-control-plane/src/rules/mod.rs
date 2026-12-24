@@ -25,6 +25,27 @@ use crate::types::{split_symbol, ExchangeId, InstrumentType};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// K 线实盘准入封条校验失败时的双语诊断（(中文错误, 英文错误), (中文修复建议, 英文修复建议)）。
+pub type BilingualSealRejection = ((String, String), (String, String));
+
+/// 受控原始 L2 数据集分片扫描摘要五元组（分片摘要表、聚合根哈希、总行数、规范目录路径、首末链式 HMAC）。
+type ScannedDatasetShards = (
+    Vec<arb_types::DatasetShardDigest>,
+    String,
+    u64,
+    PathBuf,
+    Option<(String, String)>,
+);
+
+/// 受控原始 L2 数据集流式读取溯源摘要五元组（数据保真度、分片摘要表、聚合根哈希、总行数、末帧链式 HMAC）。
+type StreamedDatasetProvenance = (
+    arb_types::DataFidelity,
+    Vec<arb_types::DatasetShardDigest>,
+    String,
+    u64,
+    Option<String>,
+);
+
 const REPORT_SEAL_KEY_STATE_KEY: &str = "validation_report_seal_key_enc";
 const MAX_VALIDATION_FOLDS: usize = 12;
 const MAX_VALIDATION_DATASET_BYTES: u64 = 1024 * 1024 * 1024;
@@ -458,21 +479,103 @@ fn exchange_anchor_rank(ex: ExchangeId) -> u8 {
 }
 
 
+/// K 线策略升级实盘（`CanaryLive` / `ProductionLive`）所要求的最低真实样本外（OOS）或前向试跑已平仓交易笔数硬门槛（严禁凭 4 笔种子占位模拟交易签发封条）。
+pub const MIN_KLINE_LIVE_PROMOTION_TRADES: u32 = 12;
+
+/// 将内存只读 `InstrumentCatalog` 适配为零 I/O `MarketSpecProvider`，确保回测实验室、验证封条评估与控制面机会扫描同源共享交易对精度规格。
+#[derive(Clone)]
+pub struct CatalogMarketSpecProvider(pub crate::catalog::InstrumentCatalog);
+
+impl arb_strategy::MarketSpecProvider for CatalogMarketSpecProvider {
+    fn market_spec(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Option<arb_strategy::StrategyMarketSpec> {
+        let spec = self.0.get(exchange, symbol, instrument)?;
+        Some(arb_strategy::StrategyMarketSpec {
+            price_tick: spec.price_tick,
+            qty_step: spec.qty_step,
+            min_qty: spec.min_qty,
+            min_notional_usd: spec.min_notional_usd,
+            contract_multiplier: spec.contract_multiplier,
+        })
+    }
+}
+
+/// 持久化于 `governance_state` 的已归档闭环账本完整快照键（实例终身损益摘要 + 35 天账户小时桶对账切片 + 有界 FIFO 幂等事件墓碑集）。
+const ARCHIVED_LEDGER_SUMMARIES_STATE_KEY: &str = "archived_instance_ledger_summaries";
+
+/// 有界（`<= 4,096`）原子成交与闭环脏写重试信箱上限，防止极端持续断连下的内存膨胀。
+pub(crate) const DIRTY_LEDGER_OUTBOX_CAP: usize = 4_096;
+
+/// 成交回报与规范闭环原子落盘瞬态失败时的有界重试包（在后续成交或 1s 守护节拍自动重放，彻底消灭未建链孤儿成交与倒置崩溃窗口）。
+#[derive(Debug, Clone)]
+pub(crate) struct DirtyLedgerPersistenceBundle {
+    pub exec: crate::types::ExecutionReport,
+    pub rt: Option<arb_ledger::CanonicalRoundTrip>,
+    pub link: Option<arb_ledger::RoundTripExecutionLink>,
+}
+
+/// 追踪近期已由 `RuleAndInstanceEngine` 原子落盘的 `execution_id` 有界环形去重集（容量 `4,096`），避免 `record_execution` 二次冗余异步落库。
+#[derive(Default)]
+pub(crate) struct BoundedPersistedExecTracker {
+    pub order: std::collections::VecDeque<uuid::Uuid>,
+    pub set: std::collections::HashSet<uuid::Uuid>,
+}
+
+impl BoundedPersistedExecTracker {
+    pub fn mark(&mut self, id: uuid::Uuid) {
+        if self.set.contains(&id) {
+            return;
+        }
+        while self.order.len() >= DIRTY_LEDGER_OUTBOX_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(id);
+        self.set.insert(id);
+    }
+
+    pub fn contains(&self, id: &uuid::Uuid) -> bool {
+        self.set.contains(id)
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct RuleAndInstanceEngine {
     rules: Arc<RwLock<HashMap<String, SymbolRoutingRule>>>,
     instances: Arc<RwLock<HashMap<String, StrategyInstance>>>,
     runtime_acc: Arc<RwLock<HashMap<String, InstanceRuntimeAccumulator>>>,
-    /// T1 全系统唯一规范闭环账本单一事实源（实例卡片、风控与 UI 均由此只读投影）。
+    /// T1 全系统唯一规范闭环账本单一事实源（含已归档实例基线、账户小时桶与幂等事件墓碑；实例卡片、风控、对账与 UI 均由此只读投影）。
     round_trip_ledger: arb_ledger::CanonicalRoundTripLedger,
+    pub(super) last_persisted_archived_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// 有界（`<= 4,096`）成交+闭环原子落盘失败重试信箱，确保 PG 瞬断恢复后自动单事务重放落库。
+    pub(super) dirty_persistence_outbox:
+        Arc<parking_lot::Mutex<std::collections::VecDeque<DirtyLedgerPersistenceBundle>>>,
+    /// 近期已通过 `persist_execution_and_round_trip` 成功原子持久化的 `execution_id` 去重追踪器。
+    pub(super) persisted_exec_tracker: Arc<parking_lot::Mutex<BoundedPersistedExecTracker>>,
     /// T0 实盘准入唯一样本外验证与成本模型注册表（默认空，无模型绑定一律 Fail-Closed）。
     validation_store: Arc<RwLock<arb_types::ValidationStore>>,
     /// P0-4 服务端验证报告与经验成本表 HMAC-SHA256 签封私钥（CSPRNG `OsRng` 生成，经 `SecretCipher` 加密持久化于 `governance_state`；读取/解密/持久化任一环节失败均 Fail-Closed 为 `Err`）。
     report_seal_key: Arc<Result<[u8; 32], String>>,
+    /// 集群共享签名根密钥（与 `ClusterFleetCoordinator` 及 `arb-worker` 同源，用于 `KlineLiveAdmissionSeal` 跨节点权威 HMAC-SHA256 签封与验签）。
+    cluster_secret: Arc<RwLock<String>>,
     /// P0-4 受控原始 L2 数据集根目录（服务端只从该目录内读取原始 L2 分片运行验证）。
     raw_l2_datasets_root: Arc<RwLock<PathBuf>>,
     /// 运行期配置管理器（用于将 `SystemConfig.strategies.*` 决策阈值哈希绑定到模型与准入）。
     config_mgr: Arc<RwLock<Option<arb_config::ConfigManager>>>,
+    /// 可选绑定的交易所账户注册表（用于校验 K 线实盘封条与实例绑定账户交易所/提币权限一致性）。
+    account_registry: Arc<RwLock<Option<AccountRegistry>>>,
+    /// 绑定的交易对精度目录（供服务端验证与回测统一注入 `MarketSpecProvider`）。
+    catalog: Arc<RwLock<crate::catalog::InstrumentCatalog>>,
     db: Option<crate::persistence::RelationalStore>,
 }
 
@@ -607,15 +710,29 @@ impl RuleAndInstanceEngine {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/raw_l2_datasets"));
+        let cluster_secret = std::env::var("ARB_CLUSTER_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "arb-cluster-hmac-v3-default".to_string());
         let eng = Self {
             rules: Arc::new(RwLock::new(HashMap::new())),
             instances: Arc::new(RwLock::new(HashMap::new())),
             runtime_acc: Arc::new(RwLock::new(HashMap::new())),
             round_trip_ledger: arb_ledger::CanonicalRoundTripLedger::new(),
+            last_persisted_archived_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dirty_persistence_outbox: Arc::new(parking_lot::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            persisted_exec_tracker: Arc::new(parking_lot::Mutex::new(
+                BoundedPersistedExecTracker::default(),
+            )),
             validation_store: Arc::new(RwLock::new(arb_types::ValidationStore::new())),
             report_seal_key: Arc::new(seal_key),
+            cluster_secret: Arc::new(RwLock::new(cluster_secret)),
             raw_l2_datasets_root: Arc::new(RwLock::new(datasets_root)),
             config_mgr: Arc::new(RwLock::new(config_mgr)),
+            account_registry: Arc::new(RwLock::new(None)),
+            catalog: Arc::new(RwLock::new(crate::catalog::InstrumentCatalog::new())),
             db,
         };
 
@@ -626,6 +743,23 @@ impl RuleAndInstanceEngine {
             eng.flush_all_to_db();
         }
         eng
+    }
+
+    /// 同步集群共享主密钥，确保控制面与执行节点对 `KlineLiveAdmissionSeal` 使用同一派生域验签。
+    pub fn set_cluster_secret(&self, secret: &str) {
+        if !secret.trim().is_empty() {
+            *self.cluster_secret.write() = secret.to_string();
+        }
+    }
+
+    /// 绑定交易所账户注册表引用，使 K 线实盘封条验签可严格核验实例绑定子账户所属交易所与零提币安全状态。
+    pub fn attach_account_registry(&self, registry: AccountRegistry) {
+        *self.account_registry.write() = Some(registry);
+    }
+
+    /// 绑定交易对精度目录，使服务端验证运行与实盘共享同一 `MarketSpecProvider`。
+    pub fn attach_catalog(&self, catalog: crate::catalog::InstrumentCatalog) {
+        *self.catalog.write() = catalog;
     }
 
     /// 绑定运行期配置管理器，并在绑定后立即按最新策略阈值重新水合验证库。
@@ -648,12 +782,12 @@ impl RuleAndInstanceEngine {
         }
     }
 
-    /// 配置变更/回滚后立即撤销失配模型并暂停所有实盘/灰度实例的新开仓。
+    /// 配置变更/回滚后立即撤销失配模型并暂停所有实盘/灰度实例的新开仓：
+    /// 严格遵守「先构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」（零 `let _ =` 吞错）。
     pub fn quarantine_instances_on_runtime_config_drift(&self) {
-        let revoked_hashes: Vec<String> = {
-            let mut vs = self.validation_store.write();
-            let stale: Vec<String> = vs
-                .list_models()
+        let stale_hashes: Vec<String> = {
+            let vs = self.validation_store.read();
+            vs.list_models()
                 .into_iter()
                 .filter(|m| {
                     !m.revoked
@@ -661,37 +795,46 @@ impl RuleAndInstanceEngine {
                             != self.current_runtime_strategy_cfg_sha256(m.algorithm)
                 })
                 .map(|m| m.model_hash)
-                .collect();
-            for mh in &stale {
-                vs.revoke_model(mh);
-            }
-            stale
+                .collect()
         };
-        if let Some(ref store) = self.db {
-            for mh in &revoked_hashes {
-                let _ = store.revoke_validation_model_status(mh);
+        for mh in stale_hashes {
+            if let Some(ref store) = self.db {
+                if let Err(err) = store.revoke_validation_model_status(&mh) {
+                    tracing::error!(
+                        model_hash = %mh,
+                        error = %err,
+                        "Write-Through revoke_validation_model_status failed during runtime config drift; keeping ValidationStore untouched"
+                    );
+                    continue;
+                }
             }
+            self.validation_store.write().revoke_model(&mh);
         }
-        let to_persist: Vec<StrategyInstance> = {
+
+        let candidates: Vec<StrategyInstance> = {
             let vs = self.validation_store.read();
-            let mut guard = self.instances.write();
+            let guard = self.instances.read();
             let mut changed = Vec::new();
-            for inst in guard.values_mut() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for prev in guard.values() {
                 if !matches!(
-                    inst.stage,
+                    prev.stage,
                     InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
-                ) || inst.pause_new_orders
+                ) || prev.pause_new_orders
                 {
                     continue;
                 }
-                let ok = if inst.kline_live_seal.is_some() {
-                    self.verify_instance_kline_live_seal(inst, chrono::Utc::now().timestamp_millis())
-                        .is_ok()
+                let is_kline_oms = prev
+                    .instance_id
+                    .starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+                    || prev.kline_live_seal.is_some();
+                let ok = if is_kline_oms {
+                    self.verify_instance_kline_live_seal(prev, now_ms).is_ok()
                 } else {
-                    arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key()).is_some_and(
+                    arb_types::AlgorithmId::from_archetype_key(prev.archetype.as_key()).is_some_and(
                         |algo| {
                             let cur_rt_cfg = self.current_runtime_strategy_cfg_sha256(algo);
-                            inst.approved_model_hash.as_deref().is_some_and(|mh| {
+                            prev.approved_model_hash.as_deref().is_some_and(|mh| {
                                 vs.get_model(mh).is_some_and(|m| {
                                     !m.revoked && m.runtime_strategy_cfg_sha256 == cur_rt_cfg
                                 })
@@ -700,48 +843,76 @@ impl RuleAndInstanceEngine {
                     )
                 };
                 if !ok {
-                    inst.pause_new_orders = true;
-                    inst.pause_new_orders_cause =
+                    let mut cand = prev.clone();
+                    cand.pause_new_orders = true;
+                    cand.pause_new_orders_cause =
                         Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-                    inst.version = inst.version.max(1).saturating_add(1);
-                    changed.push(inst.clone());
+                    cand.version = prev.version.max(1).saturating_add(1);
+                    changed.push(cand);
                 }
             }
             changed
         };
-        for inst in &to_persist {
-            self.persist_instance(inst);
+        for cand in candidates {
+            match self.persist_instance(&cand) {
+                Ok(()) => {
+                    self.instances
+                        .write()
+                        .insert(cand.instance_id.clone(), cand);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        instance_id = %cand.instance_id,
+                        error = %err,
+                        "Write-Through persist_instance failed during runtime config drift quarantine; keeping memory untouched"
+                    );
+                }
+            }
         }
     }
 
-    /// 验证状态表被篡改或签封私钥不可用时，立即强制暂停所有 `CanaryLive` / `ProductionLive` 策略实例的新开仓权限并持久化告警。
+    /// 验证状态表被篡改或签封私钥不可用时，立即强制暂停所有 `CanaryLive` / `ProductionLive` 策略实例的新开仓权限并 Write-Through 持久化。
     fn quarantine_live_instances_on_validation_tamper(&self, reason: &str) {
         tracing::error!("{reason}");
-        let to_persist: Vec<StrategyInstance> = {
-            let mut guard = self.instances.write();
+        let candidates: Vec<StrategyInstance> = {
+            let guard = self.instances.read();
             let mut changed = Vec::new();
-            for inst in guard.values_mut() {
+            for prev in guard.values() {
                 if matches!(
-                    inst.stage,
+                    prev.stage,
                     InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
-                ) && !inst.pause_new_orders
+                ) && !prev.pause_new_orders
                 {
-                    inst.pause_new_orders = true;
-                    inst.pause_new_orders_cause =
+                    let mut cand = prev.clone();
+                    cand.pause_new_orders = true;
+                    cand.pause_new_orders_cause =
                         Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-                    inst.version = inst.version.max(1).saturating_add(1);
-                    changed.push(inst.clone());
+                    cand.version = prev.version.max(1).saturating_add(1);
+                    changed.push(cand);
                 }
             }
             changed
         };
-        for inst in &to_persist {
-            self.persist_instance(inst);
+        for cand in candidates {
+            match self.persist_instance(&cand) {
+                Ok(()) => {
+                    self.instances
+                        .write()
+                        .insert(cand.instance_id.clone(), cand);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        instance_id = %cand.instance_id,
+                        error = %err,
+                        "Write-Through persist_instance failed during validation tamper quarantine; keeping memory untouched"
+                    );
+                }
+            }
         }
     }
 
-    /// 仅校验经验成本表的密码学 HMAC 封条完整性（支持当前 v3 与历史 v2 格式），用于区分
-    /// “恶意篡改（触发全库清空熔断）”与“合法历史合成先验成本表（逐条撤销不连坐新模型）”。
+    /// 仅校验经验成本表的密码学 HMAC 封条完整性（单一纯净 v3 签章，零历史 v2 双轨兼容），用于区分
+    /// “恶意篡改（触发全库清空熔断）”与“合法合成先验成本表（逐条撤销不连坐新模型）”。
     fn verify_cost_table_cryptographic_seal_any_version(
         &self,
         table: &arb_types::EmpiricalCostTable,
@@ -758,12 +929,9 @@ impl RuleAndInstanceEngine {
         let Ok(sig_bytes) = hex::decode(hex_sig) else {
             return false;
         };
-        let check = |payload: &str| -> bool {
-            let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
-            mac.update(payload.as_bytes());
-            mac.verify_slice(&sig_bytes).is_ok()
-        };
-        check(&table.seal_signing_payload()) || check(&table.legacy_v2_seal_signing_payload())
+        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
+        mac.update(table.seal_signing_payload().as_bytes());
+        mac.verify_slice(&sig_bytes).is_ok()
     }
 
     /// 核验成本表的服务端 HMAC 封条与建表时刻完整性（供 `reload_from_db` 重启水合与报告验签共用）。
@@ -1037,6 +1205,18 @@ impl RuleAndInstanceEngine {
         let mut loaded_rules = 0usize;
         let mut loaded_instances = 0usize;
         if let Some(ref store) = self.db {
+            if let Ok(Some(raw_arch)) =
+                store.load_governance_state_json(ARCHIVED_LEDGER_SUMMARIES_STATE_KEY)
+            {
+                if let Ok(snap) =
+                    serde_json::from_str::<arb_ledger::ArchivedRoundTripLedgerSnapshot>(&raw_arch)
+                {
+                    self.round_trip_ledger.restore_archived_snapshot(snap);
+                    let cur_gen = self.round_trip_ledger.archived_generation();
+                    self.last_persisted_archived_generation
+                        .store(cur_gen, std::sync::atomic::Ordering::Release);
+                }
+            }
             if let Ok(rows) = store.load_rules_json() {
                 let mut r_guard = self.rules.write();
                 for raw in rows {
@@ -1201,88 +1381,157 @@ impl RuleAndInstanceEngine {
             }
             *self.validation_store.write() = hydrated_vs;
 
-            // 对绑定了缺失/已撤销模型的实例，以及实盘模式下未绑定模型的实盘/灰度实例强制保持暂停新开仓
+            // 对绑定了缺失/已撤销模型的实例，以及实盘模式下未绑定模型的实盘/灰度实例强制保持暂停新开仓（先落盘再改内存）
             let is_live_runtime = self.config_mgr.read().as_ref().is_none_or(|cm| {
                 cm.get_arc().execution_mode == crate::config::ExecutionMode::Live
             });
-            let missing_model_instances: Vec<StrategyInstance> = {
+            let quarantine_candidates: Vec<StrategyInstance> = {
                 let vs = self.validation_store.read();
-                let mut i_guard = self.instances.write();
+                let i_guard = self.instances.read();
                 let mut changed = Vec::new();
-                for inst in i_guard.values_mut() {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                for prev in i_guard.values() {
+                    let is_kline_oms = prev
+                        .instance_id
+                        .starts_with(arb_types::KLINE_OMS_INSTANCE_PREFIX)
+                        || prev.kline_live_seal.is_some();
                     if matches!(
-                        inst.stage,
+                        prev.stage,
                         InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
-                    ) && !inst.pause_new_orders
+                    ) && !prev.pause_new_orders
                     {
-                        let valid = if inst.kline_live_seal.is_some() {
-                            self.verify_instance_kline_live_seal(
-                                inst,
-                                chrono::Utc::now().timestamp_millis(),
-                            )
-                            .is_ok()
+                        let valid = if is_kline_oms {
+                            self.verify_instance_kline_live_seal(prev, now_ms).is_ok()
                         } else {
-                            match inst.approved_model_hash.as_deref() {
+                            match prev.approved_model_hash.as_deref() {
                                 Some(mh) => vs.get_model(mh).is_some_and(|m| !m.revoked),
                                 None => !is_live_runtime,
                             }
                         };
                         if !valid {
-                            inst.pause_new_orders = true;
-                            inst.pause_new_orders_cause =
+                            let mut cand = prev.clone();
+                            cand.pause_new_orders = true;
+                            cand.pause_new_orders_cause =
                                 Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-                            inst.version = inst.version.max(1).saturating_add(1);
-                            changed.push(inst.clone());
+                            cand.version = prev.version.max(1).saturating_add(1);
+                            changed.push(cand);
                         }
                     }
                 }
                 changed
             };
-            for inst in &missing_model_instances {
-                self.persist_instance(inst);
+            for cand in quarantine_candidates {
+                match self.persist_instance(&cand) {
+                    Ok(()) => {
+                        self.instances
+                            .write()
+                            .insert(cand.instance_id.clone(), cand);
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            instance_id = %cand.instance_id,
+                            error = %err,
+                            "Write-Through persist_instance failed in reload_from_db quarantine; keeping memory untouched"
+                        );
+                    }
+                }
             }
         }
         (loaded_rules, loaded_instances)
     }
 
-    pub(super) fn persist_rule(&self, rule: &SymbolRoutingRule) {
+    /// Write-Through 持久化币对路由规则；若发生数据库 CAS 冲突，自动从权威持久层重读对齐本地内存规则版本。
+    pub(super) fn persist_rule(&self, rule: &SymbolRoutingRule) -> anyhow::Result<()> {
         if let Some(ref store) = self.db {
-            if let Ok(json_str) = serde_json::to_string(rule) {
-                let _ = store.upsert_rule_json(
-                    &rule.symbol,
-                    rule.enabled,
-                    chrono::Utc::now().timestamp_millis(),
-                    &json_str,
-                );
+            let json_str = serde_json::to_string(rule)?;
+            if let Err(err) = store.upsert_rule_json(
+                &rule.symbol,
+                rule.enabled,
+                chrono::Utc::now().timestamp_millis(),
+                &json_str,
+            ) {
+                if err
+                    .downcast_ref::<crate::persistence::CasVersionConflictError>()
+                    .is_some()
+                {
+                    self.resync_single_rule_from_db(&rule.symbol);
+                }
+                return Err(err);
             }
         }
+        Ok(())
     }
 
-    pub(super) fn persist_instance(&self, inst: &StrategyInstance) {
+    fn resync_single_rule_from_db(&self, symbol: &str) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        let Ok(rows) = store.load_rules_json() else {
+            return;
+        };
+        for raw in rows {
+            if let Ok(rule) = serde_json::from_str::<SymbolRoutingRule>(&raw) {
+                if rule.symbol.eq_ignore_ascii_case(symbol) {
+                    self.rules.write().insert(rule.symbol.clone(), rule);
+                    return;
+                }
+            }
+        }
+        self.rules.write().remove(&symbol.to_uppercase());
+    }
+
+    /// Write-Through 持久化策略实例；若发生数据库 CAS 冲突，自动从权威持久层重读对齐本地内存实例版本。
+    pub(super) fn persist_instance(&self, inst: &StrategyInstance) -> anyhow::Result<()> {
         if let Some(ref store) = self.db {
             let arch = serde_json::to_value(inst.archetype)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| format!("{:?}", inst.archetype));
-            if let Ok(json_str) = serde_json::to_string(inst) {
-                let _ = store.upsert_instance_json(
-                    &inst.instance_id,
-                    &arch,
-                    chrono::Utc::now().timestamp_millis(),
-                    &json_str,
-                );
+            let json_str = serde_json::to_string(inst)?;
+            if let Err(err) = store.upsert_instance_json(
+                &inst.instance_id,
+                &arch,
+                chrono::Utc::now().timestamp_millis(),
+                &json_str,
+            ) {
+                if err
+                    .downcast_ref::<crate::persistence::CasVersionConflictError>()
+                    .is_some()
+                {
+                    self.resync_single_instance_from_db(&inst.instance_id);
+                }
+                return Err(err);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn resync_single_instance_from_db(&self, instance_id: &str) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        let Ok(rows) = store.load_instances_json() else {
+            return;
+        };
+        for raw in rows {
+            if let Ok(inst) = serde_json::from_str::<StrategyInstance>(&raw) {
+                if inst.instance_id == instance_id {
+                    self.instances.write().insert(inst.instance_id.clone(), inst);
+                    return;
+                }
+            }
+        }
+        self.instances.write().remove(instance_id);
     }
 
     pub fn flush_all_to_db(&self) {
         let rules_snap: Vec<SymbolRoutingRule> = self.rules.read().values().cloned().collect();
         for r in &rules_snap {
-            self.persist_rule(r);
+            let _ = self.persist_rule(r);
         }
         let inst_snap: Vec<StrategyInstance> = self.instances.read().values().cloned().collect();
         for i in &inst_snap {
-            self.persist_instance(i);
+            let _ = self.persist_instance(i);
         }
     }
 
@@ -1330,25 +1579,28 @@ impl RuleAndInstanceEngine {
         model_prior || cost_prior
     }
 
-    /// 使用服务端 CSPRNG 私钥为 K 线实盘准入封条签发 HMAC-SHA256 封条。
+    /// 使用集群域隔离 HMAC-SHA256 权威签章方法为 K 线实盘准入封条签发全字段 `v2` 封条（同时要求本地报告封签密钥健康可用）。
     pub fn sign_kline_live_admission_seal(
         &self,
         instance_id: &str,
         mut seal: arb_types::KlineLiveAdmissionSeal,
     ) -> anyhow::Result<arb_types::KlineLiveAdmissionSeal> {
-        let key = self.require_report_seal_key()?;
-        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
-        mac.update(seal.seal_signing_payload(instance_id).as_bytes());
-        seal.server_seal_hmac = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+        let _ = self.require_report_seal_key()?;
+        let secret = self.cluster_secret.read().clone();
+        anyhow::ensure!(
+            !secret.trim().is_empty() && !instance_id.trim().is_empty(),
+            "Fail-Closed: empty cluster_secret or instance_id when signing KlineLiveAdmissionSeal"
+        );
+        seal.sign_hmac_sha256(instance_id, &secret);
         Ok(seal)
     }
 
-    /// 校验 K 线实盘 OMS 实例的 HMAC 准入封条、代码指纹、参数指纹、有效期与阶段/名义金额硬约束。
+    /// 校验 K 线实盘 OMS 实例的全字段 `v2` 常量时间 HMAC 准入封条、代码指纹、参数指纹、有效期、六关通过与阶段/名义金额硬约束。
     pub fn verify_instance_kline_live_seal(
         &self,
         inst: &StrategyInstance,
         now_ms: i64,
-    ) -> Result<(), ((String, String), (String, String))> {
+    ) -> Result<(), BilingualSealRejection> {
         let fail = |zh: &str, en: &str, fix_zh: &str, fix_en: &str| {
             Err((
                 (zh.to_string(), en.to_string()),
@@ -1363,31 +1615,127 @@ impl RuleAndInstanceEngine {
                 "Re-promote via 'Promote to Live' to mint a fresh seal",
             );
         };
-        let Ok(key) = self.require_report_seal_key() else {
+        if self.require_report_seal_key().is_err() {
             return fail(
                 "服务端封签私钥不可用（Fail-Closed）",
                 "Server seal key unavailable (fail-closed)",
                 "请检查控制面密钥状态",
                 "Check control-plane seal key health",
             );
-        };
-        let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
-        mac.update(seal.seal_signing_payload(&inst.instance_id).as_bytes());
-        let expected = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
-        if seal.server_seal_hmac != expected {
+        }
+        if inst.symbols.len() != 1 || inst.symbols[0].trim().is_empty() {
             return fail(
-                "K 线实盘准入封条 HMAC 验签失败",
-                "KlineLiveAdmissionSeal HMAC verification failed",
-                "封条已被篡改或与当前实例不匹配，请降级并重新升级",
-                "Seal mismatch/tampered; demote and re-promote",
+                "K 线实盘策略必须且只能绑定单一受控交易对",
+                "Kline live strategy must bind to exactly one symbol",
+                "请保持单币对与封条一致",
+                "Keep a single symbol matching the admission seal",
             );
         }
-        if seal.valid_until_ms <= now_ms {
+        let expected_symbol = inst.symbols[0].trim();
+        let expected_venue = {
+            let primary_acc = inst
+                .primary_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    inst.account_ids
+                        .first()
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let Some(acc_id) = primary_acc else {
+                return fail(
+                    "K 线实盘策略未绑定有效实盘执行子账户",
+                    "Kline live strategy has no bound execution account",
+                    "请绑定与准入封条一致的零提币实盘子账户",
+                    "Bind a zero-withdrawal live subaccount matching the seal venue",
+                );
+            };
+            if let Some(ref reg) = *self.account_registry.read() {
+                let Some(acc) = reg.get(acc_id) else {
+                    return fail(
+                        "K 线实盘策略绑定的执行账户不存在",
+                        "Bound execution account does not exist in AccountRegistry",
+                        "请重新选择有效实盘子账户",
+                        "Select a valid live subaccount",
+                    );
+                };
+                if acc.environment == crate::accounts::AccountEnvironment::LocalPaper {
+                    return fail(
+                        "K 线实盘策略禁止绑定本地模拟盘账户",
+                        "Kline live strategy cannot bind to LocalPaper account",
+                        "请改绑正式网（Mainnet）零提币子账户",
+                        "Bind a Mainnet zero-withdrawal subaccount",
+                    );
+                }
+                if !acc.is_zero_withdrawal_admitted_for_execution() {
+                    return fail(
+                        "绑定账户未通过零提币权限在线核验或触发提币权限风险告警（Default-Closed）",
+                        "Bound account is not verified zero-withdrawal (default-closed) or flagged with withdrawal permission warning",
+                        "请先完成账户鉴权探测确认零提币权限，或更换为交易专用零提币子密钥",
+                        "Complete account credential probe verifying zero-withdrawal or rotate to a trading-only subkey",
+                    );
+                }
+                acc.exchange
+            } else {
+                match StrategyInstance::infer_exchange_from_account_id(acc_id) {
+                    Some(ex) => ex,
+                    None => {
+                        return fail(
+                            "无法确认执行子账户所属交易所（AccountRegistry 未挂载且账户标识不含明确交易所前缀）",
+                            "Cannot confirm bound execution account venue without AccountRegistry or explicit venue prefix",
+                            "请挂载 AccountRegistry 或绑定标准实盘子账户",
+                            "Attach AccountRegistry or bind an explicit venue subaccount",
+                        );
+                    }
+                }
+            }
+        };
+        if inst.order_notional_usd < dec!(10)
+            || inst.allocated_capital_usd < inst.order_notional_usd
+            || inst.max_loss_usd <= Decimal::ZERO
+        {
             return fail(
-                "K 线实盘准入封条已过期",
-                "KlineLiveAdmissionSeal has expired",
-                "请重新运行 OOS 筛选并升级刷新封条",
-                "Re-run OOS screening and re-promote to refresh seal",
+                "K 线实盘策略资金/风控参数越界（单笔需 ≥ $10、不超分配本金且必须启用单策略最大止损额）",
+                "Kline live risk/cost bounds violated (order >= $10, <= capital, max_loss_usd > 0)",
+                "请补齐单策略止损上限并确保单笔金额在封条额度内",
+                "Configure positive max_loss_usd and valid order_notional_usd",
+            );
+        }
+        let secret = self.cluster_secret.read().clone();
+        if let Err(reason) = seal.verify_hmac_sha256(
+            &inst.instance_id,
+            &secret,
+            expected_venue,
+            expected_symbol,
+            inst.order_notional_usd,
+            now_ms,
+        ) {
+            if reason.contains("expired") {
+                return fail(
+                    "K 线实盘准入封条已过期",
+                    "KlineLiveAdmissionSeal has expired",
+                    "请重新运行 OOS 筛选并升级刷新封条",
+                    "Re-run OOS screening and re-promote to refresh seal",
+                );
+            }
+            return fail(
+                "K 线实盘准入封条 HMAC 或全风控门禁验签失败",
+                &format!("KlineLiveAdmissionSeal verification failed: {reason}"),
+                "封条已被篡改、跨所/跨币对挪用、超额或未通过全部 6 关，请降级并重新升级",
+                "Seal tampered, venue/symbol mismatched, out of bound, or <6 gates; demote and re-promote",
+            );
+        }
+        if seal.oos_trades < MIN_KLINE_LIVE_PROMOTION_TRADES
+            || seal.oos_net_return_pct <= Decimal::ZERO
+        {
+            return fail(
+                "K 线实盘封条样本外交易笔数或净收益未达统计显著性硬门槛",
+                "KlineLiveAdmissionSeal OOS trades or OOS net return below live threshold",
+                "请完成真实 6 关样本外筛选（杜绝种子占位账本）后重新升级",
+                "Run full 6-gate OOS screening with sufficient trades before promoting",
             );
         }
         if seal.kline_code_sha256 != arb_strategy::screening_lab::kline_screening_code_fingerprint() {
@@ -1417,21 +1765,66 @@ impl RuleAndInstanceEngine {
             );
         }
         if inst.stage == InstanceLifecycleStage::CanaryLive
-            && (seal.gates_passed < 5 || inst.order_notional_usd > dec!(250))
+            && (!seal.passed_all_six || seal.gates_passed < 6 || inst.order_notional_usd > dec!(250))
         {
             return fail(
-                "金丝雀实盘要求至少通过 5 关且单笔 ≤ $250",
-                "CanaryLive requires >= 5 gates and order notional <= $250",
-                "请调整单笔金额 ≤ $250 或更换过关策略",
-                "Set order notional <= $250 or choose a qualifying strategy",
+                "金丝雀实盘要求通过全部 6 关且单笔 ≤ $250",
+                "CanaryLive requires all 6 gates passed and order notional <= $250",
+                "请调整单笔金额 ≤ $250 或更换全 6 关过关策略",
+                "Set order notional <= $250 or choose a 6-gate qualifying strategy",
             );
         }
-        if inst.stage == InstanceLifecycleStage::ProductionLive && !seal.passed_all_six {
+        if inst.stage == InstanceLifecycleStage::ProductionLive
+            && (!seal.passed_all_six || seal.gates_passed < 6)
+        {
             return fail(
                 "正式实盘要求通过全部 6 关初筛（含单笔集中度 ≤ 60%）",
                 "ProductionLive requires all 6 OOS gates passed",
                 "请保持在小额金丝雀阶段或选择 6 关全过策略",
                 "Keep in CanaryLive or select a 6-gate strategy",
+            );
+        }
+        let Some(cost_ver) = inst
+            .approved_cost_model_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return fail(
+                "K 线实盘策略未绑定经完整性核验的经验成本表版本",
+                "Kline live strategy has no bound approved_cost_model_version",
+                "请先采集或初始化有效经验成本表并重新升级实盘",
+                "Harvest or bootstrap a valid EmpiricalCostTable and re-promote",
+            );
+        };
+        let cost_table_opt = self.validation_store.read().get_cost_table(cost_ver).cloned();
+        let Some(cost_tbl) = cost_table_opt else {
+            return fail(
+                "K 线实盘策略绑定的经验成本表版本不存在或已失效",
+                "Bound approved_cost_model_version not found in ValidationStore",
+                "请刷新有效经验成本表并重新升级实盘",
+                "Refresh EmpiricalCostTable and re-promote",
+            );
+        };
+        if cost_tbl.validate_integrity(now_ms).is_err()
+            || self.verify_cost_table_provenance_seal(&cost_tbl).is_err()
+        {
+            return fail(
+                "K 线实盘策略绑定的经验成本表已过期、已撤销或溯源验签失败",
+                "Bound EmpiricalCostTable is expired, revoked, or failed provenance verification",
+                "请采集最新经验成本表并重新升级实盘",
+                "Harvest a fresh EmpiricalCostTable and re-promote",
+            );
+        }
+        if cost_tbl.origin() == arb_types::CostTableOrigin::ConservativePublicPrior
+            && (inst.stage == InstanceLifecycleStage::ProductionLive
+                || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
+        {
+            return fail(
+                "公开先验成本表仅允许小额金丝雀（CanaryLive ≤ $25），禁止用于大额或正式实盘",
+                "ConservativePublicPrior cost table only permits CanaryLive <= $25",
+                "请先从真实成交采集 LiveExecutionHarvest 成本表后再晋级",
+                "Harvest a LiveExecutionHarvest cost table before scaling or promoting",
             );
         }
         Ok(())
@@ -2003,13 +2396,7 @@ impl RuleAndInstanceEngine {
         ds_name: &str,
         data_fidelity: arb_types::DataFidelity,
         mut on_tick: F,
-    ) -> anyhow::Result<(
-        Vec<arb_types::DatasetShardDigest>,
-        String,
-        u64,
-        PathBuf,
-        Option<(String, String)>,
-    )>
+    ) -> anyhow::Result<ScannedDatasetShards>
     where
         F: FnMut(arb_strategy::backtest::HistoricalMarketTick),
     {
@@ -2373,13 +2760,7 @@ impl RuleAndInstanceEngine {
         &self,
         ds_name: &str,
         on_tick: F,
-    ) -> anyhow::Result<(
-        arb_types::DataFidelity,
-        Vec<arb_types::DatasetShardDigest>,
-        String,
-        u64,
-        Option<String>,
-    )>
+    ) -> anyhow::Result<StreamedDatasetProvenance>
     where
         F: FnMut(arb_strategy::backtest::HistoricalMarketTick),
     {
@@ -2544,8 +2925,8 @@ impl RuleAndInstanceEngine {
                         sequence: 0,
                         source: arb_types::FeedSource::Simulated,
                     };
-                    snap.bids.sort_by(|a, b| b.price.cmp(&a.price));
-                    snap.asks.sort_by(|a, b| a.price.cmp(&b.price));
+                    snap.bids.sort_by_key(|a| std::cmp::Reverse(a.price));
+                    snap.asks.sort_by_key(|a| a.price);
                     let (Some(best_bid), Some(best_ask)) = (snap.best_bid(), snap.best_ask())
                     else {
                         continue;
@@ -2715,13 +3096,18 @@ impl RuleAndInstanceEngine {
             anyhow::bail!("ConservativePublicPrior cost table integrity check failed: {err}");
         }
         self.verify_cost_table_provenance_seal(&table)?;
+        anyhow::ensure!(
+            self.validation_store.read().get_cost_table(&table.version).is_none(),
+            "append-only violation: cost model '{}' already exists in ValidationStore",
+            table.version
+        );
+        if let Some(ref store) = self.db {
+            store.insert_cost_model(&table)?;
+        }
         self.validation_store
             .write()
             .register_cost_table(table.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(ref store) = self.db {
-            store.insert_cost_model(&table)?;
-        }
         Ok(table)
     }
 
@@ -2818,6 +3204,8 @@ impl RuleAndInstanceEngine {
                 entry_order_type: crate::types::OrderType::IocLimit,
                 exit_order_type: crate::types::OrderType::IocLimit,
                 round_trip: is_round_trip,
+                leg_weight: Decimal::ONE,
+                leg_notional_usd: req.order_notional_usd,
             };
             let covered_ioc = cost_table
                 .estimate_round_trip(&[probe_ioc], req.order_notional_usd, now_ms)
@@ -2833,6 +3221,8 @@ impl RuleAndInstanceEngine {
                             entry_order_type: crate::types::OrderType::PostOnly,
                             exit_order_type: crate::types::OrderType::IocLimit,
                             round_trip: is_round_trip,
+                            leg_weight: Decimal::ONE,
+                            leg_notional_usd: req.order_notional_usd,
                         }],
                         req.order_notional_usd,
                         now_ms,
@@ -2853,16 +3243,29 @@ impl RuleAndInstanceEngine {
 
         let lab = arb_strategy::backtest::BacktestAndDecayLab::new();
         lab.bind_cost_table(cost_table.clone());
+        lab.bind_spec_provider(Arc::new(CatalogMarketSpecProvider(
+            self.catalog.read().clone(),
+        )));
         if req.algorithm == arb_types::AlgorithmId::QuantMlGbdt {
+            let backtest_window_start_ms = all_ticks.first().map(|t| t.timestamp_ms).unwrap_or(0);
             let pq_dir = std::env::var("ARB_QUANT_PARQUET_DIR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/opt/arbitrage/data-lake/feature_store"));
             let trainer = arb_strategy::quant::ml_trainer::QuantAutoTrainer::from_env(pq_dir);
-            if trainer.active_model().is_some() {
-                lab.bind_ml_trainer(trainer);
-            }
+            let Some(model) = trainer.active_model() else {
+                anyhow::bail!(
+                    "Fail-Closed: QuantMlGbdt validation rejected — no active GBDT model available (refusing silent 0-trade empty backtest)"
+                );
+            };
+            anyhow::ensure!(
+                model.is_causal_at(backtest_window_start_ms),
+                "Fail-Closed: QuantMlGbdt model trained_up_to_ms={} violates strict causality at backtest_window_start_ms={} (refusing silent 0-trade empty backtest)",
+                model.trained_up_to_ms,
+                backtest_window_start_ms
+            );
+            lab.bind_ml_trainer(trainer);
         }
         let bt_req = arb_strategy::backtest::BacktestRequest {
             symbol: req.symbol.clone(),
@@ -2931,13 +3334,18 @@ impl RuleAndInstanceEngine {
         report.is_promotable = true;
         report.rejection_reasons.clear();
 
+        anyhow::ensure!(
+            self.validation_store.read().get_report(&report.report_id).is_none(),
+            "append-only violation: validation report '{}' already exists in ValidationStore",
+            report.report_id
+        );
+        if let Some(ref store) = self.db {
+            store.insert_validation_report(&report)?;
+        }
         self.validation_store
             .write()
             .register_report(report.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(ref store) = self.db {
-            store.insert_validation_report(&report)?;
-        }
         Ok(report)
     }
 
@@ -2966,16 +3374,29 @@ impl RuleAndInstanceEngine {
             self.load_controlled_raw_l2_dataset(ds_name)?;
         let lab = arb_strategy::backtest::BacktestAndDecayLab::new();
         lab.bind_cost_table(cost_table);
+        lab.bind_spec_provider(Arc::new(CatalogMarketSpecProvider(
+            self.catalog.read().clone(),
+        )));
         if req.algorithm == arb_types::AlgorithmId::QuantMlGbdt {
+            let backtest_window_start_ms = all_ticks.first().map(|t| t.timestamp_ms).unwrap_or(0);
             let pq_dir = std::env::var("ARB_QUANT_PARQUET_DIR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/opt/arbitrage/data-lake/feature_store"));
             let trainer = arb_strategy::quant::ml_trainer::QuantAutoTrainer::from_env(pq_dir);
-            if trainer.active_model().is_some() {
-                lab.bind_ml_trainer(trainer);
-            }
+            let Some(model) = trainer.active_model() else {
+                anyhow::bail!(
+                    "Fail-Closed: QuantMlGbdt preview rejected — no active GBDT model available (refusing silent 0-trade empty backtest)"
+                );
+            };
+            anyhow::ensure!(
+                model.is_causal_at(backtest_window_start_ms),
+                "Fail-Closed: QuantMlGbdt model trained_up_to_ms={} violates strict causality at backtest_window_start_ms={} (refusing silent 0-trade empty backtest)",
+                model.trained_up_to_ms,
+                backtest_window_start_ms
+            );
+            lab.bind_ml_trainer(trainer);
         }
         let bt_req = arb_strategy::backtest::BacktestRequest {
             symbol: req.symbol,
@@ -3102,51 +3523,60 @@ impl RuleAndInstanceEngine {
             );
         }
 
+        if let Some(ref store) = self.db {
+            store.insert_validation_model(&rec)?;
+        }
         self.validation_store
             .write()
             .register_model(rec.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(ref store) = self.db {
-            store.insert_validation_model(&rec)?;
-        }
         Ok(rec)
     }
 
-    /// T4 撤销指定已登记模型哈希：立即单向置 `revoked = true` 落盘，并冻结所有绑定该模型的实盘/灰度实例新开仓。
+    /// T4 撤销指定已登记模型哈希：严格遵循「先持久层 CAS 提交 -> 再更新内存 ValidationStore 与实例状态」。
     pub fn revoke_validation_model(&self, model_hash: &str) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(
+            self.validation_store.read().get_model(model_hash).is_some(),
+            "model_hash '{}' not found in ValidationStore",
+            model_hash
+        );
+        if let Some(ref store) = self.db {
+            store.revoke_validation_model_status(model_hash)?;
+        }
         {
             let mut vs = self.validation_store.write();
             if !vs.revoke_model(model_hash) {
                 anyhow::bail!("model_hash '{}' not found in ValidationStore", model_hash);
             }
         }
-        if let Some(ref store) = self.db {
-            store.revoke_validation_model_status(model_hash)?;
-        }
-        let mut frozen = Vec::new();
-        let to_persist: Vec<StrategyInstance> = {
-            let mut guard = self.instances.write();
+        let candidates: Vec<StrategyInstance> = {
+            let guard = self.instances.read();
             let mut list = Vec::new();
-            for inst in guard.values_mut() {
-                if inst.approved_model_hash.as_deref() == Some(model_hash) {
-                    inst.pause_new_orders = true;
-                    inst.pause_new_orders_cause =
+            for prev in guard.values() {
+                if prev.approved_model_hash.as_deref() == Some(model_hash) {
+                    let mut cand = prev.clone();
+                    cand.pause_new_orders = true;
+                    cand.pause_new_orders_cause =
                         Some(PauseNewOrdersCause::ModelAdmissionQuarantine);
-                    inst.version = inst.version.max(1).saturating_add(1);
-                    frozen.push(inst.instance_id.clone());
-                    list.push(inst.clone());
+                    cand.version = prev.version.max(1).saturating_add(1);
+                    list.push(cand);
                 }
             }
             list
         };
-        for inst in &to_persist {
-            self.persist_instance(inst);
+        let mut frozen = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            self.persist_instance(&cand)?;
+            frozen.push(cand.instance_id.clone());
+            self.instances
+                .write()
+                .insert(cand.instance_id.clone(), cand);
         }
         Ok(frozen)
     }
 
     /// T2/P0-1/P0-4 从历史已确认成交回报批量采集全摩擦经验成本观测，加盖服务端 CSPRNG HMAC 封条并仅追加落盘
-    /// （已彻底删除无溯源的人工直接注册成本表入口）。
+    /// （严格先持久层提交再写入内存 `ValidationStore`）。
     pub fn harvest_cost_table_from_executions(
         &self,
         version: impl Into<String>,
@@ -3204,17 +3634,23 @@ impl RuleAndInstanceEngine {
             anyhow::bail!("EmpiricalCostTable integrity check failed: {err}");
         }
         self.verify_cost_table_provenance_seal(&table)?;
+        anyhow::ensure!(
+            self.validation_store.read().get_cost_table(&table.version).is_none(),
+            "append-only violation: cost model '{}' already exists in ValidationStore",
+            table.version
+        );
+        if let Some(ref store) = self.db {
+            store.insert_cost_model(&table)?;
+        }
         self.validation_store
             .write()
             .register_cost_table(table.clone())
             .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(ref store) = self.db {
-            store.insert_cost_model(&table)?;
-        }
         Ok(table)
     }
 
-    /// T4 将已通过审核的 `RawL2` 模型与经验成本表绑定到指定策略实例，写入可追溯审计元数据并持久化。
+    /// T4 将已通过审核的 `RawL2` 模型与经验成本表绑定到指定策略实例：
+    /// 严格遵守「构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」。
     pub fn bind_instance_calibration(
         &self,
         instance_id: &str,
@@ -3261,12 +3697,12 @@ impl RuleAndInstanceEngine {
             == arb_types::CostTableOrigin::ConservativePublicPrior
             || cost_origin == arb_types::CostTableOrigin::ConservativePublicPrior
             || rec.data_fidelity.requires_canary_stage_cap();
-        let updated = {
-            let mut guard = self.instances.write();
-            let inst = guard
-                .get_mut(instance_id)
+        let candidate = {
+            let guard = self.instances.read();
+            let prev = guard
+                .get(instance_id)
                 .ok_or_else(|| anyhow::anyhow!("instance '{}' not found", instance_id))?;
-            let inst_algo = arb_types::AlgorithmId::from_archetype_key(inst.archetype.as_key())
+            let inst_algo = arb_types::AlgorithmId::from_archetype_key(prev.archetype.as_key())
                 .ok_or_else(|| anyhow::anyhow!("unknown instance archetype"))?;
             anyhow::ensure!(
                 rec.algorithm == inst_algo,
@@ -3276,28 +3712,32 @@ impl RuleAndInstanceEngine {
             );
             if is_public_prior {
                 anyhow::ensure!(
-                    inst.stage != InstanceLifecycleStage::ProductionLive,
+                    prev.stage != InstanceLifecycleStage::ProductionLive,
                     "ConservativePublicPrior model '{}' cannot be bound to ProductionLive instance '{}' (CanaryLive only)",
                     model_hash,
                     instance_id
                 );
                 anyhow::ensure!(
-                    inst.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
+                    prev.order_notional_usd <= arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
                     "ConservativePublicPrior model '{}' requires instance order_notional_usd <= ${} (got ${})",
                     model_hash,
                     arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
-                    inst.order_notional_usd
+                    prev.order_notional_usd
                 );
             }
+            let mut inst = prev.clone();
             inst.approved_model_hash = Some(rec.model_hash.clone());
             inst.approved_cost_model_version = Some(cost_model_version.to_string());
             inst.validation_report_id = rec.validation_report_id.clone();
             inst.model_expires_at_ms = Some(rec.valid_until_ms.min(cost_exp));
-            inst.version = inst.version.max(1).saturating_add(1);
-            inst.clone()
+            inst.version = prev.version.max(1).saturating_add(1);
+            inst
         };
-        self.persist_instance(&updated);
-        Ok(updated)
+        self.persist_instance(&candidate)?;
+        self.instances
+            .write()
+            .insert(candidate.instance_id.clone(), candidate.clone());
+        Ok(candidate)
     }
 
 
@@ -3311,21 +3751,17 @@ impl RuleAndInstanceEngine {
         self.rules.read().get(&symbol.to_uppercase()).cloned()
     }
 
-    pub fn upsert_rule(&self, rule: SymbolRoutingRule) -> SymbolRoutingRule {
-        self.upsert_rule_cas(rule, None)
-            .expect("unconditional upsert_rule without expected_version cannot fail CAS")
-    }
-
-    /// 带乐观锁（CAS）版本号核验的币对路由规则更新接口；并发版本过期时返回 `CasVersionConflictError`。
+    /// 带乐观锁（CAS）版本号核验与 Write-Through 持久化的币对路由规则更新接口：
+    /// 唯有持久层提交成功后才更新本地内存 `self.rules`，彻底杜绝写库失败后内存版本号偷跑毒化。
     pub fn upsert_rule_cas(
         &self,
         mut rule: SymbolRoutingRule,
         expected_version: Option<u64>,
-    ) -> Result<SymbolRoutingRule, crate::persistence::CasVersionConflictError> {
+    ) -> anyhow::Result<SymbolRoutingRule> {
         rule.symbol = rule.symbol.trim().to_uppercase();
-        {
-            let mut guard = self.rules.write();
-            let next_ver = match guard.get(&rule.symbol) {
+        let next_ver = {
+            let guard = self.rules.read();
+            match guard.get(&rule.symbol) {
                 Some(prev) => crate::persistence::verify_cas_version(
                     "routing_rule",
                     &rule.symbol,
@@ -3340,28 +3776,28 @@ impl RuleAndInstanceEngine {
                                 id: rule.symbol.clone(),
                                 expected: exp,
                                 actual: 0,
-                            });
+                            }
+                            .into());
                         }
                     }
                     1
                 }
-            };
-            rule.version = next_ver;
-            guard.insert(rule.symbol.clone(), rule.clone());
-        }
-        self.persist_rule(&rule);
+            }
+        };
+        rule.version = next_ver;
+        self.persist_rule(&rule)?;
+        self.rules.write().insert(rule.symbol.clone(), rule.clone());
         Ok(rule)
     }
 
     pub fn delete_rule(&self, symbol: &str) -> bool {
         let key = symbol.to_uppercase();
-        let removed = self.rules.write().remove(&key).is_some();
-        if removed {
-            if let Some(ref store) = self.db {
-                let _ = store.delete_rule(&key);
+        if let Some(ref store) = self.db {
+            if store.delete_rule(&key).is_err() {
+                return false;
             }
         }
-        removed
+        self.rules.write().remove(&key).is_some()
     }
 
 

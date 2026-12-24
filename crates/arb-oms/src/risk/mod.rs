@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::error;
 
-pub use self::anti_ban::{OrderOutcomeFeedback, DEFAULT_ACCOUNT_SCOPE};
+pub use self::anti_ban::{EscapeQuotaSnapshot, OrderOutcomeFeedback, DEFAULT_ACCOUNT_SCOPE};
 use self::anti_ban::{
     normalize_account_scope, resolve_leg_account_scope, AntiBanGuard, ScopedLegMutexKey,
 };
@@ -43,11 +43,12 @@ const MAX_EFFECTIVE_PERP_LEVERAGE: Decimal = dec!(20);
 
 use crate::catalog::InstrumentCatalog;
 use crate::config::{ExecutionMode, RiskConfig, SystemConfig};
+use crate::dispatcher::ExecutionLane;
 use crate::execution::portfolio::{AccountPortfolio, PortfolioInflightReservationGuard};
 use crate::market::store::{MarketStore, MAX_FRESH_FX_PEG_AGE_MS};
 use crate::persistence::ConfigManager;
 use crate::types::{
-    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType,
+    split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, ExecutionReport, InstrumentType,
     LegExecutionResult, PlannedLeg, Side, StrategyKind,
 };
 
@@ -194,6 +195,14 @@ const fn venue_bit(ex: ExchangeId) -> u8 {
     }
 }
 
+/// 24 小时滚动损益滑窗中的单笔已实现损益节点（携带单调序号以配合单调最大双端队列实现 `O(1)` 峰值回撤维护）。
+#[derive(Debug, Clone, Copy)]
+struct RollingPnlEvent {
+    seq: u64,
+    ts_ms: i64,
+    pnl_usd: Decimal,
+}
+
 struct RiskState {
     circuit_breaker_active: bool,
     circuit_breaker_reason: Option<String>,
@@ -204,12 +213,20 @@ struct RiskState {
     last_live_volatility_bps_per_sec: Decimal,
     inflight_perp_notional_usd: Decimal,
     manual_daily_drawdown_usd: Option<Decimal>,
-    daily_pnl_events: VecDeque<(i64, Decimal)>,
+    /// 按时间戳升序排列的 24 小时滑窗损益明细队列。
+    daily_pnl_events: VecDeque<RollingPnlEvent>,
+    /// 增量精确维护的 24 小时滚动已实现净损益（入尾累加、滑出 24h 窗口头部精确扣减，查询恒定 `O(1)`）。
+    rolling_24h_pnl_usd: Decimal,
+    /// 自启动以来单调递增的前缀累计损益基准（配合 `peak_cum_pnl_deque` 实现 `O(1)` 窗口峰值回撤计算）。
+    lifetime_cum_pnl_usd: Decimal,
+    next_pnl_event_seq: u64,
+    /// 维护窗口内前缀累计损益单调递减包络线 `(event_seq, prefix_cum_pnl_usd)`，队首恒为当前 24h 窗口最高权益点。
+    peak_cum_pnl_deque: VecDeque<(u64, Decimal)>,
     total_rejected_count: u64,
     recent_rejections: VecDeque<RiskEventLog>,
 }
 
-/// 实盘同账户同所同币对在途订单互斥与最坏在途敞口预扣 RAII 守卫，析构时自动释放占用（包含长达 15s 的未知单对账全生命周期）。
+/// 实盘同账户同所同币对在途订单互斥与最坏在途敞口预扣 RAII 守卫，析构时自动释放占用（包含长达 15s+ 的未知单对账全生命周期）。
 pub struct InflightLegsGuard {
     risk: RiskEngine,
     leg_keys: Vec<ScopedLegMutexKey>,
@@ -227,7 +244,18 @@ impl Drop for InflightLegsGuard {
     }
 }
 
-/// 高频分片风控护盾：热路径使用 `ArcSwap<MasterRiskCeiling>`、原子位图熔断与按 `(account_scope, ExchangeId)` 隔离的冷却表。
+/// 处于 `OrderDeliveryCertainty::Ambiguous` 未知态订单的跨异步查单周期在途预扣托管句柄：
+/// 在权威查单或私有流确认全部未知腿进入终态前，持续持有 `InflightLegsGuard` 与 `PortfolioInflightReservationGuard` 绝不提前释放子账户保证金与敞口冻结！
+pub struct EscrowedInflightReservation {
+    pub escrow_key: String,
+    pub pending_client_order_ids: BTreeSet<String>,
+    pub instance_id: Option<String>,
+    pub escrowed_at_ms: i64,
+    _risk_guard: Option<InflightLegsGuard>,
+    portfolio_guard: PortfolioInflightReservationGuard,
+}
+
+/// 高频分片风控护盾：热路径使用 `ArcSwap<MasterRiskCeiling>`、原子位图熔断、`O(1)` 24h 滚动损益滑窗与按 `(account_scope, ExchangeId)` 隔离的冷却及在途托管表。
 #[derive(Clone)]
 pub struct RiskEngine {
     config_mgr: ConfigManager,
@@ -238,6 +266,12 @@ pub struct RiskEngine {
     route_cooldowns: Arc<DashMap<String, i64>>,
     auth_cooldowns: Arc<DashMap<(String, ExchangeId), i64>>,
     account_venue_cooldowns: Arc<DashMap<(String, ExchangeId), i64>>,
+    /// 局部只减仓风控冻结表：`(account_scope, ExchangeId, UPPER_SYMBOL) -> reason`（阻断新开仓，放行逃生减仓）。
+    reduce_only_frozen_scopes: Arc<DashMap<(String, ExchangeId, String), String>>,
+    /// `Ambiguous` 未知态订单跨周期在途敞口/保证金预扣托管表：`escrow_key -> EscrowedInflightReservation`。
+    ambiguous_escrow: Arc<DashMap<String, EscrowedInflightReservation>>,
+    /// `client_order_id -> escrow_key` 反向索引，支持单笔未知单由 WS/REST 确认终态时 `O(1)` 定位并解冻。
+    coid_to_escrow_key: Arc<DashMap<String, String>>,
     state: Arc<Mutex<RiskState>>,
 }
 
@@ -274,6 +308,9 @@ impl RiskEngine {
             route_cooldowns: Arc::new(DashMap::with_capacity(256)),
             auth_cooldowns: Arc::new(DashMap::with_capacity(32)),
             account_venue_cooldowns: Arc::new(DashMap::with_capacity(64)),
+            reduce_only_frozen_scopes: Arc::new(DashMap::with_capacity(32)),
+            ambiguous_escrow: Arc::new(DashMap::with_capacity(32)),
+            coid_to_escrow_key: Arc::new(DashMap::with_capacity(64)),
             state: Arc::new(Mutex::new(RiskState {
                 circuit_breaker_active: false,
                 circuit_breaker_reason: None,
@@ -285,6 +322,10 @@ impl RiskEngine {
                 inflight_perp_notional_usd: Decimal::ZERO,
                 manual_daily_drawdown_usd: None,
                 daily_pnl_events: VecDeque::with_capacity(256),
+                rolling_24h_pnl_usd: Decimal::ZERO,
+                lifetime_cum_pnl_usd: Decimal::ZERO,
+                next_pnl_event_seq: 1,
+                peak_cum_pnl_deque: VecDeque::with_capacity(64),
                 total_rejected_count: 0,
                 recent_rejections: VecDeque::with_capacity(64),
             })),
@@ -395,7 +436,7 @@ impl RiskEngine {
         }
     }
 
-    /// 记录单次已实现净损益（美元）至 24 小时滚动日内回撤账本；若累计回撤触及上限则自动拉闸熔断。
+    /// 记录单次已实现净损益（美元）至 `O(1)` 增量维护的 24 小时滚动日内损益滑窗；若累计回撤触及上限则自动拉闸熔断。
     pub fn record_realized_pnl(&self, pnl_usd: Decimal, now_ms: i64) {
         let sys_cfg = self.config_mgr.get_arc();
         let ceiling = self.master_ceiling.load();
@@ -404,15 +445,35 @@ impl RiskEngine {
             .max_daily_drawdown_usd
             .min(ceiling.ceiling_max_daily_drawdown_usd);
         let mut guard = self.state.lock();
-        while guard
+        let is_monotonic_ts = guard
             .daily_pnl_events
-            .front()
-            .is_some_and(|&(ts, _)| now_ms.saturating_sub(ts) > DAILY_DRAWDOWN_WINDOW_MS)
-        {
-            guard.daily_pnl_events.pop_front();
+            .back()
+            .is_none_or(|last| now_ms >= last.ts_ms);
+        if is_monotonic_ts {
+            Self::evict_expired_24h_pnl_locked(&mut guard, now_ms);
+            let seq = guard.next_pnl_event_seq;
+            guard.next_pnl_event_seq += 1;
+            guard.rolling_24h_pnl_usd += pnl_usd;
+            guard.lifetime_cum_pnl_usd += pnl_usd;
+            let cur_cum = guard.lifetime_cum_pnl_usd;
+            while guard
+                .peak_cum_pnl_deque
+                .back()
+                .is_some_and(|&(_, prev_peak)| prev_peak <= cur_cum)
+            {
+                guard.peak_cum_pnl_deque.pop_back();
+            }
+            guard.peak_cum_pnl_deque.push_back((seq, cur_cum));
+            guard.daily_pnl_events.push_back(RollingPnlEvent {
+                seq,
+                ts_ms: now_ms,
+                pnl_usd,
+            });
+        } else {
+            Self::insert_out_of_order_pnl_locked(&mut guard, pnl_usd, now_ms);
         }
-        guard.daily_pnl_events.push_back((now_ms, pnl_usd));
-        let dd = Self::compute_rolling_drawdown_locked(&guard, now_ms);
+
+        let dd = Self::current_rolling_drawdown_o1(&guard);
         if limit > Decimal::ZERO && dd >= limit && !guard.circuit_breaker_active {
             self.circuit_breaker_flag.store(true, Ordering::Release);
             guard.circuit_breaker_active = true;
@@ -421,6 +482,71 @@ impl RiskEngine {
                 dd.round_dp(2),
                 limit
             ));
+        }
+    }
+
+    /// 滑出所有已超过 24 小时时间窗的队首历史损益事件，并增量精确扣减 `rolling_24h_pnl_usd`（均摊 `O(1)`）。
+    #[inline]
+    fn evict_expired_24h_pnl_locked(guard: &mut RiskState, now_ms: i64) {
+        while let Some(&front) = guard.daily_pnl_events.front() {
+            if now_ms.saturating_sub(front.ts_ms) > DAILY_DRAWDOWN_WINDOW_MS {
+                guard.daily_pnl_events.pop_front();
+                guard.rolling_24h_pnl_usd -= front.pnl_usd;
+                if guard
+                    .peak_cum_pnl_deque
+                    .front()
+                    .is_some_and(|&(seq, _)| seq == front.seq)
+                {
+                    guard.peak_cum_pnl_deque.pop_front();
+                }
+            } else {
+                break;
+            }
+        }
+        if guard.daily_pnl_events.is_empty() {
+            guard.rolling_24h_pnl_usd = Decimal::ZERO;
+            guard.peak_cum_pnl_deque.clear();
+        }
+    }
+
+    /// 处理极罕见的乱序时间戳损益补录：保持 `daily_pnl_events` 按时间戳有序并重建单调峰值包络，使后续热路径查询恒为 `O(1)`。
+    fn insert_out_of_order_pnl_locked(guard: &mut RiskState, pnl_usd: Decimal, event_ts_ms: i64) {
+        let newest_ts = guard
+            .daily_pnl_events
+            .back()
+            .map_or(event_ts_ms, |b| b.ts_ms.max(event_ts_ms));
+        Self::evict_expired_24h_pnl_locked(guard, newest_ts);
+        if newest_ts.saturating_sub(event_ts_ms) > DAILY_DRAWDOWN_WINDOW_MS {
+            return;
+        }
+        let seq = guard.next_pnl_event_seq;
+        guard.next_pnl_event_seq += 1;
+        let insert_idx = guard
+            .daily_pnl_events
+            .partition_point(|e| e.ts_ms <= event_ts_ms);
+        guard.daily_pnl_events.insert(
+            insert_idx,
+            RollingPnlEvent {
+                seq,
+                ts_ms: event_ts_ms,
+                pnl_usd,
+            },
+        );
+        guard.rolling_24h_pnl_usd += pnl_usd;
+        guard.lifetime_cum_pnl_usd += pnl_usd;
+        let window_base = guard.lifetime_cum_pnl_usd - guard.rolling_24h_pnl_usd;
+        guard.peak_cum_pnl_deque.clear();
+        let mut running = window_base;
+        for evt in &guard.daily_pnl_events {
+            running += evt.pnl_usd;
+            while guard
+                .peak_cum_pnl_deque
+                .back()
+                .is_some_and(|&(_, prev_peak)| prev_peak <= running)
+            {
+                guard.peak_cum_pnl_deque.pop_back();
+            }
+            guard.peak_cum_pnl_deque.push_back((evt.seq, running));
         }
     }
 
@@ -433,32 +559,30 @@ impl RiskEngine {
         }
     }
 
-    pub fn observed_daily_drawdown_usd(&self, now_ms: i64) -> Decimal {
-        let guard = self.state.lock();
-        Self::compute_rolling_drawdown_locked(&guard, now_ms)
+    /// `O(1)` 精确查询当前 24 小时滚动窗口内的累计已实现净损益（美元）。
+    pub fn rolling_24h_pnl_usd(&self, now_ms: i64) -> Decimal {
+        let mut guard = self.state.lock();
+        Self::evict_expired_24h_pnl_locked(&mut guard, now_ms);
+        guard.rolling_24h_pnl_usd
     }
 
-    fn compute_rolling_drawdown_locked(guard: &RiskState, now_ms: i64) -> Decimal {
-        let mut cum_pnl = Decimal::ZERO;
-        let mut peak_pnl = Decimal::ZERO;
-        let mut max_dd = Decimal::ZERO;
-        for &(ts, delta) in &guard.daily_pnl_events {
-            if now_ms.saturating_sub(ts) > DAILY_DRAWDOWN_WINDOW_MS {
-                continue;
-            }
-            cum_pnl += delta;
-            if cum_pnl > peak_pnl {
-                peak_pnl = cum_pnl;
-            }
-            let dd = (peak_pnl - cum_pnl).max(Decimal::ZERO);
-            if dd > max_dd {
-                max_dd = dd;
-            }
-        }
-        let net_loss_dd = (-cum_pnl).max(Decimal::ZERO);
-        max_dd
-            .max(net_loss_dd)
-            .max(guard.manual_daily_drawdown_usd.unwrap_or(Decimal::ZERO))
+    /// `O(1)` 精确查询当前 24 小时滚动窗口内的日内回撤（美元）。
+    pub fn observed_daily_drawdown_usd(&self, now_ms: i64) -> Decimal {
+        let mut guard = self.state.lock();
+        Self::evict_expired_24h_pnl_locked(&mut guard, now_ms);
+        Self::current_rolling_drawdown_o1(&guard)
+    }
+
+    /// 基于增量 `rolling_24h_pnl_usd` 与单调峰值双端队列队首在 `O(1)` 常数时间读取当前 24h 回撤（零线性遍历）。
+    #[inline]
+    fn current_rolling_drawdown_o1(guard: &RiskState) -> Decimal {
+        let window_base = guard.lifetime_cum_pnl_usd - guard.rolling_24h_pnl_usd;
+        let window_peak = guard
+            .peak_cum_pnl_deque
+            .front()
+            .map_or(window_base, |&(_, peak)| peak.max(window_base));
+        let live_dd = (window_peak - guard.lifetime_cum_pnl_usd).max(Decimal::ZERO);
+        live_dd.max(guard.manual_daily_drawdown_usd.unwrap_or(Decimal::ZERO))
     }
 
     /// 独立高优逃生限频校验（专供撤单、`Reduce-Only` 平仓与紧急回滚单调用，无视新开仓熔断与新单限频）。
@@ -478,6 +602,214 @@ impl RiskEngine {
             .lock()
             .anti_ban
             .check_and_consume_escape_budget(&scope, exchange, symbol, now_ms)
+    }
+
+    /// 只读探测指定子账户与交易所在独立逃生通道上的剩余限频水位（供 `arb-worker` 专用逃生池监控调度）。
+    pub fn escape_quota_snapshot(
+        &self,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        now_ms: i64,
+    ) -> EscapeQuotaSnapshot {
+        let scope = normalize_account_scope(account_id);
+        self.state
+            .lock()
+            .anti_ban
+            .escape_quota_snapshot(&scope, exchange, now_ms)
+    }
+
+    /// 按执行通道优先级校验单腿准入：`EscapeReduceOnly` 直通独立逃生配额门禁，`NormalEntry` 校验熔断、交易所隔离与局部只减仓冻结。
+    pub fn validate_for_execution_lane(
+        &self,
+        lane: ExecutionLane,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+        now_ms: i64,
+    ) -> Result<(), RiskRejectionReason> {
+        if lane.is_escape() {
+            return self.check_and_consume_escape_quota(account_id, exchange, symbol, now_ms);
+        }
+        if self.circuit_breaker_flag.load(Ordering::Acquire) {
+            let reason = self
+                .state
+                .lock()
+                .circuit_breaker_reason
+                .clone()
+                .unwrap_or_else(|| "Manual kill-switch".to_string());
+            return Err(RiskRejectionReason::CircuitBreakerTripped(reason));
+        }
+        if (self.isolated_venue_mask.load(Ordering::Acquire) & venue_bit(exchange)) != 0 {
+            return Err(RiskRejectionReason::VenueIsolated(exchange.to_string()));
+        }
+        let scope = normalize_account_scope(account_id);
+        if self.is_subaccount_cooled_down(&scope, exchange, now_ms) {
+            return Err(RiskRejectionReason::VenueIsolated(format!(
+                "{} subaccount '{}' cooling down",
+                exchange, scope
+            )));
+        }
+        let freeze_key = (scope.clone(), exchange, symbol.trim().to_ascii_uppercase());
+        if let Some(reason_ref) = self.reduce_only_frozen_scopes.get(&freeze_key) {
+            return Err(RiskRejectionReason::ExchangeAntiBanShield {
+                exchange: exchange.to_string(),
+                symbol: symbol.to_string(),
+                rule: "degraded_orphan_reduce_only_freeze".to_string(),
+                detail: reason_ref.value().clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 对存在未对冲 `Degraded` 残腿的 `(account_scope, exchange, symbol)` 激活局部只减仓风控冻结（拦截一切新开仓，放行平仓逃生单）。
+    pub fn freeze_scope_reduce_only(
+        &self,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+        reason: impl Into<String>,
+    ) {
+        let scope = normalize_account_scope(account_id);
+        let key = (scope.clone(), exchange, symbol.trim().to_ascii_uppercase());
+        let reason_str = reason.into();
+        error!(
+            account = %scope,
+            exchange = %exchange,
+            symbol = symbol,
+            reason = %reason_str,
+            "激活局部只减仓风控冻结（Reduce-Only Freeze）：该子账户标的禁止新开仓直至残余敞口平净"
+        );
+        self.reduce_only_frozen_scopes.insert(key, reason_str);
+    }
+
+    /// 解除已确认平仓收敛的 `(account_scope, exchange, symbol)` 局部只减仓风控冻结。
+    pub fn clear_scope_reduce_only_freeze(
+        &self,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> bool {
+        let scope = normalize_account_scope(account_id);
+        let key = (scope, exchange, symbol.trim().to_ascii_uppercase());
+        self.reduce_only_frozen_scopes.remove(&key).is_some()
+    }
+
+    /// 判断指定 `(account_scope, exchange, symbol)` 是否处于局部只减仓冻结状态。
+    pub fn is_scope_frozen_reduce_only(
+        &self,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> bool {
+        let scope = normalize_account_scope(account_id);
+        let key = (scope, exchange, symbol.trim().to_ascii_uppercase());
+        self.reduce_only_frozen_scopes.contains_key(&key)
+    }
+
+    /// 将处于 `OrderDeliveryCertainty::Ambiguous` 未知态订单的在途互斥与 `AccountPortfolio` 子账户预扣守卫移交托管池持有，
+    /// 防止异步执行协程栈退出时过早 `Drop` 释放尚未确认终态的子账户保证金与毛敞口！
+    pub fn escrow_ambiguous_reservation(
+        &self,
+        escrow_key: impl Into<String>,
+        client_order_ids: Vec<String>,
+        instance_id: Option<String>,
+        risk_guard: Option<InflightLegsGuard>,
+        portfolio_guard: PortfolioInflightReservationGuard,
+        now_ms: i64,
+    ) {
+        let key = escrow_key.into();
+        let pending_coids: BTreeSet<String> = client_order_ids
+            .into_iter()
+            .filter(|c| !c.trim().is_empty())
+            .collect();
+        for coid in &pending_coids {
+            self.coid_to_escrow_key.insert(coid.clone(), key.clone());
+        }
+        self.ambiguous_escrow.insert(
+            key.clone(),
+            EscrowedInflightReservation {
+                escrow_key: key,
+                pending_client_order_ids: pending_coids,
+                instance_id,
+                escrowed_at_ms: now_ms,
+                _risk_guard: risk_guard,
+                portfolio_guard,
+            },
+        );
+    }
+
+    /// 检查执行回报是否包含 `Ambiguous` 未知腿：若是则自动托管在途预扣句柄并返回 `true`；若全部腿已确认终态则当场释放预扣并返回 `false`。
+    pub fn escrow_if_report_ambiguous(
+        &self,
+        report: &ExecutionReport,
+        ambiguous_client_order_ids: Vec<String>,
+        risk_guard: Option<InflightLegsGuard>,
+        portfolio_guard: PortfolioInflightReservationGuard,
+    ) -> bool {
+        let has_ambiguous = !ambiguous_client_order_ids.is_empty()
+            || report
+                .leg_results
+                .iter()
+                .chain(report.rollback_results.iter())
+                .any(|r| r.is_ambiguous());
+        if !has_ambiguous {
+            return false;
+        }
+        self.escrow_ambiguous_reservation(
+            report.opportunity_id.to_string(),
+            ambiguous_client_order_ids,
+            report.execution_instance_id.clone(),
+            risk_guard,
+            portfolio_guard,
+            report.timestamp_ms,
+        );
+        true
+    }
+
+    /// 当后台异步查单或私有 WS 终态回报确认某笔未知 `client_order_id` 已进入终态（且成交已记入 `AccountPortfolio`）时调用：
+    /// 若所属执行计划的全部未知腿均已确认终态，立即释放托管的 `PortfolioInflightReservationGuard` 与 `InflightLegsGuard`。
+    pub fn resolve_ambiguous_client_order(&self, client_order_id: &str) -> bool {
+        let Some((_, escrow_key)) = self.coid_to_escrow_key.remove(client_order_id) else {
+            return false;
+        };
+        let should_release = self
+            .ambiguous_escrow
+            .get_mut(&escrow_key)
+            .is_some_and(|mut entry| {
+                entry.pending_client_order_ids.remove(client_order_id);
+                entry.pending_client_order_ids.is_empty()
+            });
+        if should_release {
+            if let Some((_, mut escrowed)) = self.ambiguous_escrow.remove(&escrow_key) {
+                let _ = escrowed.portfolio_guard.release();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 按托管主键（如 `opportunity_id`）显式释放整笔在途预扣托管条目（用于权威全量账本对账水合完成后回收）。
+    pub fn release_escrowed_reservation(&self, escrow_key: &str) -> bool {
+        let Some((_, mut escrowed)) = self.ambiguous_escrow.remove(escrow_key) else {
+            return false;
+        };
+        for coid in &escrowed.pending_client_order_ids {
+            self.coid_to_escrow_key.remove(coid);
+        }
+        let _ = escrowed.portfolio_guard.release();
+        true
+    }
+
+    /// 返回当前正在跨周期托管中的 `Ambiguous` 执行计划总数。
+    #[inline]
+    pub fn escrowed_ambiguous_count(&self) -> usize {
+        self.ambiguous_escrow.len()
+    }
+
+    /// 判断指定 `client_order_id` 是否仍处于 `Ambiguous` 在途敞口/保证金冻结托管中。
+    #[inline]
+    pub fn has_escrowed_client_order(&self, client_order_id: &str) -> bool {
+        self.coid_to_escrow_key.contains_key(client_order_id)
     }
 
     /// 计算单笔机会新开永续合约毛敞口（双永续跨所套利两腿同开新仓，严格按 `2x notional_usd` 核算毛敞口！）。
@@ -657,15 +989,8 @@ impl RiskEngine {
             }
             let pf_guard = portfolio
                 .try_reserve_inflight_exposure(
-                    arb_state::portfolio::InflightExposureReservationSpec {
-                        instance_id: None,
-                        allocated_capital_usd: Decimal::ZERO,
-                        current_instance_exposure_usd: Decimal::ZERO,
-                        order_notional_usd: Decimal::ZERO,
-                        perp_notional_usd: Decimal::ZERO,
-                        max_total_perp_exposure_usd: None,
-                        current_total_perp_exposure_usd: Decimal::ZERO,
-                    },
+                    store,
+                    arb_state::portfolio::InflightExposureReservationSpec::default(),
                 )
                 .map_err(|detail| RiskRejectionReason::InsufficientBalance {
                     exchange: "portfolio".to_string(),
@@ -712,32 +1037,50 @@ impl RiskEngine {
             return Err(reason);
         }
 
-        // 3. 原子预扣在途毛敞口（覆盖已确认永续 + 非稳定币现货 + 本笔全部开仓腿毛敞口）
+        // 3. 在 AccountPortfolio 原子锁内直接从内部权威已确认毛敞口叠加活跃在途预扣、三维集中度及子账户余额/保证金冻结（彻底废除锁外读 cur_total_gross 的 TOCTOU 漏洞）
         let ceiling = self.master_ceiling.load();
         let max_exp = sys_cfg
             .risk
             .max_total_exposure_usd
             .min(ceiling.ceiling_max_exposure_usd);
         let gross_added = Self::compute_opportunity_total_gross_notional(opp);
-        let cur_total_gross = portfolio
-            .try_total_gross_exposure_usd(store)
-            .map_err(|msg| RiskRejectionReason::StaleMarketData {
-                exchange: "portfolio".to_string(),
-                symbol: msg,
-                age_ms: i64::MAX,
-                max_ms: sys_cfg.risk.max_book_staleness_ms,
-            })?;
+        let reservation_key = opp.id.to_string();
+        let strategy_key = ctx
+            .instance_id
+            .filter(|s| !s.is_empty() && *s != "unleased")
+            .unwrap_or_else(|| opp.resolved_algorithm().archetype_key());
+        let leg_demands =
+            Self::build_inflight_leg_demands(opp, ctx.scoped_accounts, ctx.target_leverage);
 
         let pf_guard = portfolio
             .try_reserve_inflight_exposure(
+                store,
                 arb_state::portfolio::InflightExposureReservationSpec {
+                    reservation_key: Some(&reservation_key),
                     instance_id: ctx.instance_id,
+                    strategy_key: Some(strategy_key),
                     allocated_capital_usd: ctx.allocated_capital_usd,
                     current_instance_exposure_usd: ctx.current_instance_exposure_usd,
                     order_notional_usd: opp.notional_usd,
                     perp_notional_usd: gross_added,
                     max_total_perp_exposure_usd: (max_exp > Decimal::ZERO).then_some(max_exp),
-                    current_total_perp_exposure_usd: cur_total_gross,
+                    max_single_symbol_exposure_usd: (sys_cfg.risk.max_single_symbol_exposure_usd
+                        > Decimal::ZERO)
+                        .then_some(sys_cfg.risk.max_single_symbol_exposure_usd),
+                    max_single_venue_exposure_usd: (sys_cfg.risk.max_single_venue_exposure_usd
+                        > Decimal::ZERO)
+                        .then_some(sys_cfg.risk.max_single_venue_exposure_usd),
+                    max_venue_symbol_strategy_exposure_usd: (sys_cfg
+                        .risk
+                        .max_venue_symbol_strategy_exposure_usd
+                        > Decimal::ZERO)
+                        .then_some(sys_cfg.risk.max_venue_symbol_strategy_exposure_usd),
+                    max_net_directional_exposure_usd: (sys_cfg
+                        .risk
+                        .max_net_directional_exposure_usd
+                        > Decimal::ZERO)
+                        .then_some(sys_cfg.risk.max_net_directional_exposure_usd),
+                    leg_demands,
                 },
             )
             .map_err(|detail| {
@@ -746,16 +1089,34 @@ impl RiskEngine {
                     .first()
                     .map(|l| l.exchange.to_string())
                     .unwrap_or_else(|| "portfolio".to_string());
-                let reason = if detail.contains("Worst-case in-flight total exposure exceeded") {
+                let reason = if detail.contains("Missing valid market price") {
+                    RiskRejectionReason::StaleMarketData {
+                        exchange: "portfolio".to_string(),
+                        symbol: detail,
+                        age_ms: i64::MAX,
+                        max_ms: sys_cfg.risk.max_book_staleness_ms,
+                    }
+                } else if detail.contains("Worst-case in-flight") {
                     let confirmed = portfolio
                         .confirmed_total_gross_exposure_usd(store)
                         .unwrap_or(Decimal::ZERO);
+                    let limit = if detail.contains("single-symbol") {
+                        sys_cfg.risk.max_single_symbol_exposure_usd
+                    } else if detail.contains("single-venue") {
+                        sys_cfg.risk.max_single_venue_exposure_usd
+                    } else if detail.contains("3D concentration") {
+                        sys_cfg.risk.max_venue_symbol_strategy_exposure_usd
+                    } else if detail.contains("net directional") {
+                        sys_cfg.risk.max_net_directional_exposure_usd
+                    } else {
+                        max_exp
+                    };
                     RiskRejectionReason::MaxExposureExceeded {
                         projected: (confirmed
                             + portfolio.inflight_total_gross_exposure_usd()
                             + gross_added)
                             .round_dp(2),
-                        limit: max_exp,
+                        limit,
                     }
                 } else {
                     RiskRejectionReason::InsufficientBalance {
@@ -823,10 +1184,8 @@ impl RiskEngine {
                     continue;
                 }
             }
-            let is_sim = book.source == crate::types::FeedSource::Simulated;
-            if !is_sim
-                && (now_ms < book.timestamp_ms
-                    || now_ms.saturating_sub(book.timestamp_ms) > peg_window_ms)
+            if now_ms < book.timestamp_ms
+                || now_ms.saturating_sub(book.timestamp_ms) > peg_window_ms
             {
                 continue;
             }
@@ -976,6 +1335,19 @@ impl RiskEngine {
                     leg.exchange, scope
                 )));
             }
+            let freeze_key = (
+                scope,
+                leg.exchange,
+                leg.symbol.trim().to_ascii_uppercase(),
+            );
+            if let Some(reason_ref) = self.reduce_only_frozen_scopes.get(&freeze_key) {
+                return Err(RiskRejectionReason::ExchangeAntiBanShield {
+                    exchange: leg.exchange.to_string(),
+                    symbol: leg.symbol.clone(),
+                    rule: "degraded_orphan_reduce_only_freeze".to_string(),
+                    detail: reason_ref.value().clone(),
+                });
+            }
         }
         if let Some(last_ref) = self.route_cooldowns.get(&opp.route_key) {
             if now_ms - *last_ref.value() < cooldown_ms_per_route {
@@ -1095,7 +1467,8 @@ impl RiskEngine {
                 .manual_volatility_override
                 .unwrap_or(Decimal::ZERO)
                 .max(live_vol);
-            let dd = Self::compute_rolling_drawdown_locked(&guard, now_ms);
+            Self::evict_expired_24h_pnl_locked(&mut guard, now_ms);
+            let dd = Self::current_rolling_drawdown_o1(&guard);
             (eff_vol, dd, guard.inflight_perp_notional_usd)
         };
 
@@ -1246,7 +1619,13 @@ impl RiskEngine {
             });
         }
 
-        Self::validate_portfolio_concentration_limits(risk_cfg, opp, portfolio, store)?;
+        Self::validate_portfolio_concentration_limits(
+            risk_cfg,
+            opp,
+            portfolio,
+            store,
+            ctx.instance_id,
+        )?;
 
         let is_funding = opp.strategy == StrategyKind::FundingRate;
         for leg in &opp.legs {
@@ -1271,12 +1650,13 @@ impl RiskEngine {
         Ok(())
     }
 
-    /// 校验组合级单币毛敞口、单交易所毛敞口与全组合净方向敞口硬上限（覆盖现货与永续）。
+    /// 校验组合级单币毛敞口、单交易所毛敞口、三维 `(venue, symbol, strategy)` 集中度与全组合净方向敞口硬上限（覆盖现货、永续及活跃在途预扣）。
     fn validate_portfolio_concentration_limits(
         risk_cfg: &RiskConfig,
         opp: &ArbitrageOpportunity,
         portfolio: &AccountPortfolio,
         store: &MarketStore,
+        instance_id: Option<&str>,
     ) -> Result<(), RiskRejectionReason> {
         let conc = portfolio
             .try_concentration_snapshot(store)
@@ -1286,8 +1666,13 @@ impl RiskEngine {
                 age_ms: i64::MAX,
                 max_ms: risk_cfg.max_book_staleness_ms,
             })?;
+        let strategy_dim = instance_id
+            .filter(|s| !s.is_empty() && *s != "unleased")
+            .unwrap_or_else(|| opp.resolved_algorithm().archetype_key())
+            .to_string();
         let mut add_by_sym: HashMap<String, Decimal> = HashMap::new();
         let mut add_by_venue: HashMap<ExchangeId, Decimal> = HashMap::new();
+        let mut add_by_3d: HashMap<(ExchangeId, String, String), Decimal> = HashMap::new();
         let mut add_net_dir = Decimal::ZERO;
         let open_legs_cnt = opp.legs.iter().filter(|l| !l.reduce_only).count().max(1);
         let per_leg_usd = if opp.legs.len() == 2 && opp.effective_position_lifecycle() == crate::types::PositionLifecycle::Pair {
@@ -1302,8 +1687,11 @@ impl RiskEngine {
             let base = split_symbol(&leg.symbol)
                 .map(|(b, _)| b.to_ascii_uppercase())
                 .unwrap_or_else(|| leg.symbol.to_ascii_uppercase());
-            *add_by_sym.entry(base).or_insert(Decimal::ZERO) += per_leg_usd;
+            *add_by_sym.entry(base.clone()).or_insert(Decimal::ZERO) += per_leg_usd;
             *add_by_venue.entry(leg.exchange).or_insert(Decimal::ZERO) += per_leg_usd;
+            *add_by_3d
+                .entry((leg.exchange, base, strategy_dim.clone()))
+                .or_insert(Decimal::ZERO) += per_leg_usd;
             match leg.side {
                 Side::Buy => add_net_dir += per_leg_usd,
                 Side::Sell => add_net_dir -= per_leg_usd,
@@ -1336,6 +1724,21 @@ impl RiskEngine {
                     return Err(RiskRejectionReason::MaxExposureExceeded {
                         projected: (cur + add_usd).round_dp(2),
                         limit: risk_cfg.max_single_venue_exposure_usd,
+                    });
+                }
+            }
+        }
+        if risk_cfg.max_venue_symbol_strategy_exposure_usd > Decimal::ZERO {
+            for (k3, add_usd) in add_by_3d {
+                let cur = conc
+                    .by_3d_venue_symbol_strategy_usd
+                    .get(&k3)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if cur + add_usd > risk_cfg.max_venue_symbol_strategy_exposure_usd {
+                    return Err(RiskRejectionReason::MaxExposureExceeded {
+                        projected: (cur + add_usd).round_dp(2),
+                        limit: risk_cfg.max_venue_symbol_strategy_exposure_usd,
                     });
                 }
             }
@@ -1394,32 +1797,105 @@ impl RiskEngine {
             .clamp(MIN_EFFECTIVE_PERP_LEVERAGE, MAX_EFFECTIVE_PERP_LEVERAGE)
     }
 
+    /// 构建候选机会各开仓腿的子账户现货冻结、永续初始保证金冻结及三维集中度在途需求列表。
+    fn build_inflight_leg_demands(
+        opp: &ArbitrageOpportunity,
+        scoped_accounts: Option<&HashMap<ExchangeId, String>>,
+        target_leverage: Option<Decimal>,
+    ) -> Vec<arb_state::portfolio::InflightLegResourceDemand> {
+        let eff_leverage = Self::resolve_effective_perp_leverage(target_leverage);
+        let lookup_acc = |ex: ExchangeId| -> String {
+            scoped_accounts
+                .and_then(|m| m.get(&ex))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let open_legs_cnt = opp.legs.iter().filter(|l| !l.reduce_only).count().max(1);
+        let per_leg_usd = if opp.legs.len() == 2
+            && opp.effective_position_lifecycle() == crate::types::PositionLifecycle::Pair
+        {
+            opp.notional_usd / dec!(2)
+        } else if opp.legs.len() == 2
+            && opp.effective_position_lifecycle() == crate::types::PositionLifecycle::Hedged
+        {
+            opp.notional_usd
+        } else {
+            opp.notional_usd / Decimal::from(open_legs_cnt as u64)
+        };
+
+        let is_triangular = opp.strategy == StrategyKind::Triangular;
+        let mut demands = Vec::with_capacity(opp.legs.len());
+        for (idx, leg) in opp.legs.iter().enumerate() {
+            if leg.reduce_only {
+                continue;
+            }
+            let acc_id = lookup_acc(leg.exchange);
+            let mut spot_freeze = None;
+            let mut perp_margin_freeze = None;
+
+            if !is_triangular || idx == 0 {
+                if let Some((base, quote)) = split_symbol(&leg.symbol) {
+                    match (leg.instrument, leg.side) {
+                        (InstrumentType::Spot, Side::Buy) => {
+                            let req =
+                                (leg.quantity * leg.expected_price * dec!(1.005)).round_dp(4);
+                            spot_freeze = Some((quote.to_string(), req));
+                        }
+                        (InstrumentType::Spot, Side::Sell) => {
+                            spot_freeze = Some((base.to_string(), leg.quantity));
+                        }
+                        (InstrumentType::Perp, _) => {
+                            let req_margin =
+                                ((leg.quantity * leg.expected_price) / eff_leverage).round_dp(2);
+                            let settle =
+                                AccountPortfolio::perp_settlement_asset(leg.exchange, &leg.symbol);
+                            perp_margin_freeze = Some((settle, req_margin));
+                        }
+                    }
+                }
+            }
+
+            let signed_dir = if is_triangular {
+                Decimal::ZERO
+            } else {
+                match leg.side {
+                    Side::Buy => per_leg_usd,
+                    Side::Sell => -per_leg_usd,
+                }
+            };
+
+            demands.push(arb_state::portfolio::InflightLegResourceDemand {
+                account_id: acc_id,
+                exchange: leg.exchange,
+                symbol: leg.symbol.clone(),
+                instrument: leg.instrument,
+                side: leg.side,
+                spot_freeze,
+                perp_margin_freeze,
+                leg_gross_usd: per_leg_usd,
+                leg_signed_directional_usd: signed_dir,
+            });
+        }
+        demands
+    }
+
     fn resolve_available_perp_collateral(
         portfolio: &AccountPortfolio,
         acc_id: &str,
         exchange: ExchangeId,
-        quote: &str,
-    ) -> (Decimal, &'static str) {
-        if let Some(hydrated_perp_col) = portfolio.perp_collateral_for_account(acc_id, exchange) {
-            let label = if exchange == ExchangeId::Hyperliquid {
-                "USDC (Perp Collateral)"
-            } else {
-                "USD (Perp Collateral)"
-            };
-            return (hydrated_perp_col, label);
-        }
-        if exchange == ExchangeId::Hyperliquid {
-            // Hyperliquid L1 永续合约严格仅接受 USDC 作为保证金，绝对禁止将现货 USDT 混入计算！
-            (
-                portfolio.spot_balance_for_account(acc_id, exchange, "USDC"),
-                "USDC (Hyperliquid Perp Margin)",
-            )
+        symbol: &str,
+    ) -> (Decimal, String) {
+        let settle_asset = AccountPortfolio::perp_settlement_asset(exchange, symbol);
+        let avail =
+            portfolio.available_perp_collateral_for_account(acc_id, exchange, &settle_asset);
+        let label = if portfolio.perp_collateral_for_account(acc_id, exchange).is_some() {
+            format!("{settle_asset} (Perp Collateral)")
+        } else if exchange == ExchangeId::Hyperliquid {
+            "USDC (Hyperliquid Perp Margin)".to_string()
         } else {
-            (
-                portfolio.spot_balance_for_account(acc_id, exchange, quote),
-                "USDT/Quote (Perp Margin)",
-            )
-        }
+            format!("{settle_asset} (Perp Margin)")
+        };
+        (avail, label)
     }
 
     fn validate_balances_and_margin(
@@ -1436,7 +1912,7 @@ impl RiskEngine {
                 .unwrap_or("")
         };
         let lookup_bal = |ex: ExchangeId, asset: &str| -> Decimal {
-            portfolio.spot_balance_for_account(lookup_acc(ex), ex, asset)
+            portfolio.available_spot_balance_for_account(lookup_acc(ex), ex, asset)
         };
 
         if opp.strategy == StrategyKind::Triangular {
@@ -1508,12 +1984,16 @@ impl RiskEngine {
                     let required_margin =
                         ((leg.quantity * leg.expected_price) / eff_leverage).round_dp(2);
                     let acc_id = lookup_acc(leg.exchange);
-                    let (avail, margin_label) =
-                        Self::resolve_available_perp_collateral(portfolio, acc_id, leg.exchange, quote);
+                    let (avail, margin_label) = Self::resolve_available_perp_collateral(
+                        portfolio,
+                        acc_id,
+                        leg.exchange,
+                        &leg.symbol,
+                    );
                     if avail < required_margin {
                         return Err(RiskRejectionReason::InsufficientBalance {
                             exchange: leg.exchange.to_string(),
-                            asset: margin_label.to_string(),
+                            asset: margin_label,
                             required: required_margin,
                             available: avail.round_dp(2),
                         });
@@ -2352,6 +2832,195 @@ mod tests {
             !risk
                 .status_snapshot_with_store(Some(&store))
                 .stablecoin_peg_healthy
+        );
+    }
+
+    /// 验证 `RiskEngine` 24h 增量损益滑窗：10,000 笔损益高频滑入滑出过程中，增量维护的 `rolling_24h_pnl_usd` 与活跃窗口全量精确求和 100% 零误差，且峰值回撤精确吻合。
+    #[test]
+    fn rolling_24h_pnl_o1_window_matches_exact_full_sum_across_10000_events_with_zero_drift() {
+        let mut sys = SystemConfig::default();
+        sys.risk.max_daily_drawdown_usd = dec!(10_000_000);
+        let risk = RiskEngine::new(sys.risk, ExecutionMode::Paper);
+
+        let base_ts: i64 = 1_760_000_000_000;
+        let step_ms: i64 = 30_000; // 每 30 秒 1 笔 -> 24h 窗口容纳 2,880 笔，10,000 笔完整跨越 ~3.5 个 24h 周期
+        let mut reference_window: VecDeque<(i64, Decimal)> = VecDeque::new();
+        let mut rng_state: u64 = 0x5EED_CAFE_1234_5678;
+
+        for idx in 0..10_000u64 {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let raw_cents = ((rng_state >> 32) as i64 % 500_001) - 245_000; // [-24.5000, +25.5000] USD
+            let pnl = Decimal::new(raw_cents, 4);
+            let ts = base_ts + (idx as i64) * step_ms;
+
+            risk.record_realized_pnl(pnl, ts);
+            reference_window.push_back((ts, pnl));
+            while reference_window
+                .front()
+                .is_some_and(|&(old_ts, _)| ts.saturating_sub(old_ts) > DAILY_DRAWDOWN_WINDOW_MS)
+            {
+                reference_window.pop_front();
+            }
+
+            if idx % 97 == 0 || idx == 9_999 {
+                let exact_sum: Decimal = reference_window.iter().map(|&(_, v)| v).sum();
+                let o1_sum = risk.rolling_24h_pnl_usd(ts);
+                assert_eq!(
+                    o1_sum, exact_sum,
+                    "24h O(1) rolling PnL drifted at step {idx}: o1={o1_sum} vs exact={exact_sum}"
+                );
+
+                // 核验 O(1) 单调最大队列计算的当前 24h 峰值回撤与全量前缀扫描 100% 一致
+                let mut cum = Decimal::ZERO;
+                let mut peak = Decimal::ZERO;
+                for &(_, d) in &reference_window {
+                    cum += d;
+                    if cum > peak {
+                        peak = cum;
+                    }
+                }
+                let exact_current_dd = (peak - cum).max(Decimal::ZERO);
+                assert_eq!(risk.observed_daily_drawdown_usd(ts), exact_current_dd);
+            }
+        }
+
+        // 再向前推进超过 24 小时，确认全部 10,000 笔事件滑出窗口后精确归零（零残留残差！）
+        let after_all_expired = base_ts + 10_000 * step_ms + DAILY_DRAWDOWN_WINDOW_MS + 1;
+        assert_eq!(risk.rolling_24h_pnl_usd(after_all_expired), Decimal::ZERO);
+        assert_eq!(
+            risk.observed_daily_drawdown_usd(after_all_expired),
+            Decimal::ZERO
+        );
+    }
+
+    /// 验证 `Ambiguous` 未知态订单跨周期在途预扣托管：执行函数返回后子账户保证金与在途互斥绝不提前释放，直至全未知腿确认终态才精准解冻。
+    #[test]
+    fn ambiguous_order_escrow_retains_subaccount_reservation_until_all_legs_resolve_terminal() {
+        let now_ms = RiskEngine::now_ms();
+        let risk = RiskEngine::new(SystemConfig::default().risk, ExecutionMode::Live);
+        let store = MarketStore::new();
+        for ex in [ExchangeId::Binance, ExchangeId::Okx] {
+            store.update_book(make_book(
+                ex,
+                "ETH/USDT",
+                InstrumentType::Perp,
+                dec!(2000),
+                dec!(2001),
+                now_ms,
+            ));
+        }
+        store.update_book(make_book(
+            ExchangeId::Binance,
+            "USDC/USDT",
+            InstrumentType::Spot,
+            dec!(1.0),
+            dec!(1.0001),
+            now_ms,
+        ));
+
+        let pf = AccountPortfolio::new_live();
+        pf.replace_account_perp_collateral("bn-escrow-1", ExchangeId::Binance, dec!(3000));
+        pf.replace_account_perp_collateral("okx-escrow-1", ExchangeId::Okx, dec!(3000));
+        let scoped = HashMap::from([
+            (ExchangeId::Binance, "bn-escrow-1".to_string()),
+            (ExchangeId::Okx, "okx-escrow-1".to_string()),
+        ]);
+
+        let mut opp = ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            algorithm: AlgorithmId::PerpSpatialTaker,
+            route_key: "perp_spatial:ETH/USDT:binance:okx".into(),
+            summary: "ETH Perp".into(),
+            raw_spread_bps: dec!(25),
+            estimated_cost_bps: dec!(10),
+            factor_score_bps: dec!(15),
+            edge_estimate: None,
+            notional_usd: dec!(2000),
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ExchangeId::Binance,
+                    symbol: "ETH/USDT".into(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    quantity: dec!(1.0),
+                    expected_price: dec!(2000),
+                    client_order_id: Some("coid-ambig-0".into()),
+                    reduce_only: false,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ExchangeId::Okx,
+                    symbol: "ETH/USDT".into(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    quantity: dec!(1.0),
+                    expected_price: dec!(2005),
+                    client_order_id: Some("coid-ambig-1".into()),
+                    reduce_only: false,
+                },
+            ],
+            detected_at_ms: now_ms,
+            intent_kind: crate::types::OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
+            cost_estimate: None,
+        };
+        attach_test_live_calibrated_edge(&mut opp, now_ms, dec!(15));
+
+        {
+            let (risk_guard, pf_guard) = risk
+                .validate_and_reserve_opportunity_with_context(
+                    &opp,
+                    &store,
+                    &pf,
+                    LeaseRiskValidationContext {
+                        instance_id: Some("inst-escrow"),
+                        allocated_capital_usd: dec!(10000),
+                        current_instance_exposure_usd: Decimal::ZERO,
+                        target_leverage: Some(dec!(2)),
+                        scoped_accounts: Some(&scoped),
+                    },
+                    now_ms,
+                )
+                .unwrap();
+
+            // 模拟异步执行栈退出前检测到两腿或单腿 Ambiguous，移交 RiskEngine 跨周期托管
+            risk.escrow_ambiguous_reservation(
+                opp.id.to_string(),
+                vec!["coid-ambig-0".into(), "coid-ambig-1".into()],
+                Some("inst-escrow".into()),
+                risk_guard,
+                pf_guard,
+                now_ms,
+            );
+        }
+
+        // 执行栈已退出，但托管机制必须继续锁死子账户初始保证金（$1000 / 腿）与 $4000 双永续毛敞口！
+        assert_eq!(risk.escrowed_ambiguous_count(), 1);
+        assert!(risk.has_escrowed_client_order("coid-ambig-0"));
+        assert_eq!(pf.inflight_total_perp_exposure_usd(), dec!(4000));
+        assert_eq!(
+            pf.available_perp_collateral_for_account("bn-escrow-1", ExchangeId::Binance, "USDT"),
+            dec!(2000)
+        );
+
+        // 仅第 1 条未知腿终态确认时，因第 2 条腿仍未知，托管冻结不可提前释放
+        assert!(!risk.resolve_ambiguous_client_order("coid-ambig-0"));
+        assert_eq!(pf.inflight_total_perp_exposure_usd(), dec!(4000));
+
+        // 第 2 条未知腿也确认终态后，整笔在途预扣精确释放归零！
+        assert!(risk.resolve_ambiguous_client_order("coid-ambig-1"));
+        assert_eq!(risk.escrowed_ambiguous_count(), 0);
+        assert_eq!(pf.inflight_total_perp_exposure_usd(), Decimal::ZERO);
+        assert_eq!(
+            pf.available_perp_collateral_for_account("bn-escrow-1", ExchangeId::Binance, "USDT"),
+            dec!(3000)
         );
     }
 }

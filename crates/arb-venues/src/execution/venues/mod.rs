@@ -10,6 +10,8 @@ pub mod hyperliquid_signer;
 pub mod okx;
 pub mod vault;
 
+pub use hotcoin::{parse_hotcoin_order_status, HotcoinParsedOrderStatus};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
@@ -22,7 +24,68 @@ use serde_json::Value;
 use crate::catalog::{
     okx_swap_contract_ct_val_ssot, resolve_contract_multiplier, InstrumentCatalog,
 };
-use crate::types::{ExchangeId, InstrumentType, MakerOrderProgress, OrderRequest, OrderType, Side};
+use crate::types::{
+    split_symbol, ExchangeId, InstrumentType, MakerOrderProgress, OrderRequest, OrderType, Side,
+};
+
+/// 六所未知态订单（`Ambiguous`）统一归档延迟保护窗口（毫秒）：
+/// 发单后 `< 10,000ms` 内若查单接口返回 `-2013`、`51603`、`unknownOid`、查无此单或空列表，
+/// 必须保持 `is_terminal = false`（`Ambiguous`），严禁过早判为零成交终态导致双倍重发或漏记敞口。
+pub const ORDER_ARCHIVE_LAG_GUARD_MS: i64 = 10_000;
+
+/// 判断当前对账时刻是否仍处于发单后的交易所订单归档延迟保护窗内：
+/// 当 `sent_at_ms <= 0`（发单墙钟未知）时严格 Fail-Closed 返回 `true`，禁止在时间戳未知时提前将查无此单判定为零成交终态。
+#[inline]
+pub fn is_within_order_archive_lag_window(sent_at_ms: i64, now_ms: i64) -> bool {
+    sent_at_ms <= 0 || now_ms.saturating_sub(sent_at_ms) < ORDER_ARCHIVE_LAG_GUARD_MS
+}
+
+/// 按交易所真实扣费规则推导缺省手续费币种（全局唯一事实源 SSOT，严禁无脑硬编码回退 `"USDT"`）：
+/// - 现货买单（`Spot + Buy`）：未返回 `feeCurrency` 且无平台币/UTA 计价币标记时，按收到的基础资产 `base_asset` 计费；
+/// - 现货卖单（`Spot + Sell`）：按收到的计价资产 `quote_asset` 计费；
+/// - 线性永续（`Perp`）：Hyperliquid 原生以 `"USDC"` 结算计费，其余交易所以 `quote_asset` 结算计费；
+/// - 若 `symbol` 非规范 `BASE/QUOTE` 格式无法拆分，严格 Fail-Closed 返回 `None`。
+pub fn infer_default_fee_asset(
+    exchange: ExchangeId,
+    instrument: InstrumentType,
+    side: Side,
+    symbol: &str,
+) -> Option<String> {
+    let (base, quote) = split_symbol(symbol)?;
+    let asset = match (instrument, side) {
+        (InstrumentType::Spot, Side::Buy) => base.trim().to_ascii_uppercase(),
+        (InstrumentType::Spot, Side::Sell) => quote.trim().to_ascii_uppercase(),
+        (InstrumentType::Perp, _) => {
+            if exchange == ExchangeId::Hyperliquid {
+                "USDC".to_string()
+            } else {
+                quote.trim().to_ascii_uppercase()
+            }
+        }
+    };
+    (!asset.is_empty()).then_some(asset)
+}
+
+/// 优先保留交易所显式返回的非空扣费币种（Hyperliquid 包装现货代币统一经 `canonical_hl_spot_token` 归一化），仅在字段缺失或为空串时按 `(exchange, instrument, side, symbol)` 推导真实默认扣费币种。
+pub fn resolve_fee_asset_or_default(
+    explicit_fee_asset: Option<&str>,
+    exchange: ExchangeId,
+    instrument: InstrumentType,
+    side: Side,
+    symbol: &str,
+) -> Option<String> {
+    if let Some(clean) = explicit_fee_asset
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+    {
+        if exchange == ExchangeId::Hyperliquid {
+            return Some(hyperliquid::canonical_hl_spot_token(&clean));
+        }
+        return Some(clean);
+    }
+    infer_default_fee_asset(exchange, instrument, side, symbol)
+}
 
 /// 实盘发单错误三态分类：严格区分「未进撮合引擎的零敞口拒单」与「请求已发出但网络超时/网关 5xx 状态未知」。
 #[derive(Debug)]
@@ -57,7 +120,7 @@ impl fmt::Display for VenuePlaceError {
 
 impl std::error::Error for VenuePlaceError {}
 
-/// 交易所下单终态回执：封装交易所订单号、实际成交数量、成交均价及可选权威手续费明细。
+/// 交易所下单终态回执：封装交易所订单号、实际成交数量、成交均价、可选权威手续费明细、同步返回的逐笔 `trade_id` 列表及原生更新时间。
 #[derive(Debug, Clone)]
 pub struct VenueOrderFill {
     pub exchange_order_id: String,
@@ -65,6 +128,8 @@ pub struct VenueOrderFill {
     pub avg_fill_price: Decimal,
     pub reported_fee: Option<Decimal>,
     pub reported_fee_asset: Option<String>,
+    pub trade_ids: Vec<String>,
+    pub venue_updated_at_ms: Option<i64>,
 }
 
 impl VenueOrderFill {
@@ -76,10 +141,12 @@ impl VenueOrderFill {
             avg_fill_price,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         }
     }
 
-    /// 由查单/对账终态进度无损转换为下单回执，完整保留原始手续费与扣费币种。
+    /// 由查单/对账终态进度无损转换为下单回执，完整保留原始手续费、扣费币种、逐笔 `trade_ids` 与交易所更新时间。
     pub fn from_progress(prog: MakerOrderProgress) -> Self {
         Self {
             exchange_order_id: prog.exchange_order_id,
@@ -87,11 +154,27 @@ impl VenueOrderFill {
             avg_fill_price: prog.avg_fill_price,
             reported_fee: prog.reported_fee,
             reported_fee_asset: prog.reported_fee_asset,
+            trade_ids: prog.trade_ids,
+            venue_updated_at_ms: prog.venue_updated_at_ms,
         }
+    }
+
+    /// 绑定下单同步响应内携带的逐笔 `trade_id` 列表（用于 `(exchange, trade_id)` 幂等去重预登记）。
+    pub fn with_trade_ids(mut self, trade_ids: Vec<String>) -> Self {
+        self.trade_ids = trade_ids;
+        self
     }
 }
 
 pub type VenueOrderResult = std::result::Result<VenueOrderFill, VenuePlaceError>;
+
+/// 交易所账户余额四元组拆解：`(总权益币种表, 纯现货现金币种表, 永续已实现现金美元额, 永续含浮盈总权益美元额)`。
+pub type VenueCashAndEquityTuple = (
+    HashMap<String, Decimal>,
+    HashMap<String, Decimal>,
+    Decimal,
+    Decimal,
+);
 
 /// 异步入队吃单（OKX / Bybit / Hotcoin / AstralX `Market` & `IocLimit`）确认真实成交进度的微轮询退避序列（毫秒）。
 pub const TAKER_SETTLEMENT_POLL_DELAYS_MS: [u64; 3] = [25, 65, 140];
@@ -251,6 +334,164 @@ pub fn parse_json_decimal(val: Option<&Value>) -> Decimal {
     } else {
         Decimal::ZERO
     }
+}
+
+/// 按字段优先级顺序提取首个严格大于 `0` 的 `Decimal`（跳过缺失、`null`、`""` 或 `"0"` 占位字段，杜绝 `Option::or_else` 被 `"price": "0"` 短路）。
+pub fn first_positive_json_decimal(item: &Value, keys: &[&str]) -> Decimal {
+    for &key in keys {
+        let val = parse_json_decimal(item.get(key));
+        if val > Decimal::ZERO {
+            return val;
+        }
+    }
+    Decimal::ZERO
+}
+
+/// 按字段优先级顺序提取首个显式存在的合法 `Decimal`（跳过缺失、`null` 与空字符串 `""`，保留负数、零与正数）。
+pub fn first_present_json_decimal(item: &Value, keys: &[&str]) -> Option<Decimal> {
+    for &key in keys {
+        let Some(v) = item.get(key) else {
+            continue;
+        };
+        match v {
+            Value::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    if let Ok(d) = Decimal::from_str(t) {
+                        return Some(d);
+                    }
+                }
+            }
+            Value::Number(_) => {
+                if let Some(f) = v.as_f64() {
+                    if let Some(d) = Decimal::from_f64_retain(f) {
+                        return Some(d);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 按字段优先级顺序提取首个显式存在且 `>= 0` 的合法 `Decimal`（跳过缺失、`null`、空字符串 `""` 与负数）。
+pub fn first_non_negative_json_decimal(item: &Value, keys: &[&str]) -> Option<Decimal> {
+    for &key in keys {
+        let Some(v) = item.get(key) else {
+            continue;
+        };
+        let parsed = match v {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| Decimal::from_str(t).ok()).flatten()
+            }
+            Value::Number(_) => v.as_f64().and_then(Decimal::from_f64_retain),
+            _ => None,
+        };
+        if let Some(d) = parsed.filter(|d| *d >= Decimal::ZERO) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// 统一提取订单累计已成交数量（SSOT）：
+/// 1. 优先读取 `filled_keys` 中首个严格 `> 0` 的正数值（防止 `"filledAmount": "0"` 短路后续 `"dealAmount"`）；
+/// 2. 当 `filled_keys` 均为 `0` 或缺失，且存在合法 `orig_qty > 0` 与 `rem_keys`（如 `leftCount` / `remainAmount` / `leavesQty`）时：
+///    若 `rem > 0 && rem <= orig_qty`（明确在挂部分成交），或（`rem == 0` 且处于明确满成态 `is_explicit_filled_status`、或未携带任何显式 `"0"` 成交字段且非撤单/拒单态），回退 `(orig_qty - rem).max(ZERO)`。
+pub fn extract_order_filled_qty_with_remaining_fallback(
+    item: &Value,
+    filled_keys: &[&str],
+    orig_keys: &[&str],
+    rem_keys: &[&str],
+    is_explicit_filled_status: bool,
+    is_canceled_or_rejected_status: bool,
+) -> Decimal {
+    let pos_fill = first_positive_json_decimal(item, filled_keys);
+    if pos_fill > Decimal::ZERO {
+        return pos_fill;
+    }
+    let orig_qty = first_positive_json_decimal(item, orig_keys);
+    if orig_qty <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let Some(rem) = first_non_negative_json_decimal(item, rem_keys) else {
+        return Decimal::ZERO;
+    };
+    if rem > orig_qty {
+        return Decimal::ZERO;
+    }
+    let has_explicit_zero_fill = filled_keys.iter().any(|&k| {
+        item.get(k).is_some_and(|v| match v {
+            Value::String(s) => !s.trim().is_empty() && Decimal::from_str(s.trim()) == Ok(Decimal::ZERO),
+            Value::Number(_) => v.as_f64() == Some(0.0),
+            _ => false,
+        })
+    });
+    if rem > Decimal::ZERO {
+        return (orig_qty - rem).max(Decimal::ZERO);
+    }
+    // rem == 0: 撤单/拒单/挂单初始缺省常将 leavesQty/leftCount 归零，必须同时满足显式满成态、无显式 0 成交字段且非撤单/拒单态才允许回退 orig_qty！
+    if is_explicit_filled_status && !has_explicit_zero_fill && !is_canceled_or_rejected_status {
+        orig_qty
+    } else {
+        Decimal::ZERO
+    }
+}
+
+/// 终态零成交均价统一防护（SSOT）：
+/// 逐笔成交补查完成后若仍存在 `filled_qty > 0 && avg_fill_price <= 0`：
+/// - `PostOnly` 被动挂单回填有效 `req.limit_price`（缺失则保持非终态）；
+/// - `IocLimit` / `Market` 吃单强制置 `is_terminal = false`，等待真实成交均价回填或私有 WS `TradeFill`。
+#[inline]
+pub fn enforce_non_zero_fill_price_terminal_guard(
+    req: &OrderRequest,
+    prog: &mut MakerOrderProgress,
+) {
+    if prog.filled_qty > Decimal::ZERO && prog.avg_fill_price <= Decimal::ZERO {
+        if req.order_type == OrderType::PostOnly {
+            if let Some(px) = req.limit_price.filter(|&p| p > Decimal::ZERO) {
+                prog.avg_fill_price = px;
+            } else {
+                prog.is_terminal = false;
+            }
+        } else {
+            prog.is_terminal = false;
+        }
+    }
+}
+
+/// 从六大交易所订单回执 JSON 中提取原生最后更新毫秒时间戳（兼容秒级自动 `* 1_000` 与字符串/整数格式）。
+pub fn extract_venue_order_updated_at_ms(item: &Value) -> Option<i64> {
+    for key in [
+        "updateTime",
+        "transactTime",
+        "workingTime",
+        "uTime",
+        "updatedTime",
+        "mtime",
+        "statusTimestamp",
+        "execTime",
+        "ts",
+        "time",
+        "createdAt",
+        "ctime",
+        "timestamp",
+    ] {
+        let Some(v) = item.get(key) else {
+            continue;
+        };
+        let parsed = match v {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(ts) = parsed.filter(|&t| t > 0) {
+            return Some(if ts < 100_000_000_000 { ts * 1_000 } else { ts });
+        }
+    }
+    None
 }
 
 /// 将大于零的币种余额累加至大写资产映射表。

@@ -142,6 +142,7 @@ impl PaperExecutor {
     ) -> LegExecutionResult {
         LegExecutionResult {
             leg_index,
+            client_order_id: req.client_order_id,
             exchange: req.exchange,
             account_id: None,
             symbol: req.symbol,
@@ -234,7 +235,7 @@ impl PaperExecutor {
         } else {
             Decimal::ZERO
         };
-        self.portfolio.apply_account_fill(
+        self.portfolio.apply_account_fill_with_leverage_and_fx(
             None,
             req.exchange,
             &req.symbol,
@@ -244,6 +245,15 @@ impl PaperExecutor {
             avg_price,
             fee_usd,
             fee_in_base_qty,
+            req.effective_leverage,
+            self.store
+                .try_venue_quote_to_usdt_rate_at(
+                    req.exchange,
+                    &req.symbol,
+                    req.instrument,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .filter(|r| *r > Decimal::ZERO),
         );
         (fee_usd, fee_in_base_qty)
     }
@@ -282,6 +292,8 @@ impl PaperExecutor {
                 is_terminal: ord.is_terminal,
                 reported_fee: None,
                 reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: Some(ord.placed_ts_ms),
             }
         };
         if let Some((req, qty, px)) = should_settle {
@@ -348,10 +360,16 @@ impl ExchangeExecutor for PaperExecutor {
             );
             let quote_to_usd_fx = self
                 .store
-                .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, book.timestamp_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    req.exchange,
+                    &req.symbol,
+                    req.instrument,
+                    book.timestamp_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO);
             return LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id,
                 exchange: req.exchange,
                 account_id: None,
                 symbol: req.symbol,
@@ -388,7 +406,12 @@ impl ExchangeExecutor for PaperExecutor {
         let (fee_usd, fee_in_base_qty) = self.settle_paper_fill(&req, fill.base_qty, fill.avg_price);
         let quote_to_usd_fx = self
             .store
-            .try_venue_quote_to_usdt_rate_at(req.exchange, &req.symbol, book.timestamp_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                req.exchange,
+                &req.symbol,
+                req.instrument,
+                book.timestamp_ms,
+            )
             .filter(|r| *r > Decimal::ZERO);
         if fill.base_qty > Decimal::ZERO && quote_to_usd_fx.is_none() {
             tracing::error!(
@@ -401,6 +424,7 @@ impl ExchangeExecutor for PaperExecutor {
         let sim_network_us = if req.is_rollback { 240 } else { 145 };
         LegExecutionResult {
             leg_index,
+            client_order_id: req.client_order_id,
             exchange: req.exchange,
             account_id: None,
             symbol: req.symbol,
@@ -451,6 +475,8 @@ impl ExchangeExecutor for PaperExecutor {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })
     }
 
@@ -509,6 +535,7 @@ mod tests {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
+            effective_leverage: Decimal::ONE,
         };
         let res = exec.execute_order(0, req).await;
         assert!(
@@ -545,6 +572,7 @@ mod tests {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
+            effective_leverage: Decimal::ONE,
         };
         assert!(!exec.execute_order(0, crossed).await.success);
 
@@ -561,6 +589,7 @@ mod tests {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
+            effective_leverage: Decimal::ONE,
         };
         let placed = exec.execute_order(0, resting.clone()).await;
         assert!(placed.success);

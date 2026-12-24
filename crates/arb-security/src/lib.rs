@@ -27,7 +27,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use sha2::Sha256;
 use tokio::sync::{broadcast, Semaphore};
 use uuid::Uuid;
@@ -46,6 +46,8 @@ const SESSION_TTL_MS: i64 = 86_400_000;
 const EPHEMERAL_WS_TICKET_TTL_MS: i64 = 30_000;
 const TOTP_CHALLENGE_TTL_MS: i64 = 300_000;
 const TOTP_CHALLENGES_CAP: usize = 2_048;
+const MAX_ACTIVE_RBAC_SESSIONS: usize = 4_096;
+const MAX_ACTIVE_WS_TICKETS: usize = 4_096;
 const TOTP_ISSUER_NAME: &str = "ArbitrageOS";
 const MAX_CONCURRENT_PASSWORD_HASH_JOBS: usize = 8;
 const DESK_EVENT_BROADCAST_CAP: usize = 256;
@@ -65,11 +67,14 @@ fn is_live_execution_env_active() -> bool {
         .unwrap_or(false)
 }
 
-/// RBAC 账号与在线会话持久化后端抽象契约（解耦安全内核与具体关系型数据库驱动）。
+/// RBAC 账号、已删除员工持久化墓碑与在线会话持久化后端抽象契约（解耦安全内核与具体关系型数据库驱动）。
 pub trait RbacStorageBackend: Send + Sync {
     fn load_rbac_users_json(&self) -> Result<Vec<String>>;
     fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()>;
     fn delete_rbac_user(&self, username: &str) -> Result<()>;
+    fn load_deleted_rbac_usernames(&self) -> Result<Vec<String>>;
+    fn insert_deleted_rbac_username(&self, username: &str, deleted_at_ms: i64) -> Result<()>;
+    fn remove_deleted_rbac_username(&self, username: &str) -> Result<()>;
     fn load_active_rbac_sessions_json(&self, now_ms: i64) -> Result<Vec<(String, String)>>;
     fn upsert_rbac_session_json(
         &self,
@@ -82,14 +87,17 @@ pub trait RbacStorageBackend: Send + Sync {
     fn delete_rbac_sessions_by_username(&self, username: &str) -> Result<()>;
 }
 
+type FailedAttemptSlot = (u32, i64, i64);
+
 #[derive(Clone)]
 pub struct RbacManager {
+    mutation_lock: Arc<Mutex<()>>,
     users: Arc<RwLock<HashMap<String, RbacUser>>>,
     sessions: Arc<RwLock<HashMap<String, UserSession>>>,
     ws_tickets: Arc<RwLock<HashMap<String, (UserSession, i64)>>>,
     totp_challenges: Arc<RwLock<HashMap<String, PendingTotpChallenge>>>,
     passkey_challenges: Arc<RwLock<HashMap<String, passkey::PendingPasskeyChallenge>>>,
-    failed_attempts: Arc<RwLock<HashMap<String, (u32, i64, i64)>>>,
+    failed_attempts: Arc<RwLock<HashMap<String, FailedAttemptSlot>>>,
     deleted_usernames: Arc<RwLock<HashSet<String>>>,
     revoked_session_epoch: Arc<AtomicU64>,
     db_hydration_failed: Arc<AtomicBool>,
@@ -116,12 +124,15 @@ impl RbacManager {
         Self::build_internal(Some(Arc::new(db)))
     }
 
-    /// 从持久化后端重新水合 RBAC 用户与在线有效会话（读库恢复成功后自动解除 `db_hydration_failed` 故障闭合锁）。
+    /// 从持久化后端重新水合 RBAC 用户、已删除员工墓碑与在线有效会话（读库恢复成功后自动解除 `db_hydration_failed` 故障闭合锁）。
     pub fn reload_from_db(&self) {
         let Some(ref store) = self.db else {
             return;
         };
-        let Ok(rows) = store.load_rbac_users_json() else {
+        let (Ok(rows), Ok(tombstones)) = (
+            store.load_rbac_users_json(),
+            store.load_deleted_rbac_usernames(),
+        ) else {
             self.db_hydration_failed.store(true, Ordering::SeqCst);
             return;
         };
@@ -132,8 +143,15 @@ impl RbacManager {
                 next_users.insert(u.username.clone(), u);
             }
         }
+        let next_deleted: HashSet<String> = tombstones
+            .into_iter()
+            .map(|u| u.trim().to_lowercase())
+            .filter(|u| !u.is_empty() && !next_users.get(u).is_some_and(|usr| usr.enabled))
+            .collect();
+        *self.deleted_usernames.write() = next_deleted.clone();
         if !next_users.is_empty() {
-            let next_sessions = Self::hydrate_persisted_sessions(self.db.as_ref(), &next_users);
+            let next_sessions =
+                Self::hydrate_persisted_sessions(self.db.as_ref(), &next_users, &next_deleted);
             *self.users.write() = next_users;
             *self.sessions.write() = next_sessions;
         }
@@ -141,9 +159,10 @@ impl RbacManager {
 
     fn build_internal(db: Option<Arc<dyn RbacStorageBackend>>) -> Self {
         let mut users = HashMap::new();
+        let mut hydrated_tombstones = HashSet::new();
         let mut db_load_failed = false;
 
-        // 1. Load persisted RBAC accounts; on DB read failure MUST fail-closed and NEVER seed/overwrite weak defaults!
+        // 1. Load persisted RBAC accounts and deleted employee tombstones; on DB read failure MUST fail-closed and NEVER seed/overwrite weak defaults!
         if let Some(ref store) = db {
             match store.load_rbac_users_json() {
                 Ok(rows) => {
@@ -153,7 +172,22 @@ impl RbacManager {
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to hydrate RBAC users from storage (fail-closed)");
+                    db_load_failed = true;
+                }
+            }
+            match store.load_deleted_rbac_usernames() {
+                Ok(list) => {
+                    for uname in list {
+                        let norm = uname.trim().to_lowercase();
+                        if !norm.is_empty() && !users.get(&norm).is_some_and(|u| u.enabled) {
+                            hydrated_tombstones.insert(norm);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to hydrate RBAC deleted_usernames tombstones (fail-closed)");
                     db_load_failed = true;
                 }
             }
@@ -248,7 +282,9 @@ impl RbacManager {
             for u in initial {
                 if let Some(ref store) = db {
                     if let Ok(json_str) = serde_json::to_string(&u) {
-                        let _ = store.upsert_rbac_user_json(&u.username, &json_str);
+                        if let Err(err) = store.upsert_rbac_user_json(&u.username, &json_str) {
+                            tracing::warn!(username = %u.username, error = %err, "Failed to seed initial RBAC user");
+                        }
                     }
                 }
                 users.insert(u.username.clone(), u);
@@ -260,19 +296,20 @@ impl RbacManager {
         let hydrated_sessions = if db_load_failed {
             HashMap::new()
         } else {
-            Self::hydrate_persisted_sessions(db.as_ref(), &users)
+            Self::hydrate_persisted_sessions(db.as_ref(), &users, &hydrated_tombstones)
         };
         let (desk_events_tx, _) = broadcast::channel(DESK_EVENT_BROADCAST_CAP);
         let (session_revocations_tx, _) = broadcast::channel(DESK_EVENT_BROADCAST_CAP);
 
         Self {
+            mutation_lock: Arc::new(Mutex::new(())),
             users: Arc::new(RwLock::new(users)),
             sessions: Arc::new(RwLock::new(hydrated_sessions)),
             ws_tickets: Arc::new(RwLock::new(HashMap::new())),
             totp_challenges: Arc::new(RwLock::new(HashMap::new())),
             passkey_challenges: Arc::new(RwLock::new(HashMap::new())),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
-            deleted_usernames: Arc::new(RwLock::new(HashSet::new())),
+            deleted_usernames: Arc::new(RwLock::new(hydrated_tombstones)),
             revoked_session_epoch: Arc::new(AtomicU64::new(1)),
             db_hydration_failed: Arc::new(AtomicBool::new(db_load_failed)),
             desk_events_tx,
@@ -284,10 +321,11 @@ impl RbacManager {
         }
     }
 
-    /// 从持久化存储恢复未过期且所属账号仍处于启用状态的会话索引（强制擦除任何令牌字段）。
+    /// 从持久化存储恢复未过期且所属账号仍处于启用状态且不在已删除墓碑集中的会话索引（强制擦除任何明文令牌字段）。
     fn hydrate_persisted_sessions(
         db: Option<&Arc<dyn RbacStorageBackend>>,
         users: &HashMap<String, RbacUser>,
+        deleted_usernames: &HashSet<String>,
     ) -> HashMap<String, UserSession> {
         let mut hydrated = HashMap::new();
         let Some(store) = db else {
@@ -305,19 +343,27 @@ impl RbacManager {
                 continue;
             };
             sess.token.clear();
-            if sess.expires_at_ms <= now_ms {
-                let _ = store.delete_rbac_session(&hmac_key);
+            sess.token_hmac_sha256 = hmac_key.clone();
+            let uname_norm = sess.username.trim().to_lowercase();
+            if sess.expires_at_ms <= now_ms || deleted_usernames.contains(&uname_norm) {
+                if let Err(err) = store.delete_rbac_session(&hmac_key) {
+                    tracing::warn!(hmac_key = %hmac_key, error = %err, "Failed to purge expired/tombstoned RBAC session during hydration");
+                }
                 continue;
             }
             let Some(user) = users.get(&sess.username) else {
-                let _ = store.delete_rbac_session(&hmac_key);
+                if let Err(err) = store.delete_rbac_session(&hmac_key) {
+                    tracing::warn!(hmac_key = %hmac_key, error = %err, "Failed to purge orphaned RBAC session during hydration");
+                }
                 continue;
             };
             let admin_disallowed = sess.portal == "admin"
                 && (!user.role.can_access_admin_portal()
                     || (user.role.requires_admin_totp() && !sess.totp_verified));
             if !user.enabled || admin_disallowed {
-                let _ = store.delete_rbac_session(&hmac_key);
+                if let Err(err) = store.delete_rbac_session(&hmac_key) {
+                    tracing::warn!(hmac_key = %hmac_key, error = %err, "Failed to purge disabled/unauthorized RBAC session during hydration");
+                }
                 continue;
             }
             sess.role = user.role;
@@ -399,23 +445,54 @@ impl RbacManager {
         });
     }
 
-    fn persist_session(&self, hmac_key: &str, stored_session: &UserSession) {
+    fn persist_session(&self, hmac_key: &str, stored_session: &UserSession) -> Result<()> {
         if let Some(ref store) = self.db {
-            if let Ok(json_str) = serde_json::to_string(stored_session) {
-                let _ = store.upsert_rbac_session_json(
-                    hmac_key,
-                    &stored_session.username,
-                    stored_session.expires_at_ms,
-                    &json_str,
-                );
-            }
+            let json_str = serde_json::to_string(stored_session)?;
+            store.upsert_rbac_session_json(
+                hmac_key,
+                &stored_session.username,
+                stored_session.expires_at_ms,
+                &json_str,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn delete_persisted_session(&self, hmac_key: &str) -> Result<()> {
+        if let Some(ref store) = self.db {
+            store.delete_rbac_session(hmac_key)?;
+        }
+        Ok(())
+    }
+
+    fn delete_persisted_session_best_effort(&self, hmac_key: &str) {
+        if let Err(err) = self.delete_persisted_session(hmac_key) {
+            tracing::warn!(hmac_key = %hmac_key, error = %err, "Failed to delete persisted RBAC session");
         }
     }
 
-    fn delete_persisted_session(&self, hmac_key: &str) {
-        if let Some(ref store) = self.db {
-            let _ = store.delete_rbac_session(hmac_key);
+    /// 清理已过期的内存会话、一次性 WS 票据并同步删除持久化过期记录，返回 `(evicted_sessions, evicted_tickets)`。
+    pub fn prune_expired_sessions_and_tickets(&self, now_ms: i64) -> (usize, usize) {
+        let expired_sess_keys: Vec<String> = {
+            let mut guard = self.sessions.write();
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, s)| s.expires_at_ms <= now_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            guard.retain(|_, s| s.expires_at_ms > now_ms);
+            keys
+        };
+        for k in &expired_sess_keys {
+            self.delete_persisted_session_best_effort(k);
         }
+        let evicted_tickets = {
+            let mut guard = self.ws_tickets.write();
+            let before = guard.len();
+            guard.retain(|_, (_, exp)| *exp > now_ms);
+            before.saturating_sub(guard.len())
+        };
+        (expired_sess_keys.len(), evicted_tickets)
     }
 
     /// 使用服务端内存独立密钥计算会话或临时票据的不可逆 `HMAC-SHA-256` 缓存摘要键，严禁以原始 Token 作为存储 Key。
@@ -436,30 +513,39 @@ impl RbacManager {
         format!("gahmac:{}", hex::encode(mac.finalize().into_bytes()))
     }
 
-    /// 生产启动加固：自动禁用仍保留出厂默认弱口令的演示子账号（`risk`、`trader`、`auditor`），防止未改密子账号暴露。
+    /// 生产启动加固：自动禁用仍保留出厂默认弱口令的演示子账号（`risk`、`trader`、`auditor`），先落库确认成功再改内存状态。
     pub fn disable_unmodified_demo_subaccounts(&self) -> usize {
         const DEMO_DEFAULTS: [(&str, &str); 3] = [
             ("risk", "risk123"),
             ("trader", "trader123"),
             ("auditor", "auditor123"),
         ];
+        let _mut_guard = self.mutation_lock.lock();
         let mut disabled_count = 0usize;
-        let mut to_persist = Vec::new();
-        {
-            let mut guard = self.users.write();
-            for (uname, weak_pwd) in DEMO_DEFAULTS {
-                if let Some(u) = guard.get_mut(uname) {
+        let candidates: Vec<RbacUser> = {
+            let guard = self.users.read();
+            DEMO_DEFAULTS
+                .iter()
+                .filter_map(|(uname, weak_pwd)| {
+                    let u = guard.get(*uname)?;
                     if u.enabled && verify_password(uname, weak_pwd, &u.password_hash) {
-                        u.enabled = false;
-                        disabled_count += 1;
-                        to_persist.push(u.clone());
+                        let mut next = u.clone();
+                        next.enabled = false;
+                        Some(next)
+                    } else {
+                        None
                     }
-                }
+                })
+                .collect()
+        };
+        for u in candidates {
+            if let Err(err) = self.persist_user(&u) {
+                tracing::warn!(username = %u.username, error = %err, "Failed to persist demo subaccount disable; skipping memory commit");
+                continue;
             }
-        }
-        for u in &to_persist {
-            self.persist_user(u);
-            self.revoke_all_sessions_for_user(&u.username);
+            self.users.write().insert(u.username.clone(), u.clone());
+            let _ = self.revoke_all_sessions_for_user_persist_first(&u.username);
+            disabled_count += 1;
         }
         disabled_count
     }
@@ -472,12 +558,12 @@ impl RbacManager {
             .is_some_and(|u| u.enabled && verify_password("admin", "admin123", &u.password_hash))
     }
 
-    fn persist_user(&self, user: &RbacUser) {
+    fn persist_user(&self, user: &RbacUser) -> Result<()> {
         if let Some(ref store) = self.db {
-            if let Ok(json_str) = serde_json::to_string(user) {
-                let _ = store.upsert_rbac_user_json(&user.username, &json_str);
-            }
+            let json_str = serde_json::to_string(user)?;
+            store.upsert_rbac_user_json(&user.username, &json_str)?;
         }
+        Ok(())
     }
 
     fn generate_session_token() -> Result<String> {
@@ -572,7 +658,7 @@ impl RbacManager {
         Ok((key, attempt_key, user))
     }
 
-    /// 为已通过认证的账号签发服务端 `HMAC-SHA-256` 摘要索引会话，并擦除内存结构中的原始令牌。
+    /// 为已通过认证的账号签发服务端 `HMAC-SHA-256` 摘要索引会话，执行容量硬上限保护并彻底禁止明文 Token 落库。
     fn create_and_store_session(
         &self,
         user: &RbacUser,
@@ -585,6 +671,7 @@ impl RbacManager {
         let client_session = UserSession {
             session_id: format!("sid-{}", &Uuid::new_v4().to_string()[..12]),
             token: raw_token,
+            token_hmac_sha256: hmac_key.clone(),
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             role: user.role,
@@ -595,12 +682,33 @@ impl RbacManager {
         };
         let mut stored_session = client_session.clone();
         stored_session.token = String::new();
-        self.persist_session(&hmac_key, &stored_session);
-        self.sessions.write().insert(hmac_key, stored_session);
+        self.persist_session(&hmac_key, &stored_session)?;
+        let evicted_oldest = {
+            let mut guard = self.sessions.write();
+            if guard.len() >= MAX_ACTIVE_RBAC_SESSIONS {
+                guard.retain(|_, s| s.expires_at_ms > now_ms);
+            }
+            let oldest = if guard.len() >= MAX_ACTIVE_RBAC_SESSIONS {
+                guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.expires_at_ms)
+                    .map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            if let Some(ref k) = oldest {
+                guard.remove(k);
+            }
+            guard.insert(hmac_key, stored_session);
+            oldest
+        };
+        if let Some(old_k) = evicted_oldest {
+            self.delete_persisted_session_best_effort(&old_k);
+        }
         Ok(client_session)
     }
 
-    /// 读取或初始化尚未确认绑定的 TOTP Base32 种子（加密落盘但保持 `totp_enabled = false`，避免刷新页面导致刚扫的二维码失效）。
+    /// 读取或初始化尚未确认绑定的 TOTP Base32 种子（先加密落盘成功后再更新内存 `users` 表）。
     fn ensure_unconfirmed_totp_secret(&self, user: &mut RbacUser) -> Result<String> {
         if !user.totp_secret_enc.is_empty() {
             if let Ok(existing) = self.cipher.decrypt(&user.totp_secret_enc) {
@@ -610,13 +718,15 @@ impl RbacManager {
             }
         }
         let secret_base32 = totp::generate_totp_secret_base32()?;
-        user.totp_secret_enc = self.cipher.encrypt(&secret_base32)?;
-        user.totp_enabled = false;
-        user.totp_last_used_step = None;
+        let mut candidate = user.clone();
+        candidate.totp_secret_enc = self.cipher.encrypt(&secret_base32)?;
+        candidate.totp_enabled = false;
+        candidate.totp_last_used_step = None;
+        self.persist_user(&candidate)?;
+        *user = candidate.clone();
         self.users
             .write()
-            .insert(user.username.clone(), user.clone());
-        self.persist_user(user);
+            .insert(candidate.username.clone(), candidate);
         Ok(secret_base32)
     }
 
@@ -682,19 +792,18 @@ impl RbacManager {
             anyhow::bail!("Invalid or expired 6-digit Google Authenticator code");
         };
 
+        user.totp_enabled = true;
+        user.totp_last_used_step = Some(matched_step);
+        user.last_login_ms = Some(now_ms);
+        self.persist_user(&user)?;
+        let sess = self.create_and_store_session(&user, norm_portal, true, now_ms)?;
+        self.users.write().insert(username_key.to_string(), user);
         {
             let mut fa = self.failed_attempts.write();
             fa.remove(attempt_key);
             fa.remove(&acct_totp_key);
         }
-        user.totp_enabled = true;
-        user.totp_last_used_step = Some(matched_step);
-        user.last_login_ms = Some(now_ms);
-        self.users
-            .write()
-            .insert(username_key.to_string(), user.clone());
-        self.persist_user(&user);
-        self.create_and_store_session(&user, norm_portal, true, now_ms)
+        Ok(sess)
     }
 
     /// 管理台登录首步认证：校验密码与角色隔离后，对除观测员外的所有账号强制执行 Google Authenticator 首次绑定或动态口令验证。
@@ -799,11 +908,11 @@ impl RbacManager {
             "admin"
         };
         if !user.role.requires_admin_totp() {
-            self.failed_attempts.write().remove(&attempt_key);
             user.last_login_ms = Some(now_ms);
-            self.users.write().insert(key, user.clone());
-            self.persist_user(&user);
+            self.persist_user(&user)?;
             let sess = self.create_and_store_session(&user, norm_portal, true, now_ms)?;
+            self.failed_attempts.write().remove(&attempt_key);
+            self.users.write().insert(key, user);
             return Ok(AdminLoginOutcome::Authenticated(sess));
         }
 
@@ -1061,31 +1170,36 @@ impl RbacManager {
             last_used_ms: None,
         };
 
-        let updated_user = {
-            let mut guard = self.users.write();
-            let already_bound = guard.values().any(|u| {
-                u.passkeys
-                    .iter()
-                    .any(|p| p.credential_id_b64 == record.credential_id_b64)
-            });
-            if already_bound {
-                anyhow::bail!("This Passkey is already registered");
-            }
-            let user = guard
-                .get_mut(&key)
-                .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
-            if norm_portal == "desk" && user.role.requires_admin_totp() {
-                anyhow::bail!(
-                    "Security Policy: privileged accounts must register Passkeys from the 2FA-authenticated Admin Console"
-                );
-            }
-            if user.passkeys.len() >= passkey::MAX_PASSKEYS_PER_USER {
-                anyhow::bail!("Passkey limit reached");
-            }
-            user.passkeys.push(record.clone());
-            user.clone()
-        };
-        self.persist_user(&updated_user);
+        {
+            let _mut_guard = self.mutation_lock.lock();
+            let candidate_user = {
+                let guard = self.users.read();
+                let already_bound = guard.values().any(|u| {
+                    u.passkeys
+                        .iter()
+                        .any(|p| p.credential_id_b64 == record.credential_id_b64)
+                });
+                if already_bound {
+                    anyhow::bail!("This Passkey is already registered");
+                }
+                let mut user = guard
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
+                if norm_portal == "desk" && user.role.requires_admin_totp() {
+                    anyhow::bail!(
+                        "Security Policy: privileged accounts must register Passkeys from the 2FA-authenticated Admin Console"
+                    );
+                }
+                if user.passkeys.len() >= passkey::MAX_PASSKEYS_PER_USER {
+                    anyhow::bail!("Passkey limit reached");
+                }
+                user.passkeys.push(record.clone());
+                user
+            };
+            self.persist_user(&candidate_user)?;
+            self.users.write().insert(key, candidate_user);
+        }
         Ok(PasskeyCredentialPublic::from(&record))
     }
 
@@ -1114,10 +1228,12 @@ impl RbacManager {
         let key = username.trim().to_lowercase();
         let target = credential_id.trim();
         let is_desk = portal.eq_ignore_ascii_case("desk");
-        let updated_user = {
-            let mut guard = self.users.write();
-            let user = guard
-                .get_mut(&key)
+        let _mut_guard = self.mutation_lock.lock();
+        let candidate_user = {
+            let guard = self.users.read();
+            let mut user = guard
+                .get(&key)
+                .cloned()
                 .ok_or_else(|| anyhow!("Account '{}' not found", key))?;
             if is_desk && user.role.requires_admin_totp() {
                 anyhow::bail!(
@@ -1134,9 +1250,10 @@ impl RbacManager {
             if user.passkeys.len() == before {
                 anyhow::bail!("Passkey credential not found or unauthorized for current portal");
             }
-            user.clone()
+            user
         };
-        self.persist_user(&updated_user);
+        self.persist_user(&candidate_user)?;
+        self.users.write().insert(key, candidate_user);
         Ok(())
     }
 
@@ -1291,11 +1408,14 @@ impl RbacManager {
         }
 
         let updated_user = {
-            let mut guard = self.users.write();
-            let user = guard
-                .get_mut(&matched_key)
+            let _mut_guard = self.mutation_lock.lock();
+            let mut candidate = self
+                .users
+                .read()
+                .get(&matched_key)
+                .cloned()
                 .ok_or_else(|| anyhow!("Account '{}' not found", matched_key))?;
-            if let Some(slot) = user
+            if let Some(slot) = candidate
                 .passkeys
                 .iter_mut()
                 .find(|p| p.credential_id_b64 == cred_id)
@@ -1306,11 +1426,14 @@ impl RbacManager {
                 slot.last_used_ms = Some(now_ms);
             }
             if is_desk {
-                user.last_login_ms = Some(now_ms);
+                candidate.last_login_ms = Some(now_ms);
             }
-            user.clone()
+            self.persist_user(&candidate)?;
+            self.users
+                .write()
+                .insert(matched_key.clone(), candidate.clone());
+            candidate
         };
-        self.persist_user(&updated_user);
         Ok((matched_key, attempt_key, updated_user))
     }
 
@@ -1484,25 +1607,30 @@ impl RbacManager {
             .ok_or_else(|| anyhow!("Verified Desk user record missing"))
     }
 
-    /// 超级管理员重置指定账号的 Google Authenticator 绑定状态并立即吊销该账号全部在线会话，使其下次登录重新扫码绑定。
+    /// 超级管理员重置指定账号的 Google Authenticator 绑定状态并立即吊销该账号全部在线会话，先落库确认成功再改内存状态。
     pub fn admin_reset_user_totp(&self, target_username: &str) -> Result<RbacUserPublic> {
         let key = target_username.trim().to_lowercase();
-        let mut guard = self.users.write();
-        let Some(user) = guard.get_mut(&key) else {
-            anyhow::bail!("Target user '{}' not found", target_username);
-        };
-        user.totp_secret_enc.clear();
-        user.totp_enabled = false;
-        user.totp_last_used_step = None;
-        let cloned = user.clone();
-        drop(guard);
+        let _mut_guard = self.mutation_lock.lock();
+        let mut candidate = self
+            .users
+            .read()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow!("Target user '{}' not found", target_username))?;
+        candidate.totp_secret_enc.clear();
+        candidate.totp_enabled = false;
+        candidate.totp_last_used_step = None;
 
-        self.persist_user(&cloned);
+        self.persist_user(&candidate)?;
+        if let Some(ref store) = self.db {
+            store.delete_rbac_sessions_by_username(&key)?;
+        }
+        self.users.write().insert(key.clone(), candidate.clone());
         self.totp_challenges
             .write()
             .retain(|_, c| c.username != key);
-        self.revoke_all_sessions_for_user(&key);
-        Ok(RbacUserPublic::from(&cloned))
+        self.evict_memory_sessions_and_broadcast_revocation(&key);
+        Ok(RbacUserPublic::from(&candidate))
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<UserSession> {
@@ -1540,11 +1668,13 @@ impl RbacManager {
                 user.role
             );
         }
-        self.failed_attempts.write().remove(&attempt_key);
         user.last_login_ms = Some(now);
-        self.users.write().insert(key, user.clone());
-        self.persist_user(&user);
-        self.create_and_store_session(&user, portal, !user.role.requires_admin_totp(), now)
+        self.persist_user(&user)?;
+        let sess =
+            self.create_and_store_session(&user, portal, !user.role.requires_admin_totp(), now)?;
+        self.failed_attempts.write().remove(&attempt_key);
+        self.users.write().insert(key, user);
+        Ok(sess)
     }
 
     /// 校验指定门户账号凭据并返回脱敏用户资料（不创建本地会话，供独立观测端 `arb-desk-api` 内部认证 RPC 调用）。
@@ -1557,7 +1687,7 @@ impl RbacManager {
         self.verify_credentials_for_portal_with_client(username, password, portal, "desk-rpc")
     }
 
-    /// 按客户端来源 IP 作用域隔离核验指定门户密码（解决所有观测端登录共享 `"desk-rpc"` 导致 5 次误输全局锁死的隐患）。
+    /// 按客户端来源 IP 作用域隔离核验指定门户密码（先持久化确认再提交内存登录时间）。
     pub fn verify_credentials_for_portal_with_client(
         &self,
         username: &str,
@@ -1569,11 +1699,12 @@ impl RbacManager {
         let scope = Self::normalize_client_scope(client_scope);
         let (key, attempt_key, mut user) =
             self.verify_password_and_portal(username, password, portal, scope, now)?;
-        self.failed_attempts.write().remove(&attempt_key);
         user.last_login_ms = Some(now);
-        self.users.write().insert(key, user.clone());
-        self.persist_user(&user);
-        Ok(RbacUserPublic::from(&user))
+        self.persist_user(&user)?;
+        self.failed_attempts.write().remove(&attempt_key);
+        let public_view = RbacUserPublic::from(&user);
+        self.users.write().insert(key, user);
+        Ok(public_view)
     }
 
     /// 受限并发信号量（8 路）保护的非阻塞门户凭据核验，避免观测端登录洪峰阻塞控制面 Tokio 工作线程。
@@ -1676,6 +1807,15 @@ impl RbacManager {
         clean_sess.token = String::new();
         let mut guard = self.ws_tickets.write();
         guard.retain(|_, (_, exp)| *exp > now);
+        if guard.len() >= MAX_ACTIVE_WS_TICKETS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
         guard.insert(hmac_key, (clean_sess, now + EPHEMERAL_WS_TICKET_TTL_MS));
         raw_ticket
     }
@@ -1721,7 +1861,7 @@ impl RbacManager {
         let mut sess = self.sessions.read().get(&hmac_key).cloned()?;
         if sess.expires_at_ms <= now {
             self.sessions.write().remove(&hmac_key);
-            self.delete_persisted_session(&hmac_key);
+            self.delete_persisted_session_best_effort(&hmac_key);
             return None;
         }
 
@@ -1729,7 +1869,7 @@ impl RbacManager {
         let user = self.users.read().get(&sess.username).cloned()?;
         if !user.enabled {
             self.sessions.write().remove(&hmac_key);
-            self.delete_persisted_session(&hmac_key);
+            self.delete_persisted_session_best_effort(&hmac_key);
             return None;
         }
         if sess.portal == "admin"
@@ -1737,7 +1877,7 @@ impl RbacManager {
                 || (user.role.requires_admin_totp() && !sess.totp_verified))
         {
             self.sessions.write().remove(&hmac_key);
-            self.delete_persisted_session(&hmac_key);
+            self.delete_persisted_session_best_effort(&hmac_key);
             return None;
         }
         sess.role = user.role;
@@ -1747,8 +1887,10 @@ impl RbacManager {
 
     pub fn logout_token(&self, token: &str) -> bool {
         let hmac_key = self.hash_session_key(token);
+        if self.delete_persisted_session(&hmac_key).is_err() {
+            return false;
+        }
         let removed_opt = self.sessions.write().remove(&hmac_key);
-        self.delete_persisted_session(&hmac_key);
         if let Some(sess) = removed_opt {
             let _ = self
                 .session_revocations_tx
@@ -1763,53 +1905,63 @@ impl RbacManager {
     }
 
     pub fn revoke_session_by_id(&self, session_id: &str) -> bool {
-        let removed_opt = {
-            let mut guard = self.sessions.write();
-            let target_tok = guard
+        let found = {
+            let guard = self.sessions.read();
+            guard
                 .iter()
                 .find(|(_, s)| s.session_id == session_id)
-                .map(|(k, _)| k.clone());
-            target_tok.and_then(|k| guard.remove(&k).map(|s| (k, s)))
+                .map(|(k, s)| (k.clone(), s.clone()))
         };
-        if let Some((hmac_key, sess)) = removed_opt {
-            self.delete_persisted_session(&hmac_key);
-            let _ = self
-                .session_revocations_tx
-                .send(SessionRevocationEvent::SessionId(sess.session_id.clone()));
-            let _ = self
-                .session_revocations_tx
-                .send(SessionRevocationEvent::TokenHmac(hmac_key));
-            if sess.portal == "desk" {
-                self.emit_desk_revocation(&sess.username, false);
-            }
-            true
-        } else {
-            false
+        let Some((hmac_key, sess)) = found else {
+            return false;
+        };
+        if self.delete_persisted_session(&hmac_key).is_err() {
+            return false;
         }
+        self.sessions.write().remove(&hmac_key);
+        let _ = self
+            .session_revocations_tx
+            .send(SessionRevocationEvent::SessionId(sess.session_id.clone()));
+        let _ = self
+            .session_revocations_tx
+            .send(SessionRevocationEvent::TokenHmac(hmac_key));
+        if sess.portal == "desk" {
+            self.emit_desk_revocation(&sess.username, false);
+        }
+        true
     }
 
-    pub fn revoke_all_sessions_for_user(&self, username: &str) -> usize {
-        let key = username.trim().to_lowercase();
+    fn evict_memory_sessions_and_broadcast_revocation(&self, key: &str) -> usize {
         let removed = {
             let mut guard = self.sessions.write();
             let before = guard.len();
             guard.retain(|_, s| s.username != key);
             before.saturating_sub(guard.len())
         };
-        if let Some(ref store) = self.db {
-            let _ = store.delete_rbac_sessions_by_username(&key);
-        }
         let account_disabled = self
             .users
             .read()
-            .get(&key)
+            .get(key)
             .map(|u| !u.enabled)
             .unwrap_or(true);
         let _ = self
             .session_revocations_tx
-            .send(SessionRevocationEvent::Username(key.clone()));
-        self.emit_desk_revocation(&key, account_disabled);
+            .send(SessionRevocationEvent::Username(key.to_string()));
+        self.emit_desk_revocation(key, account_disabled);
         removed
+    }
+
+    fn revoke_all_sessions_for_user_persist_first(&self, username: &str) -> Result<usize> {
+        let key = username.trim().to_lowercase();
+        if let Some(ref store) = self.db {
+            store.delete_rbac_sessions_by_username(&key)?;
+        }
+        Ok(self.evict_memory_sessions_and_broadcast_revocation(&key))
+    }
+
+    pub fn revoke_all_sessions_for_user(&self, username: &str) -> usize {
+        self.revoke_all_sessions_for_user_persist_first(username)
+            .unwrap_or(0)
     }
 
     pub fn list_active_sessions(&self) -> Vec<ActiveSessionPublic> {
@@ -1827,7 +1979,7 @@ impl RbacManager {
             list = guard.values().map(ActiveSessionPublic::from).collect();
         }
         for k in expired_keys {
-            self.delete_persisted_session(&k);
+            self.delete_persisted_session_best_effort(&k);
         }
         list.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         list
@@ -1862,30 +2014,31 @@ impl RbacManager {
             .filter(|p| !p.is_empty())
             .map(|p| hash_password(&key, p));
 
-        let mut guard = self.users.write();
-
-        // Safeguard: never allow disabling or demoting the last active SuperAdmin!
-        if let Some(existing) = guard.get(&key) {
-            if existing.role == UserRole::SuperAdmin && (!enabled || role != UserRole::SuperAdmin) {
-                let other_active_admins = guard
-                    .values()
-                    .filter(|u| u.username != key && u.enabled && u.role == UserRole::SuperAdmin)
-                    .count();
-                if other_active_admins == 0 {
-                    anyhow::bail!(
-                        "Safety Guard: Cannot disable or demote '{}' because it is the sole active SuperAdmin account",
-                        key
-                    );
+        let _mut_guard = self.mutation_lock.lock();
+        let existing_user = {
+            let guard = self.users.read();
+            if let Some(existing) = guard.get(&key) {
+                if existing.role == UserRole::SuperAdmin && (!enabled || role != UserRole::SuperAdmin) {
+                    let other_active_admins = guard
+                        .values()
+                        .filter(|u| u.username != key && u.enabled && u.role == UserRole::SuperAdmin)
+                        .count();
+                    if other_active_admins == 0 {
+                        anyhow::bail!(
+                            "Safety Guard: Cannot disable or demote '{}' because it is the sole active SuperAdmin account",
+                            key
+                        );
+                    }
                 }
+            } else if precomputed_pwd_hash.is_none() {
+                anyhow::bail!(
+                    "Initial password (min {} characters) is required when creating a new account",
+                    MIN_PASSWORD_LEN
+                );
             }
-        } else if precomputed_pwd_hash.is_none() {
-            anyhow::bail!(
-                "Initial password (min {} characters) is required when creating a new account",
-                MIN_PASSWORD_LEN
-            );
-        }
+            guard.get(&key).cloned()
+        };
 
-        let existing_user = guard.get(&key).cloned();
         let created_at_ms = existing_user
             .as_ref()
             .map(|u| u.created_at_ms)
@@ -1906,8 +2059,8 @@ impl RbacManager {
                 .ok_or_else(|| anyhow!("Password required"))?,
         };
 
-        let passkeys = guard
-            .get(&key)
+        let passkeys = existing_user
+            .as_ref()
             .map(|u| u.passkeys.clone())
             .unwrap_or_default();
         let user = RbacUser {
@@ -1928,31 +2081,42 @@ impl RbacManager {
             passkeys,
         };
         let was_disabled = existing_user.as_ref().is_some_and(|u| !u.enabled);
-        guard.insert(key.clone(), user.clone());
-        drop(guard);
 
+        // 先执行全部持久化操作并校验 Ok(())，任何失败直接返回 Err 且不推进内存状态
+        self.persist_user(&user)?;
+        if enabled {
+            if let Some(ref store) = self.db {
+                store.remove_deleted_rbac_username(&key)?;
+            }
+            if !role.can_access_admin_portal() {
+                let admin_sess_keys: Vec<String> = self
+                    .sessions
+                    .read()
+                    .iter()
+                    .filter(|(_, s)| s.username == key && s.portal == "admin")
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in &admin_sess_keys {
+                    self.delete_persisted_session(k)?;
+                }
+            }
+        } else if let Some(ref store) = self.db {
+            store.delete_rbac_sessions_by_username(&key)?;
+        }
+
+        // 持久化全部成功后提交内存状态
+        self.users.write().insert(key.clone(), user.clone());
         self.deleted_usernames.write().remove(&key);
-        self.persist_user(&user);
         if !enabled {
-            self.revoke_all_sessions_for_user(&key);
+            self.evict_memory_sessions_and_broadcast_revocation(&key);
         } else {
             if was_disabled {
                 self.emit_desk_restoration(&key);
             }
             if !role.can_access_admin_portal() {
-                let removed_admin_keys: Vec<String> = {
-                    let mut sess_guard = self.sessions.write();
-                    let keys: Vec<String> = sess_guard
-                        .iter()
-                        .filter(|(_, s)| s.username == key && s.portal == "admin")
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    sess_guard.retain(|_, s| !(s.username == key && s.portal == "admin"));
-                    keys
-                };
-                for k in removed_admin_keys {
-                    self.delete_persisted_session(&k);
-                }
+                self.sessions
+                    .write()
+                    .retain(|_, s| !(s.username == key && s.portal == "admin"));
             }
         }
         Ok(RbacUserPublic::from(&user))
@@ -1963,27 +2127,33 @@ impl RbacManager {
         if target == actor_username.trim().to_lowercase() {
             anyhow::bail!("Cannot delete your own currently logged-in account");
         }
-        let mut guard = self.users.write();
-        let Some(existing) = guard.get(&target) else {
-            return Ok(false);
-        };
-        if existing.role == UserRole::SuperAdmin {
-            let other_active_admins = guard
-                .values()
-                .filter(|u| u.username != target && u.enabled && u.role == UserRole::SuperAdmin)
-                .count();
-            if other_active_admins == 0 {
-                anyhow::bail!("Cannot delete the last active SuperAdmin account");
+        let _mut_guard = self.mutation_lock.lock();
+        {
+            let guard = self.users.read();
+            let Some(existing) = guard.get(&target) else {
+                return Ok(false);
+            };
+            if existing.role == UserRole::SuperAdmin {
+                let other_active_admins = guard
+                    .values()
+                    .filter(|u| u.username != target && u.enabled && u.role == UserRole::SuperAdmin)
+                    .count();
+                if other_active_admins == 0 {
+                    anyhow::bail!("Cannot delete the last active SuperAdmin account");
+                }
             }
         }
-        guard.remove(&target);
-        drop(guard);
 
-        self.deleted_usernames.write().insert(target.clone());
+        let now_ms = Utc::now().timestamp_millis();
         if let Some(ref store) = self.db {
-            let _ = store.delete_rbac_user(&target);
+            store.insert_deleted_rbac_username(&target, now_ms)?;
+            store.delete_rbac_user(&target)?;
+            store.delete_rbac_sessions_by_username(&target)?;
         }
-        self.revoke_all_sessions_for_user(&target);
+
+        self.users.write().remove(&target);
+        self.deleted_usernames.write().insert(target.clone());
+        self.evict_memory_sessions_and_broadcast_revocation(&target);
         Ok(true)
     }
 
@@ -1996,7 +2166,7 @@ impl RbacManager {
         self.change_own_password_preserving_token(username, current_password, new_password, None)
     }
 
-    /// 修改当前用户密码并立即吊销该账号除当前会话外的全部历史会话（高轮次 PBKDF2 全程在全局锁外执行，零写锁阻塞）。
+    /// 修改当前用户密码并立即吊销该账号除当前会话外的全部历史会话（先落库确认成功再提交内存密码与会话驱逐）。
     pub fn change_own_password_preserving_token(
         &self,
         username: &str,
@@ -2021,29 +2191,36 @@ impl RbacManager {
             anyhow::bail!("Current password is incorrect");
         }
         let next_hash = hash_password(&key, new_password);
-        let cloned = {
-            let mut guard = self.users.write();
-            let Some(user) = guard.get_mut(&key) else {
-                anyhow::bail!("Account not found");
-            };
-            user.password_hash = next_hash;
-            user.clone()
-        };
 
-        self.persist_user(&cloned);
+        let _mut_guard = self.mutation_lock.lock();
+        let mut candidate = self
+            .users
+            .read()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow!("Account not found"))?;
+        candidate.password_hash = next_hash;
+
         let keep_hmac = keep_raw_token.map(|t| self.hash_session_key(t));
-        let evicted: Vec<(String, String)> = {
+        let to_evict: Vec<(String, String)> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(k, s)| s.username == key && keep_hmac.as_deref() != Some(k.as_str()))
+            .map(|(k, s)| (k.clone(), s.session_id.clone()))
+            .collect();
+
+        self.persist_user(&candidate)?;
+        for (k, _) in &to_evict {
+            self.delete_persisted_session(k)?;
+        }
+
+        self.users.write().insert(key.clone(), candidate);
+        {
             let mut sess_guard = self.sessions.write();
-            let pairs: Vec<(String, String)> = sess_guard
-                .iter()
-                .filter(|(k, s)| s.username == key && keep_hmac.as_deref() != Some(k.as_str()))
-                .map(|(k, s)| (k.clone(), s.session_id.clone()))
-                .collect();
             sess_guard.retain(|k, s| s.username != key || keep_hmac.as_deref() == Some(k.as_str()));
-            pairs
-        };
-        for (k, sid) in evicted {
-            self.delete_persisted_session(&k);
+        }
+        for (k, sid) in to_evict {
             let _ = self
                 .session_revocations_tx
                 .send(SessionRevocationEvent::SessionId(sid));
@@ -2067,17 +2244,22 @@ impl RbacManager {
             anyhow::bail!("Target user '{}' not found", target_username);
         }
         let next_hash = hash_password(&key, new_password);
-        let cloned = {
-            let mut guard = self.users.write();
-            let Some(user) = guard.get_mut(&key) else {
-                anyhow::bail!("Target user '{}' not found", target_username);
-            };
-            user.password_hash = next_hash;
-            user.clone()
-        };
 
-        self.persist_user(&cloned);
-        self.revoke_all_sessions_for_user(&key);
+        let _mut_guard = self.mutation_lock.lock();
+        let mut candidate = self
+            .users
+            .read()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow!("Target user '{}' not found", target_username))?;
+        candidate.password_hash = next_hash;
+
+        self.persist_user(&candidate)?;
+        if let Some(ref store) = self.db {
+            store.delete_rbac_sessions_by_username(&key)?;
+        }
+        self.users.write().insert(key.clone(), candidate);
+        self.evict_memory_sessions_and_broadcast_revocation(&key);
         Ok(())
     }
 
@@ -2095,5 +2277,241 @@ impl RbacManager {
     pub fn get_user_public(&self, username: &str) -> Option<RbacUserPublic> {
         let key = username.trim().to_lowercase();
         self.users.read().get(&key).map(RbacUserPublic::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type MockSessionRecord = (String, i64, String);
+
+    #[derive(Clone, Default)]
+    struct MockRbacDb {
+        users: Arc<RwLock<HashMap<String, String>>>,
+        sessions: Arc<RwLock<HashMap<String, MockSessionRecord>>>,
+        tombstones: Arc<RwLock<HashMap<String, i64>>>,
+    }
+
+    impl RbacStorageBackend for MockRbacDb {
+        fn load_rbac_users_json(&self) -> Result<Vec<String>> {
+            Ok(self.users.read().values().cloned().collect())
+        }
+
+        fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
+            self.users
+                .write()
+                .insert(username.to_string(), payload_json.to_string());
+            Ok(())
+        }
+
+        fn delete_rbac_user(&self, username: &str) -> Result<()> {
+            self.users.write().remove(username);
+            Ok(())
+        }
+
+        fn load_deleted_rbac_usernames(&self) -> Result<Vec<String>> {
+            Ok(self.tombstones.read().keys().cloned().collect())
+        }
+
+        fn insert_deleted_rbac_username(&self, username: &str, deleted_at_ms: i64) -> Result<()> {
+            self.tombstones
+                .write()
+                .insert(username.to_string(), deleted_at_ms);
+            Ok(())
+        }
+
+        fn remove_deleted_rbac_username(&self, username: &str) -> Result<()> {
+            self.tombstones.write().remove(username);
+            Ok(())
+        }
+
+        fn load_active_rbac_sessions_json(&self, now_ms: i64) -> Result<Vec<(String, String)>> {
+            Ok(self
+                .sessions
+                .read()
+                .iter()
+                .filter(|(_, (_, exp, _))| *exp > now_ms)
+                .map(|(k, (_, _, payload))| (k.clone(), payload.clone()))
+                .collect())
+        }
+
+        fn upsert_rbac_session_json(
+            &self,
+            token_hmac: &str,
+            username: &str,
+            expires_at_ms: i64,
+            payload_json: &str,
+        ) -> Result<()> {
+            self.sessions.write().insert(
+                token_hmac.to_string(),
+                (
+                    username.to_string(),
+                    expires_at_ms,
+                    payload_json.to_string(),
+                ),
+            );
+            Ok(())
+        }
+
+        fn delete_rbac_session(&self, token_hmac: &str) -> Result<()> {
+            self.sessions.write().remove(token_hmac);
+            Ok(())
+        }
+
+        fn delete_rbac_sessions_by_username(&self, username: &str) -> Result<()> {
+            self.sessions.write().retain(|_, (u, _, _)| u != username);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_serialization_never_emits_cleartext_token_and_deleted_tombstone_survives_restart() {
+        let db = MockRbacDb::default();
+        let rbac1 = RbacManager::new_with_db(db.clone());
+        rbac1
+            .upsert_user(
+                "ex_staff".to_string(),
+                "Former Operator".to_string(),
+                UserRole::Viewer,
+                Some("StrongPass#2026".to_string()),
+                true,
+            )
+            .unwrap();
+
+        let issued = rbac1
+            .login_for_portal("auditor", "auditor123", "desk")
+            .expect("auditor desk login");
+        let raw_token = issued.token.clone();
+        assert!(raw_token.starts_with("sess-"));
+        assert!(issued.token_hmac_sha256.starts_with("shmac:"));
+
+        // 1. 直接序列化 UserSession（哪怕内存中仍持有 raw_token）也绝不允许输出明文 token 字段！
+        let serialized_client_struct = serde_json::to_string(&issued).unwrap();
+        assert!(!serialized_client_struct.contains(&raw_token));
+        assert!(!serialized_client_struct.contains("\"token\""));
+
+        // 2. 落库 JSON 与存储 Key 必须 100% 仅含 HMAC 摘要，零明文 Token
+        for (stored_key, (_, _, stored_payload)) in db.sessions.read().iter() {
+            assert!(stored_key.starts_with("shmac:"));
+            assert!(!stored_key.contains(&raw_token));
+            assert!(!stored_payload.contains(&raw_token));
+            assert!(!stored_payload.contains("\"token\""));
+        }
+
+        // 3. 删除员工 ex_staff 后，墓碑必须落库
+        assert!(rbac1.delete_user("admin", "ex_staff").unwrap());
+        assert!(rbac1
+            .disabled_or_deleted_usernames()
+            .contains(&"ex_staff".to_string()));
+
+        // 4. 模拟控制面重启：新建 RbacManager 水合后，旧 Bearer Token 经 HMAC 无缝鉴权，且已删员工仍在吊销列表！
+        drop(rbac1);
+        let rbac2 = RbacManager::new_with_db(db.clone());
+        let resolved = rbac2
+            .resolve_session(Some(&raw_token))
+            .expect("HMAC session seamlessly authenticates after restart hydration");
+        assert_eq!(resolved.username, "auditor");
+        assert!(
+            rbac2
+                .disabled_or_deleted_usernames()
+                .contains(&"ex_staff".to_string()),
+            "deleted employee tombstone must survive control-plane restart to prevent 24h Desk session resurrection"
+        );
+    }
+
+    #[test]
+    fn rbac_persist_failure_aborts_before_memory_mutation() {
+        #[derive(Clone, Default)]
+        struct FailingWriteRbacDb {
+            inner: MockRbacDb,
+            fail_writes: Arc<AtomicBool>,
+        }
+
+        impl RbacStorageBackend for FailingWriteRbacDb {
+            fn load_rbac_users_json(&self) -> Result<Vec<String>> {
+                self.inner.load_rbac_users_json()
+            }
+            fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated DB write failure");
+                }
+                self.inner.upsert_rbac_user_json(username, payload_json)
+            }
+            fn delete_rbac_user(&self, username: &str) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated DB delete failure");
+                }
+                self.inner.delete_rbac_user(username)
+            }
+            fn load_deleted_rbac_usernames(&self) -> Result<Vec<String>> {
+                self.inner.load_deleted_rbac_usernames()
+            }
+            fn insert_deleted_rbac_username(
+                &self,
+                username: &str,
+                deleted_at_ms: i64,
+            ) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated tombstone write failure");
+                }
+                self.inner
+                    .insert_deleted_rbac_username(username, deleted_at_ms)
+            }
+            fn remove_deleted_rbac_username(&self, username: &str) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated tombstone remove failure");
+                }
+                self.inner.remove_deleted_rbac_username(username)
+            }
+            fn load_active_rbac_sessions_json(&self, now_ms: i64) -> Result<Vec<(String, String)>> {
+                self.inner.load_active_rbac_sessions_json(now_ms)
+            }
+            fn upsert_rbac_session_json(
+                &self,
+                token_hmac: &str,
+                username: &str,
+                expires_at_ms: i64,
+                payload_json: &str,
+            ) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated session persist failure");
+                }
+                self.inner
+                    .upsert_rbac_session_json(token_hmac, username, expires_at_ms, payload_json)
+            }
+            fn delete_rbac_session(&self, token_hmac: &str) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated session delete failure");
+                }
+                self.inner.delete_rbac_session(token_hmac)
+            }
+            fn delete_rbac_sessions_by_username(&self, username: &str) -> Result<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated user sessions delete failure");
+                }
+                self.inner.delete_rbac_sessions_by_username(username)
+            }
+        }
+
+        let db = FailingWriteRbacDb::default();
+        let rbac = RbacManager::new_with_db(db.clone());
+        db.fail_writes.store(true, Ordering::SeqCst);
+
+        // DB 故障时新增用户必须返回 Err 且绝不污染内存用户表
+        assert!(rbac
+            .upsert_user(
+                "ghost_op".to_string(),
+                "Ghost".to_string(),
+                UserRole::Viewer,
+                Some("StrongPass#2026".to_string()),
+                true,
+            )
+            .is_err());
+        assert!(rbac.get_user_public("ghost_op").is_none());
+
+        // DB 故障时删除既有用户必须返回 Err 且绝不从内存移除账号
+        assert!(rbac.delete_user("admin", "auditor").is_err());
+        assert!(rbac.get_user_public("auditor").is_some());
     }
 }

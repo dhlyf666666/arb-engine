@@ -800,7 +800,9 @@ impl ArbitrageEngine {
             if !synced_exchanges.is_empty() {
                 self.reconcile_portfolio_and_positions_from_ledger(
                     &synced_exchanges,
+                    &[],
                     had_prior_sync,
+                    chrono::Utc::now().timestamp_millis(),
                 );
             }
             self.publish_rcu_snapshot();
@@ -1077,6 +1079,7 @@ impl ArbitrageEngine {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
+            effective_leverage: Decimal::ONE,
         };
         let res = self.paper_executor.execute_order(0, req).await;
         if res.success {
@@ -1257,18 +1260,9 @@ impl ArbitrageEngine {
             return (open_count, hedged_upnl.round_dp(4));
         }
 
-        let ledger = self.exchange_ledger.snapshot(
-            crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
-            crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
-        );
-        let views = self.rule_engine.build_live_monitor_views(
-            &self.account_registry,
-            &self.fleet.snapshot(self),
-            false,
-        );
-        let (_, market_fills) = self.build_attributed_owners_and_fills(&ledger, &views);
+        let market_fills = self.cached_attributed_market_fills();
         let mut residual_upnl = Decimal::ZERO;
-        for p in &ledger.positions {
+        for p in &pos_only.positions {
             if !match_ex_sym(p.exchange, &p.symbol) || !match_account(&p.account_id) {
                 continue;
             }
@@ -2020,7 +2014,7 @@ impl ArbitrageEngine {
         out
     }
 
-    /// 解密单个账户凭证并拉取该账户在对应交易所的真实资产余额。
+    /// 解密单个账户凭证并拉取该账户在对应交易所的真实纯现货钱包余额（与永续保证金/浮盈物理分离）。
     pub(super) async fn query_single_account_balances(
         &self,
         client: &reqwest::Client,
@@ -2038,14 +2032,15 @@ impl ArbitrageEngine {
             passphrase: &pass,
             clock_offset_ms: acc.clock_offset_ms,
         };
-        match crate::execution::live::fetch_exchange_wallet_balances(client, &query).await {
-            Ok(bal) => Some(bal),
+        match crate::execution::live::fetch_exchange_wallet_balance_breakdown(client, &query).await
+        {
+            Ok(bd) => Some(bd.spot_wallet_balances),
             Err(err) => {
                 tracing::warn!(
                     account_id = %acc.account_id,
                     exchange = %acc.exchange,
                     error = %err,
-                    "真实交易所钱包余额同步失败"
+                    "真实交易所现货钱包余额同步失败"
                 );
                 None
             }
@@ -2069,7 +2064,7 @@ impl ArbitrageEngine {
             .map(|a| a.account_id)
             .collect();
         let (removed_rules, removed_instances) =
-            self.prune_orphaned_rules_and_instances(&valid_ids);
+            self.prune_orphaned_rules_and_instances(&valid_ids)?;
 
         self.db.clear_runtime_history()?;
         self.position_mgr.clear_all();
@@ -2087,11 +2082,11 @@ impl ArbitrageEngine {
         Ok((removed_accounts, removed_rules, removed_instances))
     }
 
-    /// 移除引用了已清理演示账户的内置演示策略与空路由规则，保留绑定到有效实盘账户的规则与策略。
+    /// 移除引用了已清理演示账户的内置演示策略与空路由规则，保留绑定到有效实盘账户的规则与策略（Write-Through CAS 传播错误）。
     fn prune_orphaned_rules_and_instances(
         &self,
         valid_ids: &std::collections::HashSet<String>,
-    ) -> (usize, usize) {
+    ) -> anyhow::Result<(usize, usize)> {
         const DEMO_INSTANCE_IDS: [&str; 5] = [
             "inst-majors-bbo",
             "inst-alt-maker-taker",
@@ -2101,6 +2096,7 @@ impl ArbitrageEngine {
         ];
         let mut removed_instances = 0usize;
         for mut inst in self.rule_engine.list_instances() {
+            let expected_ver = inst.version.max(1);
             inst.account_ids.retain(|id| valid_ids.contains(id));
             inst.target_account_ids.retain(|id| valid_ids.contains(id));
             if inst
@@ -2119,12 +2115,14 @@ impl ArbitrageEngine {
                     removed_instances += 1;
                 }
             } else {
-                self.rule_engine.upsert_instance(inst);
+                self.rule_engine
+                    .upsert_instance_cas(inst, Some(expected_ver))?;
             }
         }
 
         let mut removed_rules = 0usize;
         for mut rule in self.rule_engine.list_rules() {
+            let expected_ver = rule.version.max(1);
             rule.spot_account_ids.retain(|id| valid_ids.contains(id));
             rule.perp_account_ids.retain(|id| valid_ids.contains(id));
             if rule.spot_account_ids.is_empty() && rule.perp_account_ids.is_empty() {
@@ -2132,9 +2130,10 @@ impl ArbitrageEngine {
                     removed_rules += 1;
                 }
             } else {
-                self.rule_engine.upsert_rule(rule);
+                self.rule_engine
+                    .upsert_rule_cas(rule, Some(expected_ver))?;
             }
         }
-        (removed_rules, removed_instances)
+        Ok((removed_rules, removed_instances))
     }
 }

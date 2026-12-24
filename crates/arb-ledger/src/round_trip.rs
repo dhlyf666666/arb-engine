@@ -11,7 +11,8 @@
 //! - `fx_pnl_usd`: 有符号跨币种结算汇兑损益（USD）
 //! - 守恒等式：`net_pnl_usd = price_pnl_usd + funding_usd + fx_pnl_usd - fee_usd`
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -37,6 +38,14 @@ pub fn effective_leg_fee_usd(leg: &LegExecutionResult) -> Decimal {
 const OPEN_QTY_EPSILON: Decimal = dec!(0.000001);
 const RECONCILE_MIN_TOLERANCE_USD: Decimal = dec!(0.01);
 const RECONCILE_TURNOVER_BPS_RATE: Decimal = dec!(0.0001);
+/// 运行期内存中常驻保留的最大已闭合（`Closed`）闭环滑窗容量；超出部分按时间最老顺序无损折叠进 `ArchivedInstanceLedgerSummary` 与账户小时桶切片。
+pub const MAX_RESIDENT_CLOSED_ROUND_TRIPS: usize = 4_096;
+/// 已归档驱逐事件的幂等防重放 FIFO 墓碑集容量上限（65,536 条，仅当最老墓碑溢出弹出时才推进 `evicted_tombstone_max_ts_ms`）。
+pub const MAX_ARCHIVED_EVENT_TOMBSTONES: usize = 65_536;
+/// 账户级已归档对账切片的时间桶粒度（1 小时，毫秒）。
+pub const ARCHIVED_ACCOUNT_SLICE_BUCKET_MS: i64 = 3_600_000;
+/// 单账户保留的最大已归档小时桶数量（35 天 = 840 小时桶，完整覆盖 30 天滚动结算对账窗口，严格 $O(1)$ 有界内存）。
+pub const MAX_ARCHIVED_ACCOUNT_HOURLY_BUCKETS: usize = 840;
 /// 无法唯一归属实例的历史记录占位标识（强制标记 `Ambiguous`，严禁用于风控或净值展示）。
 pub const UNATTRIBUTED_INSTANCE_ID: &str = "__unattributed__";
 
@@ -78,6 +87,10 @@ pub enum LedgerIngestError {
     InvalidFundingEvent {
         event_id: String,
         reason: &'static str,
+    },
+    #[error("canonical ledger persistence failed: {reason}")]
+    PersistenceFailure {
+        reason: String,
     },
 }
 
@@ -137,6 +150,226 @@ pub struct AuthoritativeFundingEvent {
     pub symbol: String,
     pub funding_usd: Decimal,
     pub settled_at_ms: i64,
+}
+
+/// 已从 `4,096` 运行期滑窗驱逐的历史 `Closed` 闭环按策略实例折叠的终身损益基线摘要（实现内存严格有界且终身 PnL / 峰值 / 连亏统计 100% 守恒）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedInstanceLedgerSummary {
+    pub instance_id: String,
+    pub realized_pnl_usd: Decimal,
+    pub closed_pnl_usd: Decimal,
+    pub closed_gross_pnl_usd: Decimal,
+    pub total_fees_usd: Decimal,
+    pub total_funding_usd: Decimal,
+    pub trades_count: u64,
+    pub closed_round_trips_count: u64,
+    pub winning_trades_count: u64,
+    pub losing_trades_count: u64,
+    pub gross_wins_usd: Decimal,
+    pub gross_losses_abs_usd: Decimal,
+    pub consecutive_losing_trades: u32,
+    pub peak_realized_pnl_usd: Decimal,
+}
+
+impl ArchivedInstanceLedgerSummary {
+    fn fold_closed_round_trip(&mut self, rt: &CanonicalRoundTrip, exec_cnt: u64) {
+        self.trades_count += exec_cnt;
+        self.realized_pnl_usd = (self.realized_pnl_usd + rt.net_pnl_usd).round_dp(4);
+        self.total_fees_usd = (self.total_fees_usd + rt.fee_usd).round_dp(4);
+        self.total_funding_usd = (self.total_funding_usd + rt.funding_usd).round_dp(4);
+        if self.realized_pnl_usd > self.peak_realized_pnl_usd {
+            self.peak_realized_pnl_usd = self.realized_pnl_usd;
+        }
+        self.closed_round_trips_count += 1;
+        self.closed_pnl_usd = (self.closed_pnl_usd + rt.net_pnl_usd).round_dp(4);
+        self.closed_gross_pnl_usd = (self.closed_gross_pnl_usd
+            + rt.price_pnl_usd
+            + rt.funding_usd
+            + rt.fx_pnl_usd)
+            .round_dp(4);
+        if rt.net_pnl_usd > Decimal::ZERO {
+            self.winning_trades_count += 1;
+            self.gross_wins_usd = (self.gross_wins_usd + rt.net_pnl_usd).round_dp(4);
+            self.consecutive_losing_trades = 0;
+        } else if rt.net_pnl_usd < Decimal::ZERO {
+            self.losing_trades_count += 1;
+            self.gross_losses_abs_usd =
+                (self.gross_losses_abs_usd + rt.net_pnl_usd.abs()).round_dp(4);
+            self.consecutive_losing_trades = self.consecutive_losing_trades.saturating_add(1);
+        }
+    }
+}
+
+/// 按 `(account_id, hour_bucket_ms)` 折叠的已驱逐 `Closed` 闭环对账切片（口径与 `accumulate_account_round_trip_window` 严格一致，保障 `> 4,096` 驱逐后 30 天结算对账零漂移）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedAccountHourlySlice {
+    pub account_id: String,
+    pub hour_bucket_ms: i64,
+    pub min_event_ts_ms: i64,
+    pub max_event_ts_ms: i64,
+    pub trading_usd: Decimal,
+    pub funding_usd: Decimal,
+    pub fees_usd: Decimal,
+    pub turnover_usd: Decimal,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub instance_ids: BTreeSet<String>,
+}
+
+/// 持久化的已归档闭环账本完整快照（实例终身基线 + 35 天账户小时桶对账切片 + 有界 FIFO 幂等墓碑集）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedRoundTripLedgerSnapshot {
+    #[serde(default)]
+    pub summaries: BTreeMap<String, ArchivedInstanceLedgerSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_hourly_slices: BTreeMap<String, Vec<ArchivedAccountHourlySlice>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_execution_ids: Vec<Uuid>,
+    /// 与 `archived_execution_ids` 一一对应的成交时间戳（毫秒，供跨重启后墓碑真正满 `65,536` 弹出时精确推进 `evicted_tombstone_max_ts_ms`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_execution_timestamps_ms: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_funding_event_ids: Vec<String>,
+    /// 已归档驱逐闭环及关联成交的最大事件时间戳水位（毫秒）。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_archived_closed_at_ms: i64,
+    /// 真正从 `65,536` 容量 `archived_execution_ids` FIFO 墓碑集中溢出弹出的最老已归档成交最大时间戳水位（毫秒；未发生墓碑溢出前严格为 `0`，杜绝冷启动全局时间戳投毒）。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub evicted_tombstone_max_ts_ms: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// 有界 FIFO 幂等事件墓碑集合（`VecDeque + HashSet`，$O(1)$ 查重与淘汰，严格封顶 `capacity`）。
+#[derive(Debug, Clone)]
+struct BoundedTombstoneSet<T: Eq + Hash + Clone> {
+    capacity: usize,
+    order: VecDeque<T>,
+    set: HashSet<T>,
+}
+
+impl<T: Eq + Hash + Clone> Default for BoundedTombstoneSet<T> {
+    fn default() -> Self {
+        Self::with_capacity(MAX_ARCHIVED_EVENT_TOMBSTONES)
+    }
+}
+
+impl<T: Eq + Hash + Clone> BoundedTombstoneSet<T> {
+    fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, item: &T) -> bool {
+        self.set.contains(item)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn insert(&mut self, item: T) {
+        if self.set.contains(&item) {
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.set.insert(item.clone());
+        self.order.push_back(item);
+    }
+
+    fn to_vec(&self) -> Vec<T> {
+        self.order.iter().cloned().collect()
+    }
+
+    fn replace_from_vec(&mut self, items: Vec<T>) {
+        self.order.clear();
+        self.set.clear();
+        let skip = items.len().saturating_sub(self.capacity);
+        for item in items.into_iter().skip(skip) {
+            self.insert(item);
+        }
+    }
+}
+
+/// 带成交时间戳的有界 FIFO 成交幂等墓碑集（默认容量 `65,536`）：
+/// 仅当最老条目真实溢出弹出队列时才返回被弹出条目的时间戳以推进 `evicted_tombstone_max_ts_ms`。
+#[derive(Debug, Clone)]
+struct BoundedExecutionTombstoneSet {
+    capacity: usize,
+    order: VecDeque<(Uuid, i64)>,
+    set: HashSet<Uuid>,
+}
+
+impl Default for BoundedExecutionTombstoneSet {
+    fn default() -> Self {
+        Self::with_capacity(MAX_ARCHIVED_EVENT_TOMBSTONES)
+    }
+}
+
+impl BoundedExecutionTombstoneSet {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, id: &Uuid) -> bool {
+        self.set.contains(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn insert(&mut self, id: Uuid, ts_ms: i64) -> Option<i64> {
+        if self.set.contains(&id) {
+            return None;
+        }
+        let mut evicted_max_ts: Option<i64> = None;
+        while self.order.len() >= self.capacity {
+            if let Some((old_id, old_ts)) = self.order.pop_front() {
+                self.set.remove(&old_id);
+                evicted_max_ts = Some(evicted_max_ts.map_or(old_ts, |p| p.max(old_ts)));
+            }
+        }
+        self.set.insert(id);
+        self.order.push_back((id, ts_ms));
+        evicted_max_ts
+    }
+
+    fn to_vecs(&self) -> (Vec<Uuid>, Vec<i64>) {
+        let mut ids = Vec::with_capacity(self.order.len());
+        let mut ts = Vec::with_capacity(self.order.len());
+        for &(id, t) in &self.order {
+            ids.push(id);
+            ts.push(t);
+        }
+        (ids, ts)
+    }
+
+    fn replace_from_vecs(&mut self, ids: Vec<Uuid>, timestamps_ms: Vec<i64>) -> Option<i64> {
+        self.order.clear();
+        self.set.clear();
+        let mut evicted_max_ts: Option<i64> = None;
+        for (idx, id) in ids.into_iter().enumerate() {
+            let ts = timestamps_ms.get(idx).copied().unwrap_or(0);
+            if let Some(popped_ts) = self.insert(id, ts) {
+                evicted_max_ts = Some(evicted_max_ts.map_or(popped_ts, |p| p.max(popped_ts)));
+            }
+        }
+        evicted_max_ts
+    }
 }
 
 /// 策略实例的唯一只读损益与成交统计投影（供实例卡片、风控预算、存活降级与 UI 共享）。
@@ -649,6 +882,14 @@ struct RoundTripLedgerInner {
     rt_funding: BTreeMap<Uuid, Vec<String>>,
     rt_algos: BTreeMap<Uuid, AlgorithmId>,
     round_trips: BTreeMap<Uuid, CanonicalRoundTrip>,
+    archived_by_instance: BTreeMap<String, ArchivedInstanceLedgerSummary>,
+    archived_account_slices: BTreeMap<String, BTreeMap<i64, ArchivedAccountHourlySlice>>,
+    archived_execution_ids: BoundedExecutionTombstoneSet,
+    archived_funding_event_ids: BoundedTombstoneSet<String>,
+    max_archived_closed_at_ms: i64,
+    evicted_tombstone_max_ts_ms: i64,
+    pending_evicted_round_trip_ids: Vec<Uuid>,
+    archived_generation: u64,
 }
 
 impl RoundTripLedgerInner {
@@ -675,6 +916,239 @@ impl RoundTripLedgerInner {
         let rt = compute_canonical_round_trip(rt_id, &execs, &funds, algo)?;
         self.round_trips.insert(rt_id, rt.clone());
         Ok(rt)
+    }
+
+    /// 将即将驱逐的 `Closed` 闭环按与 `accumulate_account_round_trip_window` 100% 一致的口径折叠进 `(account_id, hour_bucket_ms)` 有界切片（保留最近 35 天 `<= 840` 桶）。
+    fn fold_closed_round_trip_into_account_slices(
+        &mut self,
+        rt: &CanonicalRoundTrip,
+        exec_ids: &[Uuid],
+        fund_ids: &[String],
+    ) {
+        let mut accounts: BTreeSet<String> = BTreeSet::new();
+        for eid in exec_ids {
+            if let Some((_, _, rep)) = self.executions_by_id.get(eid) {
+                for leg in rep.leg_results.iter().chain(rep.rollback_results.iter()) {
+                    if let Some(acct) = leg
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        accounts.insert(acct.to_string());
+                    }
+                }
+            }
+        }
+        for fid in fund_ids {
+            if let Some(ev) = self.funding_by_event_id.get(fid) {
+                if let Some(acct) = ev
+                    .account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    accounts.insert(acct.to_string());
+                }
+            }
+        }
+
+        for acct in accounts {
+            let mut leg_buckets: BTreeMap<(ExchangeId, String, InstrumentType), (LegBucketAcc, i64)> =
+                BTreeMap::new();
+            let mut record_event = |ts_ms: i64,
+                                    d_trading: Decimal,
+                                    d_funding: Decimal,
+                                    d_fees: Decimal,
+                                    d_turnover: Decimal| {
+                let hour_bucket_ms = ts_ms.div_euclid(ARCHIVED_ACCOUNT_SLICE_BUCKET_MS)
+                    * ARCHIVED_ACCOUNT_SLICE_BUCKET_MS;
+                let acct_map = self
+                    .archived_account_slices
+                    .entry(acct.clone())
+                    .or_default();
+                let slice = acct_map.entry(hour_bucket_ms).or_insert_with(|| {
+                    ArchivedAccountHourlySlice {
+                        account_id: acct.clone(),
+                        hour_bucket_ms,
+                        min_event_ts_ms: ts_ms,
+                        max_event_ts_ms: ts_ms,
+                        trading_usd: Decimal::ZERO,
+                        funding_usd: Decimal::ZERO,
+                        fees_usd: Decimal::ZERO,
+                        turnover_usd: Decimal::ZERO,
+                        instance_ids: BTreeSet::new(),
+                    }
+                });
+                slice.min_event_ts_ms = slice.min_event_ts_ms.min(ts_ms);
+                slice.max_event_ts_ms = slice.max_event_ts_ms.max(ts_ms);
+                slice.trading_usd += d_trading;
+                slice.funding_usd += d_funding;
+                slice.fees_usd += d_fees;
+                slice.turnover_usd += d_turnover;
+                if rt.instance_id != UNATTRIBUTED_INSTANCE_ID {
+                    slice.instance_ids.insert(rt.instance_id.clone());
+                }
+            };
+
+            for eid in exec_ids {
+                let Some((_, role, rep)) = self.executions_by_id.get(eid) else {
+                    continue;
+                };
+                let mut acct_touched_exec = false;
+                let mut exec_fees = Decimal::ZERO;
+                let mut exec_turnover = Decimal::ZERO;
+                for leg in rep.leg_results.iter().chain(rep.rollback_results.iter()) {
+                    if leg.account_id.as_deref() != Some(acct.as_str()) {
+                        continue;
+                    }
+                    acct_touched_exec = true;
+                    exec_fees += effective_leg_fee_usd(leg);
+                    if leg.filled_qty > Decimal::ZERO {
+                        if let Some(fx) = leg.quote_to_usd_fx.filter(|r| *r > Decimal::ZERO) {
+                            exec_turnover += leg.filled_qty * leg.avg_fill_price * fx;
+                        }
+                    }
+                    if *role != ExecutionRole::Atomic && leg.filled_qty > Decimal::ZERO {
+                        let key = (
+                            leg.exchange,
+                            leg.symbol.trim().to_ascii_uppercase(),
+                            leg.instrument,
+                        );
+                        let entry = leg_buckets
+                            .entry(key)
+                            .or_insert_with(|| (LegBucketAcc::default(), i64::MIN));
+                        accumulate_leg_into_bucket(&mut entry.0, leg);
+                        entry.1 = entry.1.max(rep.timestamp_ms);
+                    }
+                }
+                let mut exec_atomic_pnl = Decimal::ZERO;
+                if *role == ExecutionRole::Atomic
+                    && acct_touched_exec
+                    && rep.strategy == StrategyKind::Triangular
+                {
+                    if let Some((tri_pnl, open)) = compute_triangular_atomic_pnl(rep) {
+                        if open <= OPEN_QTY_EPSILON {
+                            exec_atomic_pnl += tri_pnl;
+                        }
+                    }
+                }
+                if acct_touched_exec {
+                    record_event(
+                        rep.timestamp_ms,
+                        exec_atomic_pnl,
+                        Decimal::ZERO,
+                        exec_fees,
+                        exec_turnover,
+                    );
+                }
+            }
+
+            for (bucket, latest_ts) in leg_buckets.values() {
+                if *latest_ts > i64::MIN {
+                    let (price_pnl, fx_pnl, open_qty) = compute_bucket_price_fx_and_open(bucket);
+                    if open_qty <= OPEN_QTY_EPSILON {
+                        record_event(
+                            *latest_ts,
+                            price_pnl + fx_pnl,
+                            Decimal::ZERO,
+                            Decimal::ZERO,
+                            Decimal::ZERO,
+                        );
+                    }
+                }
+            }
+
+            for fid in fund_ids {
+                let Some(ev) = self.funding_by_event_id.get(fid) else {
+                    continue;
+                };
+                if ev.account_id.as_deref() == Some(acct.as_str()) {
+                    record_event(
+                        ev.settled_at_ms,
+                        Decimal::ZERO,
+                        ev.funding_usd,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                    );
+                }
+            }
+
+            if let Some(acct_map) = self.archived_account_slices.get_mut(&acct) {
+                prune_account_hourly_buckets(acct_map);
+            }
+        }
+    }
+
+    /// 按最老闭合时间驱逐超出 `max_closed` 滑窗上限的 `Closed` 闭环：
+    /// 先无损折叠进 `archived_by_instance` 与 `archived_account_slices`、登记有界幂等事件墓碑，再释放关联内存并返回本次驱逐的 `round_trip_id` 列表。
+    fn evict_excess_closed_round_trips(&mut self, max_closed: usize) -> Vec<Uuid> {
+        let closed_total = self
+            .round_trips
+            .values()
+            .filter(|rt| rt.status == RoundTripStatus::Closed)
+            .count();
+        if closed_total <= max_closed {
+            return Vec::new();
+        }
+        let to_evict_count = closed_total - max_closed;
+        let mut closed_candidates: Vec<(i64, Uuid)> = self
+            .round_trips
+            .values()
+            .filter(|rt| rt.status == RoundTripStatus::Closed)
+            .map(|rt| (rt.closed_at_ms.unwrap_or(rt.updated_at_ms), rt.round_trip_id))
+            .collect();
+        closed_candidates.sort_unstable();
+        closed_candidates.truncate(to_evict_count);
+
+        let mut evicted_ids = Vec::with_capacity(closed_candidates.len());
+        for (_, rt_id) in closed_candidates {
+            let Some(rt) = self.round_trips.remove(&rt_id) else {
+                continue;
+            };
+            let exec_ids = self.rt_executions.remove(&rt_id).unwrap_or_default();
+            let fund_ids = self.rt_funding.remove(&rt_id).unwrap_or_default();
+            self.fold_closed_round_trip_into_account_slices(&rt, &exec_ids, &fund_ids);
+            let exec_cnt = exec_ids.len() as u64;
+            let mut rt_max_ts = rt
+                .closed_at_ms
+                .unwrap_or(rt.updated_at_ms)
+                .max(rt.updated_at_ms);
+            for eid in exec_ids {
+                let exec_ts = if let Some((_, _, rep)) = self.executions_by_id.remove(&eid) {
+                    rt_max_ts = rt_max_ts.max(rep.timestamp_ms);
+                    rep.timestamp_ms
+                } else {
+                    rt_max_ts
+                };
+                if let Some(popped_ts) = self.archived_execution_ids.insert(eid, exec_ts) {
+                    self.evicted_tombstone_max_ts_ms =
+                        self.evicted_tombstone_max_ts_ms.max(popped_ts);
+                }
+            }
+            self.max_archived_closed_at_ms = self.max_archived_closed_at_ms.max(rt_max_ts);
+            for fid in fund_ids {
+                self.archived_funding_event_ids.insert(fid.clone());
+                self.funding_by_event_id.remove(&fid);
+            }
+            self.rt_algos.remove(&rt_id);
+            if rt.instance_id != UNATTRIBUTED_INSTANCE_ID {
+                let summary = self
+                    .archived_by_instance
+                    .entry(rt.instance_id.clone())
+                    .or_insert_with(|| ArchivedInstanceLedgerSummary {
+                        instance_id: rt.instance_id.clone(),
+                        ..Default::default()
+                    });
+                summary.fold_closed_round_trip(&rt, exec_cnt);
+            }
+            self.pending_evicted_round_trip_ids.push(rt_id);
+            evicted_ids.push(rt_id);
+        }
+        if !evicted_ids.is_empty() {
+            self.archived_generation = self.archived_generation.saturating_add(1);
+        }
+        evicted_ids
     }
 
     /// 按 `(account_id, exchange, base_asset, settled_at_ms)` 在全部非 `Ambiguous` 的开仓与已平仓闭环中唯一匹配资金费归属。
@@ -737,6 +1211,21 @@ impl RoundTripLedgerInner {
     }
 }
 
+fn prune_account_hourly_buckets(acct_map: &mut BTreeMap<i64, ArchivedAccountHourlySlice>) {
+    if let Some(&latest_bucket) = acct_map.keys().next_back() {
+        let min_keep_bucket = latest_bucket.saturating_sub(
+            (MAX_ARCHIVED_ACCOUNT_HOURLY_BUCKETS as i64 - 1) * ARCHIVED_ACCOUNT_SLICE_BUCKET_MS,
+        );
+        acct_map.retain(|&b, _| b >= min_keep_bucket);
+    }
+    while acct_map.len() > MAX_ARCHIVED_ACCOUNT_HOURLY_BUCKETS {
+        let Some(&oldest_key) = acct_map.keys().next() else {
+            break;
+        };
+        acct_map.remove(&oldest_key);
+    }
+}
+
 fn deterministic_quarantine_uuid(key: &str) -> Uuid {
     // 确定性 128-bit FNV-1a 双盐摘要，跨进程重启与平台完全一致且零额外依赖
     let mut h1: u64 = 0xcbf29ce484222325;
@@ -765,15 +1254,40 @@ fn symbol_base_upper(symbol: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// 线程安全规范闭环账本单一事实源容器（支持幂等写入、乱序重放、实例投影与结算对账守卫）。
+/// 线程安全规范闭环账本单一事实源容器（支持幂等写入、乱序重放、实例投影、实时 `MarketStore` 手续费折算与结算对账守卫）。
 #[derive(Clone, Default)]
 pub struct CanonicalRoundTripLedger {
     inner: Arc<RwLock<RoundTripLedgerInner>>,
+    market_store: Arc<RwLock<Option<arb_venues::market::store::MarketStore>>>,
 }
 
 impl CanonicalRoundTripLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构造自定义事件墓碑容量的规范闭环账本（供高密度墓碑溢出边界回归测试使用）。
+    pub fn with_tombstone_capacity(capacity: usize) -> Self {
+        let inner = RoundTripLedgerInner {
+            archived_execution_ids: BoundedExecutionTombstoneSet::with_capacity(capacity),
+            archived_funding_event_ids: BoundedTombstoneSet::with_capacity(capacity),
+            ..Default::default()
+        };
+        Self {
+            inner: Arc::new(RwLock::new(inner)),
+            market_store: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// 链式挂载实时 `MarketStore`，用于按实时标记价精确折算 `BNB` / 基础币等非稳定币权威手续费。
+    pub fn with_market_store(self, store: arb_venues::market::store::MarketStore) -> Self {
+        self.attach_market_store(store);
+        self
+    }
+
+    /// 运行期挂载或更新实时 `MarketStore` 引用。
+    pub fn attach_market_store(&self, store: arb_venues::market::store::MarketStore) {
+        *self.market_store.write() = Some(store);
     }
 
     /// 幂等写入一笔成交回报并确定性重算所属闭环投影；被风控拦截或零变动崩溃占位回报直接跳过返回 `Ok(None)`。
@@ -799,6 +1313,9 @@ impl CanonicalRoundTripLedger {
         let rt_id = exec.round_trip_id;
 
         let mut guard = self.inner.write();
+        if guard.archived_execution_ids.contains(&exec.execution_id) {
+            return Ok(None);
+        }
         if let Some(&(existing_rt, existing_role, _)) =
             guard.executions_by_id.get(&exec.execution_id)
         {
@@ -835,6 +1352,7 @@ impl CanonicalRoundTripLedger {
             .push(exec.execution_id);
 
         let rt = guard.recompute_and_store(rt_id)?;
+        let _ = guard.evict_excess_closed_round_trips(MAX_RESIDENT_CLOSED_ROUND_TRIPS);
         let link = RoundTripExecutionLink {
             round_trip_id: rt_id,
             execution_id: exec.execution_id,
@@ -844,11 +1362,11 @@ impl CanonicalRoundTripLedger {
         Ok(Some((rt, link)))
     }
 
-    /// 幂等写入一笔交易所权威资金费现金流事件并重算所属闭环。
+    /// 幂等写入一笔交易所权威资金费现金流事件并重算所属闭环；若事件已随历史闭环归档驱逐则幂等跳过返回 `Ok(None)`。
     pub fn ingest_funding_event(
         &self,
         ev: AuthoritativeFundingEvent,
-    ) -> Result<CanonicalRoundTrip, LedgerIngestError> {
+    ) -> Result<Option<CanonicalRoundTrip>, LedgerIngestError> {
         if ev.exchange_event_id.trim().is_empty() {
             return Err(LedgerIngestError::InvalidFundingEvent {
                 event_id: ev.exchange_event_id,
@@ -862,27 +1380,37 @@ impl CanonicalRoundTripLedger {
             });
         }
         let mut guard = self.inner.write();
+        if guard
+            .archived_funding_event_ids
+            .contains(&ev.exchange_event_id)
+        {
+            return Ok(None);
+        }
         if let Some(existing) = guard.funding_by_event_id.get(&ev.exchange_event_id) {
             let rt_id = existing.round_trip_id;
-            return match guard.round_trips.get(&rt_id).cloned() {
-                Some(cached) => Ok(cached),
-                None => guard.recompute_and_store(rt_id),
+            let rt = match guard.round_trips.get(&rt_id).cloned() {
+                Some(cached) => cached,
+                None => guard.recompute_and_store(rt_id)?,
             };
+            return Ok(Some(rt));
         }
         let rt_id = ev.round_trip_id;
         let event_id = ev.exchange_event_id.clone();
         guard.funding_by_event_id.insert(event_id.clone(), ev);
         guard.rt_funding.entry(rt_id).or_default().push(event_id);
-        guard.recompute_and_store(rt_id)
+        let rt = guard.recompute_and_store(rt_id)?;
+        let _ = guard.evict_excess_closed_round_trips(MAX_RESIDENT_CLOSED_ROUND_TRIPS);
+        Ok(Some(rt))
     }
 
     /// 将交易所结算流水解析出的单笔权威资金费记录归属到唯一匹配的开仓或已平仓闭环；
-    /// 无法唯一归属时使用确定性 `Uuid::new_v5` 隔离为 `RoundTripStatus::Ambiguous`，绝不污染策略投影。
+    /// 若命中已归档闭环墓碑则幂等跳过返回 `Ok(None)`（绝不在第 `4,097` 笔驱逐后将历史重同步资金费误判为 `Ambiguous`）；
+    /// 真实无法唯一归属的事件使用确定性隔离 ID 标记为 `RoundTripStatus::Ambiguous`，绝不污染策略投影。
     pub fn ingest_exchange_funding_record(
         &self,
         account_id: &str,
         rec: &ExchangeFundingRecord,
-    ) -> Result<(CanonicalRoundTrip, AuthoritativeFundingEvent), LedgerIngestError> {
+    ) -> Result<Option<(CanonicalRoundTrip, AuthoritativeFundingEvent)>, LedgerIngestError> {
         let acct = account_id.trim();
         let raw_id = rec.raw_event_id.trim();
         if acct.is_empty() || raw_id.is_empty() {
@@ -899,12 +1427,18 @@ impl CanonicalRoundTripLedger {
         }
         let exchange_event_id = format!("{acct}:{raw_id}");
         let mut guard = self.inner.write();
+        if guard
+            .archived_funding_event_ids
+            .contains(&exchange_event_id)
+        {
+            return Ok(None);
+        }
         if let Some(existing) = guard.funding_by_event_id.get(&exchange_event_id).cloned() {
             let rt = match guard.round_trips.get(&existing.round_trip_id).cloned() {
                 Some(cached) => cached,
                 None => guard.recompute_and_store(existing.round_trip_id)?,
             };
-            return Ok((rt, existing));
+            return Ok(Some((rt, existing)));
         }
         let (round_trip_id, instance_id) = guard
             .find_unique_funding_target(acct, rec.exchange, &rec.symbol, rec.settled_at_ms)
@@ -931,12 +1465,20 @@ impl CanonicalRoundTripLedger {
             .or_default()
             .push(exchange_event_id);
         let rt = guard.recompute_and_store(round_trip_id)?;
-        Ok((rt, ev))
+        let _ = guard.evict_excess_closed_round_trips(MAX_RESIDENT_CLOSED_ROUND_TRIPS);
+        Ok(Some((rt, ev)))
     }
 
-    /// 清空全部内存账本状态（供离线重建或测试重置使用）。
+    /// 清空全部内存账本状态（供离线重建或测试重置使用，保留当前墓碑集容量上限配置）。
     pub fn clear(&self) {
-        *self.inner.write() = RoundTripLedgerInner::default();
+        let mut guard = self.inner.write();
+        let exec_cap = guard.archived_execution_ids.capacity;
+        let fund_cap = guard.archived_funding_event_ids.capacity;
+        *guard = RoundTripLedgerInner {
+            archived_execution_ids: BoundedExecutionTombstoneSet::with_capacity(exec_cap),
+            archived_funding_event_ids: BoundedTombstoneSet::with_capacity(fund_cap),
+            ..Default::default()
+        };
     }
 
     /// 从历史持久化事件幂等全量重建规范闭环账本。
@@ -969,10 +1511,18 @@ impl CanonicalRoundTripLedger {
         }
         let mut fund_count = 0usize;
         for ev in funds {
-            let _ = self.ingest_funding_event(ev.clone())?;
-            fund_count += 1;
+            if self.ingest_funding_event(ev.clone())?.is_some() {
+                fund_count += 1;
+            }
         }
         let all = self.list_round_trips();
+        let archived_closed: usize = self
+            .inner
+            .read()
+            .archived_by_instance
+            .values()
+            .map(|s| s.closed_round_trips_count as usize)
+            .sum();
         let open_count = all
             .iter()
             .filter(|r| r.status == RoundTripStatus::Open)
@@ -980,7 +1530,8 @@ impl CanonicalRoundTripLedger {
         let closed_count = all
             .iter()
             .filter(|r| r.status == RoundTripStatus::Closed)
-            .count();
+            .count()
+            + archived_closed;
         let ambiguous_count = all
             .iter()
             .filter(|r| r.status == RoundTripStatus::Ambiguous)
@@ -988,7 +1539,7 @@ impl CanonicalRoundTripLedger {
         Ok(LedgerRebuildReport {
             executions_processed: exec_count,
             funding_events_processed: fund_count,
-            round_trips_total: all.len(),
+            round_trips_total: all.len() + archived_closed,
             open_count,
             closed_count,
             ambiguous_count,
@@ -1005,7 +1556,10 @@ impl CanonicalRoundTripLedger {
         let mut touched_rts: BTreeSet<Uuid> = BTreeSet::new();
         let mut guard = self.inner.write();
         for exec in executions {
-            if exec.status == ExecutionStatus::RejectedByRisk || is_crash_recovery_noop(exec) {
+            if exec.status == ExecutionStatus::RejectedByRisk
+                || is_crash_recovery_noop(exec)
+                || guard.archived_execution_ids.contains(&exec.execution_id)
+            {
                 continue;
             }
             if exec.round_trip_id.is_nil() {
@@ -1044,7 +1598,12 @@ impl CanonicalRoundTripLedger {
             touched_rts.insert(rt_id);
         }
         for ev in funding_events {
-            if ev.exchange_event_id.trim().is_empty() || ev.symbol.trim().is_empty() {
+            if ev.exchange_event_id.trim().is_empty()
+                || ev.symbol.trim().is_empty()
+                || guard
+                    .archived_funding_event_ids
+                    .contains(&ev.exchange_event_id)
+            {
                 continue;
             }
             if guard.funding_by_event_id.contains_key(&ev.exchange_event_id) {
@@ -1065,45 +1624,84 @@ impl CanonicalRoundTripLedger {
         for rt_id in touched_rts {
             updated.push(guard.recompute_and_store(rt_id)?);
         }
+        let _ = guard.evict_excess_closed_round_trips(MAX_RESIDENT_CLOSED_ROUND_TRIPS);
         Ok(updated)
     }
 
-    /// 将交易所权威成交明细中的真实手续费按 `(account_id, exchange, order_id)` 回灌到对应成交腿，
-    /// 重算受影响的规范闭环，并返回手续费实际发生变更的 `(execution_id, updated_report, updated_rt)` 列表。
+    /// 将交易所权威成交明细中的真实手续费与现货买单真实基础币扣费按 `(account_id, exchange, order_id)` 回灌到对应成交腿，
+    /// 通过挂载的实时 `MarketStore` 精确折算 `BNB` / 基础币等非稳定币手续费，并在平台币抵扣时自动将现货买单 `fee_in_base_qty` 校准为 `0`，
+    /// 确保全量卖出后闭环 100% 闭合为 `RoundTripStatus::Closed`。
     pub fn apply_authoritative_trade_fees(
         &self,
         account_id: &str,
         trades: &[ExchangeSyncedTrade],
     ) -> Result<Vec<(ExecutionReport, CanonicalRoundTrip)>, LedgerIngestError> {
+        let store_snap = self.market_store.read().clone();
+        self.apply_authoritative_trade_fees_with_store(account_id, trades, store_snap.as_ref())
+    }
+
+    /// 使用显式传入的可选实时 `MarketStore` 回灌交易所权威成交手续费与现货买单真实基础币扣减量。
+    pub fn apply_authoritative_trade_fees_with_store(
+        &self,
+        account_id: &str,
+        trades: &[ExchangeSyncedTrade],
+        store: Option<&arb_venues::market::store::MarketStore>,
+    ) -> Result<Vec<(ExecutionReport, CanonicalRoundTrip)>, LedgerIngestError> {
+        #[derive(Default)]
+        struct OrderAuthoritativeAcc {
+            fee_usd_sum: Decimal,
+            has_unpriceable_fee: bool,
+            spot_buy_base_fee_qty: Decimal,
+            matched_qty: Decimal,
+            has_spot_buy_trades: bool,
+            seen_trade_uids: BTreeSet<String>,
+        }
+
         let acct = account_id.trim();
         if acct.is_empty() || trades.is_empty() {
             return Ok(Vec::new());
         }
-        let mut fee_by_order: BTreeMap<(ExchangeId, String), Decimal> = BTreeMap::new();
+        let mut by_order: BTreeMap<(ExchangeId, String), OrderAuthoritativeAcc> = BTreeMap::new();
         for t in trades {
             let oid = t.order_id.trim();
             if oid.is_empty() || t.account_id.trim() != acct {
                 continue;
             }
-            let asset = t.fee_asset.trim().to_ascii_uppercase();
-            let fee_usd_opt = if matches!(
-                asset.as_str(),
-                "USDT" | "USDC" | "USD" | "FDUSD" | "BUSD" | "USDE" | "DAI" | ""
-            ) {
-                Some(t.fee)
-            } else if asset == symbol_base_upper(&t.symbol) && t.price > Decimal::ZERO {
-                Some((t.fee * t.price).round_dp(6))
+            let dedup_uid = if !t.trade_id.trim().is_empty() {
+                format!("{}:{}", t.exchange.as_str(), t.trade_id.trim())
             } else {
-                None
+                t.uid.clone()
             };
-            let Some(fee_usd) = fee_usd_opt else {
+            let entry = by_order.entry((t.exchange, oid.to_string())).or_default();
+            if !dedup_uid.is_empty() && !entry.seen_trade_uids.insert(dedup_uid) {
                 continue;
-            };
-            *fee_by_order
-                .entry((t.exchange, oid.to_string()))
-                .or_insert(Decimal::ZERO) += fee_usd;
+            }
+
+            let resolved_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                Some(t.fee_asset.as_str()),
+                t.exchange,
+                t.instrument,
+                t.side,
+                &t.symbol,
+            );
+            if t.instrument == InstrumentType::Spot && t.side == Side::Buy {
+                entry.has_spot_buy_trades = true;
+                entry.matched_qty += t.qty.max(Decimal::ZERO);
+                let base_up = symbol_base_upper(&t.symbol);
+                if resolved_asset
+                    .as_deref()
+                    .is_some_and(|fa| !base_up.is_empty() && fa.eq_ignore_ascii_case(&base_up))
+                {
+                    entry.spot_buy_base_fee_qty += t.fee.abs();
+                }
+            }
+
+            match crate::resolve_trade_fee_usd_with_store(t, store) {
+                Some(fee_usd) => entry.fee_usd_sum += fee_usd,
+                None => entry.has_unpriceable_fee = true,
+            }
         }
-        if fee_by_order.is_empty() {
+        if by_order.is_empty() {
             return Ok(Vec::new());
         }
         let mut guard = self.inner.write();
@@ -1126,10 +1724,31 @@ impl CanonicalRoundTripLedger {
                 else {
                     continue;
                 };
-                if let Some(&auth_fee) = fee_by_order.get(&(leg.exchange, oid.to_string())) {
-                    let rounded = auth_fee.round_dp(6);
+                let Some(ord_acc) = by_order.get(&(leg.exchange, oid.to_string())) else {
+                    continue;
+                };
+                if !ord_acc.has_unpriceable_fee {
+                    let rounded = ord_acc.fee_usd_sum.round_dp(6);
                     if leg.authoritative_fee_usd != Some(rounded) {
                         leg.authoritative_fee_usd = Some(rounded);
+                        mutated = true;
+                    }
+                }
+                // 现货买单基础币扣减量校准：仅当真实扣费币种等于 `base_asset` 时才存在基础币扣减；
+                // 开启 BNB 平台币抵扣或 UTA 扣计价币时 `spot_buy_base_fee_qty == 0`，校准后全量卖出即可精确闭合为 `Closed`。
+                if leg.instrument == InstrumentType::Spot
+                    && leg.side == Side::Buy
+                    && ord_acc.has_spot_buy_trades
+                    && leg.filled_qty > Decimal::ZERO
+                    && (ord_acc.spot_buy_base_fee_qty.is_zero()
+                        || (ord_acc.matched_qty - leg.filled_qty).abs() <= OPEN_QTY_EPSILON)
+                {
+                    let auth_base_fee = ord_acc
+                        .spot_buy_base_fee_qty
+                        .min(leg.filled_qty)
+                        .normalize();
+                    if leg.fee_in_base_qty != auth_base_fee {
+                        leg.fee_in_base_qty = auth_base_fee;
                         mutated = true;
                     }
                 }
@@ -1140,9 +1759,9 @@ impl CanonicalRoundTripLedger {
         }
         let mut recomputed_rts: BTreeMap<Uuid, CanonicalRoundTrip> = BTreeMap::new();
         for &(_, rt_id) in &changed_execs {
-            if !recomputed_rts.contains_key(&rt_id) {
+            if let std::collections::btree_map::Entry::Vacant(e) = recomputed_rts.entry(rt_id) {
                 let rt = guard.recompute_and_store(rt_id)?;
-                recomputed_rts.insert(rt_id, rt);
+                e.insert(rt);
             }
         }
         let mut out = Vec::with_capacity(changed_execs.len());
@@ -1165,6 +1784,12 @@ impl CanonicalRoundTripLedger {
         }
         let guard = self.inner.read();
         let mut earliest: Option<i64> = None;
+        if let Some(slices) = guard.archived_account_slices.get(acct) {
+            for slice in slices.values() {
+                earliest =
+                    Some(earliest.map_or(slice.min_event_ts_ms, |e| e.min(slice.min_event_ts_ms)));
+            }
+        }
         for (_, _, rep) in guard.executions_by_id.values() {
             let belongs = rep
                 .leg_results
@@ -1183,10 +1808,149 @@ impl CanonicalRoundTripLedger {
         earliest
     }
 
-    /// `O(R)` 单遍扫描计算全部策略实例的规范只读投影（彻底消除启动水合期间的 `O(N*R)` 嵌套扫描）。
+    /// 读取指定策略实例已归档驱逐的历史 `Closed` 闭环基线摘要。
+    pub fn archived_instance_summary(
+        &self,
+        instance_id: &str,
+    ) -> Option<ArchivedInstanceLedgerSummary> {
+        self.inner
+            .read()
+            .archived_by_instance
+            .get(instance_id)
+            .cloned()
+    }
+
+    /// 判断账本是否已装载或生成过任何持久化归档基线（实例摘要、账户小时桶切片或事件墓碑）。
+    pub fn has_archived_baseline(&self) -> bool {
+        let guard = self.inner.read();
+        !guard.archived_by_instance.is_empty()
+            || !guard.archived_account_slices.is_empty()
+            || !guard.archived_execution_ids.is_empty()
+            || !guard.archived_funding_event_ids.is_empty()
+            || guard.max_archived_closed_at_ms > 0
+            || guard.evicted_tombstone_max_ts_ms > 0
+    }
+
+    /// 判断指定 `execution_id` 是否位于已归档闭环事件墓碑集中。
+    pub fn is_archived_execution_id(&self, execution_id: &Uuid) -> bool {
+        self.inner.read().archived_execution_ids.contains(execution_id)
+    }
+
+    /// 返回真正从 `65,536` 容量 `archived_execution_ids` 墓碑集中溢出弹出的历史成交最大时间戳水位（未溢出前严格为 `0`）。
+    pub fn evicted_tombstone_max_ts_ms(&self) -> i64 {
+        self.inner.read().evicted_tombstone_max_ts_ms
+    }
+
+    /// 返回当前已归档闭环及关联事件的最大时间戳水位（毫秒，无归档历史时为 `0`）。
+    pub fn max_archived_event_ts_ms(&self) -> i64 {
+        let guard = self.inner.read();
+        let slice_max = guard
+            .archived_account_slices
+            .values()
+            .flat_map(|m| m.values())
+            .map(|s| s.max_event_ts_ms)
+            .max()
+            .unwrap_or(0);
+        guard.max_archived_closed_at_ms.max(slice_max)
+    }
+
+    /// 返回当前已归档状态递增代数（每次发生滑窗驱逐或恢复归档基线时递增，供持久层无锁检测增量变更）。
+    pub fn archived_generation(&self) -> u64 {
+        self.inner.read().archived_generation
+    }
+
+    /// 导出完整已归档快照（实例终身基线 + 35 天账户小时桶对账切片 + 有界 FIFO 事件墓碑集）。
+    pub fn export_archived_snapshot(&self) -> ArchivedRoundTripLedgerSnapshot {
+        let guard = self.inner.read();
+        let mut account_hourly_slices = BTreeMap::new();
+        let mut slice_max_ts = 0i64;
+        for (acct, buckets) in &guard.archived_account_slices {
+            if !buckets.is_empty() {
+                for s in buckets.values() {
+                    slice_max_ts = slice_max_ts.max(s.max_event_ts_ms);
+                }
+                account_hourly_slices
+                    .insert(acct.clone(), buckets.values().cloned().collect());
+            }
+        }
+        let (archived_execution_ids, archived_execution_timestamps_ms) =
+            guard.archived_execution_ids.to_vecs();
+        ArchivedRoundTripLedgerSnapshot {
+            summaries: guard.archived_by_instance.clone(),
+            account_hourly_slices,
+            archived_execution_ids,
+            archived_execution_timestamps_ms,
+            archived_funding_event_ids: guard.archived_funding_event_ids.to_vec(),
+            max_archived_closed_at_ms: guard.max_archived_closed_at_ms.max(slice_max_ts),
+            evicted_tombstone_max_ts_ms: guard.evicted_tombstone_max_ts_ms,
+        }
+    }
+
+    /// 从持久层恢复已归档快照（作为唯一归档事实源，跨重启零双倍累加）。
+    pub fn restore_archived_snapshot(&self, snapshot: ArchivedRoundTripLedgerSnapshot) {
+        let mut guard = self.inner.write();
+        guard.archived_by_instance = snapshot.summaries;
+        guard.archived_account_slices.clear();
+        let mut slice_max_ts = snapshot.max_archived_closed_at_ms;
+        for (acct, slices) in snapshot.account_hourly_slices {
+            let mut map = BTreeMap::new();
+            for s in slices {
+                slice_max_ts = slice_max_ts.max(s.max_event_ts_ms);
+                map.insert(s.hour_bucket_ms, s);
+            }
+            prune_account_hourly_buckets(&mut map);
+            if !map.is_empty() {
+                guard.archived_account_slices.insert(acct, map);
+            }
+        }
+        let popped_ts = guard.archived_execution_ids.replace_from_vecs(
+            snapshot.archived_execution_ids,
+            snapshot.archived_execution_timestamps_ms,
+        );
+        guard
+            .archived_funding_event_ids
+            .replace_from_vec(snapshot.archived_funding_event_ids);
+        guard.max_archived_closed_at_ms = slice_max_ts;
+        guard.evicted_tombstone_max_ts_ms = snapshot
+            .evicted_tombstone_max_ts_ms
+            .max(popped_ts.unwrap_or(0));
+    }
+
+    /// 原子取出尚未落盘清理的已驱逐 `round_trip_id` 列表。
+    pub fn drain_pending_evicted_round_trip_ids(&self) -> Vec<Uuid> {
+        std::mem::take(&mut self.inner.write().pending_evicted_round_trip_ids)
+    }
+
+    /// 当持久层单事务 `archive_and_prune_round_trips` 失败时，将未清理的 `round_trip_id` 重新放回待清理队列。
+    pub fn requeue_pending_evicted_round_trip_ids(&self, ids: Vec<Uuid>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write();
+        let mut merged = ids;
+        merged.append(&mut guard.pending_evicted_round_trip_ids);
+        guard.pending_evicted_round_trip_ids = merged;
+    }
+
+    /// 手动将常驻 `Closed` 闭环裁剪至指定上限 `max_closed`，返回本次驱逐的 `round_trip_id` 列表。
+    pub fn evict_closed_round_trips_with_ids(&self, max_closed: usize) -> Vec<Uuid> {
+        self.inner.write().evict_excess_closed_round_trips(max_closed)
+    }
+
+    /// 手动将常驻 `Closed` 闭环裁剪至指定上限 `max_closed` 并无损折叠进归档快照（返回本次驱逐条数）。
+    pub fn evict_closed_round_trips_to_cap(&self, max_closed: usize) -> usize {
+        self.evict_closed_round_trips_with_ids(max_closed).len()
+    }
+
+    /// `O(R)` 单遍扫描计算全部策略实例的规范只读投影（叠加 `ArchivedInstanceLedgerSummary` 历史基线，彻底消除启动水合期间的 `O(N*R)` 嵌套扫描）。
     pub fn project_all_instances(&self) -> BTreeMap<String, InstanceCanonicalProjection> {
         let guard = self.inner.read();
         let mut by_instance: BTreeMap<String, Vec<&CanonicalRoundTrip>> = BTreeMap::new();
+        for inst_id in guard.archived_by_instance.keys() {
+            if inst_id != UNATTRIBUTED_INSTANCE_ID {
+                by_instance.entry(inst_id.clone()).or_default();
+            }
+        }
         for rt in guard.round_trips.values() {
             if rt.instance_id == UNATTRIBUTED_INSTANCE_ID {
                 continue;
@@ -1301,6 +2065,24 @@ impl CanonicalRoundTripLedger {
 
         let guard = self.inner.read();
         let mut acc = AccountWindowReconcileAcc::default();
+        if let Some(slices) = guard.archived_account_slices.get(acct) {
+            for slice in slices.values() {
+                if slice.max_event_ts_ms < window_start_ms
+                    || slice.min_event_ts_ms > window_end_ms
+                {
+                    continue;
+                }
+                acc.trading_usd += slice.trading_usd;
+                acc.funding_usd += slice.funding_usd;
+                acc.fees_usd += slice.fees_usd;
+                acc.turnover_usd += slice.turnover_usd;
+                for inst_id in &slice.instance_ids {
+                    if inst_id != UNATTRIBUTED_INSTANCE_ID {
+                        acc.affected.insert(inst_id.clone());
+                    }
+                }
+            }
+        }
         for rt in guard.round_trips.values() {
             accumulate_account_round_trip_window(
                 &guard,
@@ -1339,11 +2121,31 @@ fn accumulate_instance_projection(
     instance_id: &str,
     ordered_rts: &[&CanonicalRoundTrip],
 ) -> InstanceCanonicalProjection {
-    let mut proj = InstanceCanonicalProjection {
-        instance_id: instance_id.to_string(),
-        ..Default::default()
+    let mut proj = match guard.archived_by_instance.get(instance_id) {
+        Some(arch) => InstanceCanonicalProjection {
+            instance_id: instance_id.to_string(),
+            realized_pnl_usd: arch.realized_pnl_usd,
+            closed_pnl_usd: arch.closed_pnl_usd,
+            closed_gross_pnl_usd: arch.closed_gross_pnl_usd,
+            total_fees_usd: arch.total_fees_usd,
+            total_funding_usd: arch.total_funding_usd,
+            trades_count: arch.trades_count,
+            closed_round_trips_count: arch.closed_round_trips_count,
+            open_round_trips_count: 0,
+            ambiguous_round_trips_count: 0,
+            winning_trades_count: arch.winning_trades_count,
+            losing_trades_count: arch.losing_trades_count,
+            gross_wins_usd: arch.gross_wins_usd,
+            gross_losses_abs_usd: arch.gross_losses_abs_usd,
+            consecutive_losing_trades: arch.consecutive_losing_trades,
+            peak_realized_pnl_usd: arch.peak_realized_pnl_usd,
+        },
+        None => InstanceCanonicalProjection {
+            instance_id: instance_id.to_string(),
+            ..Default::default()
+        },
     };
-    let mut running_pnl = Decimal::ZERO;
+    let mut running_pnl = proj.realized_pnl_usd;
     for &rt in ordered_rts {
         if rt.status == RoundTripStatus::Ambiguous {
             proj.ambiguous_round_trips_count += 1;

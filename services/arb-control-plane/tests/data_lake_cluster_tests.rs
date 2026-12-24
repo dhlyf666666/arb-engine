@@ -22,6 +22,7 @@ fn valid_promoted_model(generation: u64, t_stat: f32) -> QuantGbdtModel {
     QuantGbdtModel {
         generation,
         trained_at_ms: 1_780_000_000_000,
+        trained_up_to_ms: 1_780_000_000_000,
         learning_rate: 0.08,
         entry_threshold_bps: 6.0,
         base_long_bps: 1.5,
@@ -115,7 +116,7 @@ async fn data_lake_dual_region_affinity_failover_and_oos_gated_model_broadcast()
     assert_eq!(tyo_exs, vec![ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit]);
     assert_eq!(sg_exs, vec![ExchangeId::Hyperliquid, ExchangeId::Hotcoin, ExchangeId::Astralx]);
 
-    // 2. 东京节点失联 >15s 后，新加坡节点自动递增 epoch 接管全部 6 所
+    // 2. 东京节点失联超过 HEARTBEAT_TIMEOUT_MS (>= LEASE_TTL_MS + 7_000 = 22s) 后，新加坡节点自动递增 epoch 接管全部 6 所
     let sg_failover = coordinator.ingest_heartbeat(
         DataNodeHeartbeatRequest {
             node_id: "dn-sg-01".to_string(),
@@ -134,18 +135,18 @@ async fn data_lake_dual_region_affinity_failover_and_oos_gated_model_broadcast()
             active_gbdt_generation: 0,
             feature_store_status_json: None,
             recent_objects: Vec::new(),
-            last_upload_at_ms: Some(t0 + 20_000),
+            last_upload_at_ms: Some(t0 + 23_000),
             reference_books: Vec::new(),
             reference_funding: Vec::new(),
         },
         symbols,
-        t0 + 20_000,
+        t0 + 23_000,
     );
     let lease = sg_failover.assigned_lease.unwrap();
     assert_eq!(lease.assigned_exchanges.len(), 6);
     assert_eq!(
         coordinator
-            .status_snapshot(t0 + 20_000)
+            .status_snapshot(t0 + 23_000)
             .data_nodes
             .iter()
             .find(|n| n.node_id == "dn-tyo-01")

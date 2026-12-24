@@ -10,7 +10,8 @@ use crate::config::{DislocationStrategyConfig, ExchangesConfig, SystemConfig};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::plugin::{
-    compute_matched_dual_leg_sizing, quantize_leg_price, MarketSpecProvider, StrategyMarketSpec,
+    compute_matched_dual_leg_sizing, quantize_leg_price, validate_strict_market_spec,
+    MarketSpecProvider, StrategyMarketSpec,
 };
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
@@ -53,16 +54,19 @@ struct DislocationEvalContext<'a> {
 }
 
 impl<'a> DislocationEvalContext<'a> {
-    fn quote_fx(&self, ex: ExchangeId) -> Option<Decimal> {
+    fn quote_fx(&self, ex: ExchangeId, instrument: InstrumentType) -> Option<Decimal> {
         self.store
-            .try_venue_quote_to_usdt_rate_at(ex, self.symbol, self.now_ms)
+            .try_venue_quote_to_usdt_rate_at(ex, self.symbol, instrument, self.now_ms)
             .filter(|fx| *fx > Decimal::ZERO)
     }
 
-    /// 当注入了 `MarketSpecProvider` 时严格 Fail-Closed：缺失规格直接返回 `None`。
+    /// 当注入了 `MarketSpecProvider` 时严格 Fail-Closed：缺失或非法规格直接返回 `None`。
     fn spec(&self, ex: ExchangeId, inst: InstrumentType) -> Option<Option<StrategyMarketSpec>> {
         match self.spec_provider {
-            Some(p) => p.market_spec(ex, self.symbol, inst).map(Some),
+            Some(p) => p
+                .market_spec(ex, self.symbol, inst)
+                .and_then(validate_strict_market_spec)
+                .map(Some),
             None => Some(None),
         }
     }
@@ -199,8 +203,7 @@ impl DislocationWickSniperStrategy {
         {
             return None;
         }
-        let target_fx = ctx.quote_fx(ctx.target_ex)?;
-        let anchor_fx = ctx.quote_fx(ctx.primary_anchor)?;
+        let target_fx = ctx.quote_fx(ctx.target_ex, ctx.target_inst)?;
         let probe_buy = ctx
             .target_book
             .vwap_buy_by_quote(ctx.cfg.target_notional_usd / target_fx)?;
@@ -209,6 +212,7 @@ impl DislocationWickSniperStrategy {
         }
 
         let (hedge_inst, hedge_book, _) = Self::select_anchor_sell_hedge(ctx, probe_buy.base_qty)?;
+        let anchor_fx = ctx.quote_fx(ctx.primary_anchor, hedge_inst)?;
         let target_spec = ctx.spec(ctx.target_ex, ctx.target_inst)?;
         let anchor_spec = ctx.spec(ctx.primary_anchor, hedge_inst)?;
         let buy_fee_rate =
@@ -399,8 +403,8 @@ impl DislocationWickSniperStrategy {
             return None;
         }
 
-        let target_fx = ctx.quote_fx(ctx.target_ex)?;
-        let anchor_fx = ctx.quote_fx(ctx.primary_anchor)?;
+        let target_fx = ctx.quote_fx(ctx.target_ex, ctx.target_inst)?;
+        let anchor_fx = ctx.quote_fx(ctx.primary_anchor, buy_inst)?;
         let sell_fill = ctx.target_book.vwap_sell_base(sized.sell_order_qty)?;
         let buy_back = hedge_book.vwap_buy_base(sized.buy_order_qty)?;
         let (q_sell_limit, sell_tick_drag) =
@@ -584,14 +588,14 @@ impl DislocationWickSniperStrategy {
                 Vec::with_capacity(enabled_venues.len());
 
             for &ex in &enabled_venues {
-                let Some(fx) = store
-                    .try_venue_quote_to_usdt_rate_at(ex, symbol, now_ms)
-                    .filter(|v| *v > Decimal::ZERO)
-                else {
-                    continue;
-                };
                 let mut rep_mid: Option<Decimal> = None;
                 for inst in [InstrumentType::Spot, InstrumentType::Perp] {
+                    let Some(fx) = store
+                        .try_venue_quote_to_usdt_rate_at(ex, symbol, inst, now_ms)
+                        .filter(|v| *v > Decimal::ZERO)
+                    else {
+                        continue;
+                    };
                     if let Some(book) =
                         store.get_fresh_strategy_book(ex, symbol, inst, now_ms, false)
                     {

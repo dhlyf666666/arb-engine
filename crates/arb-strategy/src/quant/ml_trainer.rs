@@ -284,6 +284,9 @@ impl FlatGbdtTree {
 pub struct QuantGbdtModel {
     pub generation: u64,
     pub trained_at_ms: i64,
+    /// 训练与验证标签覆盖的最大因果截止时间戳（回测/重放时若 `effective_trained_up_to_ms() > current_replay_ts_ms` 强制拒用，杜绝未来模型前视泄漏）。
+    #[serde(default)]
+    pub trained_up_to_ms: i64,
     pub learning_rate: f32,
     pub entry_threshold_bps: f32,
     pub base_long_bps: f32,
@@ -304,6 +307,21 @@ pub struct QuantGbdtModel {
 pub type GbdtModel = QuantGbdtModel;
 
 impl QuantGbdtModel {
+    /// 返回模型训练与标签覆盖的真实因果截止时间戳（未显式填充 `trained_up_to_ms` 时回退 `trained_at_ms`）。
+    #[inline]
+    pub fn effective_trained_up_to_ms(&self) -> i64 {
+        if self.trained_up_to_ms > 0 {
+            self.trained_up_to_ms
+        } else {
+            self.trained_at_ms
+        }
+    }
+
+    /// 严格校验模型在评估时刻 `eval_now_ms` 是否满足时间因果律（禁止任何使用了晚于 `eval_now_ms` 数据训练的未来模型参与评估）。
+    #[inline]
+    pub fn is_causal_at(&self, eval_now_ms: i64) -> bool {
+        self.effective_trained_up_to_ms() <= eval_now_ms
+    }
     /// 校验 GBDT 双森林模型的超参数有限性与全部子树的严格有向无环拓扑不变量。
     pub fn validate(&self) -> Result<()> {
         if self.long_trees.is_empty() && self.short_trees.is_empty() {
@@ -342,6 +360,13 @@ impl QuantGbdtModel {
         self.validate()?;
         if self.trained_at_ms <= 0 {
             bail!("GBDT trained_at_ms must be positive");
+        }
+        if self.effective_trained_up_to_ms() < self.trained_at_ms {
+            bail!(
+                "GBDT effective_trained_up_to_ms ({}) must be >= trained_at_ms ({})",
+                self.effective_trained_up_to_ms(),
+                self.trained_at_ms
+            );
         }
         if self.oos_signals < MIN_OOS_SIGNALS {
             bail!(
@@ -594,6 +619,12 @@ impl QuantAutoTrainer {
         model.oos_avg_net_bps = live_oos.avg_net_bps;
         model.oos_ic = live_oos.ic;
         model.oos_t_stat = live_oos.t_stat;
+        let local_samples_max_ts = samples.iter().map(|s| s.timestamp_ms).max().unwrap_or(0);
+        let min_causal_bound_ms = local_samples_max_ts.saturating_add(self.embargo_horizon_ms.max(0));
+        model.trained_up_to_ms = model
+            .effective_trained_up_to_ms()
+            .max(model.trained_at_ms)
+            .max(min_causal_bound_ms);
 
         let next_gen = self.status.read().active_generation.max(model.generation) + 1;
         model.generation = next_gen;
@@ -907,9 +938,17 @@ fn fit_dual_gbdt_model(
     let (base_short, short_trees) =
         fit_directional_forest(train, &short_targets, &thresholds, &mut feature_gains);
 
+    let max_sample_horizon_ms = train
+        .iter()
+        .chain(val.iter())
+        .map(|s| s.timestamp_ms.saturating_add(LABEL_HORIZON_15M_MS))
+        .max()
+        .unwrap_or(now_ms)
+        .max(now_ms.max(1));
     let mut model = QuantGbdtModel {
         generation,
         trained_at_ms: now_ms.max(1),
+        trained_up_to_ms: max_sample_horizon_ms,
         learning_rate: LEARNING_RATE,
         entry_threshold_bps: 6.0,
         base_long_bps: base_long,
@@ -1543,6 +1582,7 @@ mod tests {
         let unverified = QuantGbdtModel {
             generation: 1,
             trained_at_ms: 1_780_000_000_000,
+            trained_up_to_ms: 1_780_000_000_000,
             learning_rate: 0.1,
             entry_threshold_bps: 5.5,
             base_long_bps: 2.0,
@@ -1584,6 +1624,14 @@ mod tests {
             .is_err());
 
         // 单元测试可通过 bind_synthetic_model_for_test 绑定已校验 DAG 的合成模型
+        let mut stale_bound = verified.clone();
+        stale_bound.trained_at_ms = 1_780_000_500_000;
+        stale_bound.trained_up_to_ms = 1_780_000_100_000;
+        assert!(
+            stale_bound.validate_for_activation().is_err(),
+            "trained_up_to_ms < trained_at_ms must be rejected Fail-Closed by validate_for_activation"
+        );
+
         let new_gen = trainer.bind_synthetic_model_for_test(verified).unwrap();
         assert_eq!(new_gen, 2);
         let active = trainer.active_model().unwrap();
@@ -1596,6 +1644,7 @@ mod tests {
         let leaf_model = QuantGbdtModel {
             generation: 1,
             trained_at_ms: 1_780_000_000_000,
+            trained_up_to_ms: 1_780_000_000_000,
             learning_rate: 1.0,
             entry_threshold_bps: 5.0,
             base_long_bps: 10.0,

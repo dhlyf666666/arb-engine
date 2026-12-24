@@ -1,7 +1,8 @@
 //! 管控面数据湖采集分片亲和调度与全局模型广播协调器（`DataLakeCoordinator`）：
 //! 1. 按地域亲和分配采集租约：东京 `ap-northeast-1` 优先主采 `Binance / OKX / Bybit`，
 //!    新加坡 `ap-southeast-1` 优先主采 `Hyperliquid / Hotcoin / AstralX`；
-//! 2. 心跳超 `15s` 自动递增 `lease_epoch` 将全部 6 家交易所无缝 Failover 至存活节点（任意时刻每所最多 1 主采节点）；
+//! 2. 严格遵守围栏单调不变量 `DATA_NODE_HEARTBEAT_TIMEOUT_MS >= DATA_NODE_LEASE_TTL_MS + 7_000`：
+//!    确保旧采集节点本机租约（`15s` TTL）先自围栏停采，控制面在 `22s` 超时后才递增 `lease_epoch` 改选新主节点，物理根除双主采集窗口；
 //! 3. 复核 `arb-data-node` 推送的 GBDT 模型 OOS 显著性门禁，持久化最新权重并广播给全部 `N` 个无状态 `arb-worker`；
 //! 4. 可选汇聚全集群 `ExecutionReport` 写入管控面 `MarketTapeSpooler` 打包上传 `trade_outcomes` Parquet 至 OSS。
 
@@ -20,8 +21,14 @@ use arb_types::{
     PromotedGbdtModelPushRequest, WorkerNodeStatus,
 };
 
-const DATA_NODE_HEARTBEAT_TIMEOUT_MS: i64 = 15_000;
-const DATA_NODE_LEASE_TTL_MS: u64 = 20_000;
+/// 数据湖采集节点本机租约有效期（毫秒）：到期后旧主节点必须立即停止采集上传。
+pub const DATA_NODE_LEASE_TTL_MS: u64 = 15_000;
+/// 控制面判定采集节点失联并触发跨地域改选的心跳超时阈值（毫秒，强制 `>= DATA_NODE_LEASE_TTL_MS + 7_000`）。
+pub const DATA_NODE_HEARTBEAT_TIMEOUT_MS: i64 = 22_000;
+const _: () = assert!(
+    DATA_NODE_HEARTBEAT_TIMEOUT_MS as u64 >= DATA_NODE_LEASE_TTL_MS + 7_000,
+    "DATA_NODE_HEARTBEAT_TIMEOUT_MS must be >= DATA_NODE_LEASE_TTL_MS + 7_000 to prevent dual-primary ingestion"
+);
 const MAX_RECENT_OBJECTS_KEEP: usize = 64;
 
 const TYO_AFFINITY_EXCHANGES: [ExchangeId; 3] = [
@@ -170,7 +177,7 @@ impl DataLakeCoordinator {
         }
         guard
             .recent_objects
-            .sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+            .sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         guard.recent_objects.truncate(MAX_RECENT_OBJECTS_KEEP);
 
         self.recompute_leases_locked(&mut guard, now_ms);

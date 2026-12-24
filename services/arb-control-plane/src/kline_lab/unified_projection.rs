@@ -195,6 +195,7 @@ pub fn project_kline_to_instance(ledger: &KlineTrialLedgerState) -> StrategyInst
         model_expires_at_ms: None,
         kline_live_seal: None,
         kline_profile: Some(build_kline_profile(ledger)),
+        params: serde_json::Value::Null,
     }
 }
 
@@ -280,6 +281,7 @@ fn build_trade_execution_report(
     let exit_notional = (tr.exit_price * tr.quantity).round_dp(4);
     let leg = LegExecutionResult {
         leg_index: 0,
+        client_order_id: String::new(),
         exchange: ledger.venue,
         account_id: ledger.account_id.clone(),
         symbol: tr.symbol.clone(),
@@ -398,6 +400,7 @@ fn build_open_position_entry_execution_report(
     let entry_notional = (pos.entry_price * pos.quantity).round_dp(4);
     let leg = LegExecutionResult {
         leg_index: 0,
+        client_order_id: String::new(),
         exchange: ledger.venue,
         account_id: ledger.account_id.clone(),
         symbol: pos.symbol.clone(),
@@ -459,6 +462,7 @@ fn build_trade_entry_execution_report(
     let entry_fee_usd = infer_closed_trade_entry_fee_usd(ledger, tr);
     let leg = LegExecutionResult {
         leg_index: 0,
+        client_order_id: String::new(),
         exchange: ledger.venue,
         account_id: ledger.account_id.clone(),
         symbol: tr.symbol.clone(),
@@ -539,10 +543,21 @@ pub fn build_kline_executions(ledger: &KlineTrialLedgerState) -> Vec<ExecutionRe
     execs
 }
 
+/// K 线策略实例运行状态码、中英文状态标签及中英文原因/修复指引七元组。
+type KlineStatusResolution = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 fn resolve_kline_status(
     ledger: &KlineTrialLedgerState,
     risk_snap: &RiskStatusSnapshot,
-) -> (&'static str, &'static str, &'static str, Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> KlineStatusResolution {
     let venue_isolated = risk_snap.isolated_venues.contains(&ledger.venue);
     if ledger.ambiguous_quarantined {
         return (
@@ -1175,7 +1190,7 @@ impl ArbitrageEngine {
                 rows.push((tr.opened_at_ms, kline_trade_to_order_json(&ledger, tr, false)));
                 rows.push((tr.closed_at_ms, kline_trade_to_order_json(&ledger, tr, true)));
             }
-            rows.sort_by(|a, b| b.0.cmp(&a.0));
+            rows.sort_by_key(|a| std::cmp::Reverse(a.0));
             rows.into_iter().map(|(_, v)| v).collect()
         };
         let trade_history: Vec<Value> = if is_legacy_live {
@@ -1207,7 +1222,7 @@ impl ArbitrageEngine {
                 rows.push((tr.opened_at_ms, kline_trade_to_entry_fill_json(&ledger, tr)));
                 rows.push((tr.closed_at_ms, kline_trade_to_fill_json(&ledger, tr)));
             }
-            rows.sort_by(|a, b| b.0.cmp(&a.0));
+            rows.sort_by_key(|a| std::cmp::Reverse(a.0));
             rows.into_iter().map(|(_, v)| v).collect()
         };
         let executions = build_kline_executions(&ledger);
@@ -1355,6 +1370,7 @@ mod tests {
             opened_bar_close_ms: 1_700_000_000_000,
             ladder_filled_rungs: 1,
             ladder_pending: Vec::new(),
+            entry_fee_usd: Decimal::ZERO,
             unrealized_pnl_usd: dec!(1),
         });
         paper.recent_trades.push(TrialTradeRecord {
@@ -1430,6 +1446,7 @@ mod tests {
             opened_bar_close_ms: 1_700_000_000_000,
             ladder_filled_rungs: 1,
             ladder_pending: Vec::new(),
+            entry_fee_usd: dec!(0.045),
             unrealized_pnl_usd: dec!(0.545),
         });
         paper.recompute_equity_and_drawdown();
@@ -1544,6 +1561,7 @@ mod tests {
             opened_bar_close_ms: 1_700_003_600_000,
             ladder_filled_rungs: 1,
             ladder_pending: Vec::new(),
+            entry_fee_usd: open_entry_fee,
             unrealized_pnl_usd: dec!(0.165),
         });
         paper.recompute_equity_and_drawdown();

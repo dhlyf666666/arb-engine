@@ -67,6 +67,7 @@ async fn test_readonly_desk_api_enforces_bearer_sessions_and_unmounts_admin_rout
         DeskSession {
             session_id: "dsid-test".to_string(),
             token: tok.to_string(),
+            token_hmac_sha256: String::new(),
             username: "auditor".to_string(),
             display_name: "Audit Viewer".to_string(),
             role: UserRole::Viewer,
@@ -117,6 +118,7 @@ async fn test_desk_realtime_revocation_evicts_sessions_and_stale_upstream_fails_
         DeskSession {
             session_id: "dsid-fast".to_string(),
             token: tok.to_string(),
+            token_hmac_sha256: String::new(),
             username: "auditor".to_string(),
             display_name: "Audit Viewer".to_string(),
             role: UserRole::Viewer,
@@ -241,6 +243,7 @@ async fn test_desk_topology_scrubbing_cookie_auth_ws_views_and_revocation_signal
         DeskSession {
             session_id: "dsid-cookie-1".to_string(),
             token: tok.to_string(),
+            token_hmac_sha256: String::new(),
             username: "auditor".to_string(),
             display_name: "Audit Viewer".to_string(),
             role: UserRole::Viewer,
@@ -360,7 +363,7 @@ async fn test_desk_strategy_records_limit_200_rcu_cache_and_totp_2fa_passthrough
     let state = DeskAppState::new(
         format!("http://{addr}"),
         "cluster-v2-strong-desk-secret-2026".to_string(),
-        reqwest::Client::new(),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
         json!({
             "exchange_ledger": { "last_synced_at_ms": now }
         }),
@@ -449,4 +452,127 @@ async fn test_desk_strategy_records_limit_200_rcu_cache_and_totp_2fa_passthrough
     );
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_desk_bounded_sessions_tickets_wire_v3_monotonic_and_3s_ws_watermarks() {
+    use arb_desk_api::models::{MAX_DESK_ACTIVE_SESSIONS, MAX_DESK_ACTIVE_TICKETS};
+    use arb_desk_api::sync::decode_desk_stream_frame_verified;
+    use arb_desk_api::ws_scope::{
+        WsScopedCursor, DESK_BROWSER_WS_HEARTBEAT_INTERVAL_SECS, DESK_BROWSER_WS_SEND_TIMEOUT_SECS,
+    };
+    use arb_types::{encode_wire_v3_typed, DeskControlStreamFrame};
+
+    assert_eq!(DESK_BROWSER_WS_HEARTBEAT_INTERVAL_SECS, 3);
+    assert_eq!(DESK_BROWSER_WS_SEND_TIMEOUT_SECS, 5);
+
+    let state = make_test_state();
+    let now = Utc::now().timestamp_millis();
+
+    // 1. DeskSession 直接序列化严禁暴露明文 token
+    let raw_sess = DeskSession {
+        session_id: "dsid-sec".to_string(),
+        token: "desk-sess-top-secret-raw".to_string(),
+        token_hmac_sha256: "dhmac:1234".to_string(),
+        username: "auditor".to_string(),
+        display_name: "Auditor".to_string(),
+        role: UserRole::Viewer,
+        portal: "desk".to_string(),
+        created_at_ms: now,
+        expires_at_ms: now + 60_000,
+    };
+    let serialized = serde_json::to_string(&raw_sess).unwrap();
+    assert!(!serialized.contains("desk-sess-top-secret-raw"));
+    assert!(!serialized.contains("\"token\""));
+
+    // 2. 过期票据与 24h 过期会话清理 + 容量硬上限防内存耗尽
+    for idx in 0..(MAX_DESK_ACTIVE_TICKETS + 32) {
+        let exp = if idx < 16 { now - 1_000 } else { now + 30_000 + (idx as i64) };
+        state.store_ticket(
+            &format!("desk-tkt-flood-{idx}"),
+            DeskSession {
+                session_id: format!("tkt-{idx}"),
+                token: String::new(),
+                token_hmac_sha256: String::new(),
+                username: "auditor".to_string(),
+                display_name: "Auditor".to_string(),
+                role: UserRole::Viewer,
+                portal: "desk".to_string(),
+                created_at_ms: now,
+                expires_at_ms: exp,
+            },
+        );
+    }
+    assert!(state.tickets.len() <= MAX_DESK_ACTIVE_TICKETS);
+
+    for idx in 0..(MAX_DESK_ACTIVE_SESSIONS + 16) {
+        let exp = if idx < 8 { now - 86_400_000 } else { now + 86_400_000 + (idx as i64) };
+        state.store_session(
+            &format!("desk-sess-flood-{idx}"),
+            DeskSession {
+                session_id: format!("sid-{idx}"),
+                token: String::new(),
+                token_hmac_sha256: String::new(),
+                username: "auditor".to_string(),
+                display_name: "Auditor".to_string(),
+                role: UserRole::Viewer,
+                portal: "desk".to_string(),
+                created_at_ms: now,
+                expires_at_ms: exp,
+            },
+        );
+    }
+    assert!(state.sessions.len() <= MAX_DESK_ACTIVE_SESSIONS);
+
+    state.store_ticket(
+        "desk-tkt-expired-1",
+        DeskSession {
+            session_id: "tkt-exp".to_string(),
+            token: String::new(),
+            token_hmac_sha256: String::new(),
+            username: "auditor".to_string(),
+            display_name: "Auditor".to_string(),
+            role: UserRole::Viewer,
+            portal: "desk".to_string(),
+            created_at_ms: now - 40_000,
+            expires_at_ms: now - 10_000,
+        },
+    );
+    let (_, evicted_tkts) = state.prune_expired_sessions_and_tickets(now);
+    assert!(evicted_tkts >= 1);
+    assert!(state.redeem_ticket("desk-tkt-expired-1").is_none());
+
+    // 3. Wire v3 接收器必须拒绝明文 JSON 字节流、CRC 篡改帧与非单调重放 seq_id
+    let mut last_seq = 0u64;
+    let hb_frame = DeskControlStreamFrame::KeepAlive {
+        server_time_ms: now,
+        revoked_session_epoch: 2,
+    };
+    let plaintext_json = serde_json::to_vec(&hb_frame).unwrap();
+    assert!(decode_desk_stream_frame_verified(&plaintext_json, &mut last_seq).is_none());
+
+    let valid_v3 = encode_wire_v3_typed(&hb_frame, 5, 0, now).unwrap();
+    assert!(decode_desk_stream_frame_verified(&valid_v3, &mut last_seq).is_some());
+    assert_eq!(last_seq, 5);
+    // 相同或更小的 seq_id 重放必须被拦截
+    assert!(decode_desk_stream_frame_verified(&valid_v3, &mut last_seq).is_none());
+    let old_v3 = encode_wire_v3_typed(&hb_frame, 4, 0, now).unwrap();
+    assert!(decode_desk_stream_frame_verified(&old_v3, &mut last_seq).is_none());
+
+    // 4. 浏览器侧每帧（首帧、局部视图帧、3s 保活心跳帧）均必须携带 boot_epoch_id / snapshot_seq / generated_at_ms
+    let mut cursor = WsScopedCursor::new(Some("desk-overview".to_string()));
+    let cached = state.rcu_broadcaster.latest_cached_json();
+    let first_frame: Value =
+        serde_json::from_str(&cursor.build_immediate_frame(&cached).unwrap()).unwrap();
+    assert!(first_frame["boot_epoch_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(first_frame["snapshot_seq"].as_u64().is_some());
+    assert!(first_frame["generated_at_ms"].as_i64().is_some_and(|ts| ts > 0));
+
+    let (epoch, seq, gen_ms) = state.current_watermark(now);
+    let hb_json: Value =
+        serde_json::from_str(&cursor.build_heartbeat_frame(&epoch, seq, gen_ms)).unwrap();
+    assert_eq!(hb_json["_heartbeat"], true);
+    assert_eq!(hb_json["boot_epoch_id"], epoch);
+    assert_eq!(hb_json["snapshot_seq"], seq);
+    assert_eq!(hb_json["generated_at_ms"], gen_ms);
 }

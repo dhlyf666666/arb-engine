@@ -58,6 +58,8 @@ pub trait ExchangeExecutor: Send + Sync {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })
     }
 
@@ -74,6 +76,8 @@ pub trait ExchangeExecutor: Send + Sync {
             is_terminal: true,
             reported_fee: None,
             reported_fee_asset: None,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
         })
     }
 
@@ -87,6 +91,24 @@ pub trait ExchangeExecutor: Send + Sync {
         _sent_at_ms: i64,
     ) -> Option<MakerOrderProgress> {
         None
+    }
+
+    /// 纯只读向交易所反查历史订单真实成交进度（严禁修改本地 `AccountPortfolio` 资产账本；供进程冷启动 Crash-WAL 对账使用，防止在 `FullSync` 已水合快照上二次叠加仓位）。
+    async fn probe_order_progress(
+        &self,
+        req: &OrderRequest,
+        sent_at_ms: i64,
+    ) -> Option<MakerOrderProgress> {
+        self.reconcile_ambiguous_order(req, sent_at_ms).await
+    }
+
+    /// 纯只读撤销未终态历史挂单并返回最终成交进度（严禁修改本地 `AccountPortfolio`；供进程冷启动 Crash-WAL 清理遗留挂单使用）。
+    async fn cancel_order_progress_readonly(
+        &self,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<MakerOrderProgress> {
+        self.cancel_maker_order(req, exchange_order_id).await
     }
 
     /// 返回底层私有 WebSocket 成交通知唤醒句柄（若支持），使被动挂单驻留期零轮询延迟触发对冲。
@@ -168,6 +190,36 @@ impl ExchangeExecutor for DynamicModeExecutor {
             ExecutionMode::Live => {
                 self.live
                     .reconcile_ambiguous_order(req, sent_at_ms)
+                    .await
+            }
+        }
+    }
+
+    async fn probe_order_progress(
+        &self,
+        req: &OrderRequest,
+        sent_at_ms: i64,
+    ) -> Option<MakerOrderProgress> {
+        match self.config_mgr.get_arc().execution_mode {
+            ExecutionMode::Paper => self.paper.probe_order_progress(req, sent_at_ms).await,
+            ExecutionMode::Live => self.live.probe_order_progress(req, sent_at_ms).await,
+        }
+    }
+
+    async fn cancel_order_progress_readonly(
+        &self,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<MakerOrderProgress> {
+        match self.config_mgr.get_arc().execution_mode {
+            ExecutionMode::Paper => {
+                self.paper
+                    .cancel_order_progress_readonly(req, exchange_order_id)
+                    .await
+            }
+            ExecutionMode::Live => {
+                self.live
+                    .cancel_order_progress_readonly(req, exchange_order_id)
                     .await
             }
         }

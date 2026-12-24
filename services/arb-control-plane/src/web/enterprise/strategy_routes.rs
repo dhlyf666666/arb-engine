@@ -27,6 +27,68 @@ pub struct UpsertRuleHttpRequest {
     pub expected_version: Option<u64>,
 }
 
+/// 策略实例创建/写入请求载荷（`POST /api/admin/rules/instances` 与 `POST /api/admin/instances` 共享，原生尊重 `enabled: Option<bool>`，传 `Some(false)` 直接以停用态原子落库）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateInstanceHttpRequest {
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub archetype: crate::rules::StrategyArchetype,
+    #[serde(default)]
+    pub stage: Option<InstanceLifecycleStage>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allocated_capital_usd: Option<Decimal>,
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    #[serde(default)]
+    pub account_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub primary_account_id: Option<String>,
+    #[serde(default)]
+    pub target_account_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub depth_tier: Option<crate::subscription::DepthTier>,
+    #[serde(default)]
+    pub min_net_spread_bps: Option<Decimal>,
+    #[serde(default)]
+    pub order_notional_usd: Option<Decimal>,
+    #[serde(default)]
+    pub maker_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub twap_slice_usd: Option<Decimal>,
+    #[serde(default)]
+    pub max_breakeven_days: Option<Decimal>,
+    #[serde(default)]
+    pub daily_fee_budget_usd: Option<Decimal>,
+    #[serde(default)]
+    pub max_loss_usd: Option<Decimal>,
+    #[serde(default)]
+    pub loss_protection_action: Option<crate::rules::LossProtectionAction>,
+    #[serde(default)]
+    pub target_leverage: Option<Decimal>,
+    #[serde(default)]
+    pub pause_new_orders: Option<bool>,
+    #[serde(default)]
+    pub approved_model_hash: Option<String>,
+    #[serde(default)]
+    pub approved_cost_model_version: Option<String>,
+    #[serde(default)]
+    pub validation_report_id: Option<String>,
+    #[serde(default)]
+    pub model_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub kline_live_seal: Option<arb_types::KlineLiveAdmissionSeal>,
+    #[serde(default)]
+    pub kline_profile: Option<crate::rules::KlineInstanceProfile>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
 /// 策略实例写入 HTTP 请求载荷（支持携带 `expected_version` 乐观锁 CAS 版本号）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertInstanceHttpRequest {
@@ -64,22 +126,32 @@ pub async fn upsert_rule(
     }
     let saved = match engine.rule_engine.upsert_rule_cas(rule, expected_ver) {
         Ok(saved) => saved,
-        Err(conflict) => {
+        Err(err) => {
+            if let Some(conflict) =
+                err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "CAS_VERSION_CONFLICT",
+                        "expected_version": conflict.expected,
+                        "actual_version": conflict.actual,
+                        "error": conflict.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
             return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "ok": false,
-                    "code": "CAS_VERSION_CONFLICT",
-                    "expected_version": conflict.expected,
-                    "actual_version": conflict.actual,
-                    "error": conflict.to_string(),
-                })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
             )
                 .into_response();
         }
     };
     let (added, removed) = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "rules",
@@ -122,6 +194,7 @@ pub async fn delete_rule(
     let deleted = engine.rule_engine.delete_rule(&q.symbol);
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "rules",
@@ -151,6 +224,97 @@ pub async fn list_instances(
         "account_pool_usage": engine.fleet.account_pool_usage(&engine),
         "presets": RuleAndInstanceEngine::preset_templates(),
     }))
+    .into_response()
+}
+
+/// `POST /api/admin/rules/instances`（及 `POST /api/admin/instances`）：支持一步创建已启用或初始停用（`enabled: Some(false)`）的策略实例，彻底消除先启用再关闭的实盘竞态窗口。
+pub async fn create_instance_api(
+    headers: HeaderMap,
+    axum::extract::Query(mut q): axum::extract::Query<UpsertModeQuery>,
+    State(engine): State<ArbitrageEngine>,
+    Json(req): Json<CreateInstanceHttpRequest>,
+) -> impl IntoResponse {
+    let resolved_id = req
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "inst-{}-{}",
+                req.archetype.as_key().replace('_', "-"),
+                &Uuid::new_v4().to_string()[..6]
+            )
+        });
+    if q.mode.as_deref() == Some("create")
+        && engine.rule_engine.get_instance(&resolved_id).is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("策略实例 '{}' 已存在", resolved_id)
+            })),
+        )
+            .into_response();
+    }
+    if q.expected_version.is_none() {
+        q.expected_version = req.expected_version;
+    }
+    let stage = req.stage.unwrap_or(InstanceLifecycleStage::ShadowPaper);
+    let default_notional = if stage == InstanceLifecycleStage::CanaryLive {
+        dec!(250)
+    } else {
+        dec!(1000)
+    };
+    let inst = StrategyInstance {
+        instance_id: resolved_id,
+        name: req
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{:?} Strategy", req.archetype)),
+        archetype: req.archetype,
+        stage,
+        enabled: req.enabled.unwrap_or(true),
+        allocated_capital_usd: req.allocated_capital_usd.unwrap_or(dec!(5000)),
+        symbols: req
+            .symbols
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["BTC/USDT".to_string()]),
+        account_ids: req.account_ids.unwrap_or_default(),
+        primary_account_id: req.primary_account_id,
+        target_account_ids: req.target_account_ids.unwrap_or_default(),
+        depth_tier: req.depth_tier.unwrap_or(crate::subscription::DepthTier::Bbo),
+        min_net_spread_bps: req.min_net_spread_bps.unwrap_or(dec!(5.0)),
+        order_notional_usd: req.order_notional_usd.unwrap_or(default_notional),
+        maker_timeout_ms: req.maker_timeout_ms.unwrap_or(2000),
+        twap_slice_usd: req.twap_slice_usd.unwrap_or(dec!(500)),
+        max_breakeven_days: req.max_breakeven_days.unwrap_or(dec!(2.5)),
+        daily_fee_budget_usd: req.daily_fee_budget_usd.unwrap_or(dec!(35)),
+        max_loss_usd: req.max_loss_usd.unwrap_or(Decimal::ZERO),
+        loss_protection_action: req.loss_protection_action.unwrap_or_default(),
+        target_leverage: req.target_leverage.unwrap_or(Decimal::ZERO),
+        pause_new_orders: req.pause_new_orders.unwrap_or(false),
+        approved_model_hash: req.approved_model_hash,
+        approved_cost_model_version: req.approved_cost_model_version,
+        validation_report_id: req.validation_report_id,
+        model_expires_at_ms: req.model_expires_at_ms,
+        kline_live_seal: req.kline_live_seal,
+        kline_profile: req.kline_profile,
+        params: req.params.unwrap_or(serde_json::Value::Null),
+        ..Default::default()
+    };
+    upsert_instance(
+        headers,
+        axum::extract::Query(q),
+        State(engine),
+        Json(UpsertInstanceHttpRequest {
+            instance: inst,
+            expected_version: req.expected_version,
+        }),
+    )
+    .await
     .into_response()
 }
 
@@ -321,16 +485,25 @@ pub async fn upsert_instance(
         }
         match engine.rule_engine.upsert_instance_cas(inst, expected_ver) {
             Ok(saved) => saved,
-            Err(conflict) => {
+            Err(err) => {
+                if let Some(conflict) =
+                    err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+                {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "ok": false,
+                            "code": "CAS_VERSION_CONFLICT",
+                            "expected_version": conflict.expected,
+                            "actual_version": conflict.actual,
+                            "error": conflict.to_string(),
+                        })),
+                    )
+                        .into_response();
+                }
                 return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "ok": false,
-                        "code": "CAS_VERSION_CONFLICT",
-                        "expected_version": conflict.expected,
-                        "actual_version": conflict.actual,
-                        "error": conflict.to_string(),
-                    })),
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
                 )
                     .into_response();
             }
@@ -338,6 +511,7 @@ pub async fn upsert_instance(
     };
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "instances",
@@ -395,6 +569,7 @@ pub async fn delete_instance(
     let deleted = engine.rule_engine.delete_instance(&instance_id);
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "instances",
@@ -582,7 +757,16 @@ pub async fn toggle_instance_enabled(
             sell_report = Some(rep);
         }
         if all_verified {
-            let _ = engine.rule_engine.set_instance_enabled(&instance_id, false);
+            if let Err(err) = engine
+                .rule_engine
+                .try_set_instance_enabled(&instance_id, false)
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
             if let Some(ref mut rep) = close_report {
                 rep["strategy_stopped"] = json!(true);
             }
@@ -602,16 +786,40 @@ pub async fn toggle_instance_enabled(
                     .into_response();
             }
         }
-        if engine
+        match engine
             .rule_engine
-            .set_instance_enabled(&instance_id, req.enabled)
-            .is_none()
+            .try_set_instance_enabled(&instance_id, req.enabled)
         {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "ok": false, "error": "Strategy instance not found" })),
-            )
-                .into_response();
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                if let Some(conflict) =
+                    err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+                {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "ok": false,
+                            "code": "CAS_VERSION_CONFLICT",
+                            "expected_version": conflict.expected,
+                            "actual_version": conflict.actual,
+                            "error": conflict.to_string(),
+                        })),
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
         }
     }
     let updated = engine
@@ -700,15 +908,40 @@ pub async fn set_instance_pause_new_orders_api(
         resp["message"] = json!(format!("{}: {}", action_desc, updated.display_name()));
         return Json(resp).into_response();
     }
-    let Some(updated) = engine
+    let updated = match engine
         .rule_engine
         .set_instance_pause_new_orders(&instance_id, req.pause_new_orders)
-    else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "Strategy instance not found" })),
-        )
-            .into_response();
+    {
+        Ok(Some(inst)) => inst,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "Strategy instance not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            if let Some(conflict) =
+                err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "CAS_VERSION_CONFLICT",
+                        "expected_version": conflict.expected,
+                        "actual_version": conflict.actual,
+                        "error": conflict.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
     };
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
@@ -773,14 +1006,14 @@ pub async fn close_instance_positions(
         let remaining_open = after_close.positions.len();
         let verified_flat = remaining_open == 0;
         let mut strategy_stopped = !after_close.enabled;
-        if req.also_stop_strategy && verified_flat {
-            if engine
+        if req.also_stop_strategy
+            && verified_flat
+            && engine
                 .kline_trials
                 .toggle_trial(&instance_id, false, false, false)
                 .is_ok()
-            {
-                strategy_stopped = true;
-            }
+        {
+            strategy_stopped = true;
         }
         let errors: Vec<String> = if verified_flat {
             Vec::new()
@@ -1007,6 +1240,12 @@ pub struct InstantiatePresetPayload {
     pub custom_name: Option<String>,
     pub stage: Option<InstanceLifecycleStage>,
     pub allocated_capital_usd: Option<Decimal>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
 }
 
 pub async fn instantiate_preset(
@@ -1091,20 +1330,26 @@ pub async fn instantiate_preset(
             .unwrap_or_else(|| tpl.title_en.clone()),
         archetype: tpl.archetype,
         stage: resolved_stage,
-        enabled: true,
+        enabled: opts.as_ref().and_then(|o| o.enabled).unwrap_or(true),
         allocated_capital_usd: opts
             .as_ref()
             .and_then(|o| o.allocated_capital_usd)
             .unwrap_or(default_alloc),
-        symbols: if tpl.default_symbols.is_empty() {
-            vec![
-                "BTC/USDT".to_string(),
-                "ETH/USDT".to_string(),
-                "SOL/USDT".to_string(),
-            ]
-        } else {
-            tpl.default_symbols.clone()
-        },
+        symbols: opts
+            .as_ref()
+            .and_then(|o| o.symbols.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if tpl.default_symbols.is_empty() {
+                    vec![
+                        "BTC/USDT".to_string(),
+                        "ETH/USDT".to_string(),
+                        "SOL/USDT".to_string(),
+                    ]
+                } else {
+                    tpl.default_symbols.clone()
+                }
+            }),
         account_ids: chosen_account_ids,
         primary_account_id: None,
         target_account_ids: Vec::new(),
@@ -1119,6 +1364,10 @@ pub async fn instantiate_preset(
         trades_count: 0,
         shadow_signals_count: 0,
         alpha_decay_50ms_survival_pct: dec!(90.0),
+        params: opts
+            .as_ref()
+            .and_then(|o| o.params.clone())
+            .unwrap_or(serde_json::Value::Null),
         ..Default::default()
     };
 
@@ -1146,10 +1395,20 @@ pub async fn instantiate_preset(
             )
                 .into_response();
         }
-        engine.rule_engine.upsert_instance(inst)
+        match engine.rule_engine.upsert_instance_cas(inst, None) {
+            Ok(s) => s,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
     };
     let _ = engine.reconcile_subscriptions();
     engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "onboarding",
@@ -1205,12 +1464,23 @@ pub async fn deploy_observation_matrix(
         .and_then(|Json(p)| p.max_usdt_pairs)
         .unwrap_or(24)
         .clamp(8, 36);
-    let report = engine.rule_engine.deploy_observation_matrix(
+    let report = match engine.rule_engine.deploy_observation_matrix(
         &engine.catalog,
         &engine.account_registry,
         max_pairs,
-    );
+    ) {
+        Ok(rep) => rep,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     let (added_subs, removed_subs) = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "strategies",
@@ -1231,6 +1501,7 @@ pub async fn deploy_observation_matrix(
         "instances": engine.rule_engine.list_instances(),
         "subscriptions": engine.sub_governor.snapshot(),
     }))
+    .into_response()
     .into_response()
 }
 
@@ -1256,7 +1527,11 @@ pub async fn presign_lake_object_download(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
+    let tok = params
+        .get("ticket")
+        .cloned()
+        .or_else(|| extract_provided_token(&headers));
+    if let Err(err) = crate::web::admin::resolve_token_session(tok.as_deref(), &engine) {
         return err.into_response();
     }
     let Some(target) = params.get("key").or_else(|| params.get("file_name")) else {
@@ -1360,13 +1635,21 @@ pub async fn trigger_quant_auto_train(
     }
 }
 
-/// 下载指定按日归档的 Snappy 列式 Apache Parquet 量化特征样本文件（供本地 LightGBM / XGBoost 离线训练）。
+#[derive(Debug, Default, Deserialize)]
+pub struct ParquetDownloadTicketQuery {
+    #[serde(default)]
+    pub ticket: Option<String>,
+}
+
+/// 下载指定按日归档的 Snappy 列式 Apache Parquet 量化特征样本文件（支持一次性短效 `?ticket=` 跨域下载鉴权）。
 pub async fn download_quant_parquet_file(
     headers: HeaderMap,
     Path(file_name): Path<String>,
+    Query(q): Query<ParquetDownloadTicketQuery>,
     State(engine): State<ArbitrageEngine>,
 ) -> impl IntoResponse {
-    if let Err(err) = resolve_request_session(&headers, &engine) {
+    let tok = q.ticket.or_else(|| extract_provided_token(&headers));
+    if let Err(err) = crate::web::admin::resolve_token_session(tok.as_deref(), &engine) {
         return err.into_response();
     }
     if !crate::quant::feature_store::is_safe_parquet_filename(&file_name)
@@ -1510,17 +1793,23 @@ pub async fn harvest_cost_model_api(
         Err(err) => return err.into_response(),
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let executions = engine
-        .db
-        .load_all_executions_unbounded()
-        .unwrap_or_else(|_| engine.dashboard_snapshot().recent_executions);
-    match engine.rule_engine.harvest_cost_table_from_executions(
-        req.version,
-        req.valid_until_ms,
-        &executions,
-        now_ms,
-    ) {
-        Ok(saved) => {
+    let engine_bg = engine.clone();
+    let version = req.version;
+    let valid_until_ms = req.valid_until_ms;
+    let joined = tokio::task::spawn_blocking(move || {
+        let executions = engine_bg
+            .db
+            .load_all_executions_unbounded()
+            .unwrap_or_else(|_| engine_bg.dashboard_snapshot().recent_executions);
+        let exec_count = executions.len();
+        engine_bg
+            .rule_engine
+            .harvest_cost_table_from_executions(version, valid_until_ms, &executions, now_ms)
+            .map(|saved| (saved, exec_count))
+    })
+    .await;
+    match joined {
+        Ok(Ok((saved, exec_count))) => {
             engine.audit_store.record(
                 operator.username,
                 "validation_store",
@@ -1528,7 +1817,7 @@ pub async fn harvest_cost_model_api(
                 format!(
                     "Harvested EmpiricalCostTable version={} from {} executions (buckets={})",
                     saved.version,
-                    executions.len(),
+                    exec_count,
                     saved.buckets.len()
                 ),
                 engine.config_mgr.version(),
@@ -1536,9 +1825,14 @@ pub async fn harvest_cost_model_api(
             engine.fleet.notify_control_change();
             Json(json!({ "ok": true, "cost_table": saved })).into_response()
         }
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("harvest worker panicked: {join_err}") })),
         )
             .into_response(),
     }

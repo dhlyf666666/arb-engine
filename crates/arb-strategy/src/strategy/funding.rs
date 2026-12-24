@@ -110,9 +110,9 @@ impl<'a> FundingScanContext<'a> {
             .get_fresh_strategy_book(ex, symbol, instrument, self.now_ms, true)
     }
 
-    fn quote_fx(&self, ex: ExchangeId, symbol: &str) -> Option<Decimal> {
+    fn quote_fx(&self, ex: ExchangeId, symbol: &str, instrument: InstrumentType) -> Option<Decimal> {
         self.store
-            .try_venue_quote_to_usdt_rate_at(ex, symbol, self.now_ms)
+            .try_venue_quote_to_usdt_rate_at(ex, symbol, instrument, self.now_ms)
             .filter(|fx| *fx > Decimal::ZERO)
     }
 
@@ -295,6 +295,7 @@ impl<'a> FundingScanContext<'a> {
 }
 
 /// 构造保留完整 `Decimal` / `price_tick` 精度的资金费率计划腿。
+#[allow(clippy::too_many_arguments)]
 fn build_funding_leg(
     leg_index: usize,
     exchange: ExchangeId,
@@ -486,10 +487,20 @@ impl FundingRateStrategy {
             true,
         )?;
         let long_fx = store
-            .try_venue_quote_to_usdt_rate_at(pos.long_exchange, &pos.symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                pos.long_exchange,
+                &pos.symbol,
+                pos.long_instrument,
+                now_ms,
+            )
             .filter(|v| *v > Decimal::ZERO)?;
         let _short_fx = store
-            .try_venue_quote_to_usdt_rate_at(pos.short_exchange, &pos.symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                pos.short_exchange,
+                &pos.symbol,
+                pos.short_instrument,
+                now_ms,
+            )
             .filter(|v| *v > Decimal::ZERO)?;
 
         let long_spec =
@@ -684,8 +695,8 @@ impl FundingRateStrategy {
 
         let spot_book = ctx.fresh_book(ex, symbol, InstrumentType::Spot)?;
         let perp_book = ctx.fresh_book(ex, symbol, InstrumentType::Perp)?;
-        let spot_fx = ctx.quote_fx(ex, symbol)?;
-        let perp_fx = ctx.quote_fx(ex, symbol)?;
+        let spot_fx = ctx.quote_fx(ex, symbol, InstrumentType::Spot)?;
+        let perp_fx = ctx.quote_fx(ex, symbol, InstrumentType::Perp)?;
         let target_usd = ctx.risk_budgeted_target_notional_usd()?;
         let probe_spot = spot_book.vwap_buy_by_quote(target_usd / spot_fx)?;
         let spot_fee_rate = ctx.exchanges.taker_fee_rate_for(ex, symbol, InstrumentType::Spot);
@@ -944,8 +955,8 @@ impl FundingRateStrategy {
 
         let long_book = ctx.fresh_book(long_ex, symbol, InstrumentType::Perp)?;
         let short_book = ctx.fresh_book(short_ex, symbol, InstrumentType::Perp)?;
-        let long_fx = ctx.quote_fx(long_ex, symbol)?;
-        let short_fx = ctx.quote_fx(short_ex, symbol)?;
+        let long_fx = ctx.quote_fx(long_ex, symbol, InstrumentType::Perp)?;
+        let short_fx = ctx.quote_fx(short_ex, symbol, InstrumentType::Perp)?;
         let target_usd = ctx.risk_budgeted_target_notional_usd()?;
         let probe_long = long_book.vwap_buy_by_quote(target_usd / long_fx)?;
         let long_spec = ctx.spec(long_ex, symbol, InstrumentType::Perp)?;

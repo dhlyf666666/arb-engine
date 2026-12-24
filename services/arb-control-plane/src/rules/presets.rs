@@ -887,13 +887,13 @@ impl RuleAndInstanceEngine {
     }
 
 
-    /// 一键部署多算法全币池影子观测矩阵：自动从已同步上架目录筛选高活跃多所共同交易对，开启币对规则并部署 9 大非 VIP 算法的 `ShadowPaper` 零下单观测实例。
+    /// 一键部署多算法全币池影子观测矩阵：自动从已同步上架目录筛选高活跃多所共同交易对，开启币对规则并部署 `ShadowPaper` 零下单观测实例（Write-Through 传播错误）。
     pub fn deploy_observation_matrix(
         &self,
         catalog: &crate::catalog::InstrumentCatalog,
         registry: &AccountRegistry,
         max_usdt_pairs: usize,
-    ) -> ObservationMatrixDeployReport {
+    ) -> anyhow::Result<ObservationMatrixDeployReport> {
         let enabled_accounts = registry.list();
         let active_accs: Vec<&crate::accounts::ExchangeAccount> =
             enabled_accounts.iter().filter(|a| a.enabled).collect();
@@ -913,8 +913,8 @@ impl RuleAndInstanceEngine {
             catalog,
             &active_accs,
             max_usdt_pairs.clamp(8, 36),
-        );
-        let cross_symbols = self.populate_cross_and_stable_bridge_rules(catalog, &active_accs);
+        )?;
+        let cross_symbols = self.populate_cross_and_stable_bridge_rules(catalog, &active_accs)?;
 
         let mut tri_symbols = usdt_symbols.clone();
         for c in &cross_symbols {
@@ -929,13 +929,13 @@ impl RuleAndInstanceEngine {
             &all_acc_ids,
             primary_acc_id,
             &target_acc_ids,
-        );
+        )?;
 
-        ObservationMatrixDeployReport {
+        Ok(ObservationMatrixDeployReport {
             usdt_symbols_activated: usdt_symbols,
             cross_and_stable_symbols_activated: cross_symbols,
             observation_instances_deployed: instances_deployed,
-        }
+        })
     }
 
     pub(super) fn populate_multi_venue_usdt_rules(
@@ -943,7 +943,7 @@ impl RuleAndInstanceEngine {
         catalog: &crate::catalog::InstrumentCatalog,
         active_accs: &[&crate::accounts::ExchangeAccount],
         max_usdt_pairs: usize,
-    ) -> Vec<String> {
+    ) -> anyhow::Result<Vec<String>> {
         const FALLBACK_USDT_PAIRS: &[&str] = &[
             "BTC/USDT",
             "ETH/USDT",
@@ -1021,17 +1021,17 @@ impl RuleAndInstanceEngine {
                     version: 1,
                 },
             };
-            self.upsert_rule(rule);
+            self.upsert_rule_cas(rule, None)?;
             activated.push(sym);
         }
-        activated
+        Ok(activated)
     }
 
     pub(super) fn populate_cross_and_stable_bridge_rules(
         &self,
         catalog: &crate::catalog::InstrumentCatalog,
         active_accs: &[&crate::accounts::ExchangeAccount],
-    ) -> Vec<String> {
+    ) -> anyhow::Result<Vec<String>> {
         const BRIDGE_AND_CROSS_PAIRS: &[(&str, &str)] = &[
             ("ETH/BTC", "CROSS"),
             ("SOL/BTC", "CROSS"),
@@ -1074,10 +1074,10 @@ impl RuleAndInstanceEngine {
                     version: 1,
                 },
             };
-            self.upsert_rule(rule);
+            self.upsert_rule_cas(rule, None)?;
             activated.push(sym.to_string());
         }
-        activated
+        Ok(activated)
     }
 
     pub(super) fn resolve_listed_accounts_for_symbol(
@@ -1107,7 +1107,7 @@ impl RuleAndInstanceEngine {
         all_acc_ids: &[String],
         primary_acc_id: Option<String>,
         target_acc_ids: &[String],
-    ) -> Vec<String> {
+    ) -> anyhow::Result<Vec<String>> {
         struct ObservationSeedSpec<'a> {
             id: &'a str,
             name: &'a str,
@@ -1365,9 +1365,9 @@ impl RuleAndInstanceEngine {
                     .map_or(LossProtectionAction::StopAndUnwind, |p| p.loss_protection_action),
                 ..Default::default()
             };
-            self.upsert_instance(inst);
+            self.upsert_instance_cas(inst, None)?;
             ids.push(sp.id.to_string());
         }
-        ids
+        Ok(ids)
     }
 }

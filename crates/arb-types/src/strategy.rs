@@ -38,7 +38,7 @@ impl fmt::Display for StrategyKind {
     }
 }
 
-/// 覆盖全系统 22 种套利、规则量化、被动做市与机器学习子策略的强类型唯一标识，彻底替代魔数 `route_key` 字符串前缀匹配。
+/// 覆盖全系统 25 种套利、规则量化、被动做市与机器学习子策略的强类型唯一标识，彻底替代魔数 `route_key` 字符串前缀匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlgorithmId {

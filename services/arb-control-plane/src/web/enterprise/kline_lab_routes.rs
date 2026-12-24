@@ -269,6 +269,9 @@ pub struct PromoteKlineToOmsLiveRequest {
     pub target_leverage: Decimal,
     #[serde(default = "default_keep_paper_running")]
     pub keep_paper_running: bool,
+    /// 可选显式指定的已注册有效经验成本表版本；未指定时自动绑定当前通过完整性与溯源校验的活跃成本表，若无有效成本表则 Fail-Closed 拒绝晋级。
+    #[serde(default)]
+    pub approved_cost_model_version: Option<String>,
 }
 
 fn default_kline_live_leverage() -> Decimal {
@@ -351,10 +354,13 @@ pub async fn promote_kline_to_oms_live_api(
         )
             .into_response();
     };
-    if acc.exchange != venue || !acc.enabled || acc.withdraw_permission_warning {
+    if acc.exchange != venue || !acc.enabled || !acc.is_zero_withdrawal_admitted_for_execution() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "目标账户必须与策略交易所一致、已启用且无提币权限告警" })),
+            Json(json!({
+                "ok": false,
+                "error": "目标账户必须与策略交易所一致、已启用且已通过在线零提币权限核验（Default-Closed）"
+            })),
         )
             .into_response();
     }
@@ -411,57 +417,55 @@ pub async fn promote_kline_to_oms_live_api(
         }
     }
 
-    // 查验 OOS 过关证据（优先取最新初筛报告，无匹配时按账本已核验分组等级 fail-closed 判定）。
+    // 严格核验完整 6 关 OOS 统计显著性报告与最低真实样本外/前向闭合交易数门槛（严禁凭 4 笔种子占位模拟交易签发实盘封条！）。
     let latest_report = engine.kline_trials.latest_report();
-    let matched_res = latest_report
-        .as_ref()
-        .and_then(|r| r.leaderboard.iter().find(|item| item.candidate.strategy_id == cand.strategy_id));
-    let (run_id, gates_passed, passed_all_six, oos_ret, oos_dd, oos_sharpe, oos_trades) =
-        if let Some(res) = matched_res {
-            (
-                latest_report.as_ref().map(|r| r.run_id.clone()).unwrap_or_default(),
-                res.gates_passed,
-                res.passed_all_six,
-                res.oos_return_pct,
-                res.oos_max_drawdown_pct,
-                res.oos_sharpe,
-                res.oos_trades as u32,
-            )
-        } else if paper_ledger.gate_tier == "passed_6_gates" || paper_ledger.gate_tier == "preliminary_tier_a" {
-            (
-                "verified-24-baseline".to_string(),
-                6,
-                true,
-                Decimal::ZERO,
-                paper_ledger.max_drawdown_pct,
-                dec!(0.5),
-                4,
-            )
-        } else if paper_ledger.gate_tier == "passed_5_gates" || paper_ledger.gate_tier == "preliminary_tier_b" {
-            (
-                "verified-24-baseline".to_string(),
-                5,
-                false,
-                Decimal::ZERO,
-                paper_ledger.max_drawdown_pct,
-                dec!(0.5),
-                4,
-            )
-        } else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "该策略缺少可核验的 OOS 前 5 关筛选结果，拒绝升级实盘" })),
-            )
-                .into_response();
-        };
-
-    if gates_passed < 5 || (matched_res.is_some() && oos_ret <= Decimal::ZERO) {
+    let Some(res) = latest_report.as_ref().and_then(|r| {
+        r.leaderboard
+            .iter()
+            .find(|item| item.candidate.strategy_id == cand.strategy_id)
+    }) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("未满足金丝雀实盘门槛（需至少过前 5 关且 OOS 净收益 > 0，当前 {} 关 / OOS {}%）", gates_passed, oos_ret) })),
+            Json(json!({
+                "ok": false,
+                "error": "缺少权威 6 关样本外（OOS）统计显著性报告，严禁凭种子占位试跑账本直接签发实盘封条"
+            })),
+        )
+            .into_response();
+    };
+    let run_id = latest_report
+        .as_ref()
+        .map(|r| r.run_id.clone())
+        .unwrap_or_default();
+    let gates_passed = res.gates_passed;
+    let passed_all_six = res.passed_all_six;
+    let oos_ret = res.oos_return_pct;
+    let oos_dd = res.oos_max_drawdown_pct;
+    let oos_sharpe = res.oos_sharpe;
+    let verified_closed_trades =
+        (res.oos_trades as u32).max(u32::try_from(paper_ledger.trades_count).unwrap_or(u32::MAX));
+
+    if !passed_all_six
+        || gates_passed < 6
+        || oos_ret <= Decimal::ZERO
+        || verified_closed_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_TRADES
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "未满足 K 线实盘全风控准入门槛（需通过全部 6 关、OOS 净收益 > 0 且真实样本外/前向闭合交易 >= {} 笔；当前 {} 关 / OOS {}% / 交易 {} 笔）",
+                    crate::rules::MIN_KLINE_LIVE_PROMOTION_TRADES,
+                    gates_passed,
+                    oos_ret,
+                    verified_closed_trades
+                )
+            })),
         )
             .into_response();
     }
+    let oos_trades = verified_closed_trades;
 
     let live_instance_id = format!("{}{}", arb_types::KLINE_OMS_INSTANCE_PREFIX, cand.strategy_id);
     let existing_oms = engine.rule_engine.get_instance(&live_instance_id);
@@ -507,6 +511,90 @@ pub async fn promote_kline_to_oms_live_api(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    // 强制要求并绑定已在 ValidationStore 校验有效的非空 approved_cost_model_version（无有效成本表则 422 Fail-Closed 拒绝晋级）。
+    let vs_snap = engine.rule_engine.validation_store_snapshot();
+    let is_cost_table_eligible = |tbl: &arb_types::EmpiricalCostTable| -> bool {
+        if tbl.revoked
+            || tbl.validate_integrity(now_ms).is_err()
+            || engine.rule_engine.verify_cost_table_provenance_seal(tbl).is_err()
+        {
+            return false;
+        }
+        if tbl.origin() == arb_types::CostTableOrigin::ConservativePublicPrior
+            && (req.stage == InstanceLifecycleStage::ProductionLive
+                || order_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
+        {
+            return false;
+        }
+        true
+    };
+    let resolved_cost_version = match req
+        .approved_cost_model_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit_ver) => match vs_snap.get_cost_table(explicit_ver) {
+            Some(tbl) if is_cost_table_eligible(tbl) => tbl.version.clone(),
+            Some(_) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "指定的经验成本表版本 '{}' 已过期、已撤销、溯源验签失败或超出公开先验金丝雀额度限制（Fail-Closed）",
+                            explicit_ver
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "指定的经验成本表版本 '{}' 未在 ValidationStore 中登记（Fail-Closed）",
+                            explicit_ver
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            let mut active_tables: Vec<arb_types::EmpiricalCostTable> = vs_snap
+                .list_cost_tables()
+                .into_iter()
+                .filter(is_cost_table_eligible)
+                .collect();
+            active_tables.sort_by(|a, b| {
+                let rank = |o: arb_types::CostTableOrigin| match o {
+                    arb_types::CostTableOrigin::LiveExecutionHarvest => 0u8,
+                    arb_types::CostTableOrigin::ConservativePublicPrior => 1u8,
+                };
+                rank(a.origin())
+                    .cmp(&rank(b.origin()))
+                    .then_with(|| b.valid_until_ms.cmp(&a.valid_until_ms))
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+            match active_tables.into_iter().next() {
+                Some(tbl) => tbl.version,
+                None => {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({
+                            "ok": false,
+                            "error": "ValidationStore 中无通过完整性与溯源校验的活跃经验成本表，Fail-Closed 拒绝 K 线策略晋级实盘"
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+
     let candidate_json = match serde_json::to_string(cand) {
         Ok(s) => s,
         Err(e) => {
@@ -580,6 +668,7 @@ pub async fn promote_kline_to_oms_live_api(
     inst.primary_account_id = Some(req.account_id.clone());
     inst.target_account_ids = Vec::new();
     inst.activated_at_ms = now_ms;
+    inst.approved_cost_model_version = Some(resolved_cost_version);
     inst.kline_live_seal = Some(signed_seal);
     inst.kline_profile = None;
     inst.normalize_account_roles(Some(&engine.account_registry));
@@ -593,7 +682,16 @@ pub async fn promote_kline_to_oms_live_api(
             )
                 .into_response();
         }
-        engine.rule_engine.upsert_instance(inst)
+        match engine.rule_engine.upsert_instance_cas(inst, None) {
+            Ok(saved) => saved,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
     };
     if !req.keep_paper_running {
         let _ = engine.kline_trials.toggle_trial(&cand.strategy_id, false, false, false);
@@ -658,11 +756,38 @@ pub async fn demote_kline_to_paper_api(
             .into_response();
     };
 
-    // 1. 先立即冻结新开仓，防止边平边开。
+    // 1. 先立即冻结新开仓，防止边平边开（由 upsert_instance_cas 统一推进 CAS 版本号并向 HTTP 传播持久层错误）。
+    let pause_expected_ver = inst.version.max(1);
     inst.pause_new_orders = true;
     inst.pause_new_orders_cause = Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind);
-    inst.version = inst.version.max(1).saturating_add(1);
-    let inst = engine.rule_engine.upsert_instance(inst);
+    let inst = match engine
+        .rule_engine
+        .upsert_instance_cas(inst, Some(pause_expected_ver))
+    {
+        Ok(saved) => saved,
+        Err(err) => {
+            if let Some(conflict) =
+                err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "CAS_VERSION_CONFLICT",
+                        "expected_version": conflict.expected,
+                        "actual_version": conflict.actual,
+                        "error": conflict.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     engine.fleet.notify_control_change();
 
     // 2. 执行或核验平仓收敛（委托给 arb-worker reduceOnly 通道）。
@@ -712,12 +837,39 @@ pub async fn demote_kline_to_paper_api(
 
     // 3. 已确认空仓：切换回 ShadowPaper（保留真实 realized_pnl_usd 历史账本不丢失）并恢复原模拟盘运行。
     let mut demoted = engine.rule_engine.get_instance(&req.instance_id).unwrap_or(inst);
+    let demote_expected_ver = demoted.version.max(1);
     demoted.stage = InstanceLifecycleStage::ShadowPaper;
     demoted.enabled = false;
     demoted.pause_new_orders = true;
     demoted.pause_new_orders_cause = Some(crate::rules::PauseNewOrdersCause::OperatorManual);
-    demoted.version = demoted.version.max(1).saturating_add(1);
-    let saved = engine.rule_engine.upsert_instance(demoted);
+    let saved = match engine
+        .rule_engine
+        .upsert_instance_cas(demoted, Some(demote_expected_ver))
+    {
+        Ok(saved) => saved,
+        Err(err) => {
+            if let Some(conflict) =
+                err.downcast_ref::<crate::persistence::CasVersionConflictError>()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "CAS_VERSION_CONFLICT",
+                        "expected_version": conflict.expected,
+                        "actual_version": conflict.actual,
+                        "error": conflict.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
     let _ = engine
         .kline_trials
         .toggle_trial(&seal.source_strategy_id, true, false, false);

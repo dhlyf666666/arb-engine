@@ -42,17 +42,13 @@ struct CliArgs {
     #[arg(short, long)]
     config: Option<PathBuf>,
 
-    /// Data directory for SQLite WAL database & runtime config persistence
+    /// Data directory for embedded redb database & runtime config persistence
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
     /// Disable reference market feed on Control-Plane
     #[arg(long, default_value_t = false)]
     no_reference_feed: bool,
-
-    /// One-shot cleanup of persisted demo accounts, demo strategies/rules, and simulated execution history
-    #[arg(long, default_value_t = false)]
-    purge_demo_data: bool,
 
     /// Delegate 6-venue periodic REST balance/ledger/catalog polling to standalone `arb-reconciler` (:9092)
     #[arg(long, default_value_t = false)]
@@ -65,18 +61,6 @@ struct CliArgs {
     /// Optional UTC millisecond lower bound for `--rebuild-round-trip-ledger`
     #[arg(long)]
     from: Option<i64>,
-
-    /// One-shot promotion of credentialed local_paper accounts to Mainnet and live read-only key verification audit
-    #[arg(long, default_value_t = false)]
-    promote_and_verify_mainnet_accounts: bool,
-
-    /// One-shot pruning of flat uncalibrated legacy CanaryLive/ProductionLive strategy instances
-    #[arg(long, default_value_t = false)]
-    prune_uncalibrated_live_instances: bool,
-
-    /// One-shot recovery of the latest unmasked historical alert channel config and live test push
-    #[arg(long, default_value_t = false)]
-    restore_historical_alerts_and_test: bool,
 }
 
 /// 启动控制面异步网关，固定分配 6 个 Tokio 工作线程以保障 2 核云主机上高并发内部遥测与外部管理请求互不饥饿。
@@ -110,24 +94,6 @@ async fn main() -> Result<()> {
 
     if args.rebuild_round_trip_ledger {
         let report = engine.rebuild_round_trip_ledger(args.from)?;
-        engine.db.flush_pending_writes_async().await;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    if args.promote_and_verify_mainnet_accounts {
-        let report = engine.promote_and_verify_mainnet_accounts().await;
-        engine.db.flush_pending_writes_async().await;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    if args.prune_uncalibrated_live_instances {
-        let report = engine.prune_uncalibrated_flat_live_instances();
-        engine.db.flush_pending_writes_async().await;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    if args.restore_historical_alerts_and_test {
-        let report = engine.restore_historical_alert_channels_and_test().await?;
         engine.db.flush_pending_writes_async().await;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -177,17 +143,7 @@ async fn main() -> Result<()> {
             );
         }
     }
-    if args.purge_demo_data {
-        let (acc_n, rule_n, inst_n) = engine.purge_demo_and_simulated_data()?;
-        info!(
-            removed_demo_accounts = acc_n,
-            removed_demo_rules = rule_n,
-            removed_demo_instances = inst_n,
-            "Completed purging demo/simulated data from persistence store"
-        );
-        return Ok(());
-    }
-    // Control-Plane never places exchange orders itself — 100% of execution runs on registered `arb-worker` nodes!
+    // Control-Plane never places exchange orders or writes leverage directly — 100% of execution & leverage sync runs on leased `arb-worker` nodes!
     engine.set_paused(true);
 
     let admin_origin = format!("http://127.0.0.1:{}", args.port);
@@ -234,7 +190,6 @@ async fn main() -> Result<()> {
     engine.cluster.attach_wal_telemetry(wal_tel);
     engine.publish_rcu_snapshot();
 
-    let leverage_handle = engine.fleet.spawn_leverage_checks(engine.clone(), shutdown_rx.clone())?;
     let kline_trial_handle = engine
         .kline_trials
         .spawn_binance_trial_supervisor(shutdown_rx.clone());
@@ -391,7 +346,6 @@ async fn main() -> Result<()> {
         })
         .await?;
 
-    let _ = leverage_handle.await;
     let _ = kline_trial_handle.await;
     let _ = kline_screening_handle.await;
     let _ = watchdog_handle.await;

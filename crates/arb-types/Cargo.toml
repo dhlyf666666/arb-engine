@@ -3,7 +3,7 @@ name = "arb-types"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
-description = "Core zero-loss financial domain primitives, strongly-typed 18-algorithm identifiers, tri-state OMS execution contracts, and zero-cleartext cluster authentication primitives for ArbitrageOS v5.0."
+description = "Core zero-loss financial domain primitives, strongly-typed 25-algorithm identifiers, tri-state OMS execution contracts, and zero-cleartext cluster authentication primitives for ArbitrageOS v5.0."
 
 [dependencies]
 aes-gcm = { workspace = true }
@@ -12,11 +12,13 @@ bincode = { workspace = true }
 crc = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+k256 = { workspace = true }
 rand = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+sha3 = { workspace = true }
 snap = { workspace = true }
 uuid = { workspace = true }

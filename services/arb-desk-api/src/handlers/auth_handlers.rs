@@ -107,6 +107,7 @@ fn issue_desk_session_response(
     let sess = DeskSession {
         session_id: format!("dsid-{}", &Uuid::new_v4().to_string()[..12]),
         token: token.clone(),
+        token_hmac_sha256: state.hash_token_key(&token),
         username: user.username,
         display_name: user.display_name,
         role: user.role,
@@ -114,7 +115,8 @@ fn issue_desk_session_response(
         created_at_ms: now,
         expires_at_ms: now + DESK_SESSION_TTL_MS,
     };
-    state.store_session(&token, sess.clone());
+    let client_session_payload = sess.to_client_issue_payload();
+    state.store_session(&token, sess);
     let cookie_header = build_desk_session_cookie(&token, 86_400);
 
     let mut res = (
@@ -122,7 +124,7 @@ fn issue_desk_session_response(
         Json(json!({
             "ok": true,
             "totp_required": false,
-            "session": sess,
+            "session": client_session_payload,
             "permissions": {
                 "read_only": true,
                 "can_access_desk": true,
@@ -475,7 +477,7 @@ pub(super) async fn desk_issue_ws_ticket(
     let raw_ticket = format!("desk-tkt-{}-{}", Uuid::new_v4(), hex::encode(rnd));
     let mut tkt_sess = sess;
     tkt_sess.expires_at_ms = now + DESK_WS_TICKET_TTL_MS;
-    state.store_session(&raw_ticket, tkt_sess);
+    state.store_ticket(&raw_ticket, tkt_sess);
     Json(json!({
         "ok": true,
         "ticket": raw_ticket,

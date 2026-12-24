@@ -340,35 +340,43 @@ fn test_funding_rate_cash_and_carry_detection() {
 fn test_triangular_arbitrage_cycle_detection() {
     let cfg = SystemConfig::paper_sandbox_default();
     let store = MarketStore::new();
+    let spec_provider = arb_control_plane::rules::CatalogMarketSpecProvider(
+        arb_control_plane::catalog::InstrumentCatalog::new(),
+    );
     let now = Utc::now().timestamp_millis();
 
     store.update_book(make_book(
         ExchangeId::Binance,
         "BTC/USDT",
         InstrumentType::Spot,
-        vec![(dec!(99990), dec!(5))],
-        vec![(dec!(100000), dec!(5))],
+        vec![(dec!(99990), dec!(5)), (dec!(99980), dec!(5))],
+        vec![(dec!(100000), dec!(5)), (dec!(100010), dec!(5))],
         now,
     ));
     store.update_book(make_book(
         ExchangeId::Binance,
         "ETH/BTC",
         InstrumentType::Spot,
-        vec![(dec!(0.03470), dec!(50))],
-        vec![(dec!(0.03475), dec!(50))],
+        vec![(dec!(0.03470), dec!(50)), (dec!(0.03468), dec!(50))],
+        vec![(dec!(0.03475), dec!(50)), (dec!(0.03477), dec!(50))],
         now,
     ));
     store.update_book(make_book(
         ExchangeId::Binance,
         "ETH/USDT",
         InstrumentType::Spot,
-        vec![(dec!(3500), dec!(50))],
-        vec![(dec!(3502), dec!(50))],
+        vec![(dec!(3525), dec!(50)), (dec!(3524), dec!(50))],
+        vec![(dec!(3527), dec!(50)), (dec!(3528), dec!(50))],
         now,
     ));
 
-    let strat = TriangularArbitrageStrategy::new(cfg.strategies.triangular.clone());
-    let opps = strat.evaluate(&store, &cfg.exchanges, now);
+    let opps = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &store,
+        &cfg.exchanges,
+        Some(&spec_provider),
+        now,
+    );
 
     assert!(!opps.is_empty());
     let top = &opps[0];
@@ -1549,7 +1557,7 @@ async fn test_sixth_strategy_dislocation_wick_sniper_and_frozen_wallet_exploit_g
         .find(|i| i.instance_id == "inst-wick-dislocation-sniper")
     {
         inst.stage = arb_control_plane::rules::InstanceLifecycleStage::ProductionLive;
-        engine.rule_engine.upsert_instance(inst);
+        engine.rule_engine.upsert_instance_cas(inst, None).unwrap();
     }
     // Validate & execute end-to-end via ArbitrageEngine
     engine.evaluate_step().await;
@@ -2640,44 +2648,56 @@ fn test_full_9_table_governance_and_encrypted_vault_restart_recovery() {
             })
             .unwrap();
 
-        engine.rule_engine.upsert_rule(SymbolRoutingRule {
-            symbol: "AVAX/USDT".to_string(),
-            enabled: true,
-            category_tag: "ALTCOIN".to_string(),
-            spot_account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
-            perp_account_ids: vec!["bn-main".to_string()],
-            blocked_directions: vec![],
-            depth_tier_override: Some(DepthTier::L2Top20),
-            min_net_spread_bps_override: Some(dec!(8.5)),
-            max_order_usd_override: Some(dec!(1200)),
-            slippage_bps_override: Some(dec!(2.0)),
-            version: 1,
-        });
+        engine
+            .rule_engine
+            .upsert_rule_cas(
+                SymbolRoutingRule {
+                    symbol: "AVAX/USDT".to_string(),
+                    enabled: true,
+                    category_tag: "ALTCOIN".to_string(),
+                    spot_account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
+                    perp_account_ids: vec!["bn-main".to_string()],
+                    blocked_directions: vec![],
+                    depth_tier_override: Some(DepthTier::L2Top20),
+                    min_net_spread_bps_override: Some(dec!(8.5)),
+                    max_order_usd_override: Some(dec!(1200)),
+                    slippage_bps_override: Some(dec!(2.0)),
+                    version: 1,
+                },
+                None,
+            )
+            .unwrap();
 
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "inst-avax-cloud-test".to_string(),
-            name: "AVAX Cloud Persisted Sniper".to_string(),
-            archetype: StrategyArchetype::DislocationWickSniper,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            allocated_capital_usd: dec!(5000),
-            symbols: vec!["AVAX/USDT".to_string()],
-            account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
-            primary_account_id: Some("bn-main".to_string()),
-            target_account_ids: vec!["astralx-main".to_string()],
-            depth_tier: DepthTier::L2Top20,
-            min_net_spread_bps: dec!(175.0),
-            order_notional_usd: dec!(500),
-            maker_timeout_ms: 0,
-            twap_slice_usd: dec!(500),
-            max_breakeven_days: dec!(0.5),
-            daily_fee_budget_usd: Decimal::ZERO,
-            realized_pnl_usd: Decimal::ZERO,
-            trades_count: 0,
-            shadow_signals_count: 0,
-            alpha_decay_50ms_survival_pct: dec!(92.0),
-            ..Default::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "inst-avax-cloud-test".to_string(),
+                    name: "AVAX Cloud Persisted Sniper".to_string(),
+                    archetype: StrategyArchetype::DislocationWickSniper,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    allocated_capital_usd: dec!(5000),
+                    symbols: vec!["AVAX/USDT".to_string()],
+                    account_ids: vec!["bn-main".to_string(), "astralx-main".to_string()],
+                    primary_account_id: Some("bn-main".to_string()),
+                    target_account_ids: vec!["astralx-main".to_string()],
+                    depth_tier: DepthTier::L2Top20,
+                    min_net_spread_bps: dec!(175.0),
+                    order_notional_usd: dec!(500),
+                    maker_timeout_ms: 0,
+                    twap_slice_usd: dec!(500),
+                    max_breakeven_days: dec!(0.5),
+                    daily_fee_budget_usd: Decimal::ZERO,
+                    realized_pnl_usd: Decimal::ZERO,
+                    trades_count: 0,
+                    shadow_signals_count: 0,
+                    alpha_decay_50ms_survival_pct: dec!(92.0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
     }
 
     // Boot #2: fresh in-memory engine reading from persisted relational tables
@@ -2950,59 +2970,71 @@ async fn test_same_symbol_btc_exchange_a_runs_strategy_a_exchange_b_runs_strateg
         engine.rule_engine.delete_instance(&old.instance_id);
     }
 
-    let strat_a_binance_btc = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-bn-btc-tri-a".to_string(),
-        name: "Binance BTC Triangular (Strategy A)".to_string(),
-        archetype: StrategyArchetype::AutoGraphTriangular,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(15000),
-        symbols: vec![
-            "BTC/USDT".to_string(),
-            "ETH/USDT".to_string(),
-            "ETH/BTC".to_string(),
-        ],
-        account_ids: vec!["bn-main".to_string()],
-        primary_account_id: None,
-        target_account_ids: Vec::new(),
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(3.0),
-        order_notional_usd: dec!(1000),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(1000),
-        max_breakeven_days: dec!(1.0),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(88.0),
-        ..Default::default()
-    });
+    let strat_a_binance_btc = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-bn-btc-tri-a".to_string(),
+                name: "Binance BTC Triangular (Strategy A)".to_string(),
+                archetype: StrategyArchetype::AutoGraphTriangular,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(15000),
+                symbols: vec![
+                    "BTC/USDT".to_string(),
+                    "ETH/USDT".to_string(),
+                    "ETH/BTC".to_string(),
+                ],
+                account_ids: vec!["bn-main".to_string()],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(3.0),
+                order_notional_usd: dec!(1000),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1000),
+                max_breakeven_days: dec!(1.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(88.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
-    let _strat_b_okx_btc = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-okx-btc-funding-b".to_string(),
-        name: "OKX BTC Funding Carry (Strategy B)".to_string(),
-        archetype: StrategyArchetype::DerivativesFundingLifecycle,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(20000),
-        symbols: vec!["BTC/USDT".to_string()],
-        account_ids: vec!["okx-uta-01".to_string()],
-        primary_account_id: None,
-        target_account_ids: Vec::new(),
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(2.0),
-        order_notional_usd: dec!(1200),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(1200),
-        max_breakeven_days: dec!(2.5),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(94.0),
-        ..Default::default()
-    });
+    let _strat_b_okx_btc = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-okx-btc-funding-b".to_string(),
+                name: "OKX BTC Funding Carry (Strategy B)".to_string(),
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(20000),
+                symbols: vec!["BTC/USDT".to_string()],
+                account_ids: vec!["okx-uta-01".to_string()],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(2.0),
+                order_notional_usd: dec!(1200),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1200),
+                max_breakeven_days: dec!(2.5),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(94.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     let _ = engine.reconcile_subscriptions();
 
@@ -3362,30 +3394,36 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
     let now = Utc::now().timestamp_millis();
 
     // Create a dedicated BTC/USDT Spot Spatial strategy instance
-    let btc_spot_inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-btc-only-spot".to_string(),
-        name: "BTC Only Spot Spatial".to_string(),
-        archetype: StrategyArchetype::SpatialTakerTaker,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(10000),
-        symbols: vec!["BTC/USDT".to_string()],
-        account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
-        primary_account_id: None,
-        target_account_ids: Vec::new(),
-        depth_tier: DepthTier::Bbo,
-        min_net_spread_bps: dec!(4.0),
-        order_notional_usd: dec!(1000),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(1000),
-        max_breakeven_days: dec!(1.0),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(90.0),
-        ..Default::default()
-    });
+    let btc_spot_inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-btc-only-spot".to_string(),
+                name: "BTC Only Spot Spatial".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(10000),
+                symbols: vec!["BTC/USDT".to_string()],
+                account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
+                depth_tier: DepthTier::Bbo,
+                min_net_spread_bps: dec!(4.0),
+                order_notional_usd: dec!(1000),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1000),
+                max_breakeven_days: dec!(1.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(90.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     assert!(btc_spot_inst.enabled);
 
     engine
@@ -3538,7 +3576,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
     let orig_btc_rule = engine.rule_engine.get_rule("BTC/USDT").unwrap();
     let mut no_spot_rule = orig_btc_rule.clone();
     no_spot_rule.spot_account_ids.clear();
-    engine.rule_engine.upsert_rule(no_spot_rule);
+    engine.rule_engine.upsert_rule_cas(no_spot_rule, None).unwrap();
     let _ = engine.reconcile_subscriptions();
 
     let active_topics = engine.sub_governor.snapshot().active_topics;
@@ -3576,6 +3614,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
                 current_exposure_usd: Decimal::ZERO,
                 outbox_buffered: 0,
                 in_flight_legs: 0,
+                active_exposure_instance_ids: Vec::new(),
                 shard_runtime: None,
                 command_acks: Vec::new(),
             },
@@ -3590,7 +3629,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
         "BTC-only Spot lease must be automatically suspended on worker while BTC/USDT Spot accounts are cleared"
     );
 
-    engine.rule_engine.upsert_rule(orig_btc_rule);
+    engine.rule_engine.upsert_rule_cas(orig_btc_rule, None).unwrap();
     let _ = engine.reconcile_subscriptions();
     let hb_restored = engine
         .fleet
@@ -3609,6 +3648,7 @@ async fn test_disabling_spot_on_pair_rule_halts_all_spot_strategies_unsubscribes
                 current_exposure_usd: Decimal::ZERO,
                 outbox_buffered: 0,
                 in_flight_legs: 0,
+                active_exposure_instance_ids: Vec::new(),
                 shard_runtime: None,
                 command_acks: Vec::new(),
             },
@@ -3765,30 +3805,36 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
         .expect("1-Primary + 1-Target (Binance + AstralX) must detect AstralX wick directly")
         .clone();
 
-    let sniper_inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-role-sniper".to_string(),
-        name: "Binance Anchor -> AstralX Sniper".to_string(),
-        archetype: StrategyArchetype::DislocationWickSniper,
-        stage: InstanceLifecycleStage::ShadowPaper,
-        enabled: true,
-        allocated_capital_usd: dec!(10000),
-        symbols: vec!["BTC/USDT".to_string()],
-        account_ids: vec!["astralx-main".to_string(), "bn-main".to_string()],
-        primary_account_id: None,
-        target_account_ids: Vec::new(),
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(100.0),
-        order_notional_usd: dec!(500),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(500),
-        max_breakeven_days: dec!(0.5),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(90.0),
-        ..Default::default()
-    });
+    let sniper_inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-role-sniper".to_string(),
+                name: "Binance Anchor -> AstralX Sniper".to_string(),
+                archetype: StrategyArchetype::DislocationWickSniper,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: dec!(10000),
+                symbols: vec!["BTC/USDT".to_string()],
+                account_ids: vec!["astralx-main".to_string(), "bn-main".to_string()],
+                primary_account_id: None,
+                target_account_ids: Vec::new(),
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(100.0),
+                order_notional_usd: dec!(500),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(500),
+                max_breakeven_days: dec!(0.5),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(90.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     assert_eq!(sniper_inst.primary_account_id.as_deref(), Some("bn-main"));
     assert_eq!(
         sniper_inst.target_account_ids,
@@ -3830,30 +3876,39 @@ fn test_cross_exchange_primary_vs_target_roles_and_two_venue_dislocation() {
     );
 
     // 3. 跨所搬砖绑定 主所=Binance + 套利所=[AstralX, Bybit] 时，仅允许 Binance<->AstralX 与 Binance<->Bybit，拦截 AstralX<->Bybit 小所互打
-    let spatial_inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-role-spatial".to_string(),
-        name: "Binance Hub -> Secondary Venues".to_string(),
-        archetype: StrategyArchetype::SpatialMakerTaker,
-        stage: InstanceLifecycleStage::ShadowPaper,
-        enabled: true,
-        allocated_capital_usd: dec!(10000),
-        symbols: vec!["BTC/USDT".to_string()],
-        account_ids: Vec::new(),
-        primary_account_id: Some("bn-main".to_string()),
-        target_account_ids: vec!["astralx-main".to_string(), "bybit-uta-01".to_string()],
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(5.0),
-        order_notional_usd: dec!(500),
-        maker_timeout_ms: 2000,
-        twap_slice_usd: dec!(500),
-        max_breakeven_days: dec!(1.0),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(90.0),
-        ..Default::default()
-    });
+    let spatial_inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-role-spatial".to_string(),
+                name: "Binance Hub -> Secondary Venues".to_string(),
+                archetype: StrategyArchetype::SpatialMakerTaker,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: dec!(10000),
+                symbols: vec!["BTC/USDT".to_string()],
+                account_ids: Vec::new(),
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec![
+                    "astralx-main".to_string(),
+                    "bybit-uta-01".to_string(),
+                ],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(5.0),
+                order_notional_usd: dec!(500),
+                maker_timeout_ms: 2000,
+                twap_slice_usd: dec!(500),
+                max_breakeven_days: dec!(1.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(90.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     let make_spatial = |ex0: ExchangeId, ex1: ExchangeId| ArbitrageOpportunity {
         schema_version: arb_types::CURRENT_SCHEMA_VERSION,
         id: uuid::Uuid::new_v4(),
@@ -4081,30 +4136,36 @@ fn test_hotcoin_account_seeding_primary_target_arbitrage_and_worker_lease_compat
         })
         .expect("Must detect Hotcoin Spot flash wick against Binance Primary Anchor");
 
-    let inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-bn-hotcoin-sniper".to_string(),
-        name: "Binance Primary -> Hotcoin Sniper".to_string(),
-        archetype: StrategyArchetype::DislocationWickSniper,
-        stage: InstanceLifecycleStage::ShadowPaper,
-        enabled: true,
-        allocated_capital_usd: dec!(8000),
-        symbols: vec!["SOL/USDT".to_string()],
-        account_ids: Vec::new(),
-        primary_account_id: Some("bn-main".to_string()),
-        target_account_ids: vec!["hotcoin-main".to_string()],
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(100.0),
-        order_notional_usd: dec!(500),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(500),
-        max_breakeven_days: dec!(0.5),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(90.0),
-        ..Default::default()
-    });
+    let inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-bn-hotcoin-sniper".to_string(),
+                name: "Binance Primary -> Hotcoin Sniper".to_string(),
+                archetype: StrategyArchetype::DislocationWickSniper,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: dec!(8000),
+                symbols: vec!["SOL/USDT".to_string()],
+                account_ids: Vec::new(),
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec!["hotcoin-main".to_string()],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(100.0),
+                order_notional_usd: dec!(500),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(500),
+                max_breakeven_days: dec!(0.5),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(90.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     assert!(inst.matches_opportunity(hotcoin_wick, Some(&engine.account_registry)));
 
     // 3. 工作节点上报 Hotcoin RTT 时租约保留 Hotcoin；旧版三所节点自动过滤扩展枚举防反序列化报错
@@ -4268,30 +4329,36 @@ async fn test_runtime_diagnostics_stale_book_rejection_dedup_and_hotcoin_tuple_f
 
     // 3. 分布式信号去重、ShadowPaper 试跑信号归因计数与运行期健康诊断接口
     let engine = ArbitrageEngine::new(cfg);
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "inst-shadow-dedup-test".to_string(),
-        name: "Shadow Dedup Test".to_string(),
-        archetype: StrategyArchetype::SpatialTakerTaker,
-        stage: InstanceLifecycleStage::ShadowPaper,
-        enabled: true,
-        allocated_capital_usd: Decimal::ZERO,
-        symbols: vec!["BTC/USDT".to_string()],
-        account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
-        primary_account_id: Some("bn-main".to_string()),
-        target_account_ids: vec!["okx-uta-01".to_string()],
-        depth_tier: DepthTier::Bbo,
-        min_net_spread_bps: dec!(4.0),
-        order_notional_usd: dec!(1000),
-        maker_timeout_ms: 0,
-        twap_slice_usd: dec!(1000),
-        max_breakeven_days: dec!(2.0),
-        daily_fee_budget_usd: Decimal::ZERO,
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: Decimal::ZERO,
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "inst-shadow-dedup-test".to_string(),
+                name: "Shadow Dedup Test".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                allocated_capital_usd: Decimal::ZERO,
+                symbols: vec!["BTC/USDT".to_string()],
+                account_ids: vec!["bn-main".to_string(), "okx-uta-01".to_string()],
+                primary_account_id: Some("bn-main".to_string()),
+                target_account_ids: vec!["okx-uta-01".to_string()],
+                depth_tier: DepthTier::Bbo,
+                min_net_spread_bps: dec!(4.0),
+                order_notional_usd: dec!(1000),
+                maker_timeout_ms: 0,
+                twap_slice_usd: dec!(1000),
+                max_breakeven_days: dec!(2.0),
+                daily_fee_budget_usd: Decimal::ZERO,
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: Decimal::ZERO,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     let reg_sync = engine
         .fleet
@@ -4501,6 +4568,34 @@ fn test_astralx_single_api_key_masked_status_preserve_and_clear_credentials() {
     assert!(created.has_api_credentials());
     assert!(!created.api_key_masked.is_empty());
 
+    // Default-Closed: 未通过零提币核验前严禁装入运行时 CredentialVault
+    assert!(created.withdraw_permission_warning);
+    engine.sync_registry_credentials_to_vault();
+    assert!(
+        engine.credential_vault.get().astralx_key.is_none(),
+        "Unverified Mainnet account MUST stay Default-Closed and never enter CredentialVault"
+    );
+
+    // 通过零提币核验后方可装入运行时 CredentialVault
+    engine.account_registry.record_credential_verify_report(
+        &created,
+        Utc::now().timestamp_millis(),
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Astralx,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: std::collections::HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
     engine.sync_registry_credentials_to_vault();
     assert_eq!(
         engine.credential_vault.get().astralx_key.as_deref(),
@@ -6652,30 +6747,36 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
             .unwrap();
     }
 
-    let live_inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "live-tyo-hl-bn-maker-taker".to_string(),
-        name: "东京实盘-Hyperliquid×币安主从被动挂单对冲".to_string(),
-        archetype: StrategyArchetype::SpatialMakerTaker,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(140),
-        symbols: vec!["AERO/USDT".to_string(), "ETH/USDT".to_string()],
-        account_ids: vec!["binance-sim".to_string(), "hyperliquid-main".to_string()],
-        primary_account_id: Some("binance-sim".to_string()),
-        target_account_ids: vec!["hyperliquid-main".to_string()],
-        depth_tier: DepthTier::L2Top20,
-        min_net_spread_bps: dec!(8.0),
-        order_notional_usd: dec!(25),
-        maker_timeout_ms: 1800,
-        twap_slice_usd: dec!(25),
-        max_breakeven_days: dec!(1.5),
-        daily_fee_budget_usd: dec!(6),
-        realized_pnl_usd: Decimal::ZERO,
-        trades_count: 0,
-        shadow_signals_count: 0,
-        alpha_decay_50ms_survival_pct: dec!(90.0),
-        ..Default::default()
-    });
+    let live_inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "live-tyo-hl-bn-maker-taker".to_string(),
+                name: "东京实盘-Hyperliquid×币安主从被动挂单对冲".to_string(),
+                archetype: StrategyArchetype::SpatialMakerTaker,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(140),
+                symbols: vec!["AERO/USDT".to_string(), "ETH/USDT".to_string()],
+                account_ids: vec!["binance-sim".to_string(), "hyperliquid-main".to_string()],
+                primary_account_id: Some("binance-sim".to_string()),
+                target_account_ids: vec!["hyperliquid-main".to_string()],
+                depth_tier: DepthTier::L2Top20,
+                min_net_spread_bps: dec!(8.0),
+                order_notional_usd: dec!(25),
+                maker_timeout_ms: 1800,
+                twap_slice_usd: dec!(25),
+                max_breakeven_days: dec!(1.5),
+                daily_fee_budget_usd: dec!(6),
+                realized_pnl_usd: Decimal::ZERO,
+                trades_count: 0,
+                shadow_signals_count: 0,
+                alpha_decay_50ms_survival_pct: dec!(90.0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     assert_eq!(live_inst.stage, InstanceLifecycleStage::ProductionLive);
 
     // 1. Sub-threshold candidate (+4.30 bps < 8.00 bps) is recorded for proximity display
@@ -6746,6 +6847,7 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
         leg_results: vec![
             LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "AERO/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -6768,6 +6870,7 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
             },
             LegExecutionResult {
                 leg_index: 1,
+                client_order_id: "cid-1".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: "AERO/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -6841,7 +6944,9 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
     let v_live: Value = serde_json::from_str(&frame_live).unwrap();
     assert_eq!(v_live["_view"], "adm-live-monitor");
     assert_eq!(v_live["live_strategies"][0]["best_candidate_edge_bps"], "4.30");
-    assert!(v_live.get("accounts").is_none());
+    assert!(v_live.get("accounts").is_some());
+    assert!(v_live.get("instances").is_some());
+    assert!(v_live.get("books").is_none());
 
     // 从看板切换到管理端机会页时，首帧应直接携带信号，不附带账户和策略明细。
     cursor.switch_view("adm-opportunities".to_string());
@@ -6896,11 +7001,17 @@ async fn test_view_scoped_ws_slicing_and_live_strategy_runtime_monitor() {
     let token = s2["session"]["token"].as_str().unwrap();
 
     // 汇总接口同时覆盖实盘和影子策略，两条访问路径都需要鉴权。
-    let shadow = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "shadow-records".into(),
-        stage: InstanceLifecycleStage::ShadowPaper,
-        ..live_inst.clone()
-    });
+    let shadow = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "shadow-records".into(),
+                stage: InstanceLifecycleStage::ShadowPaper,
+                ..live_inst.clone()
+            },
+            None,
+        )
+        .unwrap();
     let desk_path = "/api/v1/cluster/internal/desk-strategy-records";
     let admin_path = "/api/admin/strategy-records";
     for path in [desk_path, admin_path] {
@@ -7120,6 +7231,9 @@ async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_des
         synced_at_ms: 1000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: Vec::new(),
         orders: vec![mk_order("OPEN", dec!(0), 1000)],
         trades: Vec::new(),
@@ -7169,6 +7283,9 @@ async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_des
         synced_at_ms: 2000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![live_pos.clone()],
         orders: vec![mk_order("FILLED", dec!(20), 2000)],
         trades: vec![live_trd.clone()],
@@ -7180,6 +7297,9 @@ async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_des
         synced_at_ms: 3000,
         sync_ok: false,
         error_message: Some("timeout".to_string()),
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: Vec::new(),
         orders: Vec::new(),
         trades: Vec::new(),
@@ -7202,6 +7322,9 @@ async fn test_exchange_ledger_store_persistence_portfolio_sync_endpoints_and_des
         synced_at_ms: 4000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![live_pos],
         orders: vec![mk_order("FILLED", dec!(20), 4000)],
         trades: vec![live_trd],
@@ -7316,6 +7439,7 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         total_fees_usd: dec!(0.3),
         leg_results: vec![arb_control_plane::types::LegExecutionResult {
             leg_index: 0,
+            client_order_id: "cid-0".to_string(),
             exchange: ExchangeId::Binance,
             symbol: "SOL/USDT".to_string(),
             instrument: InstrumentType::Spot,
@@ -7364,6 +7488,7 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
             total_fees_usd: dec!(0.15),
             leg_results: vec![arb_control_plane::types::LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: sym.to_string(),
                 instrument: InstrumentType::Perp,
@@ -7475,6 +7600,9 @@ async fn test_strategy_stop_start_position_history_close_and_spot_sell_endpoints
         synced_at_ms: 1_765_500_002_000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![pos_sol, pos_eth, unattributed_pos],
         orders: vec![unattributed_order],
         trades: Vec::new(),
@@ -7721,6 +7849,7 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
             total_fees_usd: dec!(0.05),
             leg_results: vec![arb_control_plane::types::LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: sym.to_string(),
                 instrument,
@@ -7760,6 +7889,9 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
             synced_at_ms: 1_765_600_002_000,
             sync_ok: true,
             error_message: None,
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             positions: vec![pos_sol],
             orders: vec![
                 make_order(InstrumentType::Perp, "ord-perp"),
@@ -7781,6 +7913,9 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
         synced_at_ms: 1_765_600_010_000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![ExchangeSyncedPosition {
             uid: "bn-main:binance:APT/USDT:LONG".to_string(),
             account_id: "bn-main".to_string(),
@@ -7809,6 +7944,9 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
         synced_at_ms: 1_765_600_020_000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: Vec::new(),
         orders: vec![
             make_order(InstrumentType::Perp, "ord-perp"),
@@ -7848,9 +7986,18 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
         account_ids: vec!["bn-main".to_string()],
         ..StrategyInstance::default()
     };
-    engine.rule_engine.upsert_instance(perp_inst.clone());
-    engine.rule_engine.upsert_instance(spot_inst.clone());
-    engine.rule_engine.upsert_instance(zero_inst.clone());
+    engine
+        .rule_engine
+        .upsert_instance_cas(perp_inst.clone(), None)
+        .unwrap();
+    engine
+        .rule_engine
+        .upsert_instance_cas(spot_inst.clone(), None)
+        .unwrap();
+    engine
+        .rule_engine
+        .upsert_instance_cas(zero_inst.clone(), None)
+        .unwrap();
 
     // 通过启动批量水合验证：已删除旧策略的 `execution_instance_id` 不得被覆盖或串给存活策略，存活策略应自动水合 `recent_executions`。
     engine.rule_engine.hydrate_canonical_ledger_batch(
@@ -7887,6 +8034,9 @@ async fn test_strategy_detail_ledger_isolates_perp_and_spot_scope_and_drops_zero
         synced_at_ms: 1_765_600_025_000,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![ExchangeSyncedPosition {
             uid: "bn-main:binance:SOL/USDT:LONG".to_string(),
             account_id: "bn-main".to_string(),
@@ -7969,17 +8119,23 @@ async fn test_strategy_status_cause_and_prune_uncalibrated_live_instances() {
     let engine = ArbitrageEngine::new(SystemConfig::paper_sandbox_default());
     engine.set_paused(false);
     let legacy_id = "legacy-uncalibrated-live";
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: legacy_id.to_string(),
-        name: "Legacy Uncalibrated CTA".to_string(),
-        archetype: StrategyArchetype::QuantMtfTrendTrailing,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        pause_new_orders: true,
-        pause_new_orders_cause: Some(PauseNewOrdersCause::ModelAdmissionQuarantine),
-        symbols: vec!["SOL/USDT".to_string()],
-        ..StrategyInstance::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: legacy_id.to_string(),
+                name: "Legacy Uncalibrated CTA".to_string(),
+                archetype: StrategyArchetype::QuantMtfTrendTrailing,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                pause_new_orders: true,
+                pause_new_orders_cause: Some(PauseNewOrdersCause::ModelAdmissionQuarantine),
+                symbols: vec!["SOL/USDT".to_string()],
+                ..StrategyInstance::default()
+            },
+            None,
+        )
+        .unwrap();
     let snap = engine.dashboard_snapshot();
     let legacy_view = snap
         .live_strategies
@@ -8013,15 +8169,21 @@ async fn test_strategy_status_cause_and_prune_uncalibrated_live_instances() {
         Some(PauseNewOrdersCause::ManualPositionUnwind),
     );
     let shadow_id = "shadow-keep-me";
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: shadow_id.to_string(),
-        name: "Shadow Observer".to_string(),
-        archetype: StrategyArchetype::SpatialTakerTaker,
-        stage: InstanceLifecycleStage::ShadowPaper,
-        enabled: true,
-        symbols: vec!["BTC/USDT".to_string()],
-        ..StrategyInstance::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: shadow_id.to_string(),
+                name: "Shadow Observer".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::ShadowPaper,
+                enabled: true,
+                symbols: vec!["BTC/USDT".to_string()],
+                ..StrategyInstance::default()
+            },
+            None,
+        )
+        .unwrap();
 
     let prune_report = engine.prune_uncalibrated_flat_live_instances();
     assert_eq!(prune_report["ok"], true);
@@ -8077,40 +8239,52 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
     }
 
     // Strategy A: ProductionLive on Binance + Bybit SOL/USDT, $10.00 independent loss guard with StopAndUnwind
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "strat-loss-guard-a".to_string(),
-        name: "实盘策略A-独立亏损10U保护".to_string(),
-        archetype: StrategyArchetype::PerpSpatialTaker,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(500),
-        symbols: vec!["SOL/USDT".to_string()],
-        account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(5.0),
-        order_notional_usd: dec!(50),
-        max_loss_usd: dec!(10.0),
-        loss_protection_action: LossProtectionAction::StopAndUnwind,
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "strat-loss-guard-a".to_string(),
+                name: "实盘策略A-独立亏损10U保护".to_string(),
+                archetype: StrategyArchetype::PerpSpatialTaker,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(500),
+                symbols: vec!["SOL/USDT".to_string()],
+                account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(5.0),
+                order_notional_usd: dec!(50),
+                max_loss_usd: dec!(10.0),
+                loss_protection_action: LossProtectionAction::StopAndUnwind,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     // Strategy B: ProductionLive on OKX ETH/USDT, $50.00 independent loss guard (must stay running!)
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "strat-loss-guard-b".to_string(),
-        name: "实盘策略B-独立亏损50U保护".to_string(),
-        archetype: StrategyArchetype::DerivativesFundingLifecycle,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        allocated_capital_usd: dec!(1000),
-        symbols: vec!["ETH/USDT".to_string()],
-        account_ids: vec!["okx-uta-01".to_string()],
-        depth_tier: DepthTier::L2Top5,
-        min_net_spread_bps: dec!(5.0),
-        order_notional_usd: dec!(50),
-        max_loss_usd: dec!(50.0),
-        loss_protection_action: LossProtectionAction::StopAndUnwind,
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "strat-loss-guard-b".to_string(),
+                name: "实盘策略B-独立亏损50U保护".to_string(),
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                allocated_capital_usd: dec!(1000),
+                symbols: vec!["ETH/USDT".to_string()],
+                account_ids: vec!["okx-uta-01".to_string()],
+                depth_tier: DepthTier::L2Top5,
+                min_net_spread_bps: dec!(5.0),
+                order_notional_usd: dec!(50),
+                max_loss_usd: dec!(50.0),
+                loss_protection_action: LossProtectionAction::StopAndUnwind,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     let _ = engine.reconcile_subscriptions();
 
     let reg_sync = engine
@@ -8172,6 +8346,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
             leg_results: vec![
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "SOL/USDT".into(),
                     instrument: InstrumentType::Perp,
@@ -8194,6 +8369,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                 },
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 1,
+                    client_order_id: "cid-1".into(),
                     exchange: ExchangeId::Bybit,
                     symbol: "SOL/USDT".into(),
                     instrument: InstrumentType::Perp,
@@ -8242,6 +8418,9 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
         synced_at_ms: now,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![ExchangeSyncedPosition {
             uid: "bn-main:binance:SOL/USDT:LONG".to_string(),
             account_id: "bn-main".to_string(),
@@ -8316,6 +8495,7 @@ async fn test_per_strategy_independent_loss_protection_unwind_isolation_and_rear
                 current_exposure_usd: Decimal::ZERO,
                 outbox_buffered: 0,
                 in_flight_legs: 0,
+                active_exposure_instance_ids: Vec::new(),
                 shard_runtime: None,
                 command_acks: Vec::new(),
             },
@@ -8453,6 +8633,7 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
         leg_results: vec![
             LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -8475,6 +8656,7 @@ fn test_cross_perp_funding_signed_apr_legacy_healing_static_dedup_and_quant_serd
             },
             LegExecutionResult {
                 leg_index: 1,
+                client_order_id: "cid-1".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -8687,6 +8869,7 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
         leg_results: vec![
             LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -8709,6 +8892,7 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
             },
             LegExecutionResult {
                 leg_index: 1,
+                client_order_id: "cid-1".to_string(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -8818,6 +9002,7 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
         leg_results: vec![
             LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".to_string(),
                 exchange: ExchangeId::Binance,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -8840,6 +9025,7 @@ fn test_hyperliquid_1h_apr_no_8x_multiplication_and_funding_ledger_sync() {
             },
             LegExecutionResult {
                 leg_index: 1,
+                client_order_id: "cid-1".to_string(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "ATOM/USDT".to_string(),
                 instrument: InstrumentType::Perp,

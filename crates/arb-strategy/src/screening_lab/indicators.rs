@@ -479,11 +479,10 @@ pub(crate) fn confirmed_pivot_at(values: &[f64], t: usize, k: usize, is_low: boo
     if !center.is_finite() {
         return None;
     }
-    for j in (p - k)..=(p + k) {
+    for (j, &v) in values.iter().enumerate().take(p + k + 1).skip(p - k) {
         if j == p {
             continue;
         }
-        let v = values[j];
         if !v.is_finite() {
             return None;
         }

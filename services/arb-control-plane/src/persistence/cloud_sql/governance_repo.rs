@@ -28,11 +28,23 @@ fn json_opt_dec_field(v: &Value, key: &str) -> Option<Decimal> {
 
 impl CloudSqlPool {
     /// 冷启动或旧表导入后一次性并发水合全部治理配置与近期运行快照到内存镜像。
+    #[allow(dead_code)]
     pub(super) async fn hydrate_cache_async(&self) -> Result<()> {
+        let next = Self::hydrate_cache_on_pool_async(&self.pool, &self.masked_endpoint).await?;
+        *self.cache.write() = next;
+        Ok(())
+    }
+
+    /// 零 `Arc<CloudSqlPool>` 捕获的纯连接池冷启动水合逻辑：
+    /// `archive_and_prune_round_trips` 已物理删除已归档行，`arb_v7_round_trips*` 留存行即为全部活跃 + 未归档闭环，100% 无截断加载！
+    pub(super) async fn hydrate_cache_on_pool_async(
+        pool: &PgPool,
+        masked_endpoint: &str,
+    ) -> Result<HydratedGovernanceCache> {
         let now_ms = Utc::now().timestamp_millis();
         let _ = sqlx::query("DELETE FROM arb_v7_rbac_sessions WHERE expires_at_ms <= $1")
             .bind(now_ms)
-            .execute(&self.pool)
+            .execute(pool)
             .await;
 
         let (
@@ -52,58 +64,103 @@ impl CloudSqlPool {
             opp_rows,
         ) = tokio::try_join!(
             sqlx::query("SELECT username, payload::TEXT FROM arb_v7_rbac_users ORDER BY username ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT hmac_key, username, expires_at_ms, payload::TEXT FROM arb_v7_rbac_sessions WHERE expires_at_ms > $1")
                 .bind(now_ms)
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT account_id, payload::TEXT FROM arb_v7_exchange_accounts ORDER BY account_id ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT symbol, payload::TEXT FROM arb_v7_routing_rules ORDER BY symbol ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT instance_id, payload::TEXT FROM arb_v7_strategy_instances ORDER BY instance_id ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT exchange, payload::TEXT FROM arb_v7_catalog_snapshots ORDER BY exchange ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT account_id, payload::TEXT FROM arb_v7_exchange_ledgers ORDER BY account_id ASC")
-                .fetch_all(&self.pool),
-            sqlx::query("SELECT payload::TEXT FROM arb_v7_hedged_positions ORDER BY (CASE WHEN status = 'open' THEN 0 ELSE 1 END), opened_at_ms DESC LIMIT 500")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
+            sqlx::query(
+                "SELECT payload::TEXT FROM arb_v7_hedged_positions WHERE status = 'open'
+                 UNION ALL
+                 SELECT payload::TEXT FROM (
+                     SELECT payload::TEXT FROM arb_v7_hedged_positions
+                     WHERE status != 'open'
+                     ORDER BY opened_at_ms DESC
+                     LIMIT 4096
+                 ) closed_pos",
+            )
+            .fetch_all(pool),
             sqlx::query("SELECT payload::TEXT FROM arb_v7_system_alerts ORDER BY timestamp_ms DESC LIMIT 200")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT payload::TEXT FROM arb_v7_audit_logs ORDER BY timestamp_ms DESC LIMIT 250")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT version, timestamp_ms, actor, note, toml_snapshot FROM arb_v7_config_versions ORDER BY version DESC LIMIT 100")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
             sqlx::query("SELECT state_key, payload::TEXT FROM arb_v7_governance_state ORDER BY state_key ASC")
-                .fetch_all(&self.pool),
-            sqlx::query("SELECT payload::TEXT FROM arb_v7_executions ORDER BY timestamp_ms ASC")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
+            sqlx::query(
+                "SELECT payload::TEXT FROM (
+                     SELECT e.execution_id, e.timestamp_ms, e.payload
+                     FROM arb_v7_executions e
+                     WHERE EXISTS (
+                         SELECT 1
+                         FROM arb_v7_round_trip_executions l
+                         INNER JOIN arb_v7_round_trips rt ON rt.round_trip_id = l.round_trip_id
+                         WHERE l.execution_id::TEXT = e.execution_id
+                     )
+                     OR NOT EXISTS (
+                         SELECT 1
+                         FROM arb_v7_governance_state
+                         WHERE state_key = 'archived_instance_ledger_summaries'
+                     )
+                     UNION
+                     SELECT execution_id, timestamp_ms, payload
+                     FROM (
+                         SELECT execution_id, timestamp_ms, payload
+                         FROM arb_v7_executions
+                         ORDER BY timestamp_ms DESC
+                         LIMIT 4096
+                     ) recent
+                 ) hot_execs
+                 ORDER BY timestamp_ms ASC",
+            )
+            .fetch_all(pool),
             sqlx::query("SELECT payload::TEXT FROM arb_v7_opportunities ORDER BY detected_at_ms DESC LIMIT 200")
-                .fetch_all(&self.pool),
+                .fetch_all(pool),
         )?;
         let (rt_rows, rt_link_rows, rt_fund_rows, val_model_rows, cost_model_rows, val_report_rows, kline_trial_rows, kline_lab_rows) =
             tokio::try_join!(
-                sqlx::query("SELECT payload::TEXT FROM arb_v7_round_trips")
-                    .fetch_all(&self.pool),
                 sqlx::query(
-                    "SELECT round_trip_id, execution_id, role, created_at_ms FROM arb_v7_round_trip_executions"
+                    "SELECT payload::TEXT FROM arb_v7_round_trips ORDER BY updated_at_ms ASC"
                 )
-                .fetch_all(&self.pool),
-                sqlx::query("SELECT payload::TEXT FROM arb_v7_round_trip_funding_events")
-                    .fetch_all(&self.pool),
+                .fetch_all(pool),
+                sqlx::query(
+                    "SELECT l.round_trip_id, l.execution_id, l.role, l.created_at_ms
+                     FROM arb_v7_round_trip_executions l
+                     INNER JOIN arb_v7_round_trips rt ON rt.round_trip_id = l.round_trip_id"
+                )
+                .fetch_all(pool),
+                sqlx::query(
+                    "SELECT f.payload::TEXT
+                     FROM arb_v7_round_trip_funding_events f
+                     INNER JOIN arb_v7_round_trips rt ON rt.round_trip_id = f.round_trip_id
+                     ORDER BY f.settled_at_ms ASC",
+                )
+                .fetch_all(pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_validation_models")
-                    .fetch_all(&self.pool),
+                    .fetch_all(pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_cost_models")
-                    .fetch_all(&self.pool),
+                    .fetch_all(pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_validation_reports")
-                    .fetch_all(&self.pool),
+                    .fetch_all(pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_kline_trial_ledgers ORDER BY strategy_id ASC")
-                    .fetch_all(&self.pool),
+                    .fetch_all(pool),
                 sqlx::query("SELECT payload::TEXT FROM arb_v7_kline_lab_runs ORDER BY created_at_ms DESC LIMIT 1")
-                    .fetch_all(&self.pool),
+                    .fetch_all(pool),
             )?;
 
-        let counts = self.table_counts_async().await.unwrap_or_default();
+        let counts = Self::query_table_counts_on_pool(pool, masked_endpoint)
+            .await
+            .unwrap_or_default();
         let mut next = HydratedGovernanceCache {
             last_counts: counts,
             ..Default::default()
@@ -290,206 +347,21 @@ impl CloudSqlPool {
                 }
             }
         }
-
-        *self.cache.write() = next;
-        Ok(())
+        next.enforce_hot_history_bounds();
+        Ok(next)
     }
 
-    /// 在主 Tokio Runtime 后台协程中执行单条异步 PostgreSQL `arb_v7_*` 写入命令。
+    #[allow(dead_code)]
+    pub(super) async fn apply_async_mutation(&self, cmd: AsyncPgMutation) -> Result<()> {
+        self.worker_ctx().apply_async_mutation(cmd).await
+    }
+}
+
+impl PgWriteWorkerCtx {
+    /// 在独立 `arb-pg-authority-rt` 有界后台协程中执行单条非治理态流水写入命令（仅持有无环 `PgWriteWorkerCtx`）。
     pub(super) async fn apply_async_mutation(&self, cmd: AsyncPgMutation) -> Result<()> {
         let now_ms = Utc::now().timestamp_millis();
         match cmd {
-            AsyncPgMutation::UpsertRbacUser {
-                username,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                let role = val["role"].as_str().unwrap_or("viewer");
-                let enabled = val["enabled"].as_bool().unwrap_or(true);
-                let explicit_ver = val.get("version").and_then(|v| v.as_u64()).map(|v| v as i64);
-                sqlx::query(
-                    "INSERT INTO arb_v7_rbac_users (username, role, enabled, version, updated_at_ms, payload)
-                     VALUES ($1, $2, $3, COALESCE($4, 1), $5, $6)
-                     ON CONFLICT (username) DO UPDATE SET
-                        role = EXCLUDED.role,
-                        enabled = EXCLUDED.enabled,
-                        version = CASE
-                            WHEN $4 IS NOT NULL THEN EXCLUDED.version
-                            ELSE arb_v7_rbac_users.version + 1
-                        END,
-                        updated_at_ms = EXCLUDED.updated_at_ms,
-                        payload = EXCLUDED.payload
-                     WHERE $4 IS NULL OR arb_v7_rbac_users.version = EXCLUDED.version - 1",
-                )
-                .bind(&username)
-                .bind(role)
-                .bind(enabled)
-                .bind(explicit_ver)
-                .bind(now_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::DeleteRbacUser { username } => {
-                sqlx::query("DELETE FROM arb_v7_rbac_users WHERE username = $1")
-                    .bind(&username)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            AsyncPgMutation::UpsertRbacSession {
-                hmac_key,
-                username,
-                expires_at_ms,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                sqlx::query(
-                    "INSERT INTO arb_v7_rbac_sessions (hmac_key, username, expires_at_ms, payload)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (hmac_key) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        expires_at_ms = EXCLUDED.expires_at_ms,
-                        payload = EXCLUDED.payload",
-                )
-                .bind(&hmac_key)
-                .bind(&username)
-                .bind(expires_at_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::DeleteRbacSession { hmac_key } => {
-                sqlx::query("DELETE FROM arb_v7_rbac_sessions WHERE hmac_key = $1")
-                    .bind(&hmac_key)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            AsyncPgMutation::DeleteRbacSessionsByUser { username } => {
-                sqlx::query("DELETE FROM arb_v7_rbac_sessions WHERE username = $1")
-                    .bind(&username)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            AsyncPgMutation::UpsertAccount {
-                account_id,
-                exchange,
-                updated_at_ms,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                let env = val["environment"].as_str().unwrap_or("mainnet");
-                let enabled = val["enabled"].as_bool().unwrap_or(true);
-                let version = val["version"].as_u64().unwrap_or(1) as i64;
-                sqlx::query(
-                    "INSERT INTO arb_v7_exchange_accounts (account_id, exchange, environment, enabled, version, updated_at_ms, payload)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (account_id) DO UPDATE SET
-                        exchange = EXCLUDED.exchange,
-                        environment = EXCLUDED.environment,
-                        enabled = EXCLUDED.enabled,
-                        version = EXCLUDED.version,
-                        updated_at_ms = EXCLUDED.updated_at_ms,
-                        payload = EXCLUDED.payload
-                     WHERE arb_v7_exchange_accounts.version = EXCLUDED.version - 1",
-                )
-                .bind(&account_id)
-                .bind(&exchange)
-                .bind(env)
-                .bind(enabled)
-                .bind(version)
-                .bind(updated_at_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::DeleteAccount { account_id } => {
-                sqlx::query("DELETE FROM arb_v7_exchange_accounts WHERE account_id = $1")
-                    .bind(&account_id)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            AsyncPgMutation::UpsertRule {
-                symbol,
-                enabled,
-                updated_at_ms,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                let min_spread = json_opt_dec_field(&val, "min_net_spread_bps_override");
-                let max_ord = json_opt_dec_field(&val, "max_order_usd_override");
-                let version = val["version"].as_u64().unwrap_or(1) as i64;
-                sqlx::query(
-                    "INSERT INTO arb_v7_routing_rules (symbol, enabled, min_net_spread_bps, max_order_usd, version, updated_at_ms, payload)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (symbol) DO UPDATE SET
-                        enabled = EXCLUDED.enabled,
-                        min_net_spread_bps = EXCLUDED.min_net_spread_bps,
-                        max_order_usd = EXCLUDED.max_order_usd,
-                        version = EXCLUDED.version,
-                        updated_at_ms = EXCLUDED.updated_at_ms,
-                        payload = EXCLUDED.payload
-                     WHERE arb_v7_routing_rules.version = EXCLUDED.version - 1",
-                )
-                .bind(&symbol)
-                .bind(enabled)
-                .bind(min_spread)
-                .bind(max_ord)
-                .bind(version)
-                .bind(updated_at_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::DeleteRule { symbol } => {
-                sqlx::query("DELETE FROM arb_v7_routing_rules WHERE symbol = $1")
-                    .bind(&symbol)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            AsyncPgMutation::UpsertInstance {
-                instance_id,
-                archetype,
-                updated_at_ms,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                let stage = val["stage"].as_str().unwrap_or("shadow_paper");
-                let enabled = val["enabled"].as_bool().unwrap_or(false);
-                let alloc = json_dec_or_zero(&val, "allocated_capital_usd");
-                let notional = json_dec_or_zero(&val, "order_notional_usd");
-                let version = val["version"].as_u64().unwrap_or(1) as i64;
-                sqlx::query(
-                    "INSERT INTO arb_v7_strategy_instances (instance_id, archetype, stage, enabled, allocated_capital_usd, order_notional_usd, version, updated_at_ms, payload)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                     ON CONFLICT (instance_id) DO UPDATE SET
-                        archetype = EXCLUDED.archetype,
-                        stage = EXCLUDED.stage,
-                        enabled = EXCLUDED.enabled,
-                        allocated_capital_usd = EXCLUDED.allocated_capital_usd,
-                        order_notional_usd = EXCLUDED.order_notional_usd,
-                        version = EXCLUDED.version,
-                        updated_at_ms = EXCLUDED.updated_at_ms,
-                        payload = EXCLUDED.payload
-                     WHERE arb_v7_strategy_instances.version = EXCLUDED.version - 1",
-                )
-                .bind(&instance_id)
-                .bind(&archetype)
-                .bind(stage)
-                .bind(enabled)
-                .bind(alloc)
-                .bind(notional)
-                .bind(version)
-                .bind(updated_at_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::DeleteInstance { instance_id } => {
-                sqlx::query("DELETE FROM arb_v7_strategy_instances WHERE instance_id = $1")
-                    .bind(&instance_id)
-                    .execute(&self.pool)
-                    .await?;
-            }
             AsyncPgMutation::UpsertCatalog {
                 exchange,
                 updated_at_ms,
@@ -576,140 +448,11 @@ impl CloudSqlPool {
                 .execute(&self.pool)
                 .await?;
             }
-            AsyncPgMutation::InsertConfigVersion { rec } => {
-                sqlx::query(
-                    "INSERT INTO arb_v7_config_versions (version, timestamp_ms, actor, note, toml_snapshot)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (version) DO UPDATE SET timestamp_ms = EXCLUDED.timestamp_ms, actor = EXCLUDED.actor, note = EXCLUDED.note, toml_snapshot = EXCLUDED.toml_snapshot",
-                )
-                .bind(rec.version as i64)
-                .bind(rec.timestamp_ms)
-                .bind(&rec.actor)
-                .bind(&rec.note)
-                .bind(&rec.toml_snapshot)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::UpsertGovernanceState {
-                state_key,
-                updated_at_ms,
-                payload_json,
-            } => {
-                let val = parse_json_value(&payload_json)?;
-                sqlx::query(
-                    "INSERT INTO arb_v7_governance_state (state_key, version, updated_at_ms, payload)
-                     VALUES ($1, 1, $2, $3)
-                     ON CONFLICT (state_key) DO UPDATE SET
-                        version = arb_v7_governance_state.version + 1,
-                        updated_at_ms = EXCLUDED.updated_at_ms,
-                        payload = EXCLUDED.payload",
-                )
-                .bind(&state_key)
-                .bind(updated_at_ms)
-                .bind(&val)
-                .execute(&self.pool)
-                .await?;
-            }
             AsyncPgMutation::FlushBarrier { ack } => {
                 let _ = ack.send(());
             }
             AsyncPgMutation::InsertExecution { report } => {
                 self.insert_execution_pg_async(&report).await?;
-            }
-            AsyncPgMutation::UpsertRoundTrip { rt, link } => {
-                self.upsert_round_trip_pg_async(&rt, link.as_ref()).await?;
-            }
-            AsyncPgMutation::UpsertRoundTripFundingEvent { rt, ev } => {
-                self.upsert_round_trip_funding_event_pg_async(&rt, &ev)
-                    .await?;
-            }
-            AsyncPgMutation::ReplaceAllRoundTrips { rts, links, events } => {
-                self.replace_all_round_trips_pg_async(&rts, &links, &events)
-                    .await?;
-            }
-            AsyncPgMutation::InsertValidationModel { rec } => {
-                let payload = serde_json::to_string(&*rec)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                sqlx::query(
-                    "INSERT INTO arb_v7_validation_models (
-                        model_hash, model_id, algorithm, cost_model_version, data_fidelity,
-                        valid_until_ms, revoked, updated_at_ms, payload
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-                    ON CONFLICT (model_hash) DO NOTHING",
-                )
-                .bind(&rec.model_hash)
-                .bind(&rec.model_id)
-                .bind(rec.algorithm.archetype_key())
-                .bind(&rec.cost_model_version)
-                .bind(format!("{:?}", rec.data_fidelity))
-                .bind(rec.valid_until_ms)
-                .bind(rec.revoked)
-                .bind(now_ms)
-                .bind(&payload)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::RevokeValidationModel { rec } => {
-                let payload = serde_json::to_string(&*rec)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                sqlx::query(
-                    "UPDATE arb_v7_validation_models
-                     SET revoked = TRUE, updated_at_ms = $2, payload = $3::jsonb
-                     WHERE model_hash = $1",
-                )
-                .bind(&rec.model_hash)
-                .bind(now_ms)
-                .bind(&payload)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::InsertCostModel { table } => {
-                let payload = serde_json::to_string(&*table)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                sqlx::query(
-                    "INSERT INTO arb_v7_cost_models (version, valid_until_ms, updated_at_ms, payload)
-                    VALUES ($1, $2, $3, $4::jsonb)
-                    ON CONFLICT (version) DO NOTHING",
-                )
-                .bind(&table.version)
-                .bind(table.valid_until_ms)
-                .bind(now_ms)
-                .bind(&payload)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::RevokeCostModel { table } => {
-                let payload = serde_json::to_string(&*table)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                sqlx::query(
-                    "UPDATE arb_v7_cost_models
-                     SET valid_until_ms = 0, updated_at_ms = $2, payload = $3::jsonb
-                     WHERE version = $1",
-                )
-                .bind(&table.version)
-                .bind(now_ms)
-                .bind(&payload)
-                .execute(&self.pool)
-                .await?;
-            }
-            AsyncPgMutation::InsertValidationReport { report } => {
-                let payload = serde_json::to_string(&*report)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                sqlx::query(
-                    "INSERT INTO arb_v7_validation_reports (
-                        report_id, report_sha256, algorithm, data_fidelity, is_promotable, created_at_ms, payload
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-                    ON CONFLICT (report_id) DO NOTHING",
-                )
-                .bind(&report.report_id)
-                .bind(&report.report_sha256)
-                .bind(report.algorithm.archetype_key())
-                .bind(format!("{:?}", report.data_fidelity))
-                .bind(report.is_promotable)
-                .bind(now_ms)
-                .bind(&payload)
-                .execute(&self.pool)
-                .await?;
             }
             AsyncPgMutation::UpsertKlineTrialLedger { ledger } => {
                 let payload = serde_json::to_string(&*ledger)?;
@@ -756,7 +499,8 @@ impl CloudSqlPool {
                         ) ",
                     );
                     qb.push_values(ledgers.iter(), |mut b, ledger| {
-                        let payload = serde_json::to_string(ledger).unwrap_or_else(|_| "{}".to_string());
+                        let payload =
+                            serde_json::to_string(ledger).unwrap_or_else(|_| "{}".to_string());
                         b.push_bind(&ledger.strategy_id)
                             .push_bind(ledger.family.as_key())
                             .push_bind(ledger.venue.as_str())
@@ -788,19 +532,9 @@ impl CloudSqlPool {
                     qb.build().execute(&self.pool).await?;
                 }
             }
-            AsyncPgMutation::DeleteKlineTrialLedger { strategy_id } => {
-                sqlx::query("DELETE FROM arb_v7_kline_trial_ledgers WHERE strategy_id = $1")
-                    .bind(&strategy_id)
-                    .execute(&self.pool)
-                    .await?;
-            }
             AsyncPgMutation::InsertKlineLabRun { report } => {
                 let payload = serde_json::to_string(&*report)?;
-                let passed_all = report
-                    .funnel_counts
-                    .get(6)
-                    .copied()
-                    .unwrap_or(0) as i32;
+                let passed_all = report.funnel_counts.get(6).copied().unwrap_or(0) as i32;
                 sqlx::query(
                     "INSERT INTO arb_v7_kline_lab_runs (
                         run_id, venue, lookback_days, candidates_count, passed_all_count, created_at_ms, payload
@@ -855,27 +589,102 @@ impl CloudSqlPool {
         }
         Ok(())
     }
+}
 
-    // --- 零阻塞缓存穿透读写接口（读 0µs 内存镜像，写更新镜像并投递主 Runtime 异步队列） ---
+impl CloudSqlPool {
+    // --- 治理态 Write-Through PG 权威源接口（先提交 PostgreSQL 并核验 CAS `rows_affected() == 1`，成功后再更新内存镜像） ---
 
     pub fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let role = val["role"].as_str().unwrap_or("viewer").to_string();
+        let enabled = val["enabled"].as_bool().unwrap_or(true);
+        let explicit_ver = val.get("version").and_then(|v| v.as_u64()).map(|v| v as i64);
+        let now_ms = Utc::now().timestamp_millis();
+
+        let username_owned = username.to_string();
+        let cache = Arc::clone(&self.cache);
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_rbac_user", move || {
+            let pool = pool_ref.clone();
+            let cache = Arc::clone(&cache);
+            let username = username_owned.clone();
+            let val = val.clone();
+            let role = role.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO arb_v7_rbac_users (username, role, enabled, version, updated_at_ms, payload)
+                     VALUES ($1, $2, $3, COALESCE($4, 1), $5, $6)
+                     ON CONFLICT (username) DO UPDATE SET
+                        role = EXCLUDED.role,
+                        enabled = EXCLUDED.enabled,
+                        version = CASE
+                            WHEN $4 IS NOT NULL THEN EXCLUDED.version
+                            ELSE arb_v7_rbac_users.version + 1
+                        END,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload
+                     WHERE $4 IS NULL OR arb_v7_rbac_users.version = EXCLUDED.version - 1",
+                )
+                .bind(&username)
+                .bind(&role)
+                .bind(enabled)
+                .bind(explicit_ver)
+                .bind(now_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                if res.rows_affected() != 1 {
+                    let row = sqlx::query(
+                        "SELECT version, payload::TEXT FROM arb_v7_rbac_users WHERE username = $1",
+                    )
+                    .bind(&username)
+                    .fetch_optional(&pool)
+                    .await?;
+                    let actual = if let Some(r) = row {
+                        let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
+                        if let Ok(raw) = r.try_get::<String, _>(1) {
+                            cache.write().rbac_users.insert(username.clone(), raw);
+                        }
+                        ver
+                    } else {
+                        cache.write().rbac_users.remove(&username);
+                        0
+                    };
+                    let exp = explicit_ver.unwrap_or(1).max(1) as u64 - 1;
+                    return Err(OptimisticLockError {
+                        entity: "rbac_user",
+                        id: username,
+                        expected: exp,
+                        actual,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        })?;
         self.cache
             .write()
             .rbac_users
             .insert(username.to_string(), payload_json.to_string());
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertRbacUser {
-            username: username.to_string(),
-            payload_json: payload_json.to_string(),
-        });
         Ok(())
     }
 
     pub fn delete_rbac_user(&self, username: &str) -> Result<bool> {
-        let existed = self.cache.write().rbac_users.remove(username).is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteRbacUser {
-            username: username.to_string(),
-        });
-        Ok(existed)
+        let username_owned = username.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_rbac_user", move || {
+            let pool = pool_ref.clone();
+            let uname = username_owned.clone();
+            async move {
+                let res = sqlx::query("DELETE FROM arb_v7_rbac_users WHERE username = $1")
+                    .bind(&uname)
+                    .execute(&pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self.cache.write().rbac_users.remove(username).is_some();
+        Ok(deleted || removed_mem)
     }
 
     pub fn load_rbac_users_json(&self) -> Result<Vec<String>> {
@@ -889,6 +698,33 @@ impl CloudSqlPool {
         expires_at_ms: i64,
         payload_json: &str,
     ) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let hmac_owned = hmac_key.to_string();
+        let username_owned = username.to_string();
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_rbac_session", move || {
+            let pool = pool_ref.clone();
+            let hk = hmac_owned.clone();
+            let uname = username_owned.clone();
+            let val = val.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO arb_v7_rbac_sessions (hmac_key, username, expires_at_ms, payload)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (hmac_key) DO UPDATE SET
+                        username = EXCLUDED.username,
+                        expires_at_ms = EXCLUDED.expires_at_ms,
+                        payload = EXCLUDED.payload",
+                )
+                .bind(&hk)
+                .bind(&uname)
+                .bind(expires_at_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                Ok(())
+            }
+        })?;
         self.cache.write().rbac_sessions.insert(
             hmac_key.to_string(),
             (
@@ -897,35 +733,49 @@ impl CloudSqlPool {
                 payload_json.to_string(),
             ),
         );
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertRbacSession {
-            hmac_key: hmac_key.to_string(),
-            username: username.to_string(),
-            expires_at_ms,
-            payload_json: payload_json.to_string(),
-        });
         Ok(())
     }
 
     pub fn delete_rbac_session(&self, hmac_key: &str) -> Result<bool> {
-        let existed = self.cache.write().rbac_sessions.remove(hmac_key).is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteRbacSession {
-            hmac_key: hmac_key.to_string(),
-        });
-        Ok(existed)
+        let hmac_owned = hmac_key.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_rbac_session", move || {
+            let pool = pool_ref.clone();
+            let hk = hmac_owned.clone();
+            async move {
+                let res = sqlx::query("DELETE FROM arb_v7_rbac_sessions WHERE hmac_key = $1")
+                    .bind(&hk)
+                    .execute(&pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self.cache.write().rbac_sessions.remove(hmac_key).is_some();
+        Ok(deleted || removed_mem)
     }
 
     pub fn delete_rbac_sessions_by_username(&self, username: &str) -> Result<u64> {
+        let username_owned = username.to_string();
+        let pool_ref = self.pool.clone();
+        let pg_deleted =
+            self.execute_governance_write_through("delete_rbac_sessions_by_user", move || {
+                let pool = pool_ref.clone();
+                let uname = username_owned.clone();
+                async move {
+                    let res = sqlx::query("DELETE FROM arb_v7_rbac_sessions WHERE username = $1")
+                        .bind(&uname)
+                        .execute(&pool)
+                        .await?;
+                    Ok(res.rows_affected())
+                }
+            })?;
         let mut guard = self.cache.write();
         let before = guard.rbac_sessions.len();
         guard
             .rbac_sessions
             .retain(|_, (u, _, _)| u.as_str() != username);
-        let removed = before.saturating_sub(guard.rbac_sessions.len()) as u64;
-        drop(guard);
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteRbacSessionsByUser {
-            username: username.to_string(),
-        });
-        Ok(removed)
+        let removed_mem = before.saturating_sub(guard.rbac_sessions.len()) as u64;
+        Ok(pg_deleted.max(removed_mem))
     }
 
     pub fn load_active_rbac_sessions_json(&self, now_ms: i64) -> Result<Vec<(String, String)>> {
@@ -945,25 +795,96 @@ impl CloudSqlPool {
         updated_at_ms: i64,
         payload_json: &str,
     ) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let env = val["environment"].as_str().unwrap_or("mainnet").to_string();
+        let enabled = val["enabled"].as_bool().unwrap_or(true);
+        let target_ver = val["version"].as_u64().unwrap_or(1).max(1);
+
+        let account_id_owned = account_id.to_string();
+        let exchange_owned = exchange.to_string();
+        let cache = Arc::clone(&self.cache);
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_account", move || {
+            let pool = pool_ref.clone();
+            let cache = Arc::clone(&cache);
+            let account_id = account_id_owned.clone();
+            let exchange = exchange_owned.clone();
+            let val = val.clone();
+            let env = env.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO arb_v7_exchange_accounts (account_id, exchange, environment, enabled, version, updated_at_ms, payload)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (account_id) DO UPDATE SET
+                        exchange = EXCLUDED.exchange,
+                        environment = EXCLUDED.environment,
+                        enabled = EXCLUDED.enabled,
+                        version = EXCLUDED.version,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload
+                     WHERE arb_v7_exchange_accounts.version = EXCLUDED.version - 1",
+                )
+                .bind(&account_id)
+                .bind(&exchange)
+                .bind(&env)
+                .bind(enabled)
+                .bind(target_ver as i64)
+                .bind(updated_at_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                if res.rows_affected() != 1 {
+                    let row = sqlx::query(
+                        "SELECT version, payload::TEXT FROM arb_v7_exchange_accounts WHERE account_id = $1",
+                    )
+                    .bind(&account_id)
+                    .fetch_optional(&pool)
+                    .await?;
+                    let actual = if let Some(r) = row {
+                        let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
+                        if let Ok(raw) = r.try_get::<String, _>(1) {
+                            cache.write().accounts.insert(account_id.clone(), raw);
+                        }
+                        ver
+                    } else {
+                        cache.write().accounts.remove(&account_id);
+                        0
+                    };
+                    return Err(OptimisticLockError {
+                        entity: "exchange_account",
+                        id: account_id,
+                        expected: target_ver.saturating_sub(1),
+                        actual,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        })?;
         self.cache
             .write()
             .accounts
             .insert(account_id.to_string(), payload_json.to_string());
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertAccount {
-            account_id: account_id.to_string(),
-            exchange: exchange.to_string(),
-            updated_at_ms,
-            payload_json: payload_json.to_string(),
-        });
         Ok(())
     }
 
     pub fn delete_account(&self, account_id: &str) -> Result<bool> {
-        let existed = self.cache.write().accounts.remove(account_id).is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteAccount {
-            account_id: account_id.to_string(),
-        });
-        Ok(existed)
+        let account_id_owned = account_id.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_account", move || {
+            let pool = pool_ref.clone();
+            let aid = account_id_owned.clone();
+            async move {
+                let res =
+                    sqlx::query("DELETE FROM arb_v7_exchange_accounts WHERE account_id = $1")
+                        .bind(&aid)
+                        .execute(&pool)
+                        .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self.cache.write().accounts.remove(account_id).is_some();
+        Ok(deleted || removed_mem)
     }
 
     pub fn load_accounts_json(&self) -> Result<Vec<String>> {
@@ -999,25 +920,92 @@ impl CloudSqlPool {
         updated_at_ms: i64,
         payload_json: &str,
     ) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let min_spread = json_opt_dec_field(&val, "min_net_spread_bps_override");
+        let max_ord = json_opt_dec_field(&val, "max_order_usd_override");
+        let target_ver = val["version"].as_u64().unwrap_or(1).max(1);
+
+        let symbol_owned = symbol.to_string();
+        let cache = Arc::clone(&self.cache);
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_rule", move || {
+            let pool = pool_ref.clone();
+            let cache = Arc::clone(&cache);
+            let symbol = symbol_owned.clone();
+            let val = val.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO arb_v7_routing_rules (symbol, enabled, min_net_spread_bps, max_order_usd, version, updated_at_ms, payload)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (symbol) DO UPDATE SET
+                        enabled = EXCLUDED.enabled,
+                        min_net_spread_bps = EXCLUDED.min_net_spread_bps,
+                        max_order_usd = EXCLUDED.max_order_usd,
+                        version = EXCLUDED.version,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload
+                     WHERE arb_v7_routing_rules.version = EXCLUDED.version - 1",
+                )
+                .bind(&symbol)
+                .bind(enabled)
+                .bind(min_spread)
+                .bind(max_ord)
+                .bind(target_ver as i64)
+                .bind(updated_at_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                if res.rows_affected() != 1 {
+                    let row = sqlx::query(
+                        "SELECT version, payload::TEXT FROM arb_v7_routing_rules WHERE symbol = $1",
+                    )
+                    .bind(&symbol)
+                    .fetch_optional(&pool)
+                    .await?;
+                    let actual = if let Some(r) = row {
+                        let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
+                        if let Ok(raw) = r.try_get::<String, _>(1) {
+                            cache.write().rules.insert(symbol.clone(), raw);
+                        }
+                        ver
+                    } else {
+                        cache.write().rules.remove(&symbol);
+                        0
+                    };
+                    return Err(OptimisticLockError {
+                        entity: "routing_rule",
+                        id: symbol,
+                        expected: target_ver.saturating_sub(1),
+                        actual,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        })?;
         self.cache
             .write()
             .rules
             .insert(symbol.to_string(), payload_json.to_string());
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertRule {
-            symbol: symbol.to_string(),
-            enabled,
-            updated_at_ms,
-            payload_json: payload_json.to_string(),
-        });
         Ok(())
     }
 
     pub fn delete_rule(&self, symbol: &str) -> Result<bool> {
-        let existed = self.cache.write().rules.remove(symbol).is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteRule {
-            symbol: symbol.to_string(),
-        });
-        Ok(existed)
+        let symbol_owned = symbol.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_rule", move || {
+            let pool = pool_ref.clone();
+            let sym = symbol_owned.clone();
+            async move {
+                let res = sqlx::query("DELETE FROM arb_v7_routing_rules WHERE symbol = $1")
+                    .bind(&sym)
+                    .execute(&pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self.cache.write().rules.remove(symbol).is_some();
+        Ok(deleted || removed_mem)
     }
 
     pub fn load_rules_json(&self) -> Result<Vec<String>> {
@@ -1031,25 +1019,102 @@ impl CloudSqlPool {
         updated_at_ms: i64,
         payload_json: &str,
     ) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let stage = val["stage"].as_str().unwrap_or("shadow_paper").to_string();
+        let enabled = val["enabled"].as_bool().unwrap_or(false);
+        let alloc = json_dec_or_zero(&val, "allocated_capital_usd");
+        let notional = json_dec_or_zero(&val, "order_notional_usd");
+        let target_ver = val["version"].as_u64().unwrap_or(1).max(1);
+
+        let instance_id_owned = instance_id.to_string();
+        let archetype_owned = archetype.to_string();
+        let cache = Arc::clone(&self.cache);
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_instance", move || {
+            let pool = pool_ref.clone();
+            let cache = Arc::clone(&cache);
+            let instance_id = instance_id_owned.clone();
+            let archetype = archetype_owned.clone();
+            let val = val.clone();
+            let stage = stage.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO arb_v7_strategy_instances (instance_id, archetype, stage, enabled, allocated_capital_usd, order_notional_usd, version, updated_at_ms, payload)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (instance_id) DO UPDATE SET
+                        archetype = EXCLUDED.archetype,
+                        stage = EXCLUDED.stage,
+                        enabled = EXCLUDED.enabled,
+                        allocated_capital_usd = EXCLUDED.allocated_capital_usd,
+                        order_notional_usd = EXCLUDED.order_notional_usd,
+                        version = EXCLUDED.version,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload
+                     WHERE arb_v7_strategy_instances.version = EXCLUDED.version - 1",
+                )
+                .bind(&instance_id)
+                .bind(&archetype)
+                .bind(&stage)
+                .bind(enabled)
+                .bind(alloc)
+                .bind(notional)
+                .bind(target_ver as i64)
+                .bind(updated_at_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                if res.rows_affected() != 1 {
+                    let row = sqlx::query(
+                        "SELECT version, payload::TEXT FROM arb_v7_strategy_instances WHERE instance_id = $1",
+                    )
+                    .bind(&instance_id)
+                    .fetch_optional(&pool)
+                    .await?;
+                    let actual = if let Some(r) = row {
+                        let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
+                        if let Ok(raw) = r.try_get::<String, _>(1) {
+                            cache.write().instances.insert(instance_id.clone(), raw);
+                        }
+                        ver
+                    } else {
+                        cache.write().instances.remove(&instance_id);
+                        0
+                    };
+                    return Err(OptimisticLockError {
+                        entity: "strategy_instance",
+                        id: instance_id,
+                        expected: target_ver.saturating_sub(1),
+                        actual,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        })?;
         self.cache
             .write()
             .instances
             .insert(instance_id.to_string(), payload_json.to_string());
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertInstance {
-            instance_id: instance_id.to_string(),
-            archetype: archetype.to_string(),
-            updated_at_ms,
-            payload_json: payload_json.to_string(),
-        });
         Ok(())
     }
 
     pub fn delete_instance(&self, instance_id: &str) -> Result<bool> {
-        let existed = self.cache.write().instances.remove(instance_id).is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteInstance {
-            instance_id: instance_id.to_string(),
-        });
-        Ok(existed)
+        let instance_id_owned = instance_id.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_instance", move || {
+            let pool = pool_ref.clone();
+            let iid = instance_id_owned.clone();
+            async move {
+                let res =
+                    sqlx::query("DELETE FROM arb_v7_strategy_instances WHERE instance_id = $1")
+                        .bind(&iid)
+                        .execute(&pool)
+                        .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self.cache.write().instances.remove(instance_id).is_some();
+        Ok(deleted || removed_mem)
     }
 
     pub fn load_instances_json(&self) -> Result<Vec<String>> {
@@ -1141,12 +1206,31 @@ impl CloudSqlPool {
     }
 
     pub fn insert_config_version(&self, rec: &ConfigVersionRecord) -> Result<()> {
+        let rec_owned = rec.clone();
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("insert_config_version", move || {
+            let pool = pool_ref.clone();
+            let rec = rec_owned.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO arb_v7_config_versions (version, timestamp_ms, actor, note, toml_snapshot)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (version) DO UPDATE SET timestamp_ms = EXCLUDED.timestamp_ms, actor = EXCLUDED.actor, note = EXCLUDED.note, toml_snapshot = EXCLUDED.toml_snapshot",
+                )
+                .bind(rec.version as i64)
+                .bind(rec.timestamp_ms)
+                .bind(&rec.actor)
+                .bind(&rec.note)
+                .bind(&rec.toml_snapshot)
+                .execute(&pool)
+                .await?;
+                Ok(())
+            }
+        })?;
         let mut guard = self.cache.write();
         guard.config_versions.retain(|v| v.version != rec.version);
         guard.config_versions.insert(0, rec.clone());
         guard.config_versions.truncate(100);
-        drop(guard);
-        self.enqueue_governance_mutation(AsyncPgMutation::InsertConfigVersion { rec: rec.clone() });
         Ok(())
     }
 
@@ -1156,15 +1240,110 @@ impl CloudSqlPool {
         updated_at_ms: i64,
         payload_json: &str,
     ) -> Result<()> {
+        let val = parse_json_value(payload_json)?;
+        let state_key_owned = state_key.to_string();
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("upsert_governance_state", move || {
+            let pool = pool_ref.clone();
+            let sk = state_key_owned.clone();
+            let val = val.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO arb_v7_governance_state (state_key, version, updated_at_ms, payload)
+                     VALUES ($1, 1, $2, $3)
+                     ON CONFLICT (state_key) DO UPDATE SET
+                        version = arb_v7_governance_state.version + 1,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload",
+                )
+                .bind(&sk)
+                .bind(updated_at_ms)
+                .bind(&val)
+                .execute(&pool)
+                .await?;
+                Ok(())
+            }
+        })?;
         self.cache
             .write()
             .governance_state
             .insert(state_key.to_string(), payload_json.to_string());
-        self.enqueue_governance_mutation(AsyncPgMutation::UpsertGovernanceState {
-            state_key: state_key.to_string(),
-            updated_at_ms,
-            payload_json: payload_json.to_string(),
-        });
+        Ok(())
+    }
+
+    /// 单一 PostgreSQL 显式事务（`BEGIN ... COMMIT`）原子落盘已归档闭环快照并精准按 `round_trip_id = ANY($1::uuid[])` 裁剪已驱逐闭环及关联明细表（绝不执行全表 `TRUNCATE`）。
+    pub fn archive_and_prune_round_trips(
+        &self,
+        updated_at_ms: i64,
+        archived_snapshot_json: &str,
+        evicted_round_trip_ids: &[uuid::Uuid],
+    ) -> Result<()> {
+        let val = parse_json_value(archived_snapshot_json)?;
+        let evicted_owned: Vec<uuid::Uuid> = evicted_round_trip_ids.to_vec();
+        let pool_ref = self.pool.clone();
+        self.execute_governance_write_through("archive_and_prune_round_trips", move || {
+            let pool = pool_ref.clone();
+            let val = val.clone();
+            let evicted_ids = evicted_owned.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                sqlx::query(
+                    "INSERT INTO arb_v7_governance_state (state_key, version, updated_at_ms, payload)
+                     VALUES ('archived_instance_ledger_summaries', 1, $1, $2)
+                     ON CONFLICT (state_key) DO UPDATE SET
+                        version = arb_v7_governance_state.version + 1,
+                        updated_at_ms = EXCLUDED.updated_at_ms,
+                        payload = EXCLUDED.payload",
+                )
+                .bind(updated_at_ms)
+                .bind(&val)
+                .execute(&mut *tx)
+                .await?;
+                if !evicted_ids.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM arb_v7_round_trip_funding_events WHERE round_trip_id = ANY($1)",
+                    )
+                    .bind(&evicted_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM arb_v7_round_trip_executions WHERE round_trip_id = ANY($1)",
+                    )
+                    .bind(&evicted_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("DELETE FROM arb_v7_round_trips WHERE round_trip_id = ANY($1)")
+                        .bind(&evicted_ids)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            }
+        })?;
+
+        let evicted_set: HashSet<uuid::Uuid> = evicted_round_trip_ids.iter().copied().collect();
+        let mut guard = self.cache.write();
+        guard.governance_state.insert(
+            "archived_instance_ledger_summaries".to_string(),
+            archived_snapshot_json.to_string(),
+        );
+        if !evicted_set.is_empty() {
+            if guard.archived_round_trip_tombstones.len() > 32_768 {
+                guard.archived_round_trip_tombstones.clear();
+            }
+            for id in &evicted_set {
+                guard.archived_round_trip_tombstones.insert(*id);
+                guard.round_trips.remove(id);
+            }
+            guard
+                .round_trip_links
+                .retain(|_, lk| !evicted_set.contains(&lk.round_trip_id));
+            guard
+                .round_trip_funding_events
+                .retain(|_, ev| !evicted_set.contains(&ev.round_trip_id));
+        }
+        guard.enforce_hot_history_bounds();
         Ok(())
     }
 
@@ -1231,16 +1410,27 @@ impl CloudSqlPool {
     }
 
     pub fn delete_kline_trial_ledger(&self, strategy_id: &str) -> Result<bool> {
-        let existed = self
+        let strategy_id_owned = strategy_id.to_string();
+        let pool_ref = self.pool.clone();
+        let deleted = self.execute_governance_write_through("delete_kline_trial_ledger", move || {
+            let pool = pool_ref.clone();
+            let sid = strategy_id_owned.clone();
+            async move {
+                let res =
+                    sqlx::query("DELETE FROM arb_v7_kline_trial_ledgers WHERE strategy_id = $1")
+                        .bind(&sid)
+                        .execute(&pool)
+                        .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        })?;
+        let removed_mem = self
             .cache
             .write()
             .kline_trial_ledgers
             .remove(strategy_id)
             .is_some();
-        self.enqueue_governance_mutation(AsyncPgMutation::DeleteKlineTrialLedger {
-            strategy_id: strategy_id.to_string(),
-        });
-        Ok(existed)
+        Ok(deleted || removed_mem)
     }
 
     pub fn latest_kline_lab_run(

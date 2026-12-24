@@ -43,6 +43,15 @@ pub struct ReconcilerAccountPullPayload {
     pub pull: AccountLedgerPullResult,
     pub settlement: Option<Settlement>,
     pub spot_balances: Option<HashMap<String, Decimal>>,
+    /// 不含未实现浮盈 `uPnL` 的合约已实现钱包现金余额（USD，供控制面与本地已实现账本精确对账）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_wallet_balance_usd: Option<Decimal>,
+    /// 含未实现浮盈 `uPnL` 的合约账户总权益（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_equity_usd: Option<Decimal>,
+    /// 统一保证金/组合保证金账户级持仓初始保证金占用（USD，如 Bybit `totalPositionIM` / OKX `imr`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_initial_margin_usd: Option<Decimal>,
     /// 由 `arb-reconciler` 按周期从交易所签名接口拉取的实时 VIP 档位与四维费率。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_fees: Option<arb_types::DetectedAccountFeeProfile>,

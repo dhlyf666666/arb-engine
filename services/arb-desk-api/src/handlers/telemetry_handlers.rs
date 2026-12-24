@@ -214,7 +214,13 @@ pub(super) async fn desk_ws_handler(
     .into_response()
 }
 
-/// 处理观测端 WebSocket 上行视图切换订阅指令或客户端关闭事件；返回 `false` 时结束当前连接。
+/// 带 5 秒硬超时保护的观测端前端 WebSocket 发送辅助函数，防止慢消费者阻塞协程或堆积发送缓冲。
+async fn send_desk_ws_with_timeout(socket: &mut WebSocket, msg: Message) -> bool {
+    let dur = std::time::Duration::from_secs(crate::ws_scope::DESK_BROWSER_WS_SEND_TIMEOUT_SECS);
+    matches!(tokio::time::timeout(dur, socket.send(msg)).await, Ok(Ok(())))
+}
+
+/// 处理观测端 WebSocket 上行视图切换订阅指令、Ping 保活或客户端关闭事件；返回 `false` 时结束当前连接。
 async fn handle_desk_ws_incoming(
     incoming: Option<Result<Message, axum::Error>>,
     socket: &mut WebSocket,
@@ -228,10 +234,15 @@ async fn handle_desk_ws_incoming(
             };
             cursor.switch_view(next_view);
             let latest = state.rcu_broadcaster.latest_cached_json();
-            if let Some(payload) = cursor.build_immediate_frame(&latest) {
-                return socket.send(Message::Text(payload)).await.is_ok();
+            if let Some(payload) =
+                cursor.build_immediate_frame_cached(&latest, &state.scoped_frame_cache)
+            {
+                return send_desk_ws_with_timeout(socket, Message::Text(payload.to_string())).await;
             }
             true
+        }
+        Some(Ok(Message::Ping(payload))) => {
+            send_desk_ws_with_timeout(socket, Message::Pong(payload)).await
         }
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
         _ => true,
@@ -269,20 +280,32 @@ async fn stream_desk_ws(
     let mut rev_rx = state.subscribe_revocations();
     let mut cursor = crate::ws_scope::WsScopedCursor::new(initial_view);
     let first = state.rcu_broadcaster.latest_cached_json();
-    if let Some(payload) = cursor.build_immediate_frame(&first) {
-        if socket.send(Message::Text(payload)).await.is_err() {
-            return;
-        }
+    let initial_payload = cursor
+        .build_immediate_frame_cached(&first, &state.scoped_frame_cache)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            let now_ms = Utc::now().timestamp_millis();
+            let (epoch, seq, gen_ms) = state.current_watermark(now_ms);
+            cursor.build_heartbeat_frame(&epoch, seq, gen_ms)
+        });
+    if !send_desk_ws_with_timeout(&mut socket, Message::Text(initial_payload)).await {
+        return;
     }
+
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(
+        crate::ws_scope::DESK_BROWSER_WS_HEARTBEAT_INTERVAL_SECS,
+    ));
+    heartbeat.tick().await;
+
     loop {
         if state.is_user_disabled(&username) {
-            let _ = socket.send(Message::Close(None)).await;
+            let _ = send_desk_ws_with_timeout(&mut socket, Message::Close(None)).await;
             break;
         }
         tokio::select! {
             rev = rev_rx.recv() => {
                 if is_desk_ws_revoked(rev, &session_id, &username, &state) {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_desk_ws_with_timeout(&mut socket, Message::Close(None)).await;
                     break;
                 }
             }
@@ -293,14 +316,26 @@ async fn stream_desk_ws(
             }
             changed = sub.rx.changed() => {
                 if changed.is_err() || state.is_user_disabled(&username) {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_desk_ws_with_timeout(&mut socket, Message::Close(None)).await;
                     break;
                 }
                 let frame = Arc::clone(&sub.rx.borrow_and_update());
-                if let Some(payload) = cursor.build_periodic_frame(&frame) {
-                    if socket.send(Message::Text(payload)).await.is_err() {
+                if let Some(payload) =
+                    cursor.build_periodic_frame_cached(&frame, &state.scoped_frame_cache)
+                {
+                    if !send_desk_ws_with_timeout(&mut socket, Message::Text(payload.to_string()))
+                        .await
+                    {
                         break;
                     }
+                }
+            }
+            _ = heartbeat.tick() => {
+                let now_ms = Utc::now().timestamp_millis();
+                let (epoch, seq, _) = state.current_watermark(now_ms);
+                let hb_payload = cursor.build_heartbeat_frame(&epoch, seq, now_ms);
+                if !send_desk_ws_with_timeout(&mut socket, Message::Text(hb_payload)).await {
+                    break;
                 }
             }
         }

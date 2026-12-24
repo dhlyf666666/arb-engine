@@ -180,20 +180,92 @@ async fn pull_binance_futures_slice(
     active_raw_syms.truncate(MAX_BINANCE_ACTIVE_PERP_SYMBOLS);
 
     let mut trades = Vec::new();
+    let day_cutoff_ms = Utc::now().timestamp_millis().saturating_sub(86_400_000);
     for raw_sym in &active_raw_syms {
-        let qs = format!("symbol={}&limit=30", raw_sym);
-        let (all_ord, usr_trd) = tokio::join!(
-            binance_get_json(client, perp_base, "/fapi/v1/allOrders", &qs, &q.wallet),
-            binance_get_json(client, perp_base, "/fapi/v1/userTrades", &qs, &q.wallet),
-        );
-        if let Ok(ord_json) = all_ord {
-            orders.extend(parse_binance_orders(q.account_id, InstrumentType::Perp, &ord_json));
+        let ord_qs = format!("symbol={}&limit=60", raw_sym);
+        if let Ok(ord_json) =
+            binance_get_json(client, perp_base, "/fapi/v1/allOrders", &ord_qs, &q.wallet).await
+        {
+            orders.extend(parse_binance_orders(
+                q.account_id,
+                InstrumentType::Perp,
+                &ord_json,
+            ));
         }
-        if let Ok(trd_json) = usr_trd {
-            trades.extend(parse_binance_trades(q.account_id, InstrumentType::Perp, &trd_json));
-        }
+        paginate_binance_symbol_trades(
+            client,
+            perp_base,
+            "/fapi/v1/userTrades",
+            raw_sym,
+            InstrumentType::Perp,
+            day_cutoff_ms,
+            q,
+            &mut trades,
+        )
+        .await;
     }
     Ok((positions, orders, trades))
+}
+
+/// 按币对分页拉取单日高频成交明细（每次最多 500 笔，满页且最早时间仍晚于 `cutoff_ms` 时通过 `fromId` 向前翻页，彻底消除单日 >150 笔截断）。
+#[allow(clippy::too_many_arguments)]
+async fn paginate_binance_symbol_trades(
+    client: &Client,
+    base_url: &str,
+    trades_path: &str,
+    raw_sym: &str,
+    instrument: InstrumentType,
+    cutoff_ms: i64,
+    q: &ExchangeLedgerQuery<'_>,
+    out: &mut Vec<ExchangeSyncedTrade>,
+) {
+    const PAGE_LIMIT: usize = 500;
+    const MAX_PAGES: usize = 8;
+    let mut next_from_id: Option<i64> = None;
+    let mut seen_uids: HashSet<String> = HashSet::new();
+
+    for _ in 0..MAX_PAGES {
+        let qs = match next_from_id {
+            Some(fid) => format!("symbol={}&fromId={}&limit={}", raw_sym, fid, PAGE_LIMIT),
+            None => format!("symbol={}&limit={}", raw_sym, PAGE_LIMIT),
+        };
+        let Ok(trd_json) = binance_get_json(client, base_url, trades_path, &qs, &q.wallet).await
+        else {
+            break;
+        };
+        let Some(raw_arr) = trd_json.as_array() else {
+            break;
+        };
+        if raw_arr.is_empty() {
+            break;
+        }
+        let batch_len = raw_arr.len();
+        let min_id = raw_arr
+            .iter()
+            .map(|r| parse_json_i64(r.get("id")))
+            .filter(|&id| id > 0)
+            .min()
+            .unwrap_or(0);
+        let min_ts = raw_arr
+            .iter()
+            .map(|r| parse_json_i64(r.get("time")))
+            .filter(|&t| t > 0)
+            .min()
+            .unwrap_or(0);
+        for tr in parse_binance_trades(q.account_id, instrument, &trd_json) {
+            if seen_uids.insert(tr.uid.clone()) {
+                out.push(tr);
+            }
+        }
+        if batch_len < PAGE_LIMIT || min_ts <= cutoff_ms || min_id <= 1 {
+            break;
+        }
+        let prev_from = (min_id - PAGE_LIMIT as i64).max(0);
+        if Some(prev_from) == next_from_id {
+            break;
+        }
+        next_from_id = Some(prev_from);
+    }
 }
 
 async fn pull_binance_spot_slice(
@@ -210,6 +282,12 @@ async fn pull_binance_spot_slice(
             spot_raw_syms.push(raw);
         }
     }
+    for hint in q.hint_symbols {
+        let raw = to_exchange_symbol(ExchangeId::Binance, hint, InstrumentType::Spot);
+        if !raw.is_empty() && !spot_raw_syms.contains(&raw) {
+            spot_raw_syms.push(raw);
+        }
+    }
     for asset in q.spot_assets {
         let up = asset.trim().to_uppercase();
         if matches!(up.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "BNB") || up.is_empty() {
@@ -223,26 +301,29 @@ async fn pull_binance_spot_slice(
     spot_raw_syms.truncate(MAX_BINANCE_ACTIVE_SPOT_SYMBOLS);
 
     let mut trades = Vec::new();
+    let day_cutoff_ms = Utc::now().timestamp_millis().saturating_sub(86_400_000);
     for raw_sym in &spot_raw_syms {
-        let qs = format!("symbol={}&limit=20", raw_sym);
-        let (all_ord, usr_trd) = tokio::join!(
-            binance_get_json(client, spot_base, "/api/v3/allOrders", &qs, &q.wallet),
-            binance_get_json(client, spot_base, "/api/v3/myTrades", &qs, &q.wallet),
-        );
-        if let Ok(ord_json) = all_ord {
+        let ord_qs = format!("symbol={}&limit=50", raw_sym);
+        if let Ok(ord_json) =
+            binance_get_json(client, spot_base, "/api/v3/allOrders", &ord_qs, &q.wallet).await
+        {
             orders.extend(parse_binance_orders(
                 q.account_id,
                 InstrumentType::Spot,
                 &ord_json,
             ));
         }
-        if let Ok(trd_json) = usr_trd {
-            trades.extend(parse_binance_trades(
-                q.account_id,
-                InstrumentType::Spot,
-                &trd_json,
-            ));
-        }
+        paginate_binance_symbol_trades(
+            client,
+            spot_base,
+            "/api/v3/myTrades",
+            raw_sym,
+            InstrumentType::Spot,
+            day_cutoff_ms,
+            q,
+            &mut trades,
+        )
+        .await;
     }
     Ok((orders, trades))
 }
@@ -288,7 +369,12 @@ pub fn parse_binance_futures_positions(
         } else {
             Decimal::ZERO
         };
-        let updated_ms = parse_json_i64(item.get("updateTime")).max(Utc::now().timestamp_millis());
+        let raw_upd = normalize_venue_timestamp_ms(parse_json_i64(item.get("updateTime")));
+        let updated_ms = if raw_upd > 0 {
+            raw_upd
+        } else {
+            Utc::now().timestamp_millis()
+        };
         out.push(ExchangeSyncedPosition {
             uid: format!("{}:binance:{}:{}", account_id, symbol, direction),
             account_id: account_id.to_string(),
@@ -353,9 +439,9 @@ pub fn parse_binance_orders(
             let px = parse_json_decimal(item.get("price"));
             let orig_qty = parse_json_decimal(item.get("origQty"));
             let exec_qty = parse_json_decimal(item.get("executedQty"));
-            let cum_quote = parse_json_decimal(
-                item.get("cumQuote")
-                    .or_else(|| item.get("cummulativeQuoteQty")),
+            let cum_quote = arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["cumQuote", "cummulativeQuoteQty"],
             );
             let avg_raw = parse_json_decimal(item.get("avgPrice"));
             let avg_px = if avg_raw > Decimal::ZERO {
@@ -452,11 +538,24 @@ pub fn parse_binance_trades(
             } else {
                 px * qty
             };
+            let symbol = normalize_exchange_symbol(raw_sym, "USDT");
+            let ts_ms = normalize_venue_timestamp_ms(parse_json_i64(item.get("time")));
+            if ts_ms <= 0 {
+                return None;
+            }
+            let fee_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                item.get("commissionAsset").and_then(Value::as_str),
+                ExchangeId::Binance,
+                instrument,
+                side,
+                &symbol,
+            )
+            .unwrap_or_default();
             Some(ExchangeSyncedTrade {
                 uid: format!("binance:{}:{}", instrument.as_str(), tid),
                 account_id: account_id.to_string(),
                 exchange: ExchangeId::Binance,
-                symbol: normalize_exchange_symbol(raw_sym, "USDT"),
+                symbol,
                 instrument,
                 trade_id: tid,
                 order_id: parse_json_id_str(item.get("orderId")),
@@ -466,13 +565,9 @@ pub fn parse_binance_trades(
                 qty,
                 quote_qty_usd: quote_usd.round_dp(4),
                 fee: parse_json_decimal(item.get("commission")).round_dp(6),
-                fee_asset: item
-                    .get("commissionAsset")
-                    .and_then(Value::as_str)
-                    .unwrap_or("USDT")
-                    .to_uppercase(),
+                fee_asset,
                 realized_pnl_usd: parse_json_decimal(item.get("realizedPnl")).round_dp(4),
-                timestamp_ms: parse_json_i64(item.get("time")),
+                timestamp_ms: ts_ms,
             })
         })
         .collect()
@@ -516,12 +611,11 @@ pub(crate) async fn pull_okx_account_ledger(
     Vec<ExchangeSyncedOrder>,
     Vec<ExchangeSyncedTrade>,
 )> {
-    let (pos_res, pend_res, hist_swap, hist_spot, fills_res) = tokio::join!(
+    let (pos_res, pend_res, hist_swap, hist_spot) = tokio::join!(
         okx_get_json(client, "/api/v5/account/positions", &q.wallet),
         okx_get_json(client, "/api/v5/trade/orders-pending", &q.wallet),
-        okx_get_json(client, "/api/v5/trade/orders-history?instType=SWAP&limit=40", &q.wallet),
-        okx_get_json(client, "/api/v5/trade/orders-history?instType=SPOT&limit=30", &q.wallet),
-        okx_get_json(client, "/api/v5/trade/fills?limit=60", &q.wallet),
+        okx_get_json(client, "/api/v5/trade/orders-history?instType=SWAP&limit=60", &q.wallet),
+        okx_get_json(client, "/api/v5/trade/orders-history?instType=SPOT&limit=60", &q.wallet),
     );
     let positions = parse_okx_positions_checked(q.account_id, &pos_res?)?;
     let pend_json = pend_res?;
@@ -534,10 +628,42 @@ pub(crate) async fn pull_okx_account_ledger(
             order_map.insert(o.uid.clone(), o);
         }
     }
-    let trades = match fills_res {
-        Ok(v) => parse_okx_fills_checked(q.account_id, &v)?,
-        Err(_) => Vec::new(),
-    };
+    // 分页拉取近 24 小时完整 OKX 现货与永续成交（每页 100 笔，通过 `after=billId` 游标续拉，解除单页截断）
+    let mut trades = Vec::new();
+    let mut seen_uids = HashSet::new();
+    let day_cutoff_ms = Utc::now().timestamp_millis().saturating_sub(86_400_000);
+    let mut after_bill: Option<String> = None;
+    for _ in 0..10 {
+        let path = match after_bill.as_deref() {
+            Some(cursor) => format!("/api/v5/trade/fills?limit=100&after={}", cursor),
+            None => "/api/v5/trade/fills?limit=100".to_string(),
+        };
+        let Ok(v) = okx_get_json(client, &path, &q.wallet).await else {
+            break;
+        };
+        let raw_items = v.get("data").and_then(Value::as_array);
+        let batch_len = raw_items.map_or(0, Vec::len);
+        let last_bill_id = raw_items
+            .and_then(|arr| arr.last())
+            .map(|row| parse_json_id_str(row.get("billId")))
+            .filter(|s| !s.is_empty());
+        let min_ts = raw_items
+            .into_iter()
+            .flatten()
+            .map(|row| parse_json_i64(row.get("ts")))
+            .filter(|&t| t > 0)
+            .min()
+            .unwrap_or(0);
+        for tr in parse_okx_fills_checked(q.account_id, &v)? {
+            if seen_uids.insert(tr.uid.clone()) {
+                trades.push(tr);
+            }
+        }
+        if batch_len < 100 || min_ts <= day_cutoff_ms || last_bill_id.is_none() || last_bill_id == after_bill {
+            break;
+        }
+        after_bill = last_bill_id;
+    }
     Ok((positions, order_map.into_values().collect(), trades))
 }
 
@@ -611,9 +737,19 @@ fn parse_okx_positions_inner(
                 .and_then(Value::as_str)
                 .unwrap_or("cross")
                 .to_lowercase(),
-            margin_used_usd: parse_json_decimal(item.get("margin").or_else(|| item.get("imr")))
-                .round_dp(4),
-            updated_at_ms: parse_json_i64(item.get("uTime")).max(Utc::now().timestamp_millis()),
+            margin_used_usd: arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["imr", "margin"],
+            )
+            .round_dp(4),
+            updated_at_ms: {
+                let raw_u = normalize_venue_timestamp_ms(parse_json_i64(item.get("uTime")));
+                if raw_u > 0 {
+                    raw_u
+                } else {
+                    Utc::now().timestamp_millis()
+                }
+            },
         });
     }
     Ok(out)
@@ -777,6 +913,18 @@ fn parse_okx_fills_inner(
         let px = parse_json_decimal(item.get("fillPx"));
         let qty = (parse_json_decimal(item.get("fillSz")) * ct_val).normalize();
         let raw_fee = parse_json_decimal(item.get("fee"));
+        let fee_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+            item.get("feeCcy").and_then(Value::as_str),
+            ExchangeId::Okx,
+            instrument,
+            side,
+            &symbol,
+        )
+        .unwrap_or_default();
+        let ts_ms = normalize_venue_timestamp_ms(parse_json_i64(item.get("ts")));
+        if ts_ms <= 0 {
+            continue;
+        }
         out.push(ExchangeSyncedTrade {
             uid: format!("okx:{}:{}", instrument.as_str(), tid),
             account_id: account_id.to_string(),
@@ -791,14 +939,14 @@ fn parse_okx_fills_inner(
             qty,
             quote_qty_usd: (px * qty).round_dp(4),
             fee: (-raw_fee).round_dp(6),
-            fee_asset: item
-                .get("feeCcy")
-                .and_then(Value::as_str)
-                .unwrap_or("USDT")
-                .to_uppercase(),
-            realized_pnl_usd: parse_json_decimal(item.get("fillPnl").or_else(|| item.get("pnl")))
-                .round_dp(4),
-            timestamp_ms: parse_json_i64(item.get("ts")),
+            fee_asset,
+            realized_pnl_usd: arb_venues::execution::venues::first_present_json_decimal(
+                item,
+                &["fillPnl", "pnl"],
+            )
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4),
+            timestamp_ms: ts_ms,
         });
     }
     Ok(out)
@@ -859,13 +1007,12 @@ pub(crate) async fn pull_bybit_account_ledger(
     } else {
         "https://api.bybit.com"
     };
-    let (pos_res, open_lin, hist_lin, hist_spot, exec_lin, exec_spot) = tokio::join!(
+    let (pos_res, open_lin, open_spot, hist_lin, hist_spot) = tokio::join!(
         bybit_get_json(client, base, "/v5/position/list", "category=linear&settleCoin=USDT", &q.wallet),
         bybit_get_json(client, base, "/v5/order/realtime", "category=linear&settleCoin=USDT", &q.wallet),
-        bybit_get_json(client, base, "/v5/order/history", "category=linear&limit=40", &q.wallet),
-        bybit_get_json(client, base, "/v5/order/history", "category=spot&limit=30", &q.wallet),
-        bybit_get_json(client, base, "/v5/execution/list", "category=linear&limit=50", &q.wallet),
-        bybit_get_json(client, base, "/v5/execution/list", "category=spot&limit=30", &q.wallet),
+        bybit_get_json(client, base, "/v5/order/realtime", "category=spot", &q.wallet),
+        bybit_get_json(client, base, "/v5/order/history", "category=linear&limit=50", &q.wallet),
+        bybit_get_json(client, base, "/v5/order/history", "category=spot&limit=50", &q.wallet),
     );
     let positions = parse_bybit_positions(q.account_id, &pos_res?);
     let open_lin_json = open_lin?;
@@ -873,6 +1020,7 @@ pub(crate) async fn pull_bybit_account_ledger(
     for (inst, res) in [
         (InstrumentType::Perp, hist_lin.ok()),
         (InstrumentType::Spot, hist_spot.ok()),
+        (InstrumentType::Spot, open_spot.ok()),
         (InstrumentType::Perp, Some(open_lin_json)),
     ] {
         if let Some(v) = res {
@@ -882,11 +1030,48 @@ pub(crate) async fn pull_bybit_account_ledger(
         }
     }
     let mut trades = Vec::new();
-    if let Ok(v) = exec_lin {
-        trades.extend(parse_bybit_executions(q.account_id, InstrumentType::Perp, &v));
-    }
-    if let Ok(v) = exec_spot {
-        trades.extend(parse_bybit_executions(q.account_id, InstrumentType::Spot, &v));
+    let day_cutoff_ms = Utc::now().timestamp_millis().saturating_sub(86_400_000);
+    for (cat_name, inst) in [("linear", InstrumentType::Perp), ("spot", InstrumentType::Spot)] {
+        let mut cursor: Option<String> = None;
+        let mut seen_uids = HashSet::new();
+        for _ in 0..10 {
+            let qs = match cursor.as_deref() {
+                Some(c) => format!("category={}&limit=100&cursor={}", cat_name, c),
+                None => format!("category={}&limit=100", cat_name),
+            };
+            let Ok(v) = bybit_get_json(client, base, "/v5/execution/list", &qs, &q.wallet).await
+            else {
+                break;
+            };
+            let list_opt = v
+                .get("result")
+                .and_then(|r| r.get("list"))
+                .and_then(Value::as_array);
+            let batch_len = list_opt.map_or(0, Vec::len);
+            let min_ts = list_opt
+                .into_iter()
+                .flatten()
+                .map(|row| parse_json_i64(row.get("execTime")))
+                .filter(|&t| t > 0)
+                .min()
+                .unwrap_or(0);
+            for tr in parse_bybit_executions(q.account_id, inst, &v) {
+                if seen_uids.insert(tr.uid.clone()) {
+                    trades.push(tr);
+                }
+            }
+            let next_cur = v
+                .get("result")
+                .and_then(|r| r.get("nextPageCursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && Some(*s) != cursor.as_deref())
+                .map(String::from);
+            if batch_len < 100 || min_ts <= day_cutoff_ms || next_cur.is_none() {
+                break;
+            }
+            cursor = next_cur;
+        }
     }
     Ok((positions, order_map.into_values().collect(), trades))
 }
@@ -935,9 +1120,19 @@ pub fn parse_bybit_positions(account_id: &str, resp: &Value) -> Vec<ExchangeSync
             cumulative_funding_usd: Decimal::ZERO,
             leverage: parse_json_decimal(item.get("leverage")).max(Decimal::ONE),
             margin_mode: if trade_mode == 1 { "isolated" } else { "cross" }.to_string(),
-            margin_used_usd: parse_json_decimal(item.get("positionIM")).round_dp(4),
-            updated_at_ms: parse_json_i64(item.get("updatedTime"))
-                .max(Utc::now().timestamp_millis()),
+            margin_used_usd: arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["positionIM", "positionIMByMp"],
+            )
+            .round_dp(4),
+            updated_at_ms: {
+                let raw_u = normalize_venue_timestamp_ms(parse_json_i64(item.get("updatedTime")));
+                if raw_u > 0 {
+                    raw_u
+                } else {
+                    Utc::now().timestamp_millis()
+                }
+            },
         });
     }
     out
@@ -1072,11 +1267,25 @@ pub fn parse_bybit_executions(
             let px = parse_json_decimal(item.get("execPrice"));
             let qty = parse_json_decimal(item.get("execQty"));
             let val = parse_json_decimal(item.get("execValue"));
+            let symbol = normalize_exchange_symbol(raw_sym, "USDT");
+            // 严禁在 `feeCurrency` 为空时无脑回退 `"USDT"`（避免现货买单扣 `0.001 BTC` 被当成 `$0.001` 造成 95,000 倍漏记）！
+            let fee_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                item.get("feeCurrency").and_then(Value::as_str),
+                ExchangeId::Bybit,
+                instrument,
+                side,
+                &symbol,
+            )
+            .unwrap_or_default();
+            let ts_ms = normalize_venue_timestamp_ms(parse_json_i64(item.get("execTime")));
+            if ts_ms <= 0 {
+                return None;
+            }
             Some(ExchangeSyncedTrade {
                 uid: format!("bybit:{}:{}", instrument.as_str(), tid),
                 account_id: account_id.to_string(),
                 exchange: ExchangeId::Bybit,
-                symbol: normalize_exchange_symbol(raw_sym, "USDT"),
+                symbol,
                 instrument,
                 trade_id: tid,
                 order_id: parse_json_id_str(item.get("orderId")),
@@ -1085,15 +1294,10 @@ pub fn parse_bybit_executions(
                 price: px,
                 qty,
                 quote_qty_usd: (if val > Decimal::ZERO { val } else { px * qty }).round_dp(4),
-                fee: parse_json_decimal(item.get("execFee")).round_dp(6),
-                fee_asset: item
-                    .get("feeCurrency")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("USDT")
-                    .to_uppercase(),
+                fee: parse_json_decimal(item.get("execFee")).round_dp(8),
+                fee_asset,
                 realized_pnl_usd: parse_json_decimal(item.get("closedPnl")).round_dp(4),
-                timestamp_ms: parse_json_i64(item.get("execTime")),
+                timestamp_ms: ts_ms,
             })
         })
         .collect()
@@ -1101,7 +1305,7 @@ pub fn parse_bybit_executions(
 
 // ======================= 5. AstralX 与 Hotcoin 实盘仓位、挂单与成交权威对账同步（Fail-Closed） =======================
 
-async fn astralx_get_json(
+pub(crate) async fn astralx_get_json(
     client: &Client,
     base_url: &str,
     path: &str,
@@ -1158,12 +1362,17 @@ pub fn parse_astralx_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
     };
     let mut out = Vec::new();
     for item in items {
-        let raw_contracts = parse_json_decimal(
-            item.get("position")
-                .or_else(|| item.get("positionAmt"))
-                .or_else(|| item.get("available"))
-                .or_else(|| item.get("total")),
-        );
+        let raw_contracts = arb_venues::execution::venues::first_present_json_decimal(
+            item,
+            &["position", "positionAmt", "available", "total"],
+        )
+        .filter(|d| !d.is_zero())
+        .unwrap_or_else(|| {
+            arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["position", "positionAmt", "available", "total"],
+            )
+        });
         if raw_contracts.abs() <= dec!(0.0000001) {
             continue;
         }
@@ -1192,17 +1401,25 @@ pub fn parse_astralx_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             "LONG"
         }
         .to_string();
-        let entry_px = parse_json_decimal(item.get("avgPrice").or_else(|| item.get("entryPrice")));
-        let mark_px = parse_json_decimal(item.get("markPrice").or_else(|| item.get("indexPrice")));
+        let entry_px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["avgPrice", "entryPrice"],
+        );
+        let mark_px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["markPrice", "indexPrice"],
+        );
         let ref_px = if mark_px > Decimal::ZERO { mark_px } else { entry_px };
         let notional = (qty * ref_px).round_dp(4);
-        let liq_raw = parse_json_decimal(
-            item.get("flp")
-                .or_else(|| item.get("liquidationPrice"))
-                .or_else(|| item.get("liqPrice")),
+        let liq_raw = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["flp", "liquidationPrice", "liqPrice"],
         );
         let lev = parse_json_decimal(item.get("leverage")).max(Decimal::ONE);
-        let margin = parse_json_decimal(item.get("margin").or_else(|| item.get("positionMargin")));
+        let margin = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["margin", "positionMargin"],
+        );
         out.push(ExchangeSyncedPosition {
             uid: format!("{}:astralx:{}:{}", account_id, symbol, direction),
             account_id: account_id.to_string(),
@@ -1215,9 +1432,11 @@ pub fn parse_astralx_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             entry_price: entry_px,
             mark_price: ref_px,
             liquidation_price: (liq_raw > Decimal::ZERO).then_some(liq_raw),
-            unrealized_pnl_usd: parse_json_decimal(
-                item.get("unrealizedPnl").or_else(|| item.get("profit")),
+            unrealized_pnl_usd: arb_venues::execution::venues::first_present_json_decimal(
+                item,
+                &["unrealizedPnl", "profit"],
             )
+            .unwrap_or(Decimal::ZERO)
             .round_dp(4),
             cumulative_funding_usd: Decimal::ZERO,
             leverage: lev,
@@ -1227,7 +1446,14 @@ pub fn parse_astralx_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             } else {
                 (notional / lev).round_dp(4)
             },
-            updated_at_ms: parse_json_i64(item.get("updatedTime")).max(Utc::now().timestamp_millis()),
+            updated_at_ms: {
+                let raw_u = normalize_venue_timestamp_ms(parse_json_i64(item.get("updatedTime")));
+                if raw_u > 0 {
+                    raw_u
+                } else {
+                    Utc::now().timestamp_millis()
+                }
+            },
         });
     }
     out
@@ -1283,13 +1509,19 @@ pub(crate) async fn pull_astralx_account_ledger(
 
     let mut trades = Vec::new();
     let mut active_syms: Vec<String> = Vec::new();
-    for p in &positions {
-        push_unique_upper_symbol(&mut active_syms, &p.symbol);
-    }
     for h in q.hint_symbols {
         push_unique_upper_symbol(&mut active_syms, h);
     }
-    active_syms.truncate(4);
+    for p in &positions {
+        push_unique_upper_symbol(&mut active_syms, &p.symbol);
+    }
+    for asset in q.spot_assets {
+        let up = asset.trim().to_uppercase();
+        if !up.is_empty() && !matches!(up.as_str(), "USDT" | "USDC" | "FDUSD" | "USD") {
+            push_unique_upper_symbol(&mut active_syms, &format!("{}/USDT", up));
+        }
+    }
+    active_syms.truncate(16);
     for sym in &active_syms {
         let spot_sym = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Spot);
         let perp_sym = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Perp);
@@ -1330,7 +1562,7 @@ pub(crate) async fn pull_astralx_account_ledger(
     Ok((positions, orders, trades))
 }
 
-async fn hotcoin_get_json(
+pub(crate) async fn hotcoin_get_json(
     client: &Client,
     base_url: &str,
     host: &str,
@@ -1391,12 +1623,20 @@ pub fn parse_hotcoin_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
     };
     let mut out = Vec::new();
     for item in items {
-        let qty = parse_json_decimal(
-            item.get("amount")
-                .or_else(|| item.get("total"))
-                .or_else(|| item.get("positionAmt")),
-        )
-        .abs();
+        let pos_qty = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["amount", "total", "positionAmt"],
+        );
+        let qty = if pos_qty > Decimal::ZERO {
+            pos_qty
+        } else {
+            arb_venues::execution::venues::first_present_json_decimal(
+                item,
+                &["amount", "total", "positionAmt"],
+            )
+            .unwrap_or(Decimal::ZERO)
+            .abs()
+        };
         if qty <= dec!(0.0000001) {
             continue;
         }
@@ -1421,20 +1661,25 @@ pub fn parse_hotcoin_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             "LONG"
         }
         .to_string();
-        let entry_px = parse_json_decimal(
-            item.get("avgPrice")
-                .or_else(|| item.get("openPrice"))
-                .or_else(|| item.get("entryPrice")),
+        let entry_px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["avgPrice", "openPrice", "entryPrice"],
         );
-        let mark_px = parse_json_decimal(item.get("markPrice").or_else(|| item.get("lastPrice")));
+        let mark_px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["markPrice", "lastPrice"],
+        );
         let ref_px = if mark_px > Decimal::ZERO { mark_px } else { entry_px };
         let notional = (qty * ref_px).round_dp(4);
-        let liq_raw = parse_json_decimal(
-            item.get("liquidatePrice")
-                .or_else(|| item.get("liquidationPrice")),
+        let liq_raw = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["liquidatePrice", "liquidationPrice"],
         );
         let lev = parse_json_decimal(item.get("leverage")).max(Decimal::ONE);
-        let margin = parse_json_decimal(item.get("margin").or_else(|| item.get("holdMargin")));
+        let margin = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["margin", "holdMargin"],
+        );
         out.push(ExchangeSyncedPosition {
             uid: format!("{}:hotcoin:{}:{}", account_id, symbol, direction),
             account_id: account_id.to_string(),
@@ -1447,9 +1692,11 @@ pub fn parse_hotcoin_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             entry_price: entry_px,
             mark_price: ref_px,
             liquidation_price: (liq_raw > Decimal::ZERO).then_some(liq_raw),
-            unrealized_pnl_usd: parse_json_decimal(
-                item.get("unrealizedPnl").or_else(|| item.get("profit")),
+            unrealized_pnl_usd: arb_venues::execution::venues::first_present_json_decimal(
+                item,
+                &["unrealizedPnl", "profit"],
             )
+            .unwrap_or(Decimal::ZERO)
             .round_dp(4),
             cumulative_funding_usd: Decimal::ZERO,
             leverage: lev,
@@ -1459,7 +1706,14 @@ pub fn parse_hotcoin_perp_positions(account_id: &str, resp: &Value) -> Vec<Excha
             } else {
                 (notional / lev).round_dp(4)
             },
-            updated_at_ms: parse_json_i64(item.get("mtime")).max(Utc::now().timestamp_millis()),
+            updated_at_ms: {
+                let raw_m = normalize_venue_timestamp_ms(parse_json_i64(item.get("mtime")));
+                if raw_m > 0 {
+                    raw_m
+                } else {
+                    Utc::now().timestamp_millis()
+                }
+            },
         });
     }
     out
@@ -1475,6 +1729,8 @@ fn parse_hotcoin_orders_array(
         .get("data")
         .and_then(|d| {
             d.get("entrutsCur")
+                .or_else(|| d.get("entrutsHis"))
+                .or_else(|| d.get("orders"))
                 .or_else(|| d.get("list"))
                 .or(Some(d))
         })
@@ -1507,22 +1763,56 @@ fn parse_hotcoin_orders_array(
             Side::Buy
         };
         let px = parse_json_decimal(item.get("price"));
-        let avg_px = parse_json_decimal(item.get("avgPrice").or_else(|| item.get("filledPrice")));
-        let orig_qty = parse_json_decimal(item.get("amount").or_else(|| item.get("count")));
-        let exec_qty = if let Some(v) = item.get("filledAmount").or_else(|| item.get("dealAmount")) {
-            parse_json_decimal(Some(v))
-        } else if let Some(lc) = item.get("leftCount") {
-            (orig_qty - parse_json_decimal(Some(lc))).max(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-        let status = if exec_qty > Decimal::ZERO && exec_qty < orig_qty {
+        let avg_px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["avgPrice", "filledPrice", "dealPrice"],
+        );
+        let orig_qty = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["amount", "count", "tradeAmount", "origQty"],
+        );
+        let parsed_st = arb_venues::execution::venues::parse_hotcoin_order_status(item, instrument);
+        let exec_qty =
+            arb_venues::execution::venues::extract_order_filled_qty_with_remaining_fallback(
+                item,
+                &[
+                    "filledAmount",
+                    "dealAmount",
+                    "executedQty",
+                    "executeQty",
+                    "filled_qty",
+                    "cumExecQty",
+                ],
+                &["amount", "count", "tradeAmount", "origQty"],
+                &["leftCount", "remainAmount", "leavesQty"],
+                parsed_st.is_explicit_filled,
+                parsed_st.is_non_fill_terminal_or_canceling,
+            );
+        let status = if parsed_st.is_explicit_filled
+            || (orig_qty > Decimal::ZERO && exec_qty >= orig_qty)
+        {
+            "FILLED"
+        } else if parsed_st.canonical_status == "REJECTED" {
+            "REJECTED"
+        } else if parsed_st.is_terminal && parsed_st.is_non_fill_terminal_or_canceling {
+            "CANCELED"
+        } else if exec_qty > Decimal::ZERO && (orig_qty <= Decimal::ZERO || exec_qty < orig_qty) {
             "PARTIALLY_FILLED"
         } else {
             "OPEN"
         };
-        let c_ms = parse_json_i64(item.get("createdAt").or_else(|| item.get("ctime")))
-            .max(Utc::now().timestamp_millis());
+        let raw_c = normalize_venue_timestamp_ms(
+            parse_json_i64(item.get("createdAt").or_else(|| item.get("ctime"))),
+        );
+        let c_ms = if raw_c > 0 {
+            raw_c
+        } else {
+            Utc::now().timestamp_millis()
+        };
+        let raw_u = normalize_venue_timestamp_ms(
+            parse_json_i64(item.get("mtime").or_else(|| item.get("updatedTime"))),
+        );
+        let u_ms = if raw_u > 0 { raw_u.max(c_ms) } else { c_ms };
         let ref_px = if avg_px > Decimal::ZERO { avg_px } else { px };
         out.push(ExchangeSyncedOrder {
             uid: format!("hotcoin:{}:{}", instrument.as_str(), oid),
@@ -1544,7 +1834,7 @@ fn parse_hotcoin_orders_array(
             notional_usd: (orig_qty * ref_px).round_dp(4),
             reduce_only: side_raw.starts_with("close_"),
             created_at_ms: c_ms,
-            updated_at_ms: c_ms,
+            updated_at_ms: u_ms,
         });
     }
     out
@@ -1602,13 +1892,14 @@ fn parse_hotcoin_trades_array(
                     .map(|r| r.eq_ignore_ascii_case("maker"))
             })
             .unwrap_or(false);
-        let px = parse_json_decimal(item.get("price").or_else(|| item.get("dealPrice")));
-        let qty = parse_json_decimal(
-            item.get("amount")
-                .or_else(|| item.get("count"))
-                .or_else(|| item.get("filledAmount")),
-        )
-        .abs();
+        let px = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["filledPrice", "dealPrice", "price"],
+        );
+        let qty = arb_venues::execution::venues::first_positive_json_decimal(
+            item,
+            &["filledAmount", "dealAmount", "count", "amount"],
+        );
         let Some(fee_raw) = item
             .get("fees")
             .or_else(|| item.get("fee"))
@@ -1619,18 +1910,26 @@ fn parse_hotcoin_trades_array(
         if px <= Decimal::ZERO || qty <= Decimal::ZERO {
             continue;
         }
-        let fee_asset = item
-            .get("feeCurrency")
-            .or_else(|| item.get("feeAsset"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| match instrument {
-                InstrumentType::Perp => "USDT".to_string(),
-                InstrumentType::Spot => crate::types::split_symbol(&symbol)
-                    .map(|(b, q)| if side == Side::Buy { b } else { q }.to_ascii_uppercase())
-                    .unwrap_or_else(|| "USDT".to_string()),
-            });
+        // 历史成交时间戳必须严格按秒/毫秒归一化，严禁 `.max(Utc::now())` 篡改历史时间；缺失合法时间戳（<= 0）直接拒收跳过！
+        let ts_ms = normalize_venue_timestamp_ms(parse_json_i64(
+            item.get("createdAt")
+                .or_else(|| item.get("ctime"))
+                .or_else(|| item.get("timestamp"))
+                .or_else(|| item.get("time")),
+        ));
+        if ts_ms <= 0 {
+            continue;
+        }
+        let fee_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+            item.get("feeCurrency")
+                .or_else(|| item.get("feeAsset"))
+                .and_then(Value::as_str),
+            ExchangeId::Hotcoin,
+            instrument,
+            side,
+            &symbol,
+        )
+        .unwrap_or_default();
         out.push(ExchangeSyncedTrade {
             uid: format!("hotcoin:{}:{}", instrument.as_str(), tid),
             account_id: account_id.to_string(),
@@ -1646,10 +1945,13 @@ fn parse_hotcoin_trades_array(
             quote_qty_usd: (px * qty).round_dp(4),
             fee: fee_raw.round_dp(8),
             fee_asset,
-            realized_pnl_usd: parse_json_decimal(item.get("pnl").or_else(|| item.get("profit")))
-                .round_dp(4),
-            timestamp_ms: parse_json_i64(item.get("createdAt").or_else(|| item.get("ctime")))
-                .max(Utc::now().timestamp_millis()),
+            realized_pnl_usd: arb_venues::execution::venues::first_present_json_decimal(
+                item,
+                &["pnl", "profit"],
+            )
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(4),
+            timestamp_ms: ts_ms,
         });
     }
     out
@@ -1690,11 +1992,11 @@ pub(crate) async fn pull_hotcoin_account_ledger(
     let positions = parse_hotcoin_perp_positions(q.account_id, &perp_pos_res?);
 
     let mut active_syms: Vec<String> = Vec::new();
-    for p in &positions {
-        push_unique_upper_symbol(&mut active_syms, &p.symbol);
-    }
     for h in q.hint_symbols {
         push_unique_upper_symbol(&mut active_syms, h);
+    }
+    for p in &positions {
+        push_unique_upper_symbol(&mut active_syms, &p.symbol);
     }
     for asset in q.spot_assets {
         let up = asset.trim().to_uppercase();
@@ -1702,20 +2004,27 @@ pub(crate) async fn pull_hotcoin_account_ledger(
             push_unique_upper_symbol(&mut active_syms, &format!("{}/USDT", up));
         }
     }
-    active_syms.truncate(6);
+    active_syms.truncate(16);
 
-    let mut orders = Vec::new();
+    let mut order_map: HashMap<String, ExchangeSyncedOrder> = HashMap::new();
     let mut trades = Vec::new();
     for (idx, sym) in active_syms.iter().enumerate() {
         let spot_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Spot);
         let perp_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Perp);
         let perp_path = format!("/api/v1/perpetual/products/{}/orders", perp_code);
+        let perp_hist_path = format!("/api/v1/perpetual/products/{}/history-orders", perp_code);
         let spot_extra = [
             ("symbol", spot_code.clone()),
             ("type", "1".to_string()),
             ("count", "50".to_string()),
         ];
-        let (sp_ord, pp_ord) = tokio::join!(
+        let spot_entrust_hist_extra = [
+            ("symbol", spot_code.clone()),
+            ("type", "2".to_string()),
+            ("count", "50".to_string()),
+        ];
+        let spot_hist_extra = [("symbol", spot_code.clone()), ("count", "50".to_string())];
+        let (sp_ord, sp_entrust_hist, sp_hist, pp_ord, pp_hist) = tokio::join!(
             hotcoin_get_json(
                 client,
                 spot_base,
@@ -1727,6 +2036,24 @@ pub(crate) async fn pull_hotcoin_account_ledger(
             ),
             hotcoin_get_json(
                 client,
+                spot_base,
+                "api.hotcoinfin.com",
+                "/v1/order/entrust",
+                InstrumentType::Spot,
+                &spot_entrust_hist_extra,
+                &q.wallet,
+            ),
+            hotcoin_get_json(
+                client,
+                spot_base,
+                "api.hotcoinfin.com",
+                "/v1/order/history",
+                InstrumentType::Spot,
+                &spot_hist_extra,
+                &q.wallet,
+            ),
+            hotcoin_get_json(
+                client,
                 perp_base,
                 "api-ct.hotcoin.fit",
                 &perp_path,
@@ -1734,24 +2061,43 @@ pub(crate) async fn pull_hotcoin_account_ledger(
                 &[],
                 &q.wallet,
             ),
-        );
-        if let Ok(sp_val) = sp_ord {
-            orders.extend(parse_hotcoin_orders_array(
-                q.account_id,
-                InstrumentType::Spot,
-                sym,
-                &sp_val,
-            ));
-        }
-        if let Ok(pp_val) = pp_ord {
-            orders.extend(parse_hotcoin_orders_array(
-                q.account_id,
+            hotcoin_get_json(
+                client,
+                perp_base,
+                "api-ct.hotcoin.fit",
+                &perp_hist_path,
                 InstrumentType::Perp,
-                sym,
-                &pp_val,
-            ));
+                &[],
+                &q.wallet,
+            ),
+        );
+        for (inst, res) in [
+            (InstrumentType::Spot, sp_hist.ok()),
+            (InstrumentType::Spot, sp_entrust_hist.ok()),
+            (InstrumentType::Perp, pp_hist.ok()),
+            (InstrumentType::Spot, sp_ord.ok()),
+            (InstrumentType::Perp, pp_ord.ok()),
+        ] {
+            if let Some(val) = res {
+                for ord in parse_hotcoin_orders_array(q.account_id, inst, sym, &val) {
+                    order_map
+                        .entry(ord.uid.clone())
+                        .and_modify(|prev| {
+                            if ord.executed_qty > prev.executed_qty
+                                || crate::is_open_order_status(&ord.status)
+                                    != crate::is_open_order_status(&prev.status)
+                                || ord.updated_at_ms >= prev.updated_at_ms
+                            {
+                                let max_exec = prev.executed_qty.max(ord.executed_qty);
+                                *prev = ord.clone();
+                                prev.executed_qty = max_exec;
+                            }
+                        })
+                        .or_insert(ord);
+                }
+            }
         }
-        if idx < 4 {
+        if idx < 8 {
             let spot_match_extra = [("symbol", spot_code), ("count", "50".to_string())];
             let perp_fills_path = format!("/api/v1/perpetual/products/{}/fills", perp_code);
             let (sp_tr, pp_tr) = tokio::join!(
@@ -1793,7 +2139,7 @@ pub(crate) async fn pull_hotcoin_account_ledger(
         }
     }
 
-    Ok((positions, orders, trades))
+    Ok((positions, order_map.into_values().collect(), trades))
 }
 
 #[cfg(test)]
@@ -1856,5 +2202,268 @@ mod tests {
         assert_eq!(hc_pos[0].symbol, "ETH/USDT");
         assert_eq!(hc_pos[0].quantity, dec!(3.5));
         assert_eq!(hc_pos[0].direction, "SHORT");
+    }
+
+    #[test]
+    fn r2_historical_trade_timestamps_never_clamped_to_now_and_missing_ts_rejected() {
+        let past_sec = 1_760_000_005i64; // 10-digit Unix seconds
+        let past_ms = 1_760_000_005_000i64;
+        let hc_trades_json = json!({
+            "code": 200,
+            "data": {
+                "matchResults": [
+                    // 合法秒级历史时间戳 -> 必须精确归一化为 past_ms，绝不可被 .max(Utc::now()) 篡改！
+                    { "id": 101, "symbol": "btc_usdt", "type": "buy", "price": "90000", "amount": "0.1", "fees": "0.0001", "createdAt": past_sec },
+                    // 缺失时间戳 -> 历史成交必须直接跳过拒收！
+                    { "id": 102, "symbol": "btc_usdt", "type": "buy", "price": "90000", "amount": "0.1", "fees": "0.0001" }
+                ]
+            }
+        });
+        let parsed = parse_hotcoin_trades_array(
+            "acc-hc",
+            InstrumentType::Spot,
+            "BTC/USDT",
+            &hc_trades_json,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].trade_id, "101");
+        assert_eq!(parsed[0].timestamp_ms, past_ms);
+
+        // 实时仓位快照若携带真实过去 mtime 必须原样保留，仅在缺失时回退 now_ms
+        let hc_pos_json = json!({
+            "code": 200,
+            "data": {
+                "list": [
+                    { "contractCode": "ethusdt", "amount": "2.0", "side": "long", "avgPrice": "3000", "markPrice": "3010", "mtime": past_ms }
+                ]
+            }
+        });
+        let pos = parse_hotcoin_perp_positions("acc-hc", &hc_pos_json);
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].updated_at_ms, past_ms);
+
+        // Hotcoin `/v1/order/matchresults` 仅返回 `filledPrice` + `filledAmount` 时必须无损解析成交均价与数量
+        let hc_filled_px_json = json!({
+            "code": 200,
+            "data": {
+                "matchResults": [
+                    {
+                        "id": 998877,
+                        "orderId": 554433,
+                        "symbol": "eth_usdt",
+                        "type": "buy-limit",
+                        "filledPrice": "3412.75",
+                        "filledAmount": "1.25",
+                        "fees": "0.00125",
+                        "feeCurrency": "ETH",
+                        "createdAt": past_ms
+                    }
+                ]
+            }
+        });
+        let filled_px_trades = parse_hotcoin_trades_array(
+            "acc-hc",
+            InstrumentType::Spot,
+            "ETH/USDT",
+            &hc_filled_px_json,
+        );
+        assert_eq!(filled_px_trades.len(), 1);
+        assert_eq!(filled_px_trades[0].price, dec!(3412.75));
+        assert_eq!(filled_px_trades[0].qty, dec!(1.25));
+        assert_eq!(filled_px_trades[0].fee_asset, "ETH");
+
+        // R4 终审对抗回归（第 2 组）：Hotcoin 返回 `"price": "0"` / `""` + `"filledPrice": "3412.75"` 及 `"amount": "0"` + `"filledAmount": "1.25"` 时，
+        // 严禁被 0 或空串短路为 0，且冷缓存独立进程 `pull_hyperliquid_account_ledger` 自动预热 `spotMeta` 精确还原 `@107` 与 `"USDT0"`！
+        let hc_zero_price_json = json!({
+            "code": 200,
+            "data": {
+                "matchResults": [
+                    {
+                        "id": 998878,
+                        "orderId": 554434,
+                        "symbol": "eth_usdt",
+                        "type": "buy-market",
+                        "price": "0",
+                        "dealPrice": "",
+                        "filledPrice": "3412.75",
+                        "amount": "0",
+                        "count": null,
+                        "filledAmount": "1.25",
+                        "fees": "0.00125",
+                        "feeCurrency": "ETH",
+                        "createdAt": past_ms
+                    }
+                ]
+            }
+        });
+        let zero_short_circuit_trades = parse_hotcoin_trades_array(
+            "acc-hc",
+            InstrumentType::Spot,
+            "ETH/USDT",
+            &hc_zero_price_json,
+        );
+        assert_eq!(zero_short_circuit_trades.len(), 1);
+        assert_eq!(zero_short_circuit_trades[0].price, dec!(3412.75));
+        assert_eq!(zero_short_circuit_trades[0].qty, dec!(1.25));
+    }
+
+    #[tokio::test]
+    async fn r4_cold_cache_hyperliquid_ledger_auto_warms_spot_meta_and_normalizes_wrapped_fee_tokens()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        arb_venues::execution::venues::hyperliquid::clear_hyperliquid_spot_meta_cache_for_network(
+            true,
+        );
+        assert!(
+            !arb_venues::execution::venues::hyperliquid::is_hyperliquid_spot_meta_cached(true)
+        );
+
+        let now_ms = Utc::now().timestamp_millis();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req_txt
+                        .split("\r\n\r\n")
+                        .nth(1)
+                        .unwrap_or("{}");
+                    let body: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                    let resp_val =
+                        match body.get("type").and_then(Value::as_str).unwrap_or_default() {
+                            "spotMeta" => json!({
+                                "tokens": [
+                                    { "index": 0, "name": "USDC", "szDecimals": 8 },
+                                    { "index": 150, "name": "HYPE", "szDecimals": 2 },
+                                    { "index": 197, "name": "UBTC", "szDecimals": 5 },
+                                    { "index": 268, "name": "USDT0", "szDecimals": 6 }
+                                ],
+                                "universe": [
+                                    { "index": 107, "tokens": [150, 0] },
+                                    { "index": 142, "tokens": [197, 268] }
+                                ]
+                            }),
+                            "clearinghouseState" => json!({
+                                "marginSummary": { "accountValue": "1000.0" },
+                                "withdrawable": "1000.0",
+                                "assetPositions": []
+                            }),
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "frontendOpenOrders" | "openOrders" => json!([]),
+                            "userFills" | "userFillsByTime" => json!([
+                                {
+                                    "coin": "@107",
+                                    "px": "25.50",
+                                    "sz": "10.0",
+                                    "side": "A",
+                                    "time": now_ms - 1_000,
+                                    "oid": 8801,
+                                    "tid": 9901,
+                                    "fee": "0.08925",
+                                    "feeToken": "USDC",
+                                    "closedPnl": "0.0",
+                                    "crossed": true
+                                },
+                                {
+                                    "coin": "@142",
+                                    "px": "95000.0",
+                                    "sz": "0.1",
+                                    "side": "A",
+                                    "time": now_ms - 500,
+                                    "oid": 8802,
+                                    "tid": 9902,
+                                    "fee": "3.325",
+                                    "feeToken": "USDT0",
+                                    "closedPnl": "0.0",
+                                    "crossed": true
+                                }
+                            ]),
+                            _ => json!([]),
+                        };
+                    let resp_body = resp_val.to_string();
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http_resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let mut out_balances = (None, None);
+        let (_positions, _orders, trades) =
+            crate::venue_hyperliquid::pull_hyperliquid_account_ledger_at_info_url(
+                &client,
+                &format!("http://{addr}/info"),
+                "0x1111111111111111111111111111111111111111",
+                "hl-cold-acc",
+                true,
+                &mut out_balances,
+            )
+            .await
+            .expect("pull_hyperliquid_account_ledger_at_info_url succeeded");
+        srv.abort();
+
+        assert!(
+            arb_venues::execution::venues::hyperliquid::is_hyperliquid_spot_meta_cached(true),
+            "pull_hyperliquid_account_ledger MUST auto-warm cold spotMeta cache"
+        );
+        assert_eq!(trades.len(), 2);
+        let t_hype = trades.iter().find(|t| t.trade_id == "9901").unwrap();
+        assert_eq!(t_hype.symbol, "HYPE/USDC");
+        assert_eq!(t_hype.instrument, InstrumentType::Spot);
+        let t_btc = trades.iter().find(|t| t.trade_id == "9902").unwrap();
+        assert_eq!(t_btc.symbol, "BTC/USDT");
+        assert_eq!(t_btc.instrument, InstrumentType::Spot);
+        assert_eq!(t_btc.fee_asset, "USDT");
+
+        // R5: OKX cross margin `"margin": ""` MUST NOT short-circuit `"imr": "9500.00"`!
+        let okx_cross_resp = json!({
+            "code": "0",
+            "data": [{
+                "instId": "BTC-USDT-SWAP",
+                "mgnMode": "cross",
+                "pos": "100",
+                "posSide": "net",
+                "avgPx": "95000",
+                "markPx": "95000",
+                "lever": "10",
+                "margin": "",
+                "imr": "9500.00",
+                "uTime": "1780000000000"
+            }]
+        });
+        let okx_pos = parse_okx_positions_checked("acc-okx-uta", &okx_cross_resp).unwrap();
+        assert_eq!(okx_pos.len(), 1);
+        assert_eq!(okx_pos[0].quantity, dec!(1.0));
+        assert_eq!(okx_pos[0].margin_used_usd, dec!(9_500));
+
+        // R5: Hotcoin orders `"filledAmount": "0"` MUST NOT short-circuit `"dealAmount"` or `leftCount`!
+        let hc_ord_resp = json!({
+            "code": 200,
+            "data": {
+                "entrutsCur": [
+                    { "id": 1001, "symbol": "btc_usdt", "type": "buy", "price": "95000", "count": "2.0", "filledAmount": "0", "dealAmount": "0.8", "leftCount": "1.2", "avgPrice": "0", "filledPrice": "94950", "createdAt": 1_780_000_000_000i64 },
+                    { "id": 1002, "symbol": "btc_usdt", "type": "buy", "price": "95000", "count": "2.0", "filledAmount": "0", "dealAmount": "0", "leftCount": "0.5", "filledPrice": "94980", "createdAt": 1_780_000_000_000i64 }
+                ]
+            }
+        });
+        let hc_ords =
+            parse_hotcoin_orders_array("acc-hc", InstrumentType::Spot, "BTC/USDT", &hc_ord_resp);
+        assert_eq!(hc_ords.len(), 2);
+        assert_eq!(hc_ords[0].executed_qty, dec!(0.8));
+        assert_eq!(hc_ords[0].avg_fill_price, dec!(94_950));
+        assert_eq!(hc_ords[1].executed_qty, dec!(1.5));
+        assert_eq!(hc_ords[1].avg_fill_price, dec!(94_980));
     }
 }

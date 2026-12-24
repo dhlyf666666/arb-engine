@@ -850,6 +850,9 @@ fn default_max_single_symbol_exposure_usd() -> Decimal {
 fn default_max_single_venue_exposure_usd() -> Decimal {
     dec!(25000)
 }
+fn default_max_venue_symbol_strategy_exposure_usd() -> Decimal {
+    dec!(18000)
+}
 fn default_max_net_directional_exposure_usd() -> Decimal {
     dec!(10000)
 }
@@ -921,6 +924,9 @@ pub struct RiskConfig {
     /// 组合级单交易所最大毛敞口上限（USD，分散交易所对手方风险）。
     #[serde(default = "default_max_single_venue_exposure_usd")]
     pub max_single_venue_exposure_usd: Decimal,
+    /// 三维集中度 `(venue, symbol, strategy)` 最大毛敞口上限（USD，含未决在途预扣）。
+    #[serde(default = "default_max_venue_symbol_strategy_exposure_usd")]
+    pub max_venue_symbol_strategy_exposure_usd: Decimal,
     /// 组合级全账户净多空方向敞口绝对值上限（USD）。
     #[serde(default = "default_max_net_directional_exposure_usd")]
     pub max_net_directional_exposure_usd: Decimal,

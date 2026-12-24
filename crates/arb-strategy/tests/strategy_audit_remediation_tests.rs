@@ -18,7 +18,7 @@ use arb_strategy::execution::portfolio::AccountPortfolio;
 use arb_strategy::market::store::MarketStore;
 use arb_strategy::persistence::ConfigManager;
 use arb_strategy::plugin::{
-    StrategyMarketSpec, StrategyPluginEvalContext, StrategyPluginRegistry,
+    MarketSpecProvider, StrategyMarketSpec, StrategyPluginEvalContext, StrategyPluginRegistry,
 };
 use arb_strategy::quant::feature_store::QuantFeatureCollector;
 use arb_strategy::quant::ml_trainer::{
@@ -66,7 +66,79 @@ fn mk_book(
     }
 }
 
+/// 集成测试通用合法交易规格提供器：满足严格 `spot_spec` / `MarketSpecProvider` 四要素正数校验。
+struct TestDefaultSpecProvider;
+
+impl MarketSpecProvider for TestDefaultSpecProvider {
+    fn market_spec(
+        &self,
+        _exchange: ExchangeId,
+        symbol: &str,
+        _instrument: InstrumentType,
+    ) -> Option<StrategyMarketSpec> {
+        let upper = symbol.to_ascii_uppercase();
+        if upper == "ETH/BTC" {
+            Some(StrategyMarketSpec::new(
+                dec!(0.00001),
+                dec!(0.000001),
+                dec!(0.000001),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else if upper == "SOL/ETH" {
+            Some(StrategyMarketSpec::new(
+                dec!(0.0001),
+                dec!(0.01),
+                dec!(0.01),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else if upper == "SOL/BTC" {
+            Some(StrategyMarketSpec::new(
+                dec!(0.000001),
+                dec!(0.01),
+                dec!(0.01),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else if upper.starts_with("BTC/") {
+            Some(StrategyMarketSpec::new(
+                dec!(0.01),
+                dec!(0.00001),
+                dec!(0.00001),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else if upper.starts_with("ETH/") {
+            Some(StrategyMarketSpec::new(
+                dec!(0.01),
+                dec!(0.0001),
+                dec!(0.0001),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else if upper == "USDC/USDT" || upper == "FDUSD/USDT" {
+            Some(StrategyMarketSpec::new(
+                dec!(0.0001),
+                dec!(0.1),
+                dec!(0.1),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        } else {
+            Some(StrategyMarketSpec::new(
+                dec!(0.0001),
+                dec!(0.0001),
+                dec!(0.0001),
+                dec!(5.0),
+                Decimal::ONE,
+            ))
+        }
+    }
+}
+
 /// 显式 5 档 L2 深度盘口构造器（用于 L2 策略专项单元测试，每档深度 = 总深度 / 5，兼容次美分币种精度）。
+#[allow(clippy::too_many_arguments)]
 fn mk_l2_book(
     exchange: ExchangeId,
     symbol: &str,
@@ -183,6 +255,7 @@ fn test_str_p0_08_cyclic_gbdt_rejected_and_bounded_predict() {
     let cyclic_model = GbdtModel {
         generation: 1,
         trained_at_ms: 1_780_000_000_000,
+        trained_up_to_ms: 1_780_000_000_000,
         learning_rate: 0.1,
         entry_threshold_bps: 5.0,
         base_long_bps: 0.0,
@@ -251,9 +324,14 @@ fn test_str_p0_04_btc_quoted_triangular_dimensional_conversion_and_worst_price()
         now,
     ));
 
-    // 1. Without BTC/USDT reference price, Triangular MUST fail-closed (0 signals)
-    let without_fx =
-        TriangularArbitrageStrategy::evaluate_with_config(&cfg.strategies.triangular, &store, &cfg.exchanges, now);
+    // 1. Without BTC/USDT reference price, Triangular MUST fail-closed (0 signals) even with valid spot_spec
+    let without_fx = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &store,
+        &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
+        now,
+    );
     assert!(
         without_fx.is_empty(),
         "Missing BTC USD reference price must fail-closed instead of treating $1,000 as 1,000 BTC"
@@ -269,8 +347,13 @@ fn test_str_p0_04_btc_quoted_triangular_dimensional_conversion_and_worst_price()
         now,
     ));
 
-    let with_fx =
-        TriangularArbitrageStrategy::evaluate_with_config(&cfg.strategies.triangular, &store, &cfg.exchanges, now);
+    let with_fx = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &store,
+        &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
+        now,
+    );
     let opp = with_fx
         .iter()
         .find(|o| o.resolved_algorithm() == AlgorithmId::AutoGraphTriangular)
@@ -786,7 +869,7 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
         }
         .with_explicit_five_level_l2(),
         HistoricalMarketTick {
-            timestamp_ms: 1_040,
+            timestamp_ms: 1_055,
             symbol: "SOL/USDT".to_string(),
             buy_exchange: ExchangeId::Okx,
             buy_instrument: InstrumentType::Spot,
@@ -831,7 +914,8 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
     let trainer = QuantAutoTrainer::new_with_options(ml_dir.clone(), true, 40, 5_000, 60_000);
     let valid_gbdt = GbdtModel {
         generation: 1,
-        trained_at_ms: 1_780_000_000_000,
+        trained_at_ms: 1_750_000_000_000,
+        trained_up_to_ms: 1_750_000_000_000,
         learning_rate: 0.5,
         entry_threshold_bps: 6.0,
         base_long_bps: 5.0,
@@ -874,6 +958,7 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
     };
     trainer.bind_synthetic_model_for_test(valid_gbdt).unwrap();
     lab.bind_ml_trainer(trainer.clone());
+    lab.bind_spec_provider(Arc::new(TestDefaultSpecProvider));
 
     // 3. Verify StrategyPluginRegistry evaluates multiple Quant* plugins in the SAME batch with ZERO poll_cycle starvation (across full 15m span)!
     let registry = StrategyPluginRegistry::with_builtin_25();
@@ -933,6 +1018,8 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
             portfolio: Some(&pf),
             quant_engine: Some(&quant_engine),
             spec_provider: None,
+            instance_params: None,
+            instance_order_notional_usd: None,
             now_ms: ts,
         };
         let _ = registry.evaluate_algorithm(AlgorithmId::QuantXsMomentum, &ctx);
@@ -979,6 +1066,8 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
             portfolio: Some(&pf),
             quant_engine: Some(&quant_engine),
             spec_provider: None,
+            instance_params: None,
+            instance_order_notional_usd: None,
             now_ms: ts,
         };
         if step == 15 {
@@ -1042,7 +1131,15 @@ fn test_str_p0_07_and_p1_01_honest_negative_losses_no_starvation_and_all_18_algo
             tape.extend(fx_ticks);
             tape.sort_by_key(|t| t.timestamp_ms);
         }
-        if algo.requires_multi_level_l2() {
+        if algo.requires_multi_level_l2()
+            || matches!(
+                algo,
+                AlgorithmId::AutoGraphTriangular
+                    | AlgorithmId::QuantXsMomentum
+                    | AlgorithmId::QuantPairMeanReversion
+                    | AlgorithmId::QuantMtfTrendTrailing
+            )
+        {
             tape = tape
                 .into_iter()
                 .map(HistoricalMarketTick::with_explicit_five_level_l2)
@@ -1992,7 +2089,7 @@ fn build_targeted_tape_for_algorithm(algo: AlgorithmId) -> Vec<HistoricalMarketT
         }
         AlgorithmId::QuantOiFundingSqueeze => {
             let mut ticks = Vec::new();
-            for step in 0..40i64 {
+            for step in 0..65i64 {
                 let ts = t0 + step * 60_000;
                 let mid = dec!(150.00) + Decimal::from(step) * dec!(0.16);
                 ticks.push(HistoricalMarketTick {
@@ -2505,34 +2602,41 @@ fn test_sec_5_3_and_5_4_triangular_fees_isolated_zscore_maker_spread_funding_fli
     cfg.strategies.triangular.min_net_profit_bps = dec!(2.0);
 
     // +15 bps gross cycle: 1 / 1.0000 / 100000 * 100150 = 1.0015 (+15 bps < 30 bps configured fees)
-    tri_store.update_book(mk_book(
+    tri_store.update_book(mk_l2_book(
         ExchangeId::Binance,
         "FDUSD/USDT",
         InstrumentType::Spot,
-        vec![(dec!(0.9999), dec!(50_000))],
-        vec![(dec!(1.0000), dec!(50_000))],
+        dec!(0.9999),
+        dec!(1.0000),
+        dec!(250_000),
+        dec!(250_000),
         now,
     ));
-    tri_store.update_book(mk_book(
+    tri_store.update_book(mk_l2_book(
         ExchangeId::Binance,
         "BTC/FDUSD",
         InstrumentType::Spot,
-        vec![(dec!(99_990), dec!(5))],
-        vec![(dec!(100_000), dec!(5))],
+        dec!(99_990),
+        dec!(100_000),
+        dec!(25),
+        dec!(25),
         now,
     ));
-    tri_store.update_book(mk_book(
+    tri_store.update_book(mk_l2_book(
         ExchangeId::Binance,
         "BTC/USDT",
         InstrumentType::Spot,
-        vec![(dec!(100_150), dec!(5))],
-        vec![(dec!(100_160), dec!(5))],
+        dec!(100_150),
+        dec!(100_160),
+        dec!(25),
+        dec!(25),
         now,
     ));
-    let promo_blocked = TriangularArbitrageStrategy::evaluate_with_config(
+    let promo_blocked = TriangularArbitrageStrategy::evaluate_with_specs(
         &cfg.strategies.triangular,
         &tri_store,
         &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
         now,
     );
     assert!(
@@ -2540,19 +2644,22 @@ fn test_sec_5_3_and_5_4_triangular_fees_isolated_zscore_maker_spread_funding_fli
         "Configured 10 bps/leg fee must apply to FDUSD/USDT (no hardcoded 0 bps promotional fee override)"
     );
 
-    // Raise BTC/USDT bid to 100_800 (+80 bps gross > 30 bps fees) and check hop 1 IOC +25 bps freeze cushion!
-    tri_store.update_book(mk_book(
+    // Raise BTC/USDT bid to 100_800 (+80 bps gross > 30 bps fees + 25 bps unspent freeze exclusion) and check hop 1 IOC +25 bps freeze cushion!
+    tri_store.update_book(mk_l2_book(
         ExchangeId::Binance,
         "BTC/USDT",
         InstrumentType::Spot,
-        vec![(dec!(100_800), dec!(5))],
-        vec![(dec!(100_810), dec!(5))],
+        dec!(100_800),
+        dec!(100_810),
+        dec!(25),
+        dec!(25),
         now,
     ));
-    let tri_opps = TriangularArbitrageStrategy::evaluate_with_config(
+    let tri_opps = TriangularArbitrageStrategy::evaluate_with_specs(
         &cfg.strategies.triangular,
         &tri_store,
         &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
         now,
     );
     let tri = tri_opps
@@ -2959,6 +3066,7 @@ fn test_sec_5_5_feature_lake_causal_labels_hl_33_features_and_gbdt_import_gate()
     let unverified_model = GbdtModel {
         generation: 9,
         trained_at_ms: 1_780_000_000_000,
+        trained_up_to_ms: 1_780_000_000_000,
         learning_rate: 0.1,
         entry_threshold_bps: 5.0,
         base_long_bps: 8.0,
@@ -3018,7 +3126,7 @@ fn test_sec_5_6_zero_optimism_backtester_no_bbo_fallback_strict_maker_triangular
         }
         .with_explicit_five_level_l2(),
         HistoricalMarketTick {
-            timestamp_ms: 1_040,
+            timestamp_ms: 1_055,
             symbol: "SOL/USDT".to_string(),
             buy_exchange: ExchangeId::Okx,
             buy_instrument: InstrumentType::Spot,
@@ -3136,10 +3244,20 @@ fn test_sec_5_6_zero_optimism_backtester_no_bbo_fallback_strict_maker_triangular
         ]
     };
     let mut no_slip_tape = base_tri_frame(50_000, dec!(0.04000));
-    no_slip_tape.extend(base_tri_frame(50_040, dec!(0.04000)));
+    no_slip_tape.extend(base_tri_frame(50_055, dec!(0.04000)));
+    no_slip_tape = no_slip_tape
+        .into_iter()
+        .map(HistoricalMarketTick::with_explicit_five_level_l2)
+        .collect();
     let mut adverse_slip_tape = base_tri_frame(50_000, dec!(0.04000));
-    adverse_slip_tape.extend(base_tri_frame(50_040, dec!(0.04006))); // +15 bps worse ask on hop 1!
+    adverse_slip_tape.extend(base_tri_frame(50_055, dec!(0.04006))); // +15 bps worse ask on hop 1!
+    adverse_slip_tape = adverse_slip_tape
+        .into_iter()
+        .map(HistoricalMarketTick::with_explicit_five_level_l2)
+        .collect();
 
+    let tri_lab = BacktestAndDecayLab::new();
+    tri_lab.bind_spec_provider(Arc::new(TestDefaultSpecProvider));
     let tri_req = BacktestRequest {
         symbol: "BTC/USDT".to_string(),
         archetype: "auto_graph_triangular".to_string(),
@@ -3150,8 +3268,8 @@ fn test_sec_5_6_zero_optimism_backtester_no_bbo_fallback_strict_maker_triangular
         fee_bps_per_leg: dec!(2),
         ticks_count: 20,
     };
-    let no_slip_rep = lab.run_historical_tick_replay(tri_req.clone(), &no_slip_tape);
-    let adverse_rep = lab.run_historical_tick_replay(tri_req, &adverse_slip_tape);
+    let no_slip_rep = tri_lab.run_historical_tick_replay(tri_req.clone(), &no_slip_tape);
+    let adverse_rep = tri_lab.run_historical_tick_replay(tri_req, &adverse_slip_tape);
     assert_eq!(no_slip_rep.executed_trades, 1);
     assert_eq!(adverse_rep.executed_trades, 1);
     assert!(
@@ -3461,18 +3579,18 @@ fn test_p0_5_and_p1_11_causal_replay_mtm_drawdown_and_family_walk_forward() {
             ..Default::default()
         }
         .with_explicit_five_level_l2(),
-        // 中途价差逆向走阔 ~20 bps（未触止损线），持仓保持未平但逐帧 MTM 浮亏显著
+        // 中途可执行退出基差逆向走阔 ~20.14 bps（< 25 bps 止损线），持仓保持未平但逐帧 MTM 浮亏显著
         HistoricalMarketTick {
             timestamp_ms: t0 + 1_000,
             symbol: "SOL/USDT".to_string(),
             buy_exchange: ExchangeId::Hotcoin,
             buy_instrument: InstrumentType::Perp,
-            buy_bid: dec!(149.25),
-            buy_ask: dec!(149.30),
+            buy_bid: dec!(149.30),
+            buy_ask: dec!(149.35),
             sell_exchange: ExchangeId::Binance,
             sell_instrument: InstrumentType::Perp,
-            sell_bid: dec!(150.25),
-            sell_ask: dec!(150.30),
+            sell_bid: dec!(150.20),
+            sell_ask: dec!(150.25),
             ..Default::default()
         }
         .with_explicit_five_level_l2(),
@@ -4168,16 +4286,36 @@ fn missing_fx_or_price_fails_closed_without_zero_or_one_fallback() {
     let store = MarketStore::new();
     let t0 = 1_783_400_000_000i64;
 
-    // 1. 未注入 USDC/USDT 盘口时，Hyperliquid（USDC 结算）与非 USDT 计价币种必须返回 None
+    // 1. 未注入 USDC/USDT 盘口时，Hyperliquid Perp（USDC 结算）与非 USDT 计价币种必须返回 None，而 Hyperliquid Spot USDT0 保持 1.0
     assert!(
         store
-            .try_venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, "SOL/USDT", t0)
+            .try_venue_quote_to_usdt_rate_at(
+                ExchangeId::Hyperliquid,
+                "SOL/USDT",
+                InstrumentType::Perp,
+                t0,
+            )
             .is_none(),
-        "Hyperliquid USDC settlement without fresh USDC/USDT book must return None (never 1.0)"
+        "Hyperliquid Perp USDC settlement without fresh USDC/USDT book must return None (never 1.0)"
+    );
+    assert_eq!(
+        store.try_venue_quote_to_usdt_rate_at(
+            ExchangeId::Hyperliquid,
+            "BTC/USDT",
+            InstrumentType::Spot,
+            t0,
+        ),
+        Some(Decimal::ONE),
+        "Hyperliquid Spot BTC/USDT (USDT0) must resolve quote FX = 1.0"
     );
     assert!(
         store
-            .try_venue_quote_to_usdt_rate_at(ExchangeId::Binance, "ETH/BTC", t0)
+            .try_venue_quote_to_usdt_rate_at(
+                ExchangeId::Binance,
+                "ETH/BTC",
+                InstrumentType::Spot,
+                t0,
+            )
             .is_none(),
         "Non-USDT quote pair without BTC/USDT book must return None (never 1.0)"
     );
@@ -4195,7 +4333,12 @@ fn missing_fx_or_price_fails_closed_without_zero_or_one_fallback() {
     store.update_book(stale_usdc_book);
     assert!(
         store
-            .try_venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, "SOL/USDT", t0)
+            .try_venue_quote_to_usdt_rate_at(
+                ExchangeId::Hyperliquid,
+                "SOL/USDT",
+                InstrumentType::Perp,
+                t0,
+            )
             .is_none(),
         "Stale USDC/USDT book must Fail-Closed"
     );
@@ -4258,5 +4401,1230 @@ fn per_symbol_zero_fee_override_unlocks_stablecoin_bridge_signal_without_affecti
             .fee_bps_for(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot, false),
         dec!(10.0),
         "unoverridden pair must keep account baseline fee"
+    );
+}
+
+/// Wave 2A 审计项 1.2a：`LeadLagMakerBasisMr` 宽点差外侧非穿透与均值校准防毒流拒单，且正信号完整计入 Taker 平仓费与多档 L2 VWAP 冲击。
+#[test]
+fn wave2a_lead_lag_maker_basis_mr_blocks_wide_spread_toxic_flow_and_charges_taker_exit_vwap() {
+    let detector = SpatialArbitrageStrategy::dynamic();
+    let store = MarketStore::new();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hyperliquid.enabled = false;
+    cfg.exchanges.hotcoin.enabled = true;
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.hotcoin.perp_maker_fee_bps = Some(dec!(1.0));
+    cfg.exchanges.hotcoin.perp_taker_fee_bps = dec!(4.5);
+    cfg.exchanges.binance.perp_taker_fee_bps = dec!(4.0);
+    cfg.strategies.spatial.min_net_spread_bps = dec!(3.0);
+    cfg.strategies.spatial.slippage_buffer_bps = dec!(1.5);
+    cfg.strategies.spatial.target_notional_usd = dec!(500);
+
+    let now = 1_785_000_000_000i64;
+    // 注入微弱稳定历史基差（均值 ~0 bps，极小波动以放大 Z-Score 灵敏度）
+    let baseline: Vec<Decimal> = (0..20)
+        .map(|i| if i % 2 == 0 { dec!(0.2) } else { dec!(-0.2) })
+        .collect();
+    detector.seed_spread_history(
+        ExchangeId::Hotcoin,
+        ExchangeId::Binance,
+        "SOL/USDT",
+        &baseline,
+        now - 60_000,
+    );
+    detector.seed_spread_history(
+        ExchangeId::Binance,
+        ExchangeId::Hotcoin,
+        "SOL/USDT",
+        &baseline,
+        now - 60_000,
+    );
+
+    // 1. 对抗场景（从盘 20 bps 点差 <= 22 bps 上限，但主盘对冲买价落入从盘点差内部）：
+    //    从盘 Hotcoin 报价 [99.95, 100.15]（点差 20 bps <= MAX_MAKER_BOOK_SPREAD_BPS，mid = 100.05），
+    //    主盘 Binance 报价 [99.97, 99.99]（mid = 99.98，mid 基差 +7 bps，Z-Score > 2.0）。
+    //    虽然名义挂卖单 maker_ask=100.15 > Binance ask=99.99（表面有 +16 bps 空间），
+    //    但主盘对冲买价 99.99 >= 从盘外侧买一 m_bid_outer=99.95（落入从盘点差内部），必须由跨点差外侧护栏拦截！
+    store.update_book(mk_l2_book(
+        ExchangeId::Hotcoin,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        dec!(99.95),
+        dec!(100.15),
+        dec!(500),
+        dec!(500),
+        now,
+    ));
+    store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        dec!(99.97),
+        dec!(99.99),
+        dec!(500),
+        dec!(500),
+        now,
+    ));
+    let pf = AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Hotcoin, ExchangeId::Binance]);
+    let toxic_blocked = detector.evaluate_algorithm_with_specs(
+        AlgorithmId::LeadLagMakerBasisMr,
+        &cfg,
+        &["SOL/USDT".to_string()],
+        &store,
+        Some(&pf),
+        Some(&TestDefaultSpecProvider),
+        now,
+    );
+    assert!(
+        toxic_blocked.is_empty(),
+        "LeadLagMakerBasisMr MUST block passive quoting when anchor hedge price sits inside follower's spread: got {:?}",
+        toxic_blocked
+    );
+
+    // 2. 合法跨点差外侧偏离（带 5 档薄顶 L2 滑点，满足 MIN_MULTI_LEVEL_L2_DEPTH = 5）：
+    //    从盘 Hotcoin 整体偏高 [100.80, 100.84]（点差 4 bps <= 22 bps，外侧买一 100.80），主盘 Binance 位于 [99.96, 100.00]（首档仅 0.5 SOL，次档退让）。
+    //    此时主盘对冲买价严格低于从盘外侧买一 100.80 且满足均值校准与安全边际，必须放行并完整计入双腿 Taker 平仓费与多档 L2 冲击！
+    store.update_book(mk_book(
+        ExchangeId::Hotcoin,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![
+            (dec!(100.80), dec!(0.5)),
+            (dec!(100.77), dec!(50)),
+            (dec!(100.75), dec!(50)),
+            (dec!(100.72), dec!(50)),
+            (dec!(100.70), dec!(50)),
+        ],
+        vec![
+            (dec!(100.84), dec!(0.5)),
+            (dec!(100.87), dec!(50)),
+            (dec!(100.89), dec!(50)),
+            (dec!(100.92), dec!(50)),
+            (dec!(100.95), dec!(50)),
+        ],
+        now + 5_000,
+    ));
+    store.update_book(mk_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        vec![
+            (dec!(99.96), dec!(0.5)),
+            (dec!(99.94), dec!(50)),
+            (dec!(99.92), dec!(50)),
+            (dec!(99.90), dec!(50)),
+            (dec!(99.88), dec!(50)),
+        ],
+        vec![
+            (dec!(100.00), dec!(0.5)),
+            (dec!(100.02), dec!(50)),
+            (dec!(100.04), dec!(50)),
+            (dec!(100.06), dec!(50)),
+            (dec!(100.08), dec!(50)),
+        ],
+        now + 5_000,
+    ));
+    let valid_opps = detector.evaluate_algorithm_with_specs(
+        AlgorithmId::LeadLagMakerBasisMr,
+        &cfg,
+        &["SOL/USDT".to_string()],
+        &store,
+        Some(&pf),
+        Some(&TestDefaultSpecProvider),
+        now + 5_000,
+    );
+    let sell_maker = valid_opps
+        .iter()
+        .find(|o| o.legs[0].exchange == ExchangeId::Hotcoin && o.legs[0].side == Side::Sell)
+        .expect("Valid outer-side dislocated LeadLagMakerBasisMr Sell maker opportunity must fire");
+    let cb = sell_maker
+        .cost_breakdown
+        .expect("LeadLagMakerBasisMr must attach full RoundTripCost");
+    assert_eq!(
+        cb.exit_fee_bps,
+        dec!(8.5),
+        "Exit fee must include BOTH legs' real Taker close fees (4.5 + 4.0 = 8.5 bps), never Maker close"
+    );
+    assert!(
+        cb.entry_vwap_impact_bps > Decimal::ZERO && cb.exit_vwap_impact_bps > Decimal::ZERO,
+        "Thin top-of-book L2 sweep must record positive entry & exit VWAP impact: {:?}",
+        cb
+    );
+    assert!(
+        cb.adverse_selection_bps > cfg.strategies.spatial.slippage_buffer_bps,
+        "Adverse selection must combine passive fill toxicity + slippage_buffer_bps: {:?}",
+        cb
+    );
+}
+
+/// Wave 2A 审计项 1.2b：`QuantAsMarketMaker` 远挂单成交概率呈指数衰减（非单调递增、零常数抵消）且被动策略全量计入 Taker 平仓费与平仓 L2 VWAP 冲击。
+#[test]
+fn wave2a_as_market_maker_exponential_fill_decay_and_passive_taker_exit_costs() {
+    use arb_strategy::quant::ranging::compute_as_expected_gross_bps;
+
+    // 1. 验证 A-S 预期毛边际函数 E[Gross(delta)] = (R_rev + delta) * exp(-kappa * delta) 非单调且远端严格衰减趋零
+    let rev_bps = dec!(8.0);
+    let kappa = 0.085;
+    let g_near = compute_as_expected_gross_bps(rev_bps, dec!(4.0), kappa);
+    let g_opt = compute_as_expected_gross_bps(rev_bps, dec!(6.0), kappa);
+    let g_far = compute_as_expected_gross_bps(rev_bps, dec!(35.0), kappa);
+    let g_extreme = compute_as_expected_gross_bps(rev_bps, dec!(90.0), kappa);
+    assert!(
+        g_near > g_far && g_opt > g_far && g_far > g_extreme && g_extreme < dec!(1.0),
+        "A-S expected gross edge must decay exponentially at far quote depths (never grow monotonically): near={}, opt={}, far={}, extreme={}",
+        g_near,
+        g_opt,
+        g_far,
+        g_extreme
+    );
+
+    // 2. 驱动真实 QuantAlphaEngine 产出 QuantAsMarketMaker 信号，验证 RoundTripCost 含 100% Taker 平仓费、平仓 L2 VWAP 冲击及未抵消的逆向选择项
+    let t0 = 1_785_100_000_000i64;
+    let store = MarketStore::new();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hotcoin.enabled = false;
+    cfg.exchanges.hyperliquid.enabled = false;
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.binance.perp_maker_fee_bps = Some(dec!(0.5));
+    cfg.exchanges.binance.perp_taker_fee_bps = dec!(2.5);
+    let pf = AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance]);
+    let quant = QuantAlphaEngine::new();
+    let syms = vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()];
+
+    let mut as_opps = Vec::new();
+    for step in 0..76i64 {
+        let ts = t0 + step * 5_000;
+        store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            dec!(89998),
+            dec!(90002),
+            dec!(50),
+            dec!(50),
+            ts,
+        ));
+        // 前 75 步每 5s 温和均值回归振幅 ~2.8 bps => 5m 实现波动率 ~22 bps；最后两步在 100.00 平稳停留使当帧瞬时 OFI=0（平稳做市态）
+        let mid = if step >= 74 {
+            dec!(100.000)
+        } else if step % 2 == 0 {
+            dec!(100.014)
+        } else {
+            dec!(99.986)
+        };
+        // 5 档 L2 深度（满足 FEAT_HAS_L2_DEPTH >= 5 档门槛），首档故意设薄（0.4 SOL），第 2..5 档退让产生 > 0 的 exit_vwap_impact_bps
+        store.update_book(mk_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            vec![
+                (mid - dec!(0.01), dec!(0.4)),
+                (mid - dec!(0.025), dec!(200)),
+                (mid - dec!(0.04), dec!(200)),
+                (mid - dec!(0.055), dec!(200)),
+                (mid - dec!(0.07), dec!(200)),
+            ],
+            vec![
+                (mid + dec!(0.01), dec!(0.4)),
+                (mid + dec!(0.025), dec!(200)),
+                (mid + dec!(0.04), dec!(200)),
+                (mid + dec!(0.055), dec!(200)),
+                (mid + dec!(0.07), dec!(200)),
+            ],
+            ts,
+        ));
+        as_opps = quant.evaluate_for_algorithm_with_specs(
+            AlgorithmId::QuantAsMarketMaker,
+            &syms,
+            &store,
+            &cfg.exchanges,
+            &pf,
+            Some(&TestDefaultSpecProvider),
+            ts,
+        );
+    }
+    assert!(
+        !as_opps.is_empty(),
+        "QuantAsMarketMaker must emit calm-regime passive quotes when post-decay net edge clears cost"
+    );
+    for opp in &as_opps {
+        let cb = opp
+            .cost_breakdown
+            .expect("QuantAsMarketMaker must populate RoundTripCost");
+        assert_eq!(cb.entry_fee_bps, dec!(0.5));
+        assert_eq!(
+            cb.exit_fee_bps,
+            dec!(2.5),
+            "Passive entry strategy MUST charge 100% Taker exit fee (2.5 bps), never Maker exit fee"
+        );
+        assert!(
+            cb.exit_vwap_impact_bps > Decimal::ZERO,
+            "Opposite-side Taker exit L2 sweep on thin top level must record positive exit_vwap_impact_bps: {:?}",
+            cb
+        );
+        assert!(
+            cb.adverse_selection_bps >= dec!(2.0),
+            "Adverse selection cost must remain positive without cancelling out in gross_bps"
+        );
+        assert_eq!(
+            (opp.raw_spread_bps - cb.total_bps()).round_dp(4),
+            opp.factor_score_bps
+        );
+    }
+}
+
+/// Wave 2A 审计项 1.2c：现货三角套利剔除未动用冻结中间币碎股假利润、缺失/非法 `spot_spec` 时 Fail-Closed 返回 `None`、1 档 BBO 强制 50% 深度截断与冲击惩罚。
+#[test]
+fn wave2a_triangular_excludes_freeze_dust_fails_closed_without_spec_and_caps_1lvl_bbo() {
+    let now = 1_785_200_000_000i64;
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hotcoin.enabled = false;
+    cfg.exchanges.hyperliquid.enabled = false;
+    cfg.exchanges.binance.taker_fee_bps = dec!(10.0); // 3 腿合计 30 bps 手续费
+    let syms = vec![
+        "FDUSD/USDT".to_string(),
+        "BTC/FDUSD".to_string(),
+        "BTC/USDT".to_string(),
+    ];
+    cfg.strategies.triangular.cycles = discover_cycles_from_symbols(&syms, &["USDT", "FDUSD"]);
+    cfg.strategies.triangular.target_notional_usd = dec!(1000);
+    cfg.strategies.triangular.min_net_profit_bps = dec!(2.0);
+
+    // 1. 冻结残渣假利润拦截测试：
+    //    构造 +42 bps 毛汇率差（BTC/USDT bid = 100,420）。手续费 30 bps 后，若把第 2 跳预留的 +25 bps 未动用 FDUSD 碎股（~$2.49 < $5 min_notional）
+    //    当成已变现 USDT 加回，会误判 +12 bps 假利润；剔除冻结碎股后真实回到 USDT 的金额仅 ~998.7 USDT (< 1,000 USDT)，必须严格拒单！
+    let dust_store = MarketStore::new();
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "FDUSD/USDT",
+        InstrumentType::Spot,
+        dec!(0.9999),
+        dec!(1.0000),
+        dec!(200_000),
+        dec!(200_000),
+        now,
+    ));
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "BTC/FDUSD",
+        InstrumentType::Spot,
+        dec!(99_990),
+        dec!(100_000),
+        dec!(25),
+        dec!(25),
+        now,
+    ));
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        dec!(100_420),
+        dec!(100_430),
+        dec!(25),
+        dec!(25),
+        now,
+    ));
+    let dust_opps = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &dust_store,
+        &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
+        now,
+    );
+    assert!(
+        dust_opps.is_empty(),
+        "Unspent sequential-buy intermediate freeze dust (~$2.49 FDUSD) MUST NOT be counted as realized USDT profit: got {:?}",
+        dust_opps
+    );
+
+    // 2. 提升至真实可盈利盘口（BTC/USDT bid = 100,800，净到账 USDT > 1,000），验证缺失或非法 spot_spec 100% Fail-Closed
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        dec!(100_800),
+        dec!(100_810),
+        dec!(25),
+        dec!(25),
+        now + 10,
+    ));
+    let no_provider_opps = TriangularArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.triangular,
+        &dust_store,
+        &cfg.exchanges,
+        now + 10,
+    );
+    assert!(
+        no_provider_opps.is_empty(),
+        "Missing spec_provider (None) MUST Fail-Closed with 0 signals (no 8-decimal fallback)"
+    );
+
+    let mut partial_specs: HashMap<(ExchangeId, String, InstrumentType), StrategyMarketSpec> =
+        HashMap::new();
+    partial_specs.insert(
+        (ExchangeId::Binance, "FDUSD/USDT".to_string(), InstrumentType::Spot),
+        StrategyMarketSpec::new(dec!(0.0001), dec!(0.1), dec!(0.1), dec!(5.0), Decimal::ONE),
+    );
+    partial_specs.insert(
+        (ExchangeId::Binance, "BTC/FDUSD".to_string(), InstrumentType::Spot),
+        StrategyMarketSpec::new(dec!(0.01), dec!(0.00001), dec!(0.00001), dec!(5.0), Decimal::ONE),
+    );
+    // 故意缺失第 3 腿 BTC/USDT 规格 -> Fail-Closed
+    assert!(
+        TriangularArbitrageStrategy::evaluate_with_specs(
+            &cfg.strategies.triangular,
+            &dust_store,
+            &cfg.exchanges,
+            Some(&partial_specs),
+            now + 10,
+        )
+        .is_empty(),
+        "Missing 3rd-leg spot_spec MUST Fail-Closed"
+    );
+
+    // 注入非法零步长或零 min_notional 规格 -> Fail-Closed
+    for bad_spec in [
+        StrategyMarketSpec::new(dec!(0.01), Decimal::ZERO, dec!(0.00001), dec!(5.0), Decimal::ONE),
+        StrategyMarketSpec::new(Decimal::ZERO, dec!(0.00001), dec!(0.00001), dec!(5.0), Decimal::ONE),
+        StrategyMarketSpec::new(dec!(0.01), dec!(0.00001), dec!(0.00001), Decimal::ZERO, Decimal::ONE),
+    ] {
+        let mut bad_map = partial_specs.clone();
+        bad_map.insert(
+            (ExchangeId::Binance, "BTC/USDT".to_string(), InstrumentType::Spot),
+            bad_spec,
+        );
+        assert!(
+            TriangularArbitrageStrategy::evaluate_with_specs(
+                &cfg.strategies.triangular,
+                &dust_store,
+                &cfg.exchanges,
+                Some(&bad_map),
+                now + 10,
+            )
+            .is_empty(),
+            "Invalid spot_spec {:?} MUST Fail-Closed",
+            bad_spec
+        );
+    }
+
+    // 3. 1 档 BBO 降级盘口：在 101,300 (+130 bps) 汇率差下，首档仅 1,200 FDUSD 时必须截断至 50% (<= $600)，
+    //    且扣减 3 腿未观测冲击惩罚后净基点严格低于相同顶价的完整多档 L2 盘口！
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        dec!(101_300),
+        dec!(101_310),
+        dec!(25),
+        dec!(25),
+        now + 20,
+    ));
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "FDUSD/USDT",
+        InstrumentType::Spot,
+        dec!(0.9999),
+        dec!(1.0000),
+        dec!(200_000),
+        dec!(200_000),
+        now + 20,
+    ));
+    dust_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "BTC/FDUSD",
+        InstrumentType::Spot,
+        dec!(99_990),
+        dec!(100_000),
+        dec!(25),
+        dec!(25),
+        now + 20,
+    ));
+    let l2_opp = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &dust_store,
+        &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
+        now + 20,
+    )
+    .into_iter()
+    .find(|o| o.legs[0].symbol == "FDUSD/USDT")
+    .expect("Valid 5-level L2 triangular cycle must fire");
+
+    let bbo_store = MarketStore::new();
+    bbo_store.update_book(mk_book(
+        ExchangeId::Binance,
+        "FDUSD/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(1200))],
+        vec![(dec!(1.0000), dec!(1200))],
+        now + 20,
+    ));
+    bbo_store.update_book(mk_book(
+        ExchangeId::Binance,
+        "BTC/FDUSD",
+        InstrumentType::Spot,
+        vec![(dec!(99_990), dec!(5))],
+        vec![(dec!(100_000), dec!(5))],
+        now + 20,
+    ));
+    bbo_store.update_book(mk_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(101_300), dec!(5))],
+        vec![(dec!(101_310), dec!(5))],
+        now + 20,
+    ));
+    let bbo_opps = TriangularArbitrageStrategy::evaluate_with_specs(
+        &cfg.strategies.triangular,
+        &bbo_store,
+        &cfg.exchanges,
+        Some(&TestDefaultSpecProvider),
+        now + 20,
+    );
+    let bbo_opp = bbo_opps
+        .iter()
+        .find(|o| o.legs[0].symbol == "FDUSD/USDT")
+        .expect("1-level BBO cycle with 130 bps edge should fire at capped 50% size");
+    assert_eq!(
+        bbo_opp.legs[0].quantity,
+        dec!(600),
+        "1-level BBO top-1 depth (1,200 FDUSD) MUST be strictly capped to 50% (600 FDUSD)"
+    );
+    assert!(
+        bbo_opp.notional_usd <= dec!(605),
+        "1-level BBO notional (with unobserved impact drag) must reflect 50% cap (~$600), got {}",
+        bbo_opp.notional_usd
+    );
+    assert!(
+        bbo_opp.factor_score_bps < l2_opp.factor_score_bps,
+        "1-level BBO opportunity ({} bps) must pay unobserved depth impact penalty vs full L2 ({} bps)",
+        bbo_opp.factor_score_bps,
+        l2_opp.factor_score_bps
+    );
+}
+
+/// Wave 2A 审计项 1.2d：配对统计套利在 $\beta = 1.8$ 时双腿总部署名义本金分母统一（`notional_usd * factor_score_bps / 10_000 == 真实美元净利`）。
+#[test]
+fn wave2a_pair_stat_arb_beta_1_8_denominator_conservation_and_backtest_parity() {
+    let t0 = 1_785_300_000_000i64;
+    let store = MarketStore::new();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.exchanges.okx.enabled = false;
+    cfg.exchanges.bybit.enabled = false;
+    cfg.exchanges.astralx.enabled = false;
+    cfg.exchanges.hotcoin.enabled = false;
+    cfg.exchanges.hyperliquid.enabled = false;
+    cfg.exchanges.binance.enabled = true;
+    cfg.exchanges.binance.perp_taker_fee_bps = dec!(3.0);
+    let pf = AccountPortfolio::new_paper(&cfg.paper, &[ExchangeId::Binance]);
+    let quant = QuantAlphaEngine::new();
+    let syms = vec!["OP/USDT".to_string(), "ARB/USDT".to_string()];
+
+    // 构造真实 OLS 协整斜率 beta = 1.80 的 105 小时序列：log(OP) ~ const + 1.80 * common + resid, log(ARB) ~ 1.00 * common
+    let mut resid = 0.0f64;
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut last_common = 0.0f64;
+    for h in 0..105i64 {
+        let ts = t0 + h * 3_600_000;
+        let common = 0.06 * ((h as f64) * 0.13).sin();
+        last_common = common;
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = (((rng_state >> 32) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+        resid = 0.88 * resid + 0.005 * u;
+        let last_arb = (1.0 * common.exp()).max(0.2);
+        let last_op = (2.0 * (1.80 * common + resid).exp()).max(0.2);
+        let op_px = Decimal::from_f64_retain(last_op).unwrap().round_dp(4);
+        let arb_px = Decimal::from_f64_retain(last_arb).unwrap().round_dp(4);
+        for (sym, px) in [("OP/USDT", op_px), ("ARB/USDT", arb_px)] {
+            store.update_book(mk_l2_book(
+                ExchangeId::Binance,
+                sym,
+                InstrumentType::Perp,
+                px - dec!(0.0001),
+                px + dec!(0.0001),
+                dec!(35_000),
+                dec!(35_000),
+                ts,
+            ));
+        }
+        let _ = quant.evaluate_for_algorithm_with_specs(
+            AlgorithmId::QuantPairMeanReversion,
+            &syms,
+            &store,
+            &cfg.exchanges,
+            &pf,
+            Some(&TestDefaultSpecProvider),
+            ts,
+        );
+    }
+
+    // 先在 t_pre 锚定零残差公允值，65s 后注入 -1.48% (-148 bps <= 170 bps 1m 闪崩上限) 协整偏离，触发 Long OP + Short ~1.8x ARB
+    let pre_ts = t0 + 105 * 3_600_000;
+    let fair_op = 2.0 * (1.80 * last_common).exp();
+    let fair_arb = 1.0 * last_common.exp();
+    let fair_op_dec = Decimal::from_f64_retain(fair_op).unwrap().round_dp(4);
+    let fair_arb_dec = Decimal::from_f64_retain(fair_arb).unwrap().round_dp(4);
+    for (sym, px) in [("OP/USDT", fair_op_dec), ("ARB/USDT", fair_arb_dec)] {
+        store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            sym,
+            InstrumentType::Perp,
+            px - dec!(0.0001),
+            px + dec!(0.0001),
+            dec!(35_000),
+            dec!(35_000),
+            pre_ts,
+        ));
+    }
+    let _ = quant.evaluate_for_algorithm_with_specs(
+        AlgorithmId::QuantPairMeanReversion,
+        &syms,
+        &store,
+        &cfg.exchanges,
+        &pf,
+        Some(&TestDefaultSpecProvider),
+        pre_ts,
+    );
+
+    let sig_ts = pre_ts + 65_000;
+    let div_op = Decimal::from_f64_retain(fair_op * 0.9852).unwrap().round_dp(4);
+    let div_arb = fair_arb_dec;
+    for (sym, px) in [("OP/USDT", div_op), ("ARB/USDT", div_arb)] {
+        store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            sym,
+            InstrumentType::Perp,
+            px - dec!(0.0001),
+            px + dec!(0.0001),
+            dec!(35_000),
+            dec!(35_000),
+            sig_ts,
+        ));
+    }
+    let opps = quant.evaluate_for_algorithm_with_specs(
+        AlgorithmId::QuantPairMeanReversion,
+        &syms,
+        &store,
+        &cfg.exchanges,
+        &pf,
+        Some(&TestDefaultSpecProvider),
+        sig_ts,
+    );
+    let pair_opp = opps
+        .first()
+        .expect("Cointegrated pair at beta=1.8 must emit QuantPairMeanReversion on -1.48% dislocation");
+    assert_eq!(pair_opp.legs.len(), 2);
+
+    let leg_a_usd = pair_opp.legs[0].quantity * pair_opp.legs[0].expected_price;
+    let leg_b_usd = pair_opp.legs[1].quantity * pair_opp.legs[1].expected_price;
+    let beta_ratio = leg_b_usd / leg_a_usd;
+    assert!(
+        beta_ratio > dec!(1.60) && beta_ratio < dec!(2.00),
+        "Hedge leg notional ratio must reflect beta ~ 1.8: leg_a=${}, leg_b=${}, ratio={}",
+        leg_a_usd,
+        leg_b_usd,
+        beta_ratio
+    );
+    assert!(
+        (pair_opp.notional_usd - (leg_a_usd + leg_b_usd)).abs() <= dec!(1.0),
+        "opp.notional_usd (${}) must equal 2-leg deployed gross notional leg_a + leg_b (${})",
+        pair_opp.notional_usd,
+        leg_a_usd + leg_b_usd
+    );
+
+    let cb = pair_opp
+        .cost_breakdown
+        .expect("QuantPairMeanReversion must carry unified RoundTripCost");
+    assert!(
+        (pair_opp.estimated_cost_bps - cb.total_bps()).abs() <= dec!(0.02),
+        "estimated_cost_bps ({}) must match cost_breakdown.total_bps() ({})",
+        pair_opp.estimated_cost_bps,
+        cb.total_bps()
+    );
+    let net_from_parts_usd =
+        pair_opp.notional_usd * (pair_opp.raw_spread_bps - pair_opp.estimated_cost_bps) / dec!(10000);
+    let net_from_score_usd = pair_opp.notional_usd * pair_opp.factor_score_bps / dec!(10000);
+    assert!(
+        (net_from_parts_usd - net_from_score_usd).abs() <= dec!(0.02),
+        "notional_usd * net_bps / 10_000 (${}) must equal exact 2-leg expected USD net profit (${})",
+        net_from_score_usd,
+        net_from_parts_usd
+    );
+    // 单腿往返费 6 bps（2 * 3 bps）+ 点差与资金成本，统一以双腿总名义本金作分母后单双腿加权成本约 7.5..12 bps（绝非翻倍双算）
+    assert!(
+        pair_opp.estimated_cost_bps >= dec!(6.0) && pair_opp.estimated_cost_bps <= dec!(16.0),
+        "Unified total-notional cost_bps must be weighted (~8 bps), never 2x double-summed: got {}",
+        pair_opp.estimated_cost_bps
+    );
+}
+
+/// Wave 2A 审计项 1.4 & 5.4：回测有限 `AccountPortfolio` 单向搬砖耗尽自动拒单、跨币延迟帧禁止 `0ms` 偷跑、5s 僵尸盘口拒单与 GBDT 未来模型阻断。
+#[test]
+fn wave2a_backtest_finite_portfolio_depletion_cross_symbol_causal_latency_zombie_book_and_future_gbdt() {
+    let lab = BacktestAndDecayLab::new();
+    let t0 = 1_785_400_000_000i64;
+
+    // 1. 单向跨所现货搬砖耗尽有限余额后自动拒单，直至反向回流恢复容量：
+    //    initial_capital_usd = $4,000（Okx 与 Binance 各分 $2,000 => 每所 $1,000 USDT + ~$1,000 SOL），单笔 $600。
+    //    连续 8 帧同向 Okx Buy -> Binance Sell：第 1 笔成交 ~$600 后 Okx 仅剩 ~$400 USDT (< $600)，后续 7 帧必须全部被 AccountPortfolio 拒单！
+    let mut one_way_tape: Vec<HistoricalMarketTick> = (0..8i64)
+        .map(|i| {
+            HistoricalMarketTick {
+                timestamp_ms: t0 + i * 1_000,
+                symbol: "SOL/USDT".to_string(),
+                buy_exchange: ExchangeId::Okx,
+                buy_instrument: InstrumentType::Spot,
+                buy_bid: dec!(99.45),
+                buy_ask: dec!(99.50),
+                sell_exchange: ExchangeId::Binance,
+                sell_instrument: InstrumentType::Spot,
+                sell_bid: dec!(100.30),
+                sell_ask: dec!(100.35),
+                ..Default::default()
+            }
+            .with_explicit_five_level_l2()
+        })
+        .collect();
+    let req_deplete = BacktestRequest {
+        symbol: "SOL/USDT".to_string(),
+        archetype: "spatial_taker_taker".to_string(),
+        initial_capital_usd: dec!(4_000),
+        order_notional_usd: dec!(600),
+        min_net_spread_bps: dec!(5),
+        network_latency_ms: 0,
+        fee_bps_per_leg: dec!(4),
+        ticks_count: 20,
+    };
+    let one_way_rep = lab.run_historical_tick_replay(req_deplete.clone(), &one_way_tape);
+    assert_eq!(
+        one_way_rep.executed_trades, 1,
+        "Finite AccountPortfolio ($1,000 USDT on Okx) with $600 order size MUST execute only 1 one-way trade and reject the remaining 7 frames, got {}",
+        one_way_rep.executed_trades
+    );
+
+    // 追加反向回流帧（Binance Buy -> Okx Sell）：反向搬砖将 USDT 回流至 Okx、SOL 回流至 Binance，随后正向搬砖再次解锁成交！
+    one_way_tape.push(
+        HistoricalMarketTick {
+            timestamp_ms: t0 + 9_000,
+            symbol: "SOL/USDT".to_string(),
+            buy_exchange: ExchangeId::Binance,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(99.45),
+            buy_ask: dec!(99.50),
+            sell_exchange: ExchangeId::Okx,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(100.30),
+            sell_ask: dec!(100.35),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+    );
+    one_way_tape.push(
+        HistoricalMarketTick {
+            timestamp_ms: t0 + 10_000,
+            symbol: "SOL/USDT".to_string(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(99.45),
+            buy_ask: dec!(99.50),
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(100.30),
+            sell_ask: dec!(100.35),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+    );
+    let rebalanced_rep = lab.run_historical_tick_replay(req_deplete, &one_way_tape);
+    assert_eq!(
+        rebalanced_rep.executed_trades, 3,
+        "Reverse rebalance trade must restore Okx USDT & Binance SOL balances to unlock subsequent forward trade"
+    );
+
+    // 2. 跨币混排延迟帧隔离（network_latency_ms = 50ms）：
+    //    t=1,000ms 时 SOL/USDT 出现套利信号；t=1,010ms (<50ms) 与 t=1,060ms (>=50ms) 仅有 ETH/USDT 跳动，
+    //    SOL/USDT 直到 t=1,080ms 才更新且价差已消失。绝不允许 ETH/USDT 的 Tick 让 SOL/USDT 偷跑成交在 t=1,000ms 的旧盘口！
+    let cross_sym_latency_tape = vec![
+        HistoricalMarketTick {
+            timestamp_ms: 1_000,
+            symbol: "SOL/USDT".to_string(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(99.40),
+            buy_ask: dec!(99.45),
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(100.20),
+            sell_ask: dec!(100.25),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+        HistoricalMarketTick {
+            timestamp_ms: 1_010,
+            symbol: "ETH/USDT".to_string(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(3399),
+            buy_ask: dec!(3400),
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(3399),
+            sell_ask: dec!(3400),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+        HistoricalMarketTick {
+            timestamp_ms: 1_060,
+            symbol: "ETH/USDT".to_string(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(3399),
+            buy_ask: dec!(3400),
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(3399),
+            sell_ask: dec!(3400),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+        HistoricalMarketTick {
+            timestamp_ms: 1_080,
+            symbol: "SOL/USDT".to_string(),
+            buy_exchange: ExchangeId::Okx,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(101.10),
+            buy_ask: dec!(101.15), // +170 bps above expected 99.45 -> Buy IOC misses
+            sell_exchange: ExchangeId::Binance,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(98.50), // -170 bps below expected 100.20 -> Sell IOC also misses
+            sell_ask: dec!(98.55),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+    ];
+    let cross_rep = lab.run_historical_tick_replay(
+        BacktestRequest {
+            symbol: "SOL/USDT".to_string(),
+            archetype: "spatial_taker_taker".to_string(),
+            initial_capital_usd: dec!(50_000),
+            order_notional_usd: dec!(500),
+            min_net_spread_bps: dec!(5),
+            network_latency_ms: 50,
+            fee_bps_per_leg: dec!(4),
+            ticks_count: 10,
+        },
+        &cross_sym_latency_tape,
+    );
+    assert_eq!(cross_rep.total_signals, 1);
+    assert_eq!(
+        cross_rep.executed_trades, 0,
+        "ETH/USDT ticks at +10ms/+60ms MUST NEVER let SOL/USDT match on its 0ms pre-latency book"
+    );
+
+    // 3. 5,000ms 因果盘口过期校验（终结僵尸死盘口套利）：
+    //    ETH/BTC 在 t=50,000ms 更新后断流，t=56,500ms（滞后 6,500ms > 5,000ms）BTC/USDT 与 ETH/USDT 出现表面暴利汇率差，必须拒单！
+    let zombie_tri_lab = BacktestAndDecayLab::new();
+    zombie_tri_lab.bind_spec_provider(Arc::new(TestDefaultSpecProvider));
+    let zombie_tape = vec![
+        HistoricalMarketTick {
+            timestamp_ms: 50_000,
+            symbol: "ETH/BTC".to_string(),
+            buy_exchange: ExchangeId::Binance,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(0.0399),
+            buy_ask: dec!(0.0400),
+            sell_exchange: ExchangeId::Okx,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(0.0399),
+            sell_ask: dec!(0.0400),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+        HistoricalMarketTick {
+            timestamp_ms: 56_500,
+            symbol: "BTC/USDT".to_string(),
+            buy_exchange: ExchangeId::Binance,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(99_990),
+            buy_ask: dec!(100_000),
+            sell_exchange: ExchangeId::Okx,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(99_990),
+            sell_ask: dec!(100_000),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+        HistoricalMarketTick {
+            timestamp_ms: 56_500,
+            symbol: "ETH/USDT".to_string(),
+            buy_exchange: ExchangeId::Binance,
+            buy_instrument: InstrumentType::Spot,
+            buy_bid: dec!(4_120),
+            buy_ask: dec!(4_125),
+            sell_exchange: ExchangeId::Okx,
+            sell_instrument: InstrumentType::Spot,
+            sell_bid: dec!(4_120),
+            sell_ask: dec!(4_125),
+            ..Default::default()
+        }
+        .with_explicit_five_level_l2(),
+    ];
+    let zombie_rep = zombie_tri_lab.run_historical_tick_replay(
+        BacktestRequest {
+            symbol: "BTC/USDT".to_string(),
+            archetype: "auto_graph_triangular".to_string(),
+            initial_capital_usd: dec!(50_000),
+            order_notional_usd: dec!(1_000),
+            min_net_spread_bps: dec!(2),
+            network_latency_ms: 0,
+            fee_bps_per_leg: dec!(2),
+            ticks_count: 10,
+        },
+        &zombie_tape,
+    );
+    assert_eq!(
+        zombie_rep.executed_trades, 0,
+        "6,500ms stale ETH/BTC zombie book (> 5,000ms threshold) MUST produce 0 executions"
+    );
+
+    // 4. GBDT 未来模型前视泄漏阻断：当 trained_up_to_ms 晚于回放时间轴时必须 100% 拒绝使用未来模型推理
+    let ml_tape: Vec<HistoricalMarketTick> = build_targeted_tape_for_algorithm(AlgorithmId::QuantMlGbdt)
+        .into_iter()
+        .map(HistoricalMarketTick::with_explicit_five_level_l2)
+        .collect();
+    let max_tape_ts = ml_tape.iter().map(|t| t.timestamp_ms).max().unwrap();
+    let ml_dir = std::env::temp_dir().join(format!("wave2a_future_gbdt_{}", Uuid::new_v4()));
+    let future_trainer = QuantAutoTrainer::new_with_options(ml_dir.clone(), true, 40, 5_000, 60_000);
+    let future_gbdt = GbdtModel {
+        generation: 1,
+        trained_at_ms: max_tape_ts + 3_600_000,
+        trained_up_to_ms: max_tape_ts + 3_600_000, // 使用了未来 1 小时的数据训练！
+        learning_rate: 0.5,
+        entry_threshold_bps: 6.0,
+        base_long_bps: 18.0,
+        base_short_bps: -5.0,
+        long_trees: vec![FlatGbdtTree {
+            nodes: vec![GbdtNode {
+                feature_idx: -1,
+                threshold: 0.0,
+                left_child: 0,
+                right_child: 0,
+                leaf_value: 25.0,
+                nan_goes_left: false,
+            }],
+        }],
+        short_trees: Vec::new(),
+        oos_win_rate_pct: 68.0,
+        oos_avg_net_bps: 12.0,
+        oos_ic: 0.11,
+        oos_signals: 20,
+        oos_t_stat: 3.80,
+        top_features: Vec::new(),
+    };
+    future_trainer
+        .bind_synthetic_model_for_test(future_gbdt)
+        .unwrap();
+    let future_lab = BacktestAndDecayLab::new();
+    future_lab.bind_ml_trainer(future_trainer);
+    let leaked_rep = future_lab.run_historical_tick_replay(
+        BacktestRequest {
+            symbol: "SOL/USDT".to_string(),
+            archetype: "quant_ml_gbdt".to_string(),
+            initial_capital_usd: dec!(50_000),
+            order_notional_usd: dec!(500),
+            min_net_spread_bps: dec!(2),
+            network_latency_ms: 0,
+            fee_bps_per_leg: dec!(2),
+            ticks_count: ml_tape.len(),
+        },
+        &ml_tape,
+    );
+    assert_eq!(
+        leaked_rep.total_signals, 0,
+        "Future-trained GBDT model (trained_up_to_ms > replay_ts) MUST emit 0 lookahead signals"
+    );
+    assert_eq!(leaked_rep.executed_trades, 0);
+    let _ = fs::remove_dir_all(&ml_dir);
+}
+
+/// Wave 2A 审计项 1.3 & 1.5：K 线初筛指纹完整性、主参考所故障切换重置差分基线、多周期真实时间跨度门禁与实例级参数覆盖。
+#[test]
+fn wave2a_fingerprint_failover_reset_mtf_true_span_and_instance_param_overrides() {
+    use arb_strategy::screening_lab::kline_screening_code_fingerprint;
+    use serde_json::json;
+
+    // 1. K 线初筛代码指纹完整性：必须为确定性 "sha256:<64位十六进制>" 摘要（涵盖 indicators_ext.rs 等全目录源码）
+    let fp1 = kline_screening_code_fingerprint();
+    let fp2 = kline_screening_code_fingerprint();
+    assert_eq!(fp1, fp2);
+    let hex = fp1
+        .strip_prefix("sha256:")
+        .expect("fingerprint must carry sha256: prefix");
+    assert_eq!(hex.len(), 64);
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // 2. 主参考所故障切换（Binance -> Okx）立即重置滚动价格基线，严禁把两家交易所的静态价差伪造成暴涨突破信号！
+    let t0 = 1_785_500_000_000i64;
+    let store = MarketStore::new();
+    let cfg = SystemConfig::paper_sandbox_default();
+    let pf = AccountPortfolio::new_paper(&cfg.paper, &cfg.exchanges.enabled_exchanges());
+    let mut tracker = RollingFeatureTracker::default();
+    let syms = vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()];
+
+    // 前 16 步（0..80s）：Binance 正常报价 SOL = $100.00
+    for step in 0..16i64 {
+        let ts = t0 + step * 5_000;
+        store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            dec!(89998),
+            dec!(90002),
+            dec!(50),
+            dec!(50),
+            ts,
+        ));
+        store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            dec!(99.98),
+            dec!(100.02),
+            dec!(600),
+            dec!(600),
+            ts,
+        ));
+        let _ = tracker.sample_universe(&syms, &store, &cfg.exchanges, ts);
+    }
+
+    // t = t0 + 82_000ms（距上次 Binance 更新 7,000ms > 5,000ms，模拟 Binance 断流故障切换至 Okx）：
+    // Okx 静态价格为 $104.00（与旧 Binance 相差 +400 bps，但在 Okx 自身横盘不动！）
+    let failover_ts = t0 + 82_000;
+    store.update_book(mk_l2_book(
+        ExchangeId::Okx,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        dec!(89998),
+        dec!(90002),
+        dec!(50),
+        dec!(50),
+        failover_ts,
+    ));
+    store.update_book(mk_l2_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        dec!(103.98),
+        dec!(104.02),
+        dec!(1800),
+        dec!(200),
+        failover_ts,
+    ));
+    let snaps = tracker.sample_universe(&syms, &store, &cfg.exchanges, failover_ts);
+    let sol_snap = snaps
+        .iter()
+        .find(|s| s.symbol == "SOL/USDT")
+        .expect("SOL/USDT must switch to Okx primary venue");
+    assert_eq!(sol_snap.primary_exchange, ExchangeId::Okx);
+    assert_eq!(
+        sol_snap.bars_count, 1,
+        "Primary venue failover (Binance -> Okx) MUST reset rolling bar history to 1"
+    );
+    assert!(
+        sol_snap.ret_1m_bps.is_nan() || sol_snap.ret_1m_bps.abs() < 1.0,
+        "Cross-venue static price level difference ($100 -> $104) MUST NOT fabricate +400 bps ret_1m_bps (must reset to NaN/0): got {}",
+        sol_snap.ret_1m_bps
+    );
+
+    // 同步验证 QuantAlphaEngine 在故障切换当帧绝不误发 QuantVolBreakout 假突破单
+    let quant = QuantAlphaEngine::new();
+    let store_q = MarketStore::new();
+    for step in 0..16i64 {
+        let ts = t0 + step * 5_000;
+        store_q.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            dec!(89998),
+            dec!(90002),
+            dec!(50),
+            dec!(50),
+            ts,
+        ));
+        store_q.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            dec!(99.98),
+            dec!(100.02),
+            dec!(600),
+            dec!(600),
+            ts,
+        ));
+        let _ = quant.evaluate_for_algorithm_with_specs(
+            AlgorithmId::QuantVolBreakout,
+            &syms,
+            &store_q,
+            &cfg.exchanges,
+            &pf,
+            None,
+            ts,
+        );
+    }
+    store_q.update_book(mk_l2_book(
+        ExchangeId::Okx,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        dec!(89998),
+        dec!(90002),
+        dec!(50),
+        dec!(50),
+        failover_ts,
+    ));
+    store_q.update_book(mk_l2_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Perp,
+        dec!(103.98),
+        dec!(104.02),
+        dec!(1800),
+        dec!(200),
+        failover_ts,
+    ));
+    let fake_breakouts = quant.evaluate_for_algorithm_with_specs(
+        AlgorithmId::QuantVolBreakout,
+        &syms,
+        &store_q,
+        &cfg.exchanges,
+        &pf,
+        None,
+        failover_ts,
+    );
+    assert!(
+        fake_breakouts.is_empty(),
+        "Primary venue failover MUST NEVER trigger fake QuantVolBreakout signals"
+    );
+
+    // 3. 多周期真实时间跨度门禁：仅预热 12 分钟（即使样本数 >= 25）严禁冒充 15m/30m/1h/4h；预热 18 分钟仅解锁 15m，30m/1h/4h 严格为 NaN
+    let mut span_tracker = RollingFeatureTracker::default();
+    let span_store = MarketStore::new();
+    let sol_only = vec!["SOL/USDT".to_string()];
+    for i in 0..25i64 {
+        let ts = t0 + i * 30_000; // 24 * 30s = 12.0 分钟 (< 13.5m)
+        span_store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            dec!(100.00) + Decimal::from(i) * dec!(0.05),
+            dec!(100.04) + Decimal::from(i) * dec!(0.05),
+            dec!(500),
+            dec!(500),
+            ts,
+        ));
+        let _ = span_tracker.sample_universe(&sol_only, &span_store, &cfg.exchanges, ts);
+    }
+    assert!(
+        span_tracker
+            .compute_swing_horizon_snapshot("SOL/USDT", 101.20, t0 + 24 * 30_000)
+            .is_none(),
+        "12-minute warmup (< 15m true temporal span) must return None even with 25 samples"
+    );
+    for i in 25..37i64 {
+        let ts = t0 + i * 30_000; // 36 * 30s = 18.0 分钟 (>= 15m, < 30m/1h/4h)
+        span_store.update_book(mk_l2_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            dec!(100.00) + Decimal::from(i) * dec!(0.05),
+            dec!(100.04) + Decimal::from(i) * dec!(0.05),
+            dec!(500),
+            dec!(500),
+            ts,
+        ));
+        let _ = span_tracker.sample_universe(&sol_only, &span_store, &cfg.exchanges, ts);
+    }
+    let sw_18m = span_tracker
+        .compute_swing_horizon_snapshot("SOL/USDT", 101.82, t0 + 36 * 30_000)
+        .expect("18-minute warmup must unlock 15m horizon");
+    assert!(sw_18m.ret_15m_bps.is_finite());
+    assert!(
+        !sw_18m.has_30m_span() && !sw_18m.has_1h_span() && !sw_18m.has_4h_span(),
+        "18-minute warmup MUST NOT unlock 30m/1h/4h horizons: 30m={}, 1h={}, 4h={}",
+        sw_18m.ret_30m_bps,
+        sw_18m.ret_1h_bps,
+        sw_18m.ret_4h_bps
+    );
+
+    // 4. StrategyPluginEvalContext 实例级参数与名义本金覆盖优先于全局 SystemConfig
+    let inst_store = MarketStore::new();
+    let mut strict_global_cfg = SystemConfig::paper_sandbox_default();
+    strict_global_cfg.strategies.spatial.enabled = true;
+    strict_global_cfg.strategies.spatial.min_net_spread_bps = dec!(90.0); // 全局门槛 90 bps 拦截 +35 bps 机会
+    strict_global_cfg.strategies.spatial.target_notional_usd = dec!(400);
+    inst_store.update_book(mk_l2_book(
+        ExchangeId::Okx,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        dec!(99.45),
+        dec!(99.50),
+        dec!(500),
+        dec!(500),
+        t0,
+    ));
+    inst_store.update_book(mk_l2_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        dec!(100.10),
+        dec!(100.15),
+        dec!(500),
+        dec!(500),
+        t0,
+    ));
+    let reg = StrategyPluginRegistry::with_builtin_25();
+    let global_ctx = StrategyPluginEvalContext {
+        sys_cfg: &strict_global_cfg,
+        symbols: &sol_only,
+        triangular_cycles: &[],
+        store: &inst_store,
+        portfolio: None,
+        quant_engine: None,
+        spec_provider: Some(&TestDefaultSpecProvider),
+        instance_params: None,
+        instance_order_notional_usd: None,
+        now_ms: t0,
+    };
+    assert!(
+        reg.evaluate_algorithm(AlgorithmId::SpatialTakerTaker, &global_ctx)
+            .is_empty(),
+        "Global 90 bps min_net_spread_bps must block +40 bps spread when no instance override is set"
+    );
+
+    let override_json = json!({ "min_net_spread_bps": "5.0" });
+    let instance_ctx = StrategyPluginEvalContext {
+        instance_params: Some(&override_json),
+        instance_order_notional_usd: Some(dec!(1_250)),
+        ..global_ctx
+    };
+    let inst_opps = reg.evaluate_algorithm(AlgorithmId::SpatialTakerTaker, &instance_ctx);
+    let inst_opp = inst_opps
+        .first()
+        .expect("Instance-level min_net_spread_bps=5.0 override must fire opportunity");
+    assert!(
+        inst_opp.notional_usd >= dec!(1_240) && inst_opp.notional_usd <= dec!(1_260),
+        "Instance-level order notional ($1,250) must override global $400 target_notional_usd: got {}",
+        inst_opp.notional_usd
     );
 }

@@ -533,21 +533,23 @@ impl KlineTrialCoordinator {
         Ok(ledger)
     }
 
-    /// 移除指定 K 线策略账本（历史实盘账本须确认空仓后才能删除；模拟试跑策略可直接删除）。
+    /// 移除指定 K 线策略账本（历史实盘账本须确认空仓后才能删除；先落盘删库确认成功后再摘除内存缓存，杜绝删库失败导致内存与持久化分裂）。
     pub fn delete_ledger(&self, strategy_id: &str) -> Result<bool> {
         {
-            let mut guard = self.ledgers.write();
+            let guard = self.ledgers.read();
             let Some(ledger) = guard.get(strategy_id) else {
                 return Ok(false);
             };
             if ledger.execution_mode == KlineExecutionMode::Live && !ledger.positions.is_empty() {
                 bail!("该历史实盘账本仍有记录持仓，请先人工核对平仓后再移除");
             }
-            guard.remove(strategy_id);
         }
         let _ = self.db.delete_kline_trial_ledger(strategy_id)?;
-        self.bump_revision();
-        Ok(true)
+        let removed = self.ledgers.write().remove(strategy_id).is_some();
+        if removed {
+            self.bump_revision();
+        }
+        Ok(removed)
     }
 
     /// 切换指定 K 线模拟试跑策略的「只平不开收敛模式」（历史只读 `live` 账本禁止解除暂停）。
@@ -835,6 +837,14 @@ impl KlineTrialCoordinator {
     /// 获取最近一次已完成的研究初筛报告。
     pub fn latest_report(&self) -> Option<ScreeningLabReport> {
         self.latest_report.read().clone()
+    }
+
+    /// Write-Through 持久化并更新当前权威 36 家族研究初筛报告（供自动初筛与实盘准入核验使用）。
+    pub fn record_screening_report(&self, report: ScreeningLabReport) -> Result<()> {
+        self.db.save_kline_lab_run(&report)?;
+        *self.latest_report.write() = Some(report);
+        self.bump_revision();
+        Ok(())
     }
 
     /// 根据策略 ID 或模板 ID 导出 TradingView Pine Script v5 与规则摘要。

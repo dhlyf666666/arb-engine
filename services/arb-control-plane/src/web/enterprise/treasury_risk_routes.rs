@@ -27,8 +27,31 @@ pub async fn update_subscription_governor(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    let sync_payload = arb_types::SubscriptionGovernorSync {
+        default_depth_tier: serde_json::to_value(cfg.default_depth_tier)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "bbo".to_string()),
+        default_push_speed: serde_json::to_value(cfg.default_push_speed)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "realtime".to_string()),
+        max_streams_per_ws_shard: cfg.max_streams_per_ws_shard,
+        subscribe_batch_size: cfg.subscribe_batch_size,
+        subscribe_batch_interval_ms: cfg.subscribe_batch_interval_ms,
+        auto_prune_unused_topics: cfg.auto_prune_unused_topics,
+    };
+    if let Err(err) = engine.fleet.set_subscription_governor_sync(sync_payload) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
     engine.sub_governor.update_config(cfg);
     let (added, removed) = engine.reconcile_subscriptions();
+    engine.fleet.notify_control_change();
+    engine.publish_rcu_snapshot();
     let snap = engine.sub_governor.snapshot();
     engine.audit_store.record(
         sess.username,
@@ -74,6 +97,16 @@ pub struct CrossChainTransferPayload {
     pub to_exchange: ExchangeId,
     pub asset: String,
     pub amount: Decimal,
+    #[serde(default)]
+    pub chain: Option<String>,
+    #[serde(default)]
+    pub register_inflight_nav_guard: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncMacroHedgePayload {
+    #[serde(default)]
+    pub hedge_exchange: Option<ExchangeId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,33 +126,112 @@ pub async fn initiate_treasury_transfer(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    // 严守实盘零提币权限安全红线：Live 模式下严禁执行任何跨链提币或篡改内存余额，仅输出最优公链只读调仓建议！
+    // 严守实盘零提币权限安全红线：Live 模式下严禁调用外部提币 API 或篡改实盘本地余额，
+    // 按需真实登记带 2h TTL 的外部人工在途划转 `ExternalInFlightTransfer` 以保护全局日回撤 NAV 水位并对账豁免！
     if engine.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live {
-        return match engine.treasury.recommend_cross_chain_route(
-            &engine.catalog,
-            &engine.store,
-            req.from_exchange,
-            req.to_exchange,
-            &req.asset,
-            req.amount,
-        ) {
-            Ok(advice) => (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "zero_withdraw_key_policy": true,
-                    "recommendation": advice,
-                    "message": "Zero-Withdrawal-Key Security Policy: live trading API keys carry NO external withdrawal permission. Execute cross-exchange rebalancing manually via hardware-2FA cold console using the recommended chain.",
-                    "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
-                })),
-            )
-                .into_response(),
-            Err(err) => (
+        if req.from_exchange == req.to_exchange || req.amount <= Decimal::ZERO {
+            return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": err.to_string() })),
+                Json(json!({ "ok": false, "error": "Invalid cross-exchange transfer parameters" })),
             )
-                .into_response(),
+                .into_response();
+        }
+        let advice = engine
+            .treasury
+            .recommend_cross_chain_route(
+                &engine.catalog,
+                &engine.store,
+                req.from_exchange,
+                req.to_exchange,
+                &req.asset,
+                req.amount,
+            )
+            .ok();
+        let should_register = req.register_inflight_nav_guard.unwrap_or(true);
+        if !should_register && advice.is_none() {
+            return match engine.treasury.recommend_cross_chain_route(
+                &engine.catalog,
+                &engine.store,
+                req.from_exchange,
+                req.to_exchange,
+                &req.asset,
+                req.amount,
+            ) {
+                Ok(_) => unreachable!(),
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response(),
+            };
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let registered_tx = if should_register {
+            match engine.treasury.register_external_inflight_transfer(
+                &engine.portfolio,
+                &engine.catalog,
+                &engine.store,
+                req.from_exchange,
+                req.to_exchange,
+                &req.asset,
+                req.amount,
+                req.chain.clone(),
+                now_ms,
+            ) {
+                Ok(tx) => Some(tx),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+        } else {
+            None
         };
+        let nav_dd = engine.evaluate_protected_nav_drawdown_usd();
+        if let Some(ref tx) = registered_tx {
+            engine.audit_store.record(
+                sess.username,
+                "treasury",
+                "register_external_inflight_transfer",
+                format!(
+                    "Registered live external in-flight NAV guard {} ({} {} {} -> {} via {}, expires_at_ms={:?}, Protected NAV DD=${})",
+                    tx.transfer_id,
+                    tx.amount,
+                    tx.asset,
+                    tx.from_exchange,
+                    tx.to_exchange,
+                    tx.chain,
+                    tx.expires_at_ms,
+                    nav_dd
+                ),
+                engine.config_mgr.version(),
+            );
+        }
+        engine.publish_rcu_snapshot();
+        let response_msg = if registered_tx.is_some() {
+            "Zero-Withdrawal-Key Security Policy: live trading API keys carry NO external withdrawal permission. Registered protected in-flight NAV guard while manual cold-console transfer is in transit."
+        } else {
+            "Zero-Withdrawal-Key Security Policy: live trading API keys carry NO external withdrawal permission. Advisory route returned WITHOUT registering an in-flight NAV guard (register_inflight_nav_guard=false)."
+        };
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "zero_withdraw_key_policy": true,
+                "inflight_nav_registered": registered_tx.is_some(),
+                "transfer_id": registered_tx.as_ref().map(|t| t.transfer_id),
+                "expires_at_ms": registered_tx.as_ref().and_then(|t| t.expires_at_ms),
+                "transfer": registered_tx,
+                "protected_nav_drawdown_usd": nav_dd,
+                "recommendation": advice,
+                "message": response_msg,
+                "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
+            })),
+        )
+            .into_response();
     }
     match engine.treasury.initiate_cross_chain_transfer(
         &engine.portfolio,
@@ -142,10 +254,15 @@ pub async fn initiate_treasury_transfer(
                 ),
                 engine.config_mgr.version(),
             );
+            engine.publish_rcu_snapshot();
             (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
+                    "zero_withdraw_key_policy": false,
+                    "inflight_nav_registered": true,
+                    "transfer_id": tx.transfer_id,
+                    "expires_at_ms": tx.expires_at_ms,
                     "transfer": tx,
                     "protected_nav_drawdown_usd": nav_dd,
                     "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
@@ -153,11 +270,15 @@ pub async fn initiate_treasury_transfer(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
@@ -175,6 +296,7 @@ pub async fn settle_treasury_transfer(
         .settle_transfer(transfer_id, &engine.portfolio)
     {
         Ok(tx) => {
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "treasury",
@@ -192,25 +314,57 @@ pub async fn settle_treasury_transfer(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
 pub async fn sync_macro_hedge(
     headers: HeaderMap,
     State(engine): State<ArbitrageEngine>,
+    body_bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
     let sess = match require_trading_operator_session(&headers, &engine) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
+    let requested_hedge_ex = if body_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        match serde_json::from_slice::<SyncMacroHedgePayload>(&body_bytes) {
+            Ok(p) => p.hedge_exchange,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Invalid macro hedge JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
     let is_live = engine.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live;
+    if is_live {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "Live Mode Forbidden: control-plane macro base-inventory hedge sync is disabled in Live mode; manage hedged perp exposure via dedicated live strategy instances."
+            })),
+        )
+            .into_response();
+    }
+    if let Some(ex) = requested_hedge_ex {
+        engine.treasury.set_hedge_exchange(ex);
+    }
     let snap = match engine.treasury.try_sync_macro_base_inventory_hedge(
-        is_live,
+        false,
         &engine.portfolio,
         &engine.store,
     ) {
@@ -223,18 +377,21 @@ pub async fn sync_macro_hedge(
                 .into_response();
         }
     };
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "treasury",
         "sync_macro_hedge",
         format!(
-            "Synced Macro Base-Inventory Perp Hedge (hedged=${}, coverage={}%)",
-            snap.total_hedged_usd, snap.overall_coverage_pct
+            "Synced Macro Base-Inventory Perp Hedge on {} (hedged=${}, coverage={}%)",
+            snap.hedge_exchange, snap.total_hedged_usd, snap.overall_coverage_pct
         ),
         engine.config_mgr.version(),
     );
     Json(json!({
         "ok": true,
+        "delegated_to_workers": false,
+        "hedge_exchange": snap.hedge_exchange,
         "macro_hedge": snap,
         "treasury": engine.treasury.snapshot(&engine.portfolio, &engine.store),
     }))
@@ -250,6 +407,7 @@ pub async fn clear_macro_hedge(
         Err(err) => return err.into_response(),
     };
     engine.treasury.clear_macro_hedge();
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "treasury",
@@ -322,11 +480,15 @@ pub async fn execute_internal_wallet_transfer_api(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
@@ -413,11 +575,15 @@ pub async fn transfer_hlp_vault(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
@@ -441,6 +607,7 @@ pub async fn sweep_oms_dust(
             "Manual OMS residual dust sweep via Admin Console",
         );
         let dispatched_count = dispatched.len();
+        engine.publish_rcu_snapshot();
         engine.audit_store.record(
             sess.username,
             "oms",
@@ -463,6 +630,7 @@ pub async fn sweep_oms_dust(
         .into_response();
     }
     let (swept_count, recovered_usd) = engine.oms.sweep_ready_dust(&engine.store, &engine.portfolio);
+    engine.publish_rcu_snapshot();
     engine.audit_store.record(
         sess.username,
         "oms",
@@ -508,8 +676,15 @@ pub async fn run_backtest(
     if let Err(err) = require_trading_operator_session(&headers, &engine) {
         return err.into_response();
     }
-    let report = engine.backtest_lab.run_event_driven_backtest(req);
-    Json(json!({ "ok": true, "report": report })).into_response()
+    let backtest_lab = engine.backtest_lab.clone();
+    match tokio::task::spawn_blocking(move || backtest_lab.run_event_driven_backtest(req)).await {
+        Ok(report) => Json(json!({ "ok": true, "report": report })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Backtest worker failed: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn get_alpha_decay(
@@ -567,6 +742,7 @@ pub async fn update_risk_ceiling(
         Ok(saved) => {
             engine.persist_risk_governance_state();
             engine.fleet.notify_control_change();
+            engine.publish_rcu_snapshot();
             engine.audit_store.record(
                 sess.username,
                 "risk",
@@ -582,11 +758,15 @@ pub async fn update_risk_ceiling(
             );
             Json(json!({ "ok": true, "master_ceiling": saved })).into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
@@ -673,11 +853,15 @@ pub async fn rollback_config_version(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("actively leased by unpaused live strategy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 

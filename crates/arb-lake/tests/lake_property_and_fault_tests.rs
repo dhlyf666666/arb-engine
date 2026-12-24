@@ -356,3 +356,167 @@ async fn aliyun_oss_virtual_hosted_presign_url_format() {
     );
     assert!(!url.contains(".aliyuncs.com/arb-market/"));
 }
+
+#[tokio::test]
+async fn real_local_disk_statvfs_returns_valid_percentage_without_override() {
+    use arb_lake::probe_filesystem_used_pct;
+
+    let tmp = std::env::temp_dir().join(format!("arb_lake_statvfs_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp).unwrap();
+
+    let direct_pct = probe_filesystem_used_pct(&tmp).expect("real libc::statvfs must succeed on local disk");
+    assert!(
+        direct_pct > Decimal::ZERO && direct_pct < dec!(100),
+        "real statvfs disk used pct must satisfy 0% < pct < 100%, got {direct_pct}"
+    );
+
+    let oss = OssClient::new(OssConfig {
+        enabled: false,
+        endpoint: String::new(),
+        region: "ap-southeast-1".to_string(),
+        bucket: String::new(),
+        prefix: "v1".to_string(),
+        ram_role: None,
+        metadata_url: String::new(),
+        access_key_id: None,
+        access_key_secret: None,
+        security_token: None,
+        max_upload_mbps: 16,
+    })
+    .unwrap();
+    let archiver = LakeArchiver::new(
+        tmp.clone(),
+        "ap-southeast-1".to_string(),
+        "dn-sg-01".to_string(),
+        oss,
+        None,
+    )
+    .unwrap();
+    // 绝不调用 set_disk_used_pct_override，直接走真实系统调用
+    let rep = archiver.run_cycle(1_780_000_000_000).await;
+    assert!(
+        rep.disk_used_pct > Decimal::ZERO && rep.disk_used_pct < dec!(100),
+        "archiver real statvfs cycle reported invalid pct: {}",
+        rep.disk_used_pct
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn secondary_compaction_preserves_existing_compacted_rows_without_overwrite() {
+    let tmp = std::env::temp_dir().join(format!("arb_lake_recompact_{}", uuid::Uuid::new_v4()));
+    let fs_dir = tmp.join("feature_store");
+    fs::create_dir_all(&fs_dir).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("sym", DataType::Utf8, false),
+    ]));
+    let write_part = |idx: usize, rows: usize| {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| 1_780_000_000 + (idx as i64) * 100 + i as i64),
+                )),
+                Arc::new(StringArray::from_iter_values(vec!["BTC/USDT"; rows])),
+            ],
+        )
+        .unwrap();
+        let p = fs_dir.join(format!("features_2026-12-19_part_{idx:06}.parquet"));
+        write_parquet_atomically(&p, &schema, &batch).unwrap();
+    };
+
+    // 第 1 批：3 + 4 = 7 行
+    write_part(1, 3);
+    write_part(2, 4);
+
+    let oss = OssClient::new(OssConfig {
+        enabled: false,
+        endpoint: String::new(),
+        region: "ap-northeast-1".to_string(),
+        bucket: String::new(),
+        prefix: "v1".to_string(),
+        ram_role: None,
+        metadata_url: String::new(),
+        access_key_id: None,
+        access_key_secret: None,
+        security_token: None,
+        max_upload_mbps: 16,
+    })
+    .unwrap();
+    let archiver = LakeArchiver::new(
+        tmp.clone(),
+        "ap-northeast-1".to_string(),
+        "dn-tyo-01".to_string(),
+        oss,
+        None,
+    )
+    .unwrap();
+
+    let next_day_ms = 1_797_724_800_000; // 2026-12-20 UTC
+    assert_eq!(archiver.compact_feature_store_fragments(next_day_ms).unwrap(), 1);
+    let merged_path = fs_dir.join("features_2026-12-19_compacted_ap-northeast-1_dn-tyo-01.parquet");
+    assert_eq!(inspect_parquet_rows(&merged_path).unwrap().0, 7);
+
+    // 第 2 批迟到碎文件：5 + 6 = 11 行 -> 二次合并必须连同既有 7 行无损归并为 18 行，绝不允许覆盖丢弃前 7 行！
+    write_part(3, 5);
+    write_part(4, 6);
+    assert_eq!(archiver.compact_feature_store_fragments(next_day_ms).unwrap(), 1);
+    assert_eq!(inspect_parquet_rows(&merged_path).unwrap().0, 18);
+
+    // 第 3 批单个迟到碎文件：2 行 -> 与既有合并主文件归并为 20 行！
+    write_part(5, 2);
+    assert_eq!(archiver.compact_feature_store_fragments(next_day_ms).unwrap(), 1);
+    assert_eq!(inspect_parquet_rows(&merged_path).unwrap().0, 20);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spooler_retains_buffered_batch_on_write_failure_until_flush_succeeds() {
+    let tmp = std::env::temp_dir().join(format!("arb_lake_spool_retain_{}", uuid::Uuid::new_v4()));
+    let cfg = SpoolerConfig::production(tmp.clone(), "dn-retain".to_string(), "ap-southeast-1".to_string());
+    let spooler = MarketTapeSpooler::start(cfg).unwrap();
+
+    for i in 0..4 {
+        assert!(spooler.try_record_orderbook(
+            &make_book(
+                "BTC/USDT",
+                dec!(96000) + Decimal::from(i),
+                dec!(96001) + Decimal::from(i),
+                5,
+                1_780_000_000_000 + i * 100,
+            ),
+            (1_780_000_000_000 + i * 100) * 1_000,
+        ));
+    }
+
+    // 注入写盘故障：将 orderbook_l2 目录替换为同名普通文件，令封片写盘必然报错
+    let ob_dir = tmp.join("orderbook_l2");
+    fs::remove_dir_all(&ob_dir).unwrap();
+    fs::write(&ob_dir, b"blocked_dir_fault_injection").unwrap();
+
+    assert!(
+        spooler.flush_and_seal_all().is_err(),
+        "disk write fault must surface error"
+    );
+    assert_eq!(spooler.sealed_files_total(), 0);
+
+    // 恢复目录后再次调用 flush_and_seal_all：早先 4 行缓冲必须一字不落成功落盘！
+    fs::remove_file(&ob_dir).unwrap();
+    fs::create_dir_all(&ob_dir).unwrap();
+    assert_eq!(spooler.flush_and_seal_all().unwrap(), 1);
+    assert_eq!(spooler.sealed_files_total(), 1);
+
+    let sealed_file = fs::read_dir(&ob_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "parquet"))
+        .expect("recovered parquet file exists");
+    assert_eq!(inspect_parquet_rows(&sealed_file).unwrap().0, 4);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

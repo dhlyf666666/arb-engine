@@ -1,10 +1,13 @@
 //! 统一 22 套算法开闭原则策略插件抽象（`StrategyPlugin` + `StrategyPluginRegistry` + `MarketSpecProvider` 全局单一事实源 SSOT）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use parking_lot::RwLock;
+use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -14,7 +17,10 @@ pub use arb_types::{
     StrategyMarketSpec, DEFAULT_FALLBACK_QTY_SCALE,
 };
 
-use crate::config::{SystemConfig, TriangularCycleConfig};
+use crate::config::{
+    DislocationStrategyConfig, FundingStrategyConfig, SpatialStrategyConfig, SystemConfig,
+    TriangularCycleConfig, TriangularStrategyConfig,
+};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::quant::ranging::RangingEvalContext;
@@ -57,7 +63,21 @@ impl MarketSpecProvider for HashMap<(ExchangeId, String, InstrumentType), Strate
     }
 }
 
-/// 策略插件单次评估只读上下文（收敛多参数入参，避免超过 5 个位置参数）。
+/// 严格校验交易对规格四要素（数量步长、价格 Tick、合约乘数与最低名义金额）均严格为正；
+/// 任何一项缺失或非正时返回 `None`，由调用方执行悲观故障闭合（Fail-Closed）。
+#[inline]
+pub fn validate_strict_market_spec(spec: StrategyMarketSpec) -> Option<StrategyMarketSpec> {
+    if spec.qty_step <= Decimal::ZERO
+        || spec.price_tick <= Decimal::ZERO
+        || spec.contract_multiplier <= Decimal::ZERO
+        || spec.min_notional_usd <= Decimal::ZERO
+    {
+        return None;
+    }
+    Some(spec)
+}
+
+/// 策略插件单次评估只读上下文（收敛多参数入参，并支持实例级参数与单笔名义本金覆盖，优先于全局 `SystemConfig`）。
 pub struct StrategyPluginEvalContext<'a> {
     pub sys_cfg: &'a SystemConfig,
     pub symbols: &'a [String],
@@ -66,7 +86,154 @@ pub struct StrategyPluginEvalContext<'a> {
     pub portfolio: Option<&'a AccountPortfolio>,
     pub quant_engine: Option<&'a QuantAlphaEngine>,
     pub spec_provider: Option<&'a dyn MarketSpecProvider>,
+    pub instance_params: Option<&'a Value>,
+    pub instance_order_notional_usd: Option<Decimal>,
     pub now_ms: i64,
+}
+
+impl<'a> StrategyPluginEvalContext<'a> {
+    /// 从实例级 `instance_params` JSON 对象中精确解析指定键的 `Decimal` 数值（同时兼容 JSON 字符串与数值）。
+    pub fn param_decimal(&self, key: &str) -> Option<Decimal> {
+        let params = self.instance_params?;
+        let raw = params.get(key)?;
+        if let Some(s) = raw.as_str() {
+            Decimal::from_str(s.trim()).ok()
+        } else if let Some(i) = raw.as_i64() {
+            Some(Decimal::from(i))
+        } else if let Some(u) = raw.as_u64() {
+            Some(Decimal::from(u))
+        } else if let Some(f) = raw.as_f64() {
+            if f.is_finite() {
+                Decimal::from_f64(f)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// 返回实例级覆盖后的目标单笔名义本金（优先 `instance_order_notional_usd`，其次 `instance_params`，最后回退 `default_usd`）。
+    pub fn effective_order_notional_usd(&self, default_usd: Decimal) -> Decimal {
+        self.instance_order_notional_usd
+            .filter(|v| *v > Decimal::ZERO)
+            .or_else(|| {
+                self.param_decimal("order_notional_usd")
+                    .or_else(|| self.param_decimal("target_notional_usd"))
+                    .filter(|v| *v > Decimal::ZERO)
+            })
+            .unwrap_or(default_usd)
+    }
+
+    /// 返回实例级显式指定的单笔名义本金覆盖项（未设置时返回 `None`，供量化策略保留自适应风险预算默认逻辑）。
+    pub fn explicit_order_notional_override(&self) -> Option<Decimal> {
+        self.instance_order_notional_usd
+            .filter(|v| *v > Decimal::ZERO)
+            .or_else(|| {
+                self.param_decimal("order_notional_usd")
+                    .or_else(|| self.param_decimal("target_notional_usd"))
+                    .filter(|v| *v > Decimal::ZERO)
+            })
+    }
+
+    /// 返回实例级显式指定的最低净边际覆盖门槛（bps）。
+    pub fn explicit_min_net_spread_bps(&self) -> Option<Decimal> {
+        self.param_decimal("min_net_spread_bps")
+    }
+
+    /// 构建合并实例级参数覆盖后的空间套利配置（无覆盖时零拷贝借用全局 `SystemConfig`）。
+    pub fn effective_spatial_config(&self) -> Cow<'_, SpatialStrategyConfig> {
+        let base = &self.sys_cfg.strategies.spatial;
+        let notional = self.explicit_order_notional_override();
+        let min_bps = self.explicit_min_net_spread_bps();
+        let slip_bps = self
+            .param_decimal("slippage_buffer_bps")
+            .filter(|v| *v >= Decimal::ZERO);
+        if notional.is_none() && min_bps.is_none() && slip_bps.is_none() {
+            return Cow::Borrowed(base);
+        }
+        let mut owned = base.clone();
+        if let Some(n) = notional {
+            owned.target_notional_usd = n;
+        }
+        if let Some(m) = min_bps {
+            owned.min_net_spread_bps = m;
+        }
+        if let Some(s) = slip_bps {
+            owned.slippage_buffer_bps = s;
+        }
+        Cow::Owned(owned)
+    }
+
+    /// 构建合并实例级参数覆盖后的资金费率套利配置（无覆盖时零拷贝借用全局 `SystemConfig`）。
+    pub fn effective_funding_config(&self) -> Cow<'_, FundingStrategyConfig> {
+        let base = &self.sys_cfg.strategies.funding;
+        let notional = self.explicit_order_notional_override();
+        let min_rate = self
+            .param_decimal("min_funding_rate_bps")
+            .or_else(|| self.explicit_min_net_spread_bps());
+        let min_apr = self.param_decimal("min_annualized_yield_pct");
+        if notional.is_none() && min_rate.is_none() && min_apr.is_none() {
+            return Cow::Borrowed(base);
+        }
+        let mut owned = base.clone();
+        if let Some(n) = notional {
+            owned.target_notional_usd = n;
+        }
+        if let Some(r) = min_rate {
+            owned.min_funding_rate_bps = r;
+        }
+        if let Some(apr) = min_apr {
+            owned.min_annualized_yield_pct = apr;
+        }
+        Cow::Owned(owned)
+    }
+
+    /// 构建合并实例级参数覆盖后的三角与稳定币桥梁套利配置（无覆盖时零拷贝借用全局 `SystemConfig`）。
+    pub fn effective_triangular_config(&self) -> Cow<'_, TriangularStrategyConfig> {
+        let base = &self.sys_cfg.strategies.triangular;
+        let notional = self.explicit_order_notional_override();
+        let min_profit = self
+            .param_decimal("min_net_profit_bps")
+            .or_else(|| self.explicit_min_net_spread_bps());
+        if notional.is_none() && min_profit.is_none() {
+            return Cow::Borrowed(base);
+        }
+        let mut owned = base.clone();
+        if let Some(n) = notional {
+            owned.target_notional_usd = n;
+        }
+        if let Some(m) = min_profit {
+            owned.min_net_profit_bps = m;
+        }
+        Cow::Owned(owned)
+    }
+
+    /// 构建合并实例级参数覆盖后的流动性脱钩插针狙击配置（无覆盖时零拷贝借用全局 `SystemConfig`）。
+    pub fn effective_dislocation_config(&self) -> Cow<'_, DislocationStrategyConfig> {
+        let base = &self.sys_cfg.strategies.dislocation;
+        let notional = self.explicit_order_notional_override();
+        let min_disloc = self
+            .param_decimal("min_dislocation_bps")
+            .or_else(|| self.explicit_min_net_spread_bps());
+        let max_disloc = self
+            .param_decimal("max_dislocation_bps")
+            .filter(|v| *v > Decimal::ZERO);
+        if notional.is_none() && min_disloc.is_none() && max_disloc.is_none() {
+            return Cow::Borrowed(base);
+        }
+        let mut owned = base.clone();
+        if let Some(n) = notional {
+            owned.target_notional_usd = n;
+        }
+        if let Some(m) = min_disloc {
+            owned.min_dislocation_bps = m;
+        }
+        if let Some(mx) = max_disloc {
+            owned.max_dislocation_bps = mx;
+        }
+        Cow::Owned(owned)
+    }
 }
 
 /// 统一策略插件标准特征：新增第 19 套算法仅需实现该 Trait 并注册至 `StrategyPluginRegistry`。
@@ -150,9 +317,11 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                 if linear_syms.is_empty() {
                     Vec::new()
                 } else {
-                    self.spatial_detector.evaluate_algorithm_with_specs(
+                    let spatial_cfg = ctx.effective_spatial_config();
+                    self.spatial_detector.evaluate_algorithm_with_config_and_specs(
                         self.algo,
-                        ctx.sys_cfg,
+                        &spatial_cfg,
+                        &ctx.sys_cfg.exchanges,
                         &linear_syms,
                         ctx.store,
                         ctx.portfolio,
@@ -165,9 +334,10 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                 if linear_syms.is_empty() {
                     Vec::new()
                 } else {
+                    let funding_cfg = ctx.effective_funding_config();
                     FundingRateStrategy::evaluate_for_algorithm_with_specs(
                         self.algo,
-                        &ctx.sys_cfg.strategies.funding,
+                        &funding_cfg,
                         &linear_syms,
                         ctx.store,
                         &ctx.sys_cfg.exchanges,
@@ -178,17 +348,15 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                 }
             }
             AlgorithmId::AutoGraphTriangular | AlgorithmId::StablecoinBridgeFx => {
+                let tri_cfg = ctx.effective_triangular_config();
                 let fallback_cycles: Vec<&TriangularCycleConfig>;
                 let cycle_refs: Vec<&TriangularCycleConfig> =
                     if !ctx.triangular_cycles.is_empty() {
                         ctx.triangular_cycles.iter().collect()
                     } else if ctx.symbols.is_empty() {
-                        ctx.sys_cfg.strategies.triangular.cycles.iter().collect()
+                        tri_cfg.cycles.iter().collect()
                     } else {
-                        fallback_cycles = ctx
-                            .sys_cfg
-                            .strategies
-                            .triangular
+                        fallback_cycles = tri_cfg
                             .cycles
                             .iter()
                             .filter(|c| {
@@ -203,7 +371,7 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                     };
                 TriangularArbitrageStrategy::evaluate_for_algorithm_with_specs(
                     self.algo,
-                    &ctx.sys_cfg.strategies.triangular,
+                    &tri_cfg,
                     &cycle_refs,
                     ctx.symbols,
                     ctx.store,
@@ -216,8 +384,9 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                 if linear_syms.is_empty() {
                     Vec::new()
                 } else {
+                    let disloc_cfg = ctx.effective_dislocation_config();
                     DislocationWickSniperStrategy::evaluate_for_symbols_with_specs(
-                        &ctx.sys_cfg.strategies.dislocation,
+                        &disloc_cfg,
                         &linear_syms,
                         ctx.store,
                         &ctx.sys_cfg.exchanges,
@@ -250,6 +419,8 @@ impl StrategyPlugin for BuiltinAlgorithmPlugin {
                             exchanges: &ctx.sys_cfg.exchanges,
                             portfolio,
                             spec_provider: ctx.spec_provider,
+                            instance_order_notional_usd: ctx.explicit_order_notional_override(),
+                            instance_min_net_spread_bps: ctx.explicit_min_net_spread_bps(),
                             now_ms: ctx.now_ms,
                         };
                         qe.evaluate_for_algorithm_in_context(

@@ -1,4 +1,4 @@
-//! 分布式策略租约四维匹配、实盘合约授权与独占校验、子账户路由绑定及全量 18 策略本金/亏损预算门禁。
+//! 分布式策略租约四维匹配、实盘合约授权与独占校验、子账户路由绑定（含围栏期存量仓位路由保留 `fenced_position_account_routing`）及全量策略本金/亏损预算门禁。
 
 use super::*;
 use crate::types::AccountFeeOverride;
@@ -17,6 +17,74 @@ pub struct StrategyGateNotice {
     pub code: String,
     pub message: String,
     pub updated_at_ms: i64,
+}
+
+/// 租约围栏或撤回期间存量未平仓位的子账户路由保险箱：
+/// 记录已持仓实例与 `(exchange, symbol)` 绑定的真实 `account_id`，绝不随 `leased_instances` 清空而丢失，仅在持仓完全平净后释放。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FencedPositionAccountRouting {
+    pub by_instance: HashMap<String, HashMap<String, String>>,
+    pub by_venue_symbol: HashMap<(ExchangeId, String), String>,
+}
+
+impl FencedPositionAccountRouting {
+    fn record_claim_map(
+        &mut self,
+        instance_id: &str,
+        claims: &HashMap<String, String>,
+        fallback_symbols: &[String],
+    ) {
+        if claims.is_empty() {
+            return;
+        }
+        let inst_entry = self
+            .by_instance
+            .entry(instance_id.to_string())
+            .or_default();
+        for (scope_key, acc_id) in claims {
+            let trimmed_acc = acc_id.trim();
+            if trimmed_acc.is_empty() {
+                continue;
+            }
+            inst_entry.insert(scope_key.clone(), trimmed_acc.to_string());
+            let Some((ex_raw, sym_part)) = scope_key.split_once(':') else {
+                continue;
+            };
+            let Some(ex) = WorkerExecutionNode::parse_exchange_key(ex_raw) else {
+                continue;
+            };
+            if sym_part == "*" {
+                for sym in fallback_symbols {
+                    self.by_venue_symbol
+                        .insert((ex, sym.trim().to_ascii_uppercase()), trimmed_acc.to_string());
+                }
+            } else {
+                self.by_venue_symbol.insert(
+                    (ex, sym_part.trim().to_ascii_uppercase()),
+                    trimmed_acc.to_string(),
+                );
+            }
+        }
+    }
+
+    fn lookup(&self, instance_id: Option<&str>, exchange: ExchangeId, symbol: &str) -> Option<String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if let Some(inst) = instance_id.filter(|s| !s.is_empty() && *s != "unleased") {
+            if let Some(map) = self.by_instance.get(inst) {
+                let exact_key = format!("{}:{}", exchange.as_str(), symbol);
+                let upper_key = format!("{}:{}", exchange.as_str(), sym_upper);
+                let wildcard_key = format!("{}:*", exchange.as_str());
+                if let Some(acc) = map
+                    .get(&exact_key)
+                    .or_else(|| map.get(&upper_key))
+                    .or_else(|| map.get(&wildcard_key))
+                {
+                    return Some(acc.clone());
+                }
+            }
+        }
+        self.by_venue_symbol.get(&(exchange, sym_upper)).cloned()
+    }
 }
 
 impl WorkerExecutionNode {
@@ -41,6 +109,14 @@ impl WorkerExecutionNode {
             } else {
                 account_id.trim()
             };
+            if eff_acct != "venue-default" {
+                self.record_fenced_position_routing_binding(
+                    Some(&instance),
+                    exchange,
+                    &symbol,
+                    eff_acct,
+                );
+            }
             if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
                 eff_acct,
                 exchange,
@@ -121,6 +197,170 @@ impl WorkerExecutionNode {
             .cloned()
     }
 
+    /// 将单条 `(instance_id, exchange, symbol) -> account_id` 路由绑定登记进围栏期存量仓位路由保险箱。
+    pub fn record_fenced_position_routing_binding(
+        &self,
+        instance_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+        account_id: &str,
+    ) {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("venue-default") {
+            return;
+        }
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        let mut guard = self.fenced_position_account_routing.write();
+        guard
+            .by_venue_symbol
+            .insert((exchange, sym_upper.clone()), trimmed.to_string());
+        if let Some(inst) = instance_id.filter(|s| !s.is_empty() && *s != "unleased") {
+            guard
+                .by_instance
+                .entry(inst.to_string())
+                .or_default()
+                .insert(format!("{}:{}", exchange.as_str(), sym_upper), trimmed.to_string());
+        }
+    }
+
+    /// 查询指定实例与 `(exchange, symbol)` 在租约围栏保险箱中保留的子账户 ID（供救命强平与对抗性单测使用）。
+    pub fn fenced_account_for_position(
+        &self,
+        instance_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<String> {
+        self.fenced_position_account_routing
+            .read()
+            .lookup(instance_id, exchange, symbol)
+    }
+
+    /// 将当前活跃租约与 `lease_claimed_accounts` 中的子账户绑定快照同步至 `fenced_position_account_routing`。
+    pub(super) fn snapshot_active_routing_into_fenced_table(&self) {
+        let leases_opt = self.leased_instances.load_full();
+        let claimed_snap = self.lease_claimed_accounts.read().clone();
+        let mut guard = self.fenced_position_account_routing.write();
+        if let Some(ref leases) = leases_opt {
+            for lease in leases.iter() {
+                let btree_as_hash: HashMap<String, String> = lease
+                    .claimed_accounts
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                guard.record_claim_map(&lease.instance_id, &btree_as_hash, &lease.symbols);
+                if let Some(extra) = claimed_snap.get(&lease.instance_id) {
+                    guard.record_claim_map(&lease.instance_id, extra, &lease.symbols);
+                }
+                for acc_id in &lease.account_ids {
+                    for &ex in &lease.allowed_exchanges {
+                        let matches_ex = self
+                            .credential_vault
+                            .credential_for_account(acc_id)
+                            .is_some_and(|c| c.exchange == ex)
+                            || self
+                                .credential_vault
+                                .all_configured_accounts_for(ex)
+                                .iter()
+                                .any(|c| c.account_id == *acc_id);
+                        if matches_ex {
+                            for sym in &lease.symbols {
+                                let sym_up = sym.trim().to_ascii_uppercase();
+                                guard
+                                    .by_venue_symbol
+                                    .entry((ex, sym_up.clone()))
+                                    .or_insert_with(|| acc_id.clone());
+                                guard
+                                    .by_instance
+                                    .entry(lease.instance_id.clone())
+                                    .or_default()
+                                    .entry(format!("{}:{}", ex.as_str(), sym_up))
+                                    .or_insert_with(|| acc_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (inst_id, map) in &claimed_snap {
+            guard.record_claim_map(inst_id, map, &[]);
+        }
+    }
+
+    /// 清理已完全平净且已无活跃租约引用的 `fenced_position_account_routing` 条目（尚有未平仓头寸的路由 100% 保留！）。
+    pub fn prune_settled_fenced_account_routing(&self) {
+        let active_lease_ids: HashSet<String> = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .filter(|l| l.enabled)
+                    .map(|l| l.instance_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut open_inst_ids: HashSet<String> = HashSet::new();
+        let mut open_venue_syms: HashSet<(ExchangeId, String)> = HashSet::new();
+
+        for pos in self.position_mgr.all_positions() {
+            if pos.status != arb_oms::positions::PositionStatus::Closed {
+                for id in &pos.opening_strategy_ids {
+                    open_inst_ids.insert(id.clone());
+                }
+                let sym_up = pos.symbol.trim().to_ascii_uppercase();
+                open_venue_syms.insert((pos.exchange, sym_up.clone()));
+                open_venue_syms.insert((pos.short_venue(), sym_up));
+            }
+        }
+        for dpos in self.position_mgr.all_directional_positions() {
+            if dpos.status != arb_oms::positions::PositionStatus::Closed
+                && dpos.base_qty > Decimal::ZERO
+            {
+                if let Some(ref id) = dpos.opening_strategy_id {
+                    open_inst_ids.insert(id.clone());
+                }
+                open_venue_syms.insert((dpos.exchange, dpos.symbol.trim().to_ascii_uppercase()));
+            }
+        }
+
+        let active_leased_venue_syms: HashSet<(ExchangeId, String)> = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .map(|list| {
+                let mut set = HashSet::new();
+                for l in list.iter().filter(|l| l.enabled) {
+                    let exs: Vec<ExchangeId> = if l.allowed_exchanges.is_empty() {
+                        ExchangeId::ALL.to_vec()
+                    } else {
+                        l.allowed_exchanges.clone()
+                    };
+                    for ex in exs {
+                        for sym in &l.symbols {
+                            set.insert((ex, sym.trim().to_ascii_uppercase()));
+                        }
+                    }
+                }
+                set
+            })
+            .unwrap_or_default();
+
+        let mut guard = self.fenced_position_account_routing.write();
+        guard
+            .by_instance
+            .retain(|inst_id, _| active_lease_ids.contains(inst_id) || open_inst_ids.contains(inst_id));
+        guard.by_venue_symbol.retain(|(ex, sym_up), acc_id| {
+            active_leased_venue_syms.contains(&(*ex, sym_up.clone()))
+                || open_venue_syms.contains(&(*ex, sym_up.clone()))
+                || !self
+                    .portfolio
+                    .perp_position_for_account(acc_id, *ex, sym_up)
+                    .is_zero()
+                || !self.portfolio.perp_position(*ex, sym_up).is_zero()
+        });
+    }
+
     /// 同步控制面下发的「暂停新单 · 仅维护存量」策略集合，并与本地故障锁执行因果确认握手：
     /// 仅在控制面尚未感知本地故障时维持本地锁；一旦控制面确认暂停且随后管理员显式恢复接单（不再包含该实例），立即解锁并清理陈旧门禁提示。
     pub fn sync_paused_new_order_instances(&self, mut paused_ids: HashSet<String>) {
@@ -179,13 +419,14 @@ impl WorkerExecutionNode {
             || self.revoked_lease_instances.read().contains(instance_id)
     }
 
-    /// 判断指定策略租约是否已被管控面显式撤销（两阶段迁移已移交其他节点，本节点禁止再发任何新单或退场单）。
+    /// 判断指定策略租约是否已被管控面显式撤销（两阶段迁移已移交其他节点，本节点禁止再发任何常规新单或普通退场单）。
     pub fn is_instance_lease_revoked(&self, instance_id: &str) -> bool {
         self.revoked_lease_instances.read().contains(instance_id)
     }
 
-    /// 同步子账户专属 VIP 手续费率覆盖配置。
+    /// 同步子账户专属 VIP 手续费率覆盖配置，并转发至 `LiveRestExecutor` 使平台币抵扣（`platform_token_fee_discount`）与 VIP 费率在实盘结算中 100% 同源生效。
     pub fn sync_account_fee_overrides(&self, overrides: Vec<AccountFeeOverride>) {
+        self.live_executor.sync_account_fee_overrides(&overrides);
         let mut map = HashMap::new();
         for item in overrides {
             map.insert(
@@ -234,15 +475,22 @@ impl WorkerExecutionNode {
             .fee_bps_for(exchange, symbol, instrument, is_maker)
     }
 
-    /// 同步控制面账户池为各策略分配的 `"exchange:symbol" -> "account_id"` 路由映射。
+    /// 同步控制面账户池为各策略分配的 `"exchange:symbol" -> "account_id"` 路由映射，并备份存量持仓绑定。
     pub fn sync_lease_claimed_accounts(
         &self,
         claimed: HashMap<String, HashMap<String, String>>,
     ) {
+        {
+            let mut fenced = self.fenced_position_account_routing.write();
+            for (inst_id, map) in &claimed {
+                fenced.record_claim_map(inst_id, map, &[]);
+            }
+        }
         *self.lease_claimed_accounts.write() = claimed;
+        self.prune_settled_fenced_account_routing();
     }
 
-    pub(super) fn resolve_scoped_accounts_for_opp(
+    pub(crate) fn resolve_scoped_accounts_for_opp(
         &self,
         instance_id: &str,
         opp: &ArbitrageOpportunity,
@@ -263,28 +511,41 @@ impl WorkerExecutionNode {
         }
         drop(guard);
 
-        let Some(ref leases) = *self.leased_instances.load() else {
-            return HashMap::new();
-        };
-        let Some(lease) = leases.iter().find(|l| l.instance_id == instance_id) else {
-            return HashMap::new();
-        };
-        let mut out = HashMap::new();
-        for leg in &opp.legs {
-            let exact_key = format!("{}:{}", leg.exchange.as_str(), leg.symbol);
-            let wildcard_key = format!("{}:*", leg.exchange.as_str());
-            if let Some(acc_id) = lease
-                .claimed_accounts
-                .get(&exact_key)
-                .or_else(|| lease.claimed_accounts.get(&wildcard_key))
-            {
-                out.insert(leg.exchange, acc_id.clone());
+        if let Some(ref leases) = *self.leased_instances.load() {
+            if let Some(lease) = leases.iter().find(|l| l.instance_id == instance_id) {
+                let mut out = HashMap::new();
+                for leg in &opp.legs {
+                    let exact_key = format!("{}:{}", leg.exchange.as_str(), leg.symbol);
+                    let wildcard_key = format!("{}:*", leg.exchange.as_str());
+                    if let Some(acc_id) = lease
+                        .claimed_accounts
+                        .get(&exact_key)
+                        .or_else(|| lease.claimed_accounts.get(&wildcard_key))
+                    {
+                        out.insert(leg.exchange, acc_id.clone());
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
             }
         }
-        out
+
+        if opp.is_reduce_only_exit() {
+            let fenced = self.fenced_position_account_routing.read();
+            let mut out = HashMap::new();
+            for leg in &opp.legs {
+                if let Some(acc_id) = fenced.lookup(Some(instance_id), leg.exchange, &leg.symbol) {
+                    out.insert(leg.exchange, acc_id);
+                }
+            }
+            return out;
+        }
+        HashMap::new()
     }
 
-    /// 为后台自动退场与止损平仓解析该对冲仓位归属策略实例的子账户路由映射（优先使用持仓持久化记录的 `scoped_accounts`）。
+    /// 为后台自动退场与 `<15%` 爆仓距离救命强平解析对冲仓位归属策略实例的子账户路由映射：
+    /// 依次读取「持仓持久化 `scoped_accounts` -> 当前 `lease_claimed_accounts` -> 当前 `leased_instances` -> 围栏保险箱 `fenced_position_account_routing`」！
     pub(super) fn resolve_scoped_accounts_for_hedged_position(
         &self,
         pos: &crate::positions::HedgedPosition,
@@ -301,34 +562,48 @@ impl WorkerExecutionNode {
             .first()
             .cloned()
             .or_else(|| self.resolve_hedged_position_instance_id(pos));
-        let Some(inst_id) = inst_opt else {
-            return HashMap::new();
-        };
-        let guard = self.lease_claimed_accounts.read();
-        let mut out = HashMap::new();
         let short_ex = pos.short_venue();
-        if let Some(map) = guard.get(&inst_id) {
-            for ex in [pos.exchange, short_ex] {
-                let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
-                let wildcard_key = format!("{}:*", ex.as_str());
-                if let Some(acc_id) = map.get(&exact_key).or_else(|| map.get(&wildcard_key)) {
-                    out.insert(ex, acc_id.clone());
+        let mut out = HashMap::new();
+
+        if let Some(ref inst_id) = inst_opt {
+            let guard = self.lease_claimed_accounts.read();
+            if let Some(map) = guard.get(inst_id) {
+                for ex in [pos.exchange, short_ex] {
+                    let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
+                    let wildcard_key = format!("{}:*", ex.as_str());
+                    if let Some(acc_id) = map.get(&exact_key).or_else(|| map.get(&wildcard_key)) {
+                        out.insert(ex, acc_id.clone());
+                    }
+                }
+            }
+            drop(guard);
+
+            if out.is_empty() {
+                if let Some(ref leases) = *self.leased_instances.load() {
+                    if let Some(lease) = leases.iter().find(|l| l.instance_id == *inst_id) {
+                        for ex in [pos.exchange, short_ex] {
+                            let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
+                            let wildcard_key = format!("{}:*", ex.as_str());
+                            if let Some(acc_id) = lease
+                                .claimed_accounts
+                                .get(&exact_key)
+                                .or_else(|| lease.claimed_accounts.get(&wildcard_key))
+                            {
+                                out.insert(ex, acc_id.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
-        if out.is_empty() {
-            if let Some(ref leases) = *self.leased_instances.load() {
-                if let Some(lease) = leases.iter().find(|l| l.instance_id == inst_id) {
-                    for ex in [pos.exchange, short_ex] {
-                        let exact_key = format!("{}:{}", ex.as_str(), pos.symbol);
-                        let wildcard_key = format!("{}:*", ex.as_str());
-                        if let Some(acc_id) = lease
-                            .claimed_accounts
-                            .get(&exact_key)
-                            .or_else(|| lease.claimed_accounts.get(&wildcard_key))
-                        {
-                            out.insert(ex, acc_id.clone());
-                        }
+
+        // 租约已被围栏清空或撤回时，从 fenced_position_account_routing 精准找回原持仓子账户！
+        if out.len() < 2 {
+            let fenced = self.fenced_position_account_routing.read();
+            for ex in [pos.exchange, short_ex] {
+                if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(ex) {
+                    if let Some(acc_id) = fenced.lookup(inst_opt.as_deref(), ex, &pos.symbol) {
+                        entry.insert(acc_id);
                     }
                 }
             }
@@ -413,8 +688,13 @@ impl WorkerExecutionNode {
         out
     }
 
-    /// 替换策略租约，自动释放被移除或停用策略占用的 `AccountPortfolio` 永续合约独占锁，并为活跃租约预声明独占权！
+    /// 替换策略租约：
+    /// 1) 在清空或卸任租约前先将存量未平仓位的子账户绑定快照进 `fenced_position_account_routing`；
+    /// 2) 释放已停用/移除策略的合约独占锁与孤立杠杆缓存；
+    /// 3) 为活跃租约预声明独占权并按需触发 `(account_id, exchange, symbol)` 幂等目标杠杆同步！
     pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
+        self.snapshot_active_routing_into_fenced_table();
+
         let prev_ids: HashSet<String> = self
             .leased_instances
             .load()
@@ -448,6 +728,10 @@ impl WorkerExecutionNode {
             let mut cap_guard = self.lease_capital_limits.write();
             let now_ms = Utc::now().timestamp_millis();
             for lease in &leases {
+                self.coordinator.set_instance_target_leverage(
+                    &lease.instance_id,
+                    lease.target_leverage.max(Decimal::ONE),
+                );
                 if lease.enabled {
                     revoked_guard.remove(&lease.instance_id);
                     if lease.allocated_capital_usd > Decimal::ZERO {
@@ -466,12 +750,16 @@ impl WorkerExecutionNode {
                 }
             }
         }
+
+        self.prune_unleased_leverage_cache(&leases);
         self.leased_instances.store(Some(Arc::new(leases)));
+        self.snapshot_active_routing_into_fenced_table();
+        self.prune_settled_fenced_account_routing();
+        self.trigger_background_leverage_sync_if_needed();
     }
 
     fn claim_perp_exclusivity_for_lease(&self, lease: &StrategyAssignmentLease, now_ms: i64) {
-        let uses_perp = Self::archetype_uses_perp(&lease.archetype_key);
-        if !uses_perp {
+        if !Self::lease_requires_perp_leverage(lease) {
             return;
         }
         for (scope_key, acct_id) in &lease.claimed_accounts {
@@ -487,6 +775,12 @@ impl WorkerExecutionNode {
                 vec![sym_part]
             };
             for sym in syms {
+                self.record_fenced_position_routing_binding(
+                    Some(&lease.instance_id),
+                    ex,
+                    sym,
+                    acct_id,
+                );
                 if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
                     acct_id,
                     ex,
@@ -505,7 +799,11 @@ impl WorkerExecutionNode {
         }
     }
 
-    fn archetype_uses_perp(archetype_key: &str) -> bool {
+    pub(super) fn lease_requires_perp_leverage(lease: &StrategyAssignmentLease) -> bool {
+        lease.kline_live_seal.is_some() || Self::archetype_uses_perp(&lease.archetype_key)
+    }
+
+    pub(super) fn archetype_uses_perp(archetype_key: &str) -> bool {
         matches!(
             archetype_key,
             "perp_spatial_taker"
@@ -534,7 +832,7 @@ impl WorkerExecutionNode {
         )
     }
 
-    fn parse_exchange_key(raw: &str) -> Option<ExchangeId> {
+    pub(super) fn parse_exchange_key(raw: &str) -> Option<ExchangeId> {
         ExchangeId::ALL
             .into_iter()
             .find(|ex| ex.as_str().eq_ignore_ascii_case(raw.trim()))
@@ -636,7 +934,7 @@ impl WorkerExecutionNode {
             .unwrap_or(Decimal::MAX)
     }
 
-    /// 校验全量 18 策略任一租约当前已确认敞口 + 未决在途敞口叠加本笔是否超出 `allocated_capital_usd`（若 `allocated_capital_usd <= 0` 或存在无法估值的在仓头寸，直接 Fail-Closed 视为溢出！）。
+    /// 校验全量策略任一租约当前已确认敞口 + 未决在途敞口叠加本笔是否超出 `allocated_capital_usd`（若 `allocated_capital_usd <= 0` 或存在无法估值的在仓头寸，直接 Fail-Closed 视为溢出！）。
     pub fn check_lease_capital_overflow(
         &self,
         lease: &StrategyAssignmentLease,

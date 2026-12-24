@@ -10,9 +10,11 @@ pub use config_sync::{
     apply_control_plane_sync, parse_sync_response_and_loss_budgets,
     parse_sync_response_metadata, SyncedControlMetadata,
 };
+pub use ws_stream::run_ws_session_over_stream;
 use config_sync::{
-    apply_control_plane_sync_with_fence_hold, apply_synced_control_metadata,
-    unseal_sync_credentials_for_worker,
+    apply_control_plane_sync_preserving_credentials,
+    apply_synced_control_metadata_preserving_credentials,
+    finalize_authoritative_credential_purge, unseal_sync_credentials_for_worker,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -198,10 +200,14 @@ async fn run_control_agent_loop(
     rtt_prober: ExchangeRttProber,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let client = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_millis(CONTROL_RPC_TIMEOUT_MS))
         .build()
-        .unwrap_or_default();
+    else {
+        warn!("Failed to build bounded HTTP client for worker control agent");
+        return;
+    };
     let base = cfg.control_url.trim_end_matches('/').to_string();
     let mut http_registered = false;
     let mut tick_seq = 0u64;
@@ -212,8 +218,8 @@ async fn run_control_agent_loop(
         if *shutdown.borrow() {
             break;
         }
-        if !http_registered || tick_seq.is_multiple_of(4) {
-            if ws_stream::try_run_persistent_ws_session(
+        if (!http_registered || tick_seq.is_multiple_of(4))
+            && ws_stream::try_run_persistent_ws_session(
                 &base,
                 &cfg,
                 &node,
@@ -221,11 +227,10 @@ async fn run_control_agent_loop(
                 &mut shutdown,
             )
             .await
-            {
-                http_registered = false;
-                if *shutdown.borrow() {
-                    break;
-                }
+        {
+            http_registered = false;
+            if *shutdown.borrow() {
+                break;
             }
         }
         enforce_autonomous_lease_ttl_safe_hold(&cfg.node_id, &node, Utc::now().timestamp_millis());
@@ -328,7 +333,8 @@ pub(super) fn build_heartbeat_request(
         realized_pnl_usd: node.cumulative_pnl_usd(),
         current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
         outbox_buffered: node.outbox.len(),
-        in_flight_legs: node.in_flight_legs_count(),
+        in_flight_legs: node.active_in_flight_legs_count(),
+        active_exposure_instance_ids: node.active_exposure_instance_ids(),
         shard_runtime: Some(node.cluster.snapshot()),
         command_acks,
     }
@@ -482,16 +488,17 @@ pub(super) fn handle_fenced_telemetry_ack(
 }
 
 /// 统一应用经过鉴权的管控面全量同步载荷：
-/// 1) 解封 `cseal:v2:` 子账户密钥；
-/// 2) 执行本机单调 `Instant` 租约续期与 `epoch >= active_epoch` 防回滚校验；
-/// 3) 全程维持新开仓围栏闭合，水合真实账户余额与合约独占锁；
-/// 4) 在解封任何新开仓前优先执行 `ensure_boot_wal_recovered_once`、单腿 ADL 残腿平仓与幂等 `WorkerControlCommand`！
-pub(super) async fn apply_authenticated_full_sync(
+/// 1) 解封 `cseal:v2:` 子账户密钥，并校验本机单调 `Instant` 租约续期与 `epoch >= active_epoch` 防回滚；
+/// 2) 全程维持 `hold_new_entries_paused = true` 新单围栏闭合，**先更新 `leased_instances` 与运行期配置（仅增量补充新凭据、保留存量旧凭据）**，再基于最新租约集合执行 `apply_synced_control_metadata` 持仓对账；
+/// 3) 在保留存量凭据状态下依次执行 `ensure_boot_wal_recovered_once`、单腿 ADL 残腿平仓与 `RevokeStrategyLease` / `UnwindPositions` 控制撤单平仓指令；
+/// 4) 控制撤单指令执行完毕后，**同步权威擦除已吊销/收回租约的默认池密钥与子账户内存私钥**（包括空字典 `{}` 全量清空），最后按最新门禁状态决定是否解封新开仓！
+pub async fn apply_authenticated_full_sync(
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     mut sync: WorkerCommandSyncResponse,
     mut meta: SyncedControlMetadata,
 ) -> bool {
+    node.set_cluster_secret(&cfg.cluster_secret);
     unseal_sync_credentials_for_worker(&cfg.cluster_secret, &cfg.node_id, &mut sync, &mut meta);
     if !node
         .fencer
@@ -505,15 +512,26 @@ pub(super) async fn apply_authenticated_full_sync(
         );
         return false;
     }
+    node.reset_autonomous_fence_cancel_latch();
     node.set_new_entries_paused(true);
-    apply_synced_control_metadata(node, meta);
-    apply_control_plane_sync_with_fence_hold(node, &sync, true);
+
+    let authoritative_rt = sync.runtime_config.clone();
+    let authoritative_meta_creds = meta.account_credentials.clone();
+
+    apply_control_plane_sync_preserving_credentials(node, &sync, true);
+    apply_synced_control_metadata_preserving_credentials(node, meta);
 
     node.ensure_boot_wal_recovered_once().await;
     let _ = node.process_pending_asymmetric_unwinds().await;
     let _ = node
         .process_control_commands(&cfg.node_id, &sync.control_commands)
         .await;
+
+    finalize_authoritative_credential_purge(
+        node,
+        authoritative_rt.as_ref(),
+        &authoritative_meta_creds,
+    );
 
     let desired_paused = sync.drain_requested
         || sync.risk_quota.global_trading_paused

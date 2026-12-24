@@ -17,7 +17,6 @@ use arb_worker::market::rtt_prober::ExchangeRttProber;
 use arb_worker::market::{spawn_governed_market_feeds, WorkerMarketFeedContext};
 use arb_worker::node::WorkerExecutionNode;
 use arb_worker::persistence::ConfigManager;
-use arb_worker::subscription::{DepthTier, SubscriptionGovernor, SubscriptionGovernorConfig};
 use arb_worker::types::{ExchangeId, NodeRole, VenueLatencyProbe};
 
 #[derive(Debug, Parser)]
@@ -194,6 +193,8 @@ async fn main() -> Result<()> {
         }
     };
 
+    node.set_cluster_secret(&cluster_secret);
+
     let hostname = env::var("HOSTNAME").unwrap_or_else(|_| args.node_id.clone());
     let listen_addr = format!("{}:{}", args.listen_host, args.listen_port);
     let tags: Vec<String> = args
@@ -251,10 +252,6 @@ async fn main() -> Result<()> {
     }
 
     let rtt_handle = rtt_prober.spawn_background_probe(shutdown_rx.clone());
-    let worker_gov = SubscriptionGovernor::new(SubscriptionGovernorConfig {
-        default_depth_tier: DepthTier::L2Top5,
-        ..Default::default()
-    });
     let feed_handles = spawn_governed_market_feeds(
         WorkerMarketFeedContext {
             config_mgr: cfg_mgr.clone(),
@@ -265,7 +262,7 @@ async fn main() -> Result<()> {
             extra_symbols_provider: None,
             skip_exchange_ws_predicate: None,
         },
-        Some(worker_gov),
+        Some(node.subscription_governor.clone()),
         &shutdown_rx,
     );
     let cat_node = node.clone();
@@ -372,6 +369,7 @@ fn spawn_hourly_kline_warmup(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
         else {

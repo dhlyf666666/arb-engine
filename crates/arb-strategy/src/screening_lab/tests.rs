@@ -90,43 +90,182 @@ fn all_36_families_are_strictly_causal_on_truncated_history() {
     let cut_idx = 210usize;
     let cut_ts = bars_h1[cut_idx].close_ts_ms;
     let trunc_h1 = &bars_h1[..=cut_idx];
-    let trunc_h4: Vec<OhlcvCandle> = bars_h4.iter().filter(|b| b.close_ts_ms <= cut_ts).cloned().collect();
-    let trunc_f: Vec<HourlyFundingSample> = funding.iter().filter(|f| f.timestamp_ms <= cut_ts).cloned().collect();
+    let trunc_h4: Vec<OhlcvCandle> = bars_h4
+        .iter()
+        .filter(|b| b.close_ts_ms <= cut_ts)
+        .cloned()
+        .collect();
+    let trunc_f: Vec<HourlyFundingSample> = funding
+        .iter()
+        .filter(|f| f.timestamp_ms <= cut_ts)
+        .cloned()
+        .collect();
+
+    // 构造多币种跨资产篮子（含故意缺棒 + 截断点之后未来 K 线极端暴涨/暴跌污染），严格校验全部 36/36 家族零例外因果不变性
+    let mut full_mutated_basket: HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>> =
+        HashMap::new();
+    let mut trunc_basket: HashMap<(String, KlineTimeframe), Vec<OhlcvCandle>> = HashMap::new();
+    let mut full_mutated_funding: HashMap<String, Vec<HourlyFundingSample>> = HashMap::new();
+    let mut trunc_basket_funding: HashMap<String, Vec<HourlyFundingSample>> = HashMap::new();
+    for (idx, sym) in ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
+        .iter()
+        .enumerate()
+    {
+        let mut sym_bars = make_synthetic_wave_bars(idx as f64 * 0.65 + 0.2, 260, KlineTimeframe::H1);
+        // 故意在 ETH/USDT 与 SOL/USDT 截断点前制造散落缺棒（导致各币种相同数组下标对应不同时间戳）
+        if idx == 1 {
+            sym_bars.retain(|b| {
+                let h = (b.open_ts_ms - 1_780_000_000_000) / KlineTimeframe::H1.duration_ms();
+                !matches!(h, 17 | 43 | 89 | 131 | 176)
+            });
+        } else if idx == 2 {
+            sym_bars.retain(|b| {
+                let h = (b.open_ts_ms - 1_780_000_000_000) / KlineTimeframe::H1.duration_ms();
+                !matches!(h, 29 | 64 | 112)
+            });
+        }
+        let sym_trunc: Vec<OhlcvCandle> = sym_bars
+            .iter()
+            .filter(|b| b.close_ts_ms <= cut_ts)
+            .cloned()
+            .collect();
+        // 对 `> cut_ts` 的未来 K 线注入 100x 极端异动污染：任何下标越界或前视泄漏必会改变 `<= cut_ts` 的排名、信号或账本
+        for b in &mut sym_bars {
+            if b.close_ts_ms > cut_ts {
+                let mult = if idx % 2 == 0 { dec!(50) } else { dec!(0.02) };
+                b.open = (b.open * mult).max(dec!(0.01));
+                b.high = (b.high * mult).max(b.open);
+                b.low = (b.low * mult).min(b.open).max(dec!(0.005));
+                b.close = (b.close * mult).max(dec!(0.01));
+            }
+        }
+        let f_all = make_synthetic_funding(&sym_bars);
+        let f_tr: Vec<HourlyFundingSample> = f_all
+            .iter()
+            .filter(|f| f.timestamp_ms <= cut_ts)
+            .cloned()
+            .collect();
+        full_mutated_funding.insert((*sym).to_string(), f_all);
+        trunc_basket_funding.insert((*sym).to_string(), f_tr);
+        full_mutated_basket.insert(((*sym).to_string(), KlineTimeframe::H1), sym_bars);
+        trunc_basket.insert(((*sym).to_string(), KlineTimeframe::H1), sym_trunc);
+    }
 
     let grid = generate_full_candidate_grid();
+    let mut verified_families = 0usize;
     for fam in LabStrategyFamily::ALL {
-        if matches!(fam, LabStrategyFamily::CrossSectionalPair | LabStrategyFamily::MultiAssetRotation) {
-            continue;
-        }
         let cand = grid
             .iter()
             .find(|c| c.family == fam && c.timeframe == KlineTimeframe::H1)
             .unwrap_or_else(|| grid.iter().find(|c| c.family == fam).unwrap());
 
-        let (ts_a, _, _, dec_a) = KlineScreeningEngine::evaluate_latest_single_signal(
-            cand,
-            &bars_h1[..=cut_idx],
-            &funding,
-            Some(&bars_h4),
-            0,
-        );
-        let (ts_b, _, _, dec_b) = KlineScreeningEngine::evaluate_latest_single_signal(
-            cand,
-            trunc_h1,
-            &trunc_f,
-            Some(&trunc_h4),
-            0,
-        );
-        assert_eq!(ts_a, ts_b, "timestamp mismatch for {:?}", fam);
-        let (Some(da), Some(db)) = (dec_a, dec_b) else {
-            panic!("missing decision for {:?}", fam);
-        };
-        assert_eq!(da.entry_dir, db.entry_dir, "entry_dir lookahead leak for {:?}", fam);
-        assert_eq!(da.force_exit, db.force_exit, "force_exit lookahead leak for {:?}", fam);
-        assert_eq!(da.stop_price, db.stop_price, "stop_price lookahead leak for {:?}", fam);
-        assert_eq!(da.take_profit_price, db.take_profit_price, "tp lookahead leak for {:?}", fam);
-        assert_eq!(da.leverage_frac, db.leverage_frac, "lev lookahead leak for {:?}", fam);
+        if matches!(
+            fam,
+            LabStrategyFamily::CrossSectionalPair | LabStrategyFamily::MultiAssetRotation
+        ) {
+            let (ts_a, sum_a, pick_a) =
+                KlineScreeningEngine::evaluate_latest_basket_signal(cand, &full_mutated_basket, cut_ts);
+            let (ts_b, sum_b, pick_b) =
+                KlineScreeningEngine::evaluate_latest_basket_signal(cand, &trunc_basket, cut_ts);
+            assert_eq!(ts_a, ts_b, "basket timestamp mismatch for {:?}", fam);
+            assert_eq!(sum_a, sum_b, "basket summary lookahead leak for {:?}", fam);
+            assert_eq!(pick_a, pick_b, "basket selection lookahead leak for {:?}", fam);
+            assert!(pick_a.is_some(), "expected valid causal basket decision for {:?}", fam);
+
+            // 同时校验带缺棒的前向模拟试跑推进至 `cut_ts` 时，未来污染序列与前缀截断序列的成交、手续费与净值逐比特一致
+            let mut ledger_full = KlineTrialLedgerState::new_paper_ledger(
+                cand.clone(),
+                "preliminary_tier_a",
+                ExchangeId::Binance,
+                0,
+            );
+            let mut ledger_trunc = ledger_full.clone();
+            let empty_px = HashMap::new();
+            // 先在首根 bar 锚定，再一口气推进至 `cut_ts`
+            let init_ts = 1_780_000_000_000i64 + KlineTimeframe::H1.duration_ms() * 2;
+            for (lg, b_map, f_map) in [
+                (&mut ledger_full, &full_mutated_basket, &full_mutated_funding),
+                (&mut ledger_trunc, &trunc_basket, &trunc_basket_funding),
+            ] {
+                let init_ctx = ForwardTrialMarketContext {
+                    candles_by_key: b_map,
+                    funding_by_symbol: f_map,
+                    live_prices: &empty_px,
+                    now_ms: init_ts,
+                };
+                KlineScreeningEngine::step_forward_trial_on_closed_bar(lg, &init_ctx);
+                let cut_ctx = ForwardTrialMarketContext {
+                    candles_by_key: b_map,
+                    funding_by_symbol: f_map,
+                    live_prices: &empty_px,
+                    now_ms: cut_ts,
+                };
+                KlineScreeningEngine::step_forward_trial_on_closed_bar(lg, &cut_ctx);
+            }
+            assert_eq!(
+                ledger_full.equity_usd, ledger_trunc.equity_usd,
+                "missing-bar future mutation leaked into equity for {:?}",
+                fam
+            );
+            assert_eq!(
+                ledger_full.trades_count, ledger_trunc.trades_count,
+                "missing-bar future mutation leaked into trades_count for {:?}",
+                fam
+            );
+            assert_eq!(
+                ledger_full.fees_paid_usd, ledger_trunc.fees_paid_usd,
+                "missing-bar future mutation leaked into fees_paid_usd for {:?}",
+                fam
+            );
+            assert_eq!(
+                ledger_full.pending_pair_rebalance, ledger_trunc.pending_pair_rebalance,
+                "missing-bar future mutation leaked into pending_pair_rebalance for {:?}",
+                fam
+            );
+            assert_eq!(
+                ledger_full.pending_rotation_target, ledger_trunc.pending_rotation_target,
+                "missing-bar future mutation leaked into pending_rotation_target for {:?}",
+                fam
+            );
+        } else {
+            let mut mutated_h1 = bars_h1.clone();
+            for b in mutated_h1.iter_mut().skip(cut_idx + 1) {
+                b.open *= dec!(25);
+                b.high *= dec!(25);
+                b.low *= dec!(25);
+                b.close *= dec!(25);
+            }
+            let (ts_a, _, _, dec_a) = KlineScreeningEngine::evaluate_latest_single_signal(
+                cand,
+                &mutated_h1[..=cut_idx],
+                &funding,
+                Some(&bars_h4),
+                0,
+            );
+            let (ts_b, _, _, dec_b) = KlineScreeningEngine::evaluate_latest_single_signal(
+                cand,
+                trunc_h1,
+                &trunc_f,
+                Some(&trunc_h4),
+                0,
+            );
+            assert_eq!(ts_a, ts_b, "timestamp mismatch for {:?}", fam);
+            let (Some(da), Some(db)) = (dec_a, dec_b) else {
+                panic!("missing decision for {:?}", fam);
+            };
+            assert_eq!(da.entry_dir, db.entry_dir, "entry_dir lookahead leak for {:?}", fam);
+            assert_eq!(da.force_exit, db.force_exit, "force_exit lookahead leak for {:?}", fam);
+            assert_eq!(da.stop_price, db.stop_price, "stop_price lookahead leak for {:?}", fam);
+            assert_eq!(
+                da.take_profit_price, db.take_profit_price,
+                "tp lookahead leak for {:?}",
+                fam
+            );
+            assert_eq!(da.leverage_frac, db.leverage_frac, "lev lookahead leak for {:?}", fam);
+        }
+        verified_families += 1;
     }
+    assert_eq!(verified_families, 36, "all 36/36 families must pass strict causality check");
 
     // 验证指标级截断逐比特一致
     let series = CandleSeries::from_candles(&bars_h1);
@@ -222,6 +361,7 @@ fn trial_ledger_enforces_double_entry_conservation_and_15pct_circuit_breaker() {
         opened_bar_close_ms: 999,
         ladder_filled_rungs: 1,
         ladder_pending: Vec::new(),
+        entry_fee_usd: Decimal::ZERO,
         unrealized_pnl_usd: Decimal::ZERO,
     });
     let mut prices = HashMap::new();
@@ -378,6 +518,7 @@ fn forward_paper_trial_matches_backtest_ladder_maker_fee_and_closed_bar_ohlc_ord
         opened_bar_close_ms: 999,
         ladder_filled_rungs: 1,
         ladder_pending: vec![(dec!(95), dec!(0.5))],
+        entry_fee_usd: Decimal::ZERO,
         unrealized_pnl_usd: Decimal::ZERO,
     });
     let mut bars = make_synthetic_wave_bars(0.0, 40, KlineTimeframe::H1);
@@ -509,9 +650,34 @@ fn backtest_and_forward_paper_produce_identical_trades_fees_funding_and_equity()
     single_candles.insert(("ETH/USDT".to_string(), KlineTimeframe::H1), single_bars.clone());
     let mut single_funding = HashMap::new();
     single_funding.insert("ETH/USDT".to_string(), make_synthetic_funding(&single_bars));
-    let (_bt_res, bt_ledger, bt_trades) =
+    let (_bt_res, mut bt_ledger_flat, mut bt_trades_all) =
         KlineScreeningEngine::simulate_candidate_with_ledger(&single_cand, &single_candles, &single_funding, &cfg);
-    assert!(!bt_trades.is_empty(), "single-leg fixture must generate trades");
+    assert!(!bt_trades_all.is_empty(), "single-leg fixture must generate trades");
+    let bt_ledger = bt_ledger_flat.clone();
+    let bt_trades = bt_trades_all.clone();
+    // 强平剩余在仓头寸后校验逐笔 `TrialTradeRecord.net_pnl_usd`（含开平仓双边手续费）之和与账本总净利 100% 守恒
+    if !bt_ledger_flat.positions.is_empty() {
+        let last_bar = single_bars.last().unwrap();
+        let px_map = HashMap::from([("ETH/USDT".to_string(), last_bar.close)]);
+        let before_recent = bt_ledger_flat.recent_trades.len();
+        KlineScreeningEngine::force_flatten_trial(&mut bt_ledger_flat, &px_map, last_bar.close_ts_ms, "守恒对账平仓");
+        let added = bt_ledger_flat.recent_trades.len().saturating_sub(before_recent);
+        for rec in bt_ledger_flat.recent_trades.iter().take(added).rev() {
+            bt_trades_all.push(rec.clone());
+        }
+    }
+    let sum_trade_net: Decimal = bt_trades_all.iter().map(|t| t.net_pnl_usd).sum();
+    let sum_trade_fees: Decimal = bt_trades_all.iter().map(|t| t.fee_usd).sum();
+    assert_eq!(
+        sum_trade_fees.round_dp(8),
+        bt_ledger_flat.fees_paid_usd.round_dp(8),
+        "逐笔 fee_usd（开仓+平仓）之和必须精确等于账本累计 fees_paid_usd"
+    );
+    assert_eq!(
+        (bt_ledger_flat.initial_capital_usd + sum_trade_net + bt_ledger_flat.funding_net_usd).round_dp(8),
+        bt_ledger_flat.equity_usd.round_dp(8),
+        "逐笔 net_pnl_usd 之和加资金费必须与账户最终净值 100% 复式守恒"
+    );
     let fwd_1 = stream_forward_bars(&single_cand, &single_candles, &single_funding, &cfg, 1);
     assert_trade_by_trade_parity("single_1bar", &bt_trades, &bt_ledger, &fwd_1);
     let fwd_5 = stream_forward_bars(&single_cand, &single_candles, &single_funding, &cfg, 5);

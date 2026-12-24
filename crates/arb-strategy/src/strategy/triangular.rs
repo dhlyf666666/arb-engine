@@ -15,13 +15,14 @@ use crate::config::{
 };
 use crate::market::store::MarketStore;
 use crate::plugin::{
-    compute_matched_dual_leg_sizing, quantize_leg_price, quantize_leg_qty_floor, MarketSpecProvider,
-    StrategyMarketSpec,
+    compute_matched_dual_leg_sizing, quantize_leg_price, quantize_leg_qty_floor,
+    validate_strict_market_spec, MarketSpecProvider, StrategyMarketSpec,
 };
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
     split_symbol, AlgorithmId, ArbitrageOpportunity, ExchangeId, InstrumentType,
     OpportunityIntentKind, OrderBookSnapshot, PlannedLeg, Side, StrategyKind,
+    DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
 };
 
 /// 稳定币桥梁汇率套利相对普通三币种循环的最低净利门槛折算系数。
@@ -153,23 +154,71 @@ pub fn discover_cycles_from_symbols(
     cycles
 }
 
-/// 单步现货换汇结果：记录实际动用的输入量、未动用冻结缓冲余量、扣费后净产出量、有效汇率乘子及对应委托腿。
+/// 单步现货换汇结果：仅记录实际动用的输入量、最终真实落袋的扣费后净产出量、有效汇率乘子及对应委托腿（严禁将未动用冻结中间币残渣折算充当已实现利润）。
 struct OrientedStepOutcome {
     actual_in_spent: Decimal,
-    unspent_freeze_cushion_in: Decimal,
     gross_rate_mult: Decimal,
     net_out_amount: Decimal,
     lot_drag_ratio: Decimal,
     planned_leg: PlannedLeg,
 }
 
-/// 单步有向现货换汇上下文（收敛方法入参 <= 5 个）。
+/// 单步有向现货换汇上下文（编译期强约束 `spec: StrategyMarketSpec`，缺失或非法规格时已在入口 Fail-Closed 阻断）。
 struct SpotHopParams<'a> {
     leg_index: usize,
     ex: ExchangeId,
     symbol: &'a str,
     book: &'a OrderBookSnapshot,
-    spec: Option<StrategyMarketSpec>,
+    spec: StrategyMarketSpec,
+}
+
+/// 严格校验并返回指定现货交易对的合法规格；当未注入 `spec_provider`、缺失规格或 `qty_step / price_tick / min_notional_usd <= 0` 时直接返回 `None` 阻断。
+fn resolve_strict_spot_spec(
+    spec_provider: Option<&dyn MarketSpecProvider>,
+    ex: ExchangeId,
+    symbol: &str,
+) -> Option<StrategyMarketSpec> {
+    let raw = spec_provider?.market_spec(ex, symbol, InstrumentType::Spot)?;
+    validate_strict_market_spec(raw)
+}
+
+/// 检查当前实际穿透方向（买单看卖盘 `asks`，卖单看买盘 `bids`）是否具备多档 L2 深度（`>= 2` 档）。
+#[inline]
+fn side_has_multi_level_l2(book: &OrderBookSnapshot, side: Side) -> bool {
+    match side {
+        Side::Buy => book.asks.len() >= 2,
+        Side::Sell => book.bids.len() >= 2,
+    }
+}
+
+/// 计算单腿盘口在当前成交方向缺乏多档 L2 深度时的保守可吃上限与未观测冲击惩罚（bps）：
+/// - 多档 L2 盘口：由 `vwap_buy_base` / `vwap_sell_base` 直接穿透真实档位，无额外 BBO 惩罚（返回 `0`）；
+/// - 1 档 BBO 降级盘口：严禁吃满 1 档全量，强制截断至最优档深度的 `50%`（`DEFAULT_MAX_BBO_TOP1_PARTICIPATION`）并施加未观测深度冲击惩罚。
+fn check_spot_depth_and_bbo_penalty_bps(
+    book: &OrderBookSnapshot,
+    side: Side,
+    base_qty: Decimal,
+) -> Option<Decimal> {
+    if base_qty <= Decimal::ZERO {
+        return None;
+    }
+    if side_has_multi_level_l2(book, side) {
+        return Some(Decimal::ZERO);
+    }
+    let top1_qty = match side {
+        Side::Buy => book.best_ask()?.quantity,
+        Side::Sell => book.best_bid()?.quantity,
+    };
+    let max_bbo_qty = top1_qty * DEFAULT_MAX_BBO_TOP1_PARTICIPATION;
+    if base_qty > max_bbo_qty {
+        return None;
+    }
+    let (exec_fill, impact_bps) =
+        book.quote_executable_base(side, base_qty, DEFAULT_MAX_BBO_TOP1_PARTICIPATION)?;
+    if exec_fill.base_qty < base_qty {
+        return None;
+    }
+    Some(impact_bps.max(Decimal::ZERO))
 }
 
 /// 按当前持有资产（`in_asset`）与目标换出资产（`out_asset`）匹配方向并执行 L2 VWAP 穿透：
@@ -190,6 +239,7 @@ fn execute_oriented_spot_step(
     if fee_keep <= Decimal::ZERO {
         return None;
     }
+    let spec_opt = Some(hop.spec);
 
     if in_asset.eq_ignore_ascii_case(quote) && out_asset.eq_ignore_ascii_case(base) {
         let freeze_factor = if hop.leg_index >= 1 {
@@ -199,24 +249,43 @@ fn execute_oriented_spot_step(
         };
         let spendable_quote = net_in_amount / freeze_factor;
         let probe_fill = hop.book.vwap_buy_by_quote(spendable_quote)?;
-        let mut base_qty = quantize_leg_qty_floor(probe_fill.base_qty, hop.spec);
-        if base_qty <= Decimal::ZERO {
+        let capped_raw_qty = if !side_has_multi_level_l2(hop.book, Side::Buy) && hop.leg_index == 0 {
+            let max_bbo_qty = hop.book.best_ask()?.quantity * DEFAULT_MAX_BBO_TOP1_PARTICIPATION;
+            probe_fill.base_qty.min(max_bbo_qty)
+        } else {
+            probe_fill.base_qty
+        };
+        let mut base_qty = quantize_leg_qty_floor(capped_raw_qty, spec_opt);
+        if base_qty < hop.spec.min_qty || base_qty <= Decimal::ZERO {
             return None;
         }
 
         let mut fill = hop.book.vwap_buy_base(base_qty)?;
-        let (mut q_limit_px, mut tick_drag) =
-            quantize_leg_price(fill.worst_price, Side::Buy, false, hop.spec)?;
+        let mut bbo_penalty_bps = check_spot_depth_and_bbo_penalty_bps(hop.book, Side::Buy, base_qty)?;
+        let mut bbo_impact_drag = fill.avg_price * (bbo_penalty_bps / BPS_SCALE);
+        let (mut q_limit_px, mut tick_drag) = quantize_leg_price(
+            fill.worst_price + bbo_impact_drag,
+            Side::Buy,
+            false,
+            spec_opt,
+        )?;
 
         // 硬性不变量：次跳买单在计入 +25 bps IocLimit 溢价后的交易所冻结金额绝不可超过上一跳到手净额的 100%
         if hop.leg_index >= 1 && base_qty * q_limit_px * freeze_factor > net_in_amount {
             let max_affordable_raw = net_in_amount / (q_limit_px * freeze_factor);
-            base_qty = quantize_leg_qty_floor(max_affordable_raw, hop.spec);
-            if base_qty <= Decimal::ZERO {
+            base_qty = quantize_leg_qty_floor(max_affordable_raw, spec_opt);
+            if base_qty < hop.spec.min_qty || base_qty <= Decimal::ZERO {
                 return None;
             }
             fill = hop.book.vwap_buy_base(base_qty)?;
-            let quantized = quantize_leg_price(fill.worst_price, Side::Buy, false, hop.spec)?;
+            bbo_penalty_bps = check_spot_depth_and_bbo_penalty_bps(hop.book, Side::Buy, base_qty)?;
+            bbo_impact_drag = fill.avg_price * (bbo_penalty_bps / BPS_SCALE);
+            let quantized = quantize_leg_price(
+                fill.worst_price + bbo_impact_drag,
+                Side::Buy,
+                false,
+                spec_opt,
+            )?;
             q_limit_px = quantized.0;
             tick_drag = quantized.1;
             if base_qty * q_limit_px * freeze_factor > net_in_amount {
@@ -224,23 +293,18 @@ fn execute_oriented_spot_step(
             }
         }
 
-        let eff_avg_px = fill.avg_price + tick_drag;
+        let eff_avg_px = fill.avg_price + tick_drag + bbo_impact_drag;
         let actual_spent = base_qty * eff_avg_px;
         if actual_spent <= Decimal::ZERO || actual_spent > net_in_amount {
             return None;
         }
-        let unspent_cushion = if hop.leg_index >= 1 {
-            (net_in_amount - spendable_quote).max(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
         let lot_unspent = if hop.leg_index >= 1 {
-            (spendable_quote - actual_spent).max(Decimal::ZERO)
+            (net_in_amount - actual_spent).max(Decimal::ZERO)
         } else {
             Decimal::ZERO
         };
-        let lot_drag_ratio = if hop.leg_index >= 1 && spendable_quote > Decimal::ZERO {
-            lot_unspent / spendable_quote
+        let lot_drag_ratio = if hop.leg_index >= 1 && net_in_amount > Decimal::ZERO {
+            lot_unspent / net_in_amount
         } else {
             Decimal::ZERO
         };
@@ -248,7 +312,6 @@ fn execute_oriented_spot_step(
 
         Some(OrientedStepOutcome {
             actual_in_spent: actual_spent,
-            unspent_freeze_cushion_in: unspent_cushion,
             gross_rate_mult: Decimal::ONE / eff_avg_px,
             net_out_amount: net_out,
             lot_drag_ratio,
@@ -265,14 +328,20 @@ fn execute_oriented_spot_step(
             },
         })
     } else if in_asset.eq_ignore_ascii_case(base) && out_asset.eq_ignore_ascii_case(quote) {
-        let sell_qty = quantize_leg_qty_floor(net_in_amount, hop.spec);
-        if sell_qty <= Decimal::ZERO || sell_qty > net_in_amount {
+        let sell_qty = quantize_leg_qty_floor(net_in_amount, spec_opt);
+        if sell_qty < hop.spec.min_qty || sell_qty <= Decimal::ZERO || sell_qty > net_in_amount {
             return None;
         }
+        let bbo_penalty_bps = check_spot_depth_and_bbo_penalty_bps(hop.book, Side::Sell, sell_qty)?;
         let fill = hop.book.vwap_sell_base(sell_qty)?;
-        let (q_limit_px, tick_drag) =
-            quantize_leg_price(fill.worst_price, Side::Sell, false, hop.spec)?;
-        let eff_avg_px = (fill.avg_price - tick_drag).max(Decimal::ZERO);
+        let bbo_impact_drag = fill.avg_price * (bbo_penalty_bps / BPS_SCALE);
+        let (q_limit_px, tick_drag) = quantize_leg_price(
+            (fill.worst_price - bbo_impact_drag).max(hop.spec.price_tick),
+            Side::Sell,
+            false,
+            spec_opt,
+        )?;
+        let eff_avg_px = (fill.avg_price - tick_drag - bbo_impact_drag).max(Decimal::ZERO);
         if eff_avg_px <= Decimal::ZERO {
             return None;
         }
@@ -286,7 +355,6 @@ fn execute_oriented_spot_step(
 
         Some(OrientedStepOutcome {
             actual_in_spent: sell_qty,
-            unspent_freeze_cushion_in: Decimal::ZERO,
             gross_rate_mult: eff_avg_px,
             net_out_amount: net_out,
             lot_drag_ratio,
@@ -338,7 +406,7 @@ fn resolve_quote_asset_usd_price(
                 continue;
             }
             if let Some(mid) = book.mid_price() {
-                let Some(fx) = store.try_venue_quote_to_usdt_rate_at(ex, &usdt_pair, now_ms) else {
+                let Some(fx) = store.try_venue_quote_to_usdt_rate_at(ex, &usdt_pair, inst, now_ms) else {
                     continue;
                 };
                 let usd_px = mid * fx;
@@ -362,6 +430,35 @@ fn resolve_quote_asset_usd_price(
         }
     }
     None
+}
+
+/// 解析三角环路中间币种 `first_mid` 的美元参考单价：
+/// 优先查询直接美元盘口汇率；当仅存在如 `ETH/BTC` + `BTC/USDT` 的跨非美计价环路时，
+/// 由已校验新鲜的首跳盘口（`s1` / `b1`）与起始计价币美元单价 `quote_usd_px` 严格因果交叉推算。
+fn resolve_first_mid_usd_price(
+    store: &MarketStore,
+    first_mid: &str,
+    quote_asset: &str,
+    quote_usd_px: Decimal,
+    s1: &str,
+    b1: &OrderBookSnapshot,
+    now_ms: i64,
+) -> Option<Decimal> {
+    if let Some(direct) = resolve_quote_asset_usd_price(store, first_mid, now_ms) {
+        return Some(direct);
+    }
+    if quote_usd_px <= Decimal::ZERO {
+        return None;
+    }
+    let (base, quote) = split_symbol(s1)?;
+    let mid = b1.mid_price().filter(|m| *m > Decimal::ZERO)?;
+    if base.eq_ignore_ascii_case(first_mid) && quote.eq_ignore_ascii_case(quote_asset) {
+        Some(mid * quote_usd_px)
+    } else if base.eq_ignore_ascii_case(quote_asset) && quote.eq_ignore_ascii_case(first_mid) {
+        Some(quote_usd_px / mid)
+    } else {
+        None
+    }
 }
 
 fn validate_stablecoin_bridge_books(books: &[(&str, &OrderBookSnapshot); 3]) -> bool {
@@ -427,8 +524,7 @@ impl<'a> CycleEvalContext<'a> {
     }
 
     fn spot_spec(&self, ex: ExchangeId, symbol: &str) -> Option<StrategyMarketSpec> {
-        self.spec_provider
-            .and_then(|p| p.market_spec(ex, symbol, InstrumentType::Spot))
+        resolve_strict_spot_spec(self.spec_provider, ex, symbol)
     }
 
     fn effective_min_profit_bps(&self, is_stable_bridge: bool) -> Decimal {
@@ -515,9 +611,10 @@ impl TriangularArbitrageStrategy {
         let f1_bps = ctx.exchanges.fee_bps_for(ex, s1, InstrumentType::Spot, false);
         let f2_bps = ctx.exchanges.fee_bps_for(ex, s2, InstrumentType::Spot, false);
         let f3_bps = ctx.exchanges.fee_bps_for(ex, s3, InstrumentType::Spot, false);
-        let spec1 = ctx.spot_spec(ex, s1);
-        let spec2 = ctx.spot_spec(ex, s2);
-        let spec3 = ctx.spot_spec(ex, s3);
+        // 严格 Fail-Closed：任一腿缺失或非法 `spot_spec` 直接返回 `None`，严禁回退 8 位小数或跳过 `min_notional`
+        let spec1 = ctx.spot_spec(ex, s1)?;
+        let spec2 = ctx.spot_spec(ex, s2)?;
+        let spec3 = ctx.spot_spec(ex, s3)?;
 
         let step1 = execute_oriented_spot_step(
             SpotHopParams {
@@ -563,40 +660,29 @@ impl TriangularArbitrageStrategy {
             f3_bps,
         )?;
 
-        let notional_usd = (actual_start_quote * quote_usd_px).round_dp(2);
-        if spec1.is_some_and(|s| !s.meets_min_notional(notional_usd))
-            || spec2.is_some_and(|s| !s.meets_min_notional(notional_usd * dec!(0.98)))
-            || spec3.is_some_and(|s| !s.meets_min_notional(notional_usd * dec!(0.98)))
+        let leg1_usd = actual_start_quote * quote_usd_px;
+        let first_mid_usd_px = resolve_first_mid_usd_price(
+            ctx.store,
+            first_mid,
+            &cycle.quote_asset,
+            quote_usd_px,
+            s1,
+            b1,
+            ctx.now_ms,
+        )?;
+        let leg2_usd = step2.actual_in_spent * first_mid_usd_px;
+        let leg3_usd = step3.net_out_amount * quote_usd_px;
+        if !spec1.meets_min_notional(leg1_usd)
+            || !spec2.meets_min_notional(leg2_usd)
+            || !spec3.meets_min_notional(leg3_usd)
         {
             return None;
         }
+        let notional_usd = leg1_usd.round_dp(2);
 
-        // 保守折算次跳买单 +25 bps 冻结缓冲未动用余量（按当前逆向盘口扣费清算价值计入，绝不计入 sub-step 步长碎股）
-        let cushion1_quote = Self::conservative_unspent_cushion_in_quote(
-            step2.unspent_freeze_cushion_in,
-            first_mid,
-            &cycle.quote_asset,
-            s1,
-            b1,
-            f1_bps,
-        );
-        let cushion2_in_first = Self::conservative_unspent_cushion_in_quote(
-            step3.unspent_freeze_cushion_in,
-            second_mid,
-            first_mid,
-            s2,
-            b2,
-            f2_bps,
-        );
-        let cushion2_quote = Self::conservative_unspent_cushion_in_quote(
-            cushion2_in_first,
-            first_mid,
-            &cycle.quote_asset,
-            s1,
-            b1,
-            f1_bps,
-        );
-        let total_final_quote = step3.net_out_amount + cushion1_quote + cushion2_quote;
+        // 严禁将串行买单预留的未动用中间币冻结残渣/碎股折算加回 `total_final_quote`：
+        // 仅最终真实回到起始计价币的净到账金额计入 `total_final_quote`。
+        let total_final_quote = step3.net_out_amount;
         let gross_mult = step1.gross_rate_mult * step2.gross_rate_mult * step3.gross_rate_mult;
         let raw_spread_bps = (gross_mult - Decimal::ONE) * BPS_SCALE;
         let net_profit_quote = total_final_quote - actual_start_quote;
@@ -643,36 +729,6 @@ impl TriangularArbitrageStrategy {
             cost_breakdown: None,
             cost_estimate: None,
         })
-    }
-
-    fn conservative_unspent_cushion_in_quote(
-        amount: Decimal,
-        from_asset: &str,
-        to_asset: &str,
-        connecting_symbol: &str,
-        book: &OrderBookSnapshot,
-        fee_bps: Decimal,
-    ) -> Decimal {
-        if amount <= Decimal::ZERO {
-            return Decimal::ZERO;
-        }
-        let Some((base, quote)) = split_symbol(connecting_symbol) else {
-            return Decimal::ZERO;
-        };
-        let fee_keep = (Decimal::ONE - (fee_bps / BPS_SCALE)).max(Decimal::ZERO);
-        if from_asset.eq_ignore_ascii_case(base) && to_asset.eq_ignore_ascii_case(quote) {
-            let Some(bid) = book.best_bid().map(|l| l.price).filter(|p| *p > Decimal::ZERO) else {
-                return Decimal::ZERO;
-            };
-            amount * bid * fee_keep
-        } else if from_asset.eq_ignore_ascii_case(quote) && to_asset.eq_ignore_ascii_case(base) {
-            let Some(ask) = book.best_ask().map(|l| l.price).filter(|p| *p > Decimal::ZERO) else {
-                return Decimal::ZERO;
-            };
-            (amount / ask) * fee_keep
-        } else {
-            Decimal::ZERO
-        }
     }
 
     /// 评估跨交易所显式稳定币直兑外汇套利（严格使用配置 `ExchangesConfig` 费率与双腿基础币扣费配平）。
@@ -792,40 +848,63 @@ impl TriangularArbitrageStrategy {
         let sell_fee_bps = exchanges.fee_bps_for(sell_ex, pair, InstrumentType::Spot, false);
         let buy_fee_rate = buy_fee_bps / BPS_SCALE;
         let sell_fee_rate = sell_fee_bps / BPS_SCALE;
-        let buy_spec = spec_provider.and_then(|p| p.market_spec(buy_ex, pair, InstrumentType::Spot));
-        let sell_spec =
-            spec_provider.and_then(|p| p.market_spec(sell_ex, pair, InstrumentType::Spot));
+        let buy_spec = resolve_strict_spot_spec(spec_provider, buy_ex, pair)?;
+        let sell_spec = resolve_strict_spot_spec(spec_provider, sell_ex, pair)?;
 
         let probe_buy = buy_book.vwap_buy_by_quote(target_quote_qty)?;
+        let mut max_raw_base = probe_buy.base_qty;
+        if !buy_book.has_multi_level_l2() {
+            max_raw_base = max_raw_base
+                .min(buy_book.best_ask()?.quantity * DEFAULT_MAX_BBO_TOP1_PARTICIPATION);
+        }
+        if !sell_book.has_multi_level_l2() {
+            max_raw_base = max_raw_base
+                .min(sell_book.best_bid()?.quantity * DEFAULT_MAX_BBO_TOP1_PARTICIPATION);
+        }
         let sized = compute_matched_dual_leg_sizing(
-            probe_buy.base_qty,
+            max_raw_base,
             InstrumentType::Spot,
             buy_fee_rate,
-            buy_spec,
-            sell_spec,
+            Some(buy_spec),
+            Some(sell_spec),
         )?;
+        let buy_bbo_penalty_bps =
+            check_spot_depth_and_bbo_penalty_bps(&buy_book, Side::Buy, sized.buy_order_qty)?;
+        let sell_bbo_penalty_bps =
+            check_spot_depth_and_bbo_penalty_bps(&sell_book, Side::Sell, sized.sell_order_qty)?;
         let buy_fill = buy_book.vwap_buy_base(sized.buy_order_qty)?;
         let sell_fill = sell_book.vwap_sell_base(sized.sell_order_qty)?;
-        let (q_buy_limit, buy_tick_drag) =
-            quantize_leg_price(buy_fill.worst_price, Side::Buy, false, buy_spec)?;
-        let (q_sell_limit, sell_tick_drag) =
-            quantize_leg_price(sell_fill.worst_price, Side::Sell, false, sell_spec)?;
+        let buy_bbo_drag = buy_fill.avg_price * (buy_bbo_penalty_bps / BPS_SCALE);
+        let sell_bbo_drag = sell_fill.avg_price * (sell_bbo_penalty_bps / BPS_SCALE);
+        let (q_buy_limit, buy_tick_drag) = quantize_leg_price(
+            buy_fill.worst_price + buy_bbo_drag,
+            Side::Buy,
+            false,
+            Some(buy_spec),
+        )?;
+        let (q_sell_limit, sell_tick_drag) = quantize_leg_price(
+            (sell_fill.worst_price - sell_bbo_drag).max(sell_spec.price_tick),
+            Side::Sell,
+            false,
+            Some(sell_spec),
+        )?;
 
-        let spent_quote = sized.buy_order_qty * (buy_fill.avg_price + buy_tick_drag);
-        let sell_gross_quote =
-            sized.sell_order_qty * (sell_fill.avg_price - sell_tick_drag).max(Decimal::ZERO);
-        if spent_quote <= Decimal::ZERO {
+        let eff_buy_px = buy_fill.avg_price + buy_tick_drag + buy_bbo_drag;
+        let eff_sell_px = (sell_fill.avg_price - sell_tick_drag - sell_bbo_drag).max(Decimal::ZERO);
+        let spent_quote = sized.buy_order_qty * eff_buy_px;
+        let sell_gross_quote = sized.sell_order_qty * eff_sell_px;
+        if spent_quote <= Decimal::ZERO || sell_gross_quote <= Decimal::ZERO {
             return None;
         }
         let notional_usd = (spent_quote * quote_usd_px).round_dp(2);
         let sell_notional_usd = sell_gross_quote * quote_usd_px;
-        if buy_spec.is_some_and(|s| !s.meets_min_notional(notional_usd))
-            || sell_spec.is_some_and(|s| !s.meets_min_notional(sell_notional_usd))
+        if !buy_spec.meets_min_notional(notional_usd)
+            || !sell_spec.meets_min_notional(sell_notional_usd)
         {
             return None;
         }
 
-        let matched_buy_quote = sized.sell_order_qty * buy_fill.avg_price;
+        let matched_buy_quote = sized.sell_order_qty * eff_buy_px;
         let gross_bps = ((sell_gross_quote - matched_buy_quote) / matched_buy_quote) * BPS_SCALE;
         if gross_bps <= Decimal::ZERO || gross_bps > MAX_RATIONAL_STABLE_FX_SPREAD_BPS {
             return None;
@@ -895,20 +974,33 @@ impl TriangularArbitrageStrategy {
         })
     }
 
-    /// 评估配置中的全部三角与稳定币桥梁环路（并包含跨所显式稳定币直兑 FX 套利）。
+    /// 评估配置中的全部三角与稳定币桥梁环路（未提供 `spot_spec` 时严格 Fail-Closed 返回空集，生产路径必须调用 `evaluate_with_specs` 或 `evaluate_for_algorithm_with_specs`）。
     pub fn evaluate_with_config(
         cfg: &TriangularStrategyConfig,
         store: &MarketStore,
         exchanges: &ExchangesConfig,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
+        Self::evaluate_with_specs(cfg, store, exchanges, None, now_ms)
+    }
+
+    /// 注入 `MarketSpecProvider` 评估配置中的全部三角与稳定币桥梁环路（并包含跨所显式稳定币直兑 FX 套利）。
+    pub fn evaluate_with_specs(
+        cfg: &TriangularStrategyConfig,
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        spec_provider: Option<&dyn MarketSpecProvider>,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
         let cycle_refs: Vec<&TriangularCycleConfig> = cfg.cycles.iter().collect();
-        let mut opps = Self::evaluate_for_cycles(cfg, &cycle_refs, store, exchanges, now_ms);
-        opps.extend(Self::evaluate_cross_venue_stablecoin_fx(
+        let mut opps =
+            Self::evaluate_cycles_filtered(cfg, &cycle_refs, store, exchanges, spec_provider, now_ms, None);
+        opps.extend(Self::evaluate_cross_venue_stablecoin_fx_with_specs(
             cfg,
             &[],
             store,
             exchanges,
+            spec_provider,
             now_ms,
         ));
         opps.sort_by_key(|a| std::cmp::Reverse(a.effective_ranking_bps()));

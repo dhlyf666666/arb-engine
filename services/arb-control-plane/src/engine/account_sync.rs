@@ -31,7 +31,9 @@ impl ArbitrageEngine {
             if !acc.enabled || !acc.has_api_credentials() {
                 continue;
             }
-            if is_live && acc.withdraw_permission_warning {
+            if (is_live || acc.environment == crate::accounts::AccountEnvironment::Mainnet)
+                && !acc.is_zero_withdrawal_admitted_for_execution()
+            {
                 continue;
             }
             let Ok((api_key, api_secret, passphrase)) =
@@ -350,10 +352,20 @@ impl ArbitrageEngine {
         let cfg = self.config_mgr.get();
         let accounts = self.account_registry.list();
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_millis(4500))
             .build()
             .unwrap_or_default();
 
+        let mut staged_spot_updates: Vec<(
+            String,
+            ExchangeId,
+            std::collections::HashMap<String, Decimal>,
+        )> = Vec::new();
+        let mut staged_ex_merged: std::collections::HashMap<
+            ExchangeId,
+            std::collections::HashMap<String, Decimal>,
+        > = std::collections::HashMap::new();
         for ex in ExchangeId::ALL {
             let live_accs: Vec<_> = accounts
                 .iter()
@@ -364,7 +376,6 @@ impl ArbitrageEngine {
                         && a.has_api_credentials()
                 })
                 .collect();
-
             if live_accs.is_empty() {
                 if !cfg.seed_demo_data {
                     self.portfolio
@@ -372,30 +383,32 @@ impl ArbitrageEngine {
                 }
                 continue;
             }
-
             let mut merged = std::collections::HashMap::new();
             let mut all_succeeded = true;
             let mut any_succeeded = false;
             for acc in live_accs {
                 if let Some(acc_bal) = self.query_single_account_balances(&client, acc).await {
                     any_succeeded = true;
-                    self.portfolio.replace_account_spot_balances(
-                        &acc.account_id,
-                        acc.exchange,
-                        acc_bal.clone(),
-                    );
-                    for (asset, qty) in acc_bal {
-                        *merged.entry(asset).or_insert(Decimal::ZERO) += qty;
+                    for (asset, qty) in &acc_bal {
+                        *merged.entry(asset.clone()).or_insert(Decimal::ZERO) += *qty;
                     }
+                    staged_spot_updates.push((acc.account_id.clone(), acc.exchange, acc_bal));
                 } else {
                     all_succeeded = false;
                 }
             }
             if any_succeeded && all_succeeded {
-                self.portfolio.replace_exchange_spot_balances(ex, merged);
+                staged_ex_merged.insert(ex, merged);
             }
         }
-        self.sync_live_exchange_ledger_with_client(&client).await;
+        self.sync_live_exchange_ledger_with_staged_spot(&client, &staged_spot_updates).await;
+        for (acc_id, ex, acc_bal) in staged_spot_updates {
+            self.portfolio
+                .replace_account_spot_balances(&acc_id, ex, acc_bal);
+        }
+        for (ex, merged) in staged_ex_merged {
+            self.portfolio.replace_exchange_spot_balances(ex, merged);
+        }
         self.treasury
             .hlp_vault
             .refresh_remote_telemetry(&self.account_registry)
@@ -406,15 +419,25 @@ impl ArbitrageEngine {
     /// 立即同步所有已启用实盘/测试网账户的真实委托订单、成交明细与合约仓位，并广播最新快照。
     pub async fn sync_live_exchange_ledger(&self) {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_millis(6000))
             .build()
             .unwrap_or_default();
-        self.sync_live_exchange_ledger_with_client(&client).await;
+        self.sync_live_exchange_ledger_with_staged_spot(&client, &[])
+            .await;
         self.publish_rcu_snapshot();
     }
 
-    /// 使用共享 HTTP 客户端并发拉取所有有效实盘/测试网账户的真实委托订单、成交明细与合约仓位，并同步更新风控持仓敞口。
-    async fn sync_live_exchange_ledger_with_client(&self, client: &reqwest::Client) {
+    /// 使用共享 HTTP 客户端并发拉取所有有效实盘/测试网账户的真实委托订单、成交明细与合约仓位，并在覆盖前完成现货+合约对账。
+    async fn sync_live_exchange_ledger_with_staged_spot(
+        &self,
+        client: &reqwest::Client,
+        staged_spot_updates: &[(
+            String,
+            ExchangeId,
+            std::collections::HashMap<String, Decimal>,
+        )],
+    ) {
         let accounts = self.account_registry.list();
         let live_accs: Vec<crate::accounts::ExchangeAccount> = accounts
             .into_iter()
@@ -475,7 +498,12 @@ impl ArbitrageEngine {
             .filter(|s| s.sync_ok)
             .map(|s| s.exchange)
             .collect();
-        self.reconcile_portfolio_and_positions_from_ledger(&live_exchanges, had_prior_sync);
+        self.reconcile_portfolio_and_positions_from_ledger(
+            &live_exchanges,
+            staged_spot_updates,
+            had_prior_sync,
+            chrono::Utc::now().timestamp_millis(),
+        );
     }
 
     /// 构造下发给独立对账进程 `arb-reconciler` 的本轮待同步实盘账户与增量结算窗口（未绑定传输加密，仅限进程内测试）。
@@ -609,7 +637,22 @@ impl ArbitrageEngine {
         let ingested_accounts = req.accounts.len();
         let reported_at_ms = req.reported_at_ms;
 
-        for item in req.accounts {
+        let mut staged_spot_updates: Vec<(
+            String,
+            ExchangeId,
+            std::collections::HashMap<String, Decimal>,
+        )> = Vec::new();
+        let _ = self.rule_engine.flush_dirty_persistence_outbox();
+        for mut item in req.accounts {
+            if item.pull.perp_wallet_balance_usd.is_none() {
+                item.pull.perp_wallet_balance_usd = item.perp_wallet_balance_usd;
+            }
+            if item.pull.perp_equity_usd.is_none() {
+                item.pull.perp_equity_usd = item.perp_equity_usd;
+            }
+            if item.pull.perp_initial_margin_usd.is_none() {
+                item.pull.perp_initial_margin_usd = item.perp_initial_margin_usd;
+            }
             if let Some(ref fees) = item.detected_fees {
                 if self.account_registry.apply_detected_fees_at(
                     &item.pull.account_id,
@@ -627,11 +670,11 @@ impl ArbitrageEngine {
             if item.pull.sync_ok {
                 live_exchanges.insert(item.pull.exchange);
                 if let Some(spot_bal) = item.spot_balances {
-                    self.portfolio.replace_account_spot_balances(
-                        &item.pull.account_id,
+                    staged_spot_updates.push((
+                        item.pull.account_id.clone(),
                         item.pull.exchange,
                         spot_bal,
-                    );
+                    ));
                 }
             }
             self.exchange_ledger
@@ -642,15 +685,37 @@ impl ArbitrageEngine {
             self.fleet.notify_control_change();
         }
         self.exchange_ledger.publish_settlement(req.settlement_scope);
-        self.reconcile_portfolio_and_positions_from_ledger(&live_exchanges, had_prior_sync);
+        // 关键不变量：必须先用本地期望现货余额 + 期望永续持仓执行 `(account_id, exchange)` 交叉对账，
+        // 对账完成后再覆盖水合 `AccountPortfolio`（严禁对账前先覆盖本地现货余额导致 100% 漏检丢币！）。
+        self.reconcile_portfolio_and_positions_from_ledger(
+            &live_exchanges,
+            &staged_spot_updates,
+            had_prior_sync,
+            reported_at_ms,
+        );
+        for (acc_id, ex, spot_bal) in staged_spot_updates {
+            self.portfolio
+                .replace_account_spot_balances(&acc_id, ex, spot_bal);
+        }
+        let _ = self.evaluate_protected_nav_drawdown_usd();
+        self.fleet.sync_sticky_in_position_instances(self);
 
         if req.trigger_catalog_sync {
             let _ = self.sync_exchange_catalog(None).await;
         }
-        self.treasury
-            .hlp_vault
-            .refresh_remote_telemetry(&self.account_registry)
-            .await;
+        if live_exchanges.contains(&ExchangeId::Hyperliquid)
+            || self
+                .treasury
+                .hlp_vault
+                .isolated_vault_master_address()
+                .is_some()
+        {
+            let bg_vault = self.treasury.hlp_vault.clone();
+            let bg_reg = self.account_registry.clone();
+            tokio::spawn(async move {
+                bg_vault.refresh_remote_telemetry(&bg_reg).await;
+            });
+        }
         let _ = self.evaluate_all_strategies_loss_protection().await;
         self.publish_rcu_snapshot();
 
@@ -711,7 +776,7 @@ impl ArbitrageEngine {
             {
                 continue;
             }
-            let (Some(auth_fee_usd), Some(fx), Some(ref acc_id)) = (
+            let (Some(auth_fee_usd), Some(fx), Some(acc_id)) = (
                 leg.authoritative_fee_usd,
                 leg.quote_to_usd_fx.filter(|r| *r > Decimal::ZERO),
                 leg.account_id.as_ref().filter(|s| !s.trim().is_empty()),
@@ -741,12 +806,18 @@ impl ArbitrageEngine {
         changed
     }
 
-    /// 在用最新 `exchange_ledger` 覆盖本地 `AccountPortfolio` 前先执行真实交叉对账（超差自动告警并暂停受影响策略新单），
-    /// 且在交易所/子账户同步失败（`sync_ok == false`）时绝不抹空内存已有永续持仓。
+    /// 在用最新 `exchange_ledger` 与 `staged_spot_updates` 覆盖本地 `AccountPortfolio` 前先执行真实 `(account_id, exchange)` 交叉对账：
+    /// 一旦检出超容差且无法由在途成交或已登记 `ExternalInFlightTransfer` 归因的账实漂移，立即触发 `ReconciliationDriftFreeze` 吊销策略租约并下发撤单指令！
     pub(super) fn reconcile_portfolio_and_positions_from_ledger(
         &self,
         live_exchanges: &std::collections::HashSet<ExchangeId>,
+        staged_spot_updates: &[(
+            String,
+            ExchangeId,
+            std::collections::HashMap<String, Decimal>,
+        )],
         had_prior_sync: bool,
+        now_ms: i64,
     ) {
         let cfg = self.config_mgr.get();
         let seed_demo = cfg.seed_demo_data;
@@ -756,18 +827,39 @@ impl ArbitrageEngine {
             .snapshot_wallets(&self.store)
             .iter()
             .all(|w| w.perp_positions.is_empty());
+        let had_hydrated_spot = staged_spot_updates
+            .iter()
+            .any(|(aid, ex, _)| self.portfolio.is_subaccount_hydrated(aid, *ex));
 
-        let pre_recon = self.treasury.record_pre_overwrite_reconciliation(
+        let pre_recon = self.treasury.record_pre_overwrite_subaccount_reconciliation(
             &self.portfolio,
             &self.store,
+            staged_spot_updates,
             &self.exchange_ledger,
+            now_ms,
         );
         let spot_drift_present = pre_recon
             .drifts
             .iter()
             .any(|d| !d.asset.ends_with(":PERP"));
+        let had_hydrated_perp = self
+            .exchange_ledger
+            .position_evidence()
+            .account_statuses
+            .iter()
+            .any(|s| {
+                s.sync_ok
+                    && self
+                        .treasury
+                        .expected_perp_wallet_balance_usd(&s.account_id, s.exchange)
+                        .is_some()
+            });
         if (is_live_mode || spot_drift_present)
-            && (had_prior_sync || had_existing_positions || spot_drift_present)
+            && (had_prior_sync
+                || had_existing_positions
+                || had_hydrated_spot
+                || had_hydrated_perp
+                || spot_drift_present)
             && pre_recon.max_drift_usd > crate::treasury::LIVE_RECONCILIATION_DRIFT_TOLERANCE_USD
         {
             self.fence_strategies_on_reconciliation_drift(&pre_recon);
@@ -781,7 +873,13 @@ impl ArbitrageEngine {
             .map(|s| s.account_id.as_str())
             .collect();
         for status in ledger.account_statuses.iter().filter(|s| s.sync_ok) {
-            let mut acc_perp = std::collections::HashMap::new();
+            let mut acc_perp_details: std::collections::HashMap<
+                String,
+                arb_state::portfolio::HydratedPerpPositionDetail,
+            > = std::collections::HashMap::new();
+            let mut expected_pos_map: std::collections::HashMap<String, (Decimal, Decimal)> =
+                std::collections::HashMap::new();
+            let mut used_margin_total = Decimal::ZERO;
             for p in ledger
                 .positions
                 .iter()
@@ -792,17 +890,86 @@ impl ArbitrageEngine {
                 } else {
                     p.quantity.abs()
                 };
-                if !signed.is_zero() {
-                    *acc_perp
-                        .entry(p.symbol.trim().to_uppercase())
-                        .or_insert(Decimal::ZERO) += signed;
+                if signed.is_zero() {
+                    continue;
+                }
+                let sym_up = p.symbol.trim().to_uppercase();
+                let pos_margin = p.margin_used_usd.max(Decimal::ZERO);
+                used_margin_total += pos_margin;
+                let entry_px = if p.entry_price > Decimal::ZERO {
+                    Some(p.entry_price)
+                } else {
+                    self.portfolio.perp_position_entry_price_for_account(
+                        &status.account_id,
+                        status.exchange,
+                        &sym_up,
+                    )
+                };
+                acc_perp_details
+                    .entry(sym_up.clone())
+                    .and_modify(|existing| {
+                        let prev_abs = existing.signed_qty.abs();
+                        let next_q = existing.signed_qty + signed;
+                        if let (Some(e1), Some(e2)) = (existing.entry_price, entry_px) {
+                            if (existing.signed_qty > Decimal::ZERO) == (signed > Decimal::ZERO)
+                                && next_q.abs() > Decimal::ZERO
+                            {
+                                existing.entry_price = Some(
+                                    ((prev_abs * e1) + (signed.abs() * e2)) / next_q.abs(),
+                                );
+                            }
+                        } else if existing.entry_price.is_none() {
+                            existing.entry_price = entry_px;
+                        }
+                        existing.signed_qty = next_q;
+                        existing.used_margin_usd =
+                            Some(existing.used_margin_usd.unwrap_or(Decimal::ZERO) + pos_margin);
+                    })
+                    .or_insert(arb_state::portfolio::HydratedPerpPositionDetail {
+                        signed_qty: signed,
+                        entry_price: entry_px,
+                        used_margin_usd: Some(pos_margin),
+                    });
+            }
+            for (sym, det) in &acc_perp_details {
+                if det.signed_qty.abs() > dec!(0.0000001) {
+                    expected_pos_map
+                        .insert(sym.clone(), (det.signed_qty, det.entry_price.unwrap_or(Decimal::ZERO)));
                 }
             }
-            self.portfolio.replace_account_perp_positions(
+            self.portfolio.replace_account_perp_positions_with_details(
                 &status.account_id,
                 status.exchange,
-                acc_perp,
+                acc_perp_details,
             );
+            let effective_used_margin = used_margin_total.max(
+                status
+                    .perp_initial_margin_usd
+                    .unwrap_or(Decimal::ZERO),
+            );
+            if let Some(perp_cash_usd) = status.perp_wallet_balance_usd {
+                if !crate::treasury::TreasuryEngine::is_unified_cash_pool_exchange(status.exchange)
+                {
+                    let avail_col = (perp_cash_usd - effective_used_margin).max(Decimal::ZERO);
+                    self.portfolio.replace_account_perp_collateral(
+                        &status.account_id,
+                        status.exchange,
+                        avail_col,
+                    );
+                }
+                let sync_ts = if status.last_synced_at_ms > 0 {
+                    status.last_synced_at_ms
+                } else {
+                    now_ms
+                };
+                self.treasury.hydrate_expected_perp_wallet(
+                    &status.account_id,
+                    status.exchange,
+                    perp_cash_usd,
+                    &expected_pos_map,
+                    sync_ts,
+                );
+            }
         }
 
         let all_accounts = self.account_registry.list();
@@ -854,40 +1021,110 @@ impl ArbitrageEngine {
         &self,
         report: &crate::treasury::ReconciliationReport,
     ) {
-        let drifted_exchanges: std::collections::HashSet<ExchangeId> =
-            report.drifts.iter().map(|d| d.exchange).collect();
-        let mut paused_ids = Vec::new();
+        let drifted_accounts: std::collections::HashSet<(String, ExchangeId)> = report
+            .drifts
+            .iter()
+            .filter(|d| d.drift_usd > crate::treasury::LIVE_RECONCILIATION_DRIFT_TOLERANCE_USD)
+            .filter_map(|d| d.account_id.as_ref().map(|aid| (aid.clone(), d.exchange)))
+            .collect();
+        let drifted_exchanges_without_account: std::collections::HashSet<ExchangeId> = report
+            .drifts
+            .iter()
+            .filter(|d| {
+                d.account_id.is_none()
+                    && d.drift_usd > crate::treasury::LIVE_RECONCILIATION_DRIFT_TOLERANCE_USD
+            })
+            .map(|d| d.exchange)
+            .collect();
+
+        let reason = format!(
+            "ReconciliationDriftFreeze: unattributed ledger drift max=${:.2} across {} item(s)",
+            report.max_drift_usd,
+            report.drifts.len()
+        );
+        let mut fenced_instances: Vec<(String, Option<String>, ExchangeId, Option<String>)> =
+            Vec::new();
         for inst in self.rule_engine.list_instances() {
-            if !inst.enabled || inst.pause_new_orders {
+            if !inst.enabled {
                 continue;
             }
             let inst_exs = self.resolve_instance_exchanges(&inst);
-            if inst_exs.iter().any(|ex| drifted_exchanges.contains(ex)) {
-                if self
-                    .rule_engine
-                    .set_instance_pause_new_orders_with_cause(
-                        &inst.instance_id,
-                        true,
-                        Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze),
-                    )
-                    .is_some()
-                {
-                    paused_ids.push(inst.instance_id);
+            let leased_accs = self.fleet.leased_accounts_for_instance(&inst.instance_id);
+            let prior_assigned_node = self.fleet.assigned_node_for_instance(&inst.instance_id);
+            let mut matched_target: Option<(Option<String>, ExchangeId)> = None;
+            for (aid, ex) in &drifted_accounts {
+                let bound = inst.account_ids.iter().any(|a| a == aid)
+                    || inst.primary_account_id.as_deref() == Some(aid.as_str())
+                    || inst.target_account_ids.iter().any(|a| a == aid)
+                    || leased_accs.contains(aid)
+                    || (inst.account_ids.is_empty() && inst_exs.contains(ex));
+                if bound {
+                    matched_target = Some((Some(aid.clone()), *ex));
+                    break;
                 }
             }
+            if matched_target.is_none() {
+                if let Some(&ex) = inst_exs
+                    .iter()
+                    .find(|ex| drifted_exchanges_without_account.contains(ex))
+                {
+                    matched_target = Some((None, ex));
+                }
+            }
+            let Some((matched_acc, matched_ex)) = matched_target else {
+                continue;
+            };
+            if self
+                .rule_engine
+                .set_instance_pause_new_orders_with_cause(
+                    &inst.instance_id,
+                    true,
+                    Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze),
+                )
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                fenced_instances.push((
+                    inst.instance_id,
+                    matched_acc,
+                    matched_ex,
+                    prior_assigned_node,
+                ));
+            }
         }
-        if !paused_ids.is_empty() {
+        if !fenced_instances.is_empty() {
+            // 1. 必须在 reconcile_subscriptions 清空 drift_frozen 租约的 assigned_node_id 之前，
+            //    先向持有租约的精确源节点入队 UnwindPositions（仅撤驻留挂单，绝不误发到无关在线节点）！
+            for (inst_id, acc_id, ex, prior_node) in &fenced_instances {
+                let _ = self.fleet.enqueue_strategy_unwind_to_preferred_node(
+                    inst_id,
+                    prior_node.as_deref(),
+                    acc_id.clone(),
+                    Some(*ex),
+                    None,
+                    false,
+                    false,
+                    Decimal::ZERO,
+                    &reason,
+                );
+            }
+            // 2. 再执行 reconcile_subscriptions 吊销对应策略租约并向同一旧节点下发 RevokeStrategyLease(cancel_resting_orders=true)
             let _ = self.reconcile_subscriptions();
             self.fleet.notify_control_change();
         }
+        let paused_ids: Vec<&str> = fenced_instances
+            .iter()
+            .map(|(id, _, _, _)| id.as_str())
+            .collect();
         self.alert_mgr.emit_deduped(
             "ledger_reconciliation_drift",
             60_000,
             crate::alerts::AlertSeverity::Critical,
             "reconciliation",
-            "Ledger Reconciliation Drift — Auto-Paused Affected Strategies",
+            "Ledger Reconciliation Drift — Auto-Revoked Leases & Cancelled Resting Orders",
             format!(
-                "Unattributed ledger drift max=${:.2} across {} item(s); auto-paused new orders on [{}]",
+                "Unattributed ledger drift max=${:.2} across {} item(s); revoked leases & cancelled resting orders on [{}]",
                 report.max_drift_usd,
                 report.drifts.len(),
                 paused_ids.join(", ")
@@ -910,9 +1147,18 @@ impl ArbitrageEngine {
                 .exchange_ledger
                 .account_funding_records_since(acct_id, cutoff_ms);
             for rec in &funding_records {
-                let _ = self
+                if let Ok(Some((_, ev))) = self
                     .rule_engine
-                    .ingest_exchange_funding_record(acct_id, rec, true);
+                    .ingest_exchange_funding_record(acct_id, rec, true)
+                {
+                    self.treasury.apply_authoritative_funding_to_expected_cash(
+                        acct_id,
+                        rec.exchange,
+                        &ev.exchange_event_id,
+                        ev.settled_at_ms,
+                        ev.funding_usd,
+                    );
+                }
             }
             if let Some(settlement_pnl) = self
                 .exchange_ledger
@@ -967,13 +1213,22 @@ impl ArbitrageEngine {
             let mut freeze_ids = report.affected_instance_ids.clone();
             if freeze_ids.is_empty() && !report.account_id.is_empty() {
                 for inst in self.rule_engine.list_instances() {
-                    if inst.account_ids.iter().any(|a| a == &report.account_id) {
+                    let leased = self.fleet.leased_accounts_for_instance(&inst.instance_id);
+                    if inst.account_ids.iter().any(|a| a == &report.account_id)
+                        || inst.primary_account_id.as_deref() == Some(report.account_id.as_str())
+                        || inst.target_account_ids.iter().any(|a| a == &report.account_id)
+                        || leased.contains(&report.account_id)
+                    {
                         freeze_ids.push(inst.instance_id);
                     }
                 }
             }
             self.rule_engine
                 .freeze_instances_on_reconciliation_break(&freeze_ids, &msg);
+            if !freeze_ids.is_empty() {
+                let _ = self.reconcile_subscriptions();
+                self.fleet.notify_control_change();
+            }
         } else if self
             .reconciliation_break_active
             .remove(&report.account_id)
@@ -1003,6 +1258,7 @@ pub fn derive_realized_trade_fee_bps(
 ) -> Option<(bool, Decimal)> {
     let bps = store.resolve_reported_fee_bps(crate::market::store::ReportedFillFeeInput {
         exchange: trade.exchange,
+        instrument: trade.instrument,
         symbol: &trade.symbol,
         filled_qty: trade.qty,
         avg_fill_price: trade.price,

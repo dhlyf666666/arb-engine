@@ -13,13 +13,12 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::cost_model::{
-    CostEstimate, CostLegQuery, CostTableOrigin, EmpiricalCostTable,
+    build_opportunity_cost_leg_queries, CostEstimate, CostTableOrigin, EmpiricalCostTable,
     MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD,
 };
 use crate::fleet::StrategyAssignmentLease;
 use crate::lifecycle::{OpportunityIntentKind, PositionLifecycle};
 use crate::market::{ExchangeId, InstrumentType};
-use crate::order::OrderType;
 use crate::strategy::{AlgorithmId, ArbitrageOpportunity};
 
 /// 告警/日志聚合节流间隔（毫秒）：同一 `(instance_id, reason)` 至少间隔 60 秒才再次输出状态日志，避免逐 tick 日志风暴。
@@ -221,10 +220,10 @@ impl EdgeEstimate {
         let Some(ref plan) = opp.exit_plan else {
             return false;
         };
-        if plan.max_hold_ms == 0 {
+        if plan.max_hold_ms <= 0 {
             return false;
         }
-        let max_hold = plan.max_hold_ms as i64;
+        let max_hold = plan.max_hold_ms;
         let min_allowed = (max_hold / 2).max(1);
         let max_allowed = max_hold.saturating_mul(2);
         self.horizon_ms >= min_allowed && self.horizon_ms <= max_allowed
@@ -916,30 +915,7 @@ impl CalibratedEdgeProducer {
             return None;
         }
         let algo = opp.resolved_algorithm();
-        let is_round_trip = opp.effective_position_lifecycle() != PositionLifecycle::None;
-        let queries: Vec<CostLegQuery> = opp
-            .legs
-            .iter()
-            .enumerate()
-            .map(|(idx, leg)| {
-                let entry_order_type = if algo.is_single_leg_passive_maker()
-                    || (algo.is_maker_first_hedge() && idx == 0)
-                {
-                    OrderType::PostOnly
-                } else {
-                    OrderType::IocLimit
-                };
-                CostLegQuery {
-                    exchange: leg.exchange,
-                    symbol: leg.symbol.clone(),
-                    instrument: leg.instrument,
-                    entry_side: leg.side,
-                    entry_order_type,
-                    exit_order_type: OrderType::IocLimit,
-                    round_trip: is_round_trip,
-                }
-            })
-            .collect();
+        let queries = build_opportunity_cost_leg_queries(opp);
         let cost_est = cost_table.estimate_round_trip(&queries, opp.notional_usd, now_ms)?;
         // P0-5: 严格按 (live_regime, |raw_spread_bps|) 匹配多桶条件校准表；桶外或未达单桶样本门槛一律 Fail-Closed，绝不退回全局常数
         let sig_abs = opp.raw_spread_bps.abs();

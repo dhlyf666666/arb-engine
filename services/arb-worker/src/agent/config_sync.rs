@@ -169,35 +169,77 @@ pub(super) fn unseal_sync_credentials_for_worker(
             open_str(&mut cred.api_secret);
             open_str(&mut cred.passphrase);
         }
+        if let Err(err) = rt.enforce_worker_trading_only_keys() {
+            tracing::error!(
+                node_id = %node_id,
+                error = %err,
+                "Security Gate: worker stripped/rejected non-TradingOnlyAgent or Hyperliquid L1 master credential; purging unverified subaccount keys"
+            );
+            rt.account_credentials.retain(|_, c| c.validate_worker_trading_scope().is_ok());
+            meta.account_credentials.retain(|acc_id, _| rt.account_credentials.contains_key(acc_id));
+        }
     }
     for cred in meta.account_credentials.values_mut() {
         open_str(&mut cred.api_secret);
         open_str(&mut cred.passphrase);
     }
+    meta.account_credentials.retain(|acc_id, cred| {
+        if cred.exchange == ExchangeId::Hyperliquid
+            && crate::types::is_hyperliquid_l1_master_private_key(&cred.api_key, &cred.api_secret)
+        {
+            tracing::error!(
+                node_id = %node_id,
+                account_id = %acc_id,
+                "Security Gate: rejected Hyperliquid L1 master wallet private key on worker CredentialVault sync"
+            );
+            false
+        } else {
+            true
+        }
+    });
 }
 
-/// 应用最新预算、暂停新单状态、子账户凭据与真实持仓，最后发布本轮合约开仓授权。
-pub(super) fn apply_synced_control_metadata(node: &WorkerExecutionNode, meta: SyncedControlMetadata) {
+/// 在保留存量未擦除凭据（供 `RevokeStrategyLease` / `UnwindPositions` 撤单平仓使用）的前提下，应用最新预算、暂停新单状态、新增子账户凭据与真实持仓对账（要求调用前已先更新 `leased_instances`）。
+pub(super) fn apply_synced_control_metadata_preserving_credentials(
+    node: &WorkerExecutionNode,
+    meta: SyncedControlMetadata,
+) {
     node.sync_lease_loss_budgets(meta.loss_budgets, node.outbox.is_empty());
     node.sync_lease_capital_limits(meta.capital_limits);
     node.sync_paused_new_order_instances(meta.paused_new_orders);
     node.sync_lease_claimed_accounts(meta.claimed_accounts);
-    node.credential_vault
-        .sync_sub_accounts(meta.account_credentials);
+    upsert_sub_accounts_preserving_existing(&node.credential_vault, &meta.account_credentials);
     if let Some(pos_list) = meta.live_perp_positions {
-        node.portfolio.sync_live_perp_positions(&pos_list);
+        let unfenced_pos_list: Vec<_> = pos_list
+            .into_iter()
+            .filter(|(ex, _, _)| {
+                !node
+                    .wal_recovery_fence_ts
+                    .iter()
+                    .any(|entry| entry.key().1 == *ex)
+            })
+            .collect();
+        if !unfenced_pos_list.is_empty() {
+            node.portfolio.sync_live_perp_positions(&unfenced_pos_list);
+        } else if !node.wal_recovery_fence_ts.is_empty() {
+            // 全部交易所当前均处于 Crash-WAL 恢复围栏保护期内，跳过滞后 `live_perp_positions` 覆盖。
+        } else {
+            node.portfolio.sync_live_perp_positions(&[]);
+        }
         let lifecycle_syms = node.active_lifecycle_leased_symbols();
         let scoped_funding_pairs: Vec<_> = meta
             .funding_perp_pairs
             .into_iter()
             .filter(|(sym, _, _, _)| lifecycle_syms.contains(sym))
             .collect();
-        node.position_mgr.reconcile_from_live_perp_positions(
-            &pos_list,
-            &node.store,
-            &scoped_funding_pairs,
-        );
-        latch_asymmetric_adl_pauses(node);
+        if !unfenced_pos_list.is_empty() || node.wal_recovery_fence_ts.is_empty() {
+            node.position_mgr.reconcile_from_live_perp_positions(
+                &unfenced_pos_list,
+                &node.store,
+                &scoped_funding_pairs,
+            );
+            latch_asymmetric_adl_pauses(node);
+        }
     }
     node.sync_verified_perps_with_accounts(meta.verified_perps, meta.verified_perp_accounts);
 }
@@ -226,14 +268,23 @@ fn latch_asymmetric_adl_pauses(node: &WorkerExecutionNode) {
 
 
 pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
-    apply_control_plane_sync_with_fence_hold(node, sync, false);
+    apply_control_plane_sync_inner(node, sync, false, false);
 }
 
-/// 同步管控面运行时配置；当 `hold_new_entries_paused == true` 时在启动 Crash-WAL 恢复与控制指令执行完毕前全程保持新单围栏闭合（零微秒竞态窗口）。
-pub(super) fn apply_control_plane_sync_with_fence_hold(
+/// 同步管控面运行时配置并保持新单围栏闭合，同时在控制指令（`RevokeStrategyLease` / `UnwindPositions`）执行完毕前保留既有内存凭据不提前擦除。
+pub(super) fn apply_control_plane_sync_preserving_credentials(
     node: &WorkerExecutionNode,
     sync: &WorkerCommandSyncResponse,
     hold_new_entries_paused: bool,
+) {
+    apply_control_plane_sync_inner(node, sync, hold_new_entries_paused, true);
+}
+
+fn apply_control_plane_sync_inner(
+    node: &WorkerExecutionNode,
+    sync: &WorkerCommandSyncResponse,
+    hold_new_entries_paused: bool,
+    preserve_existing_credentials: bool,
 ) {
     node.set_leased_instances(sync.assigned_leases.clone());
     let mut leased_symbols: HashSet<String> = HashSet::new();
@@ -441,33 +492,21 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
     if let Some(ref rt) = rt_opt {
         let is_live_rt = rt.execution_mode.eq_ignore_ascii_case("live");
         node.portfolio.set_live_mode_strict(is_live_rt);
+        node.sync_instance_params(rt.instance_params.clone());
         hydrate_worker_portfolio_from_runtime_sync(node, rt, is_live_rt);
         node.sync_account_fee_overrides(rt.account_fee_overrides.clone());
         node.catalog.apply_wallet_overrides(&rt.wallet_overrides);
+        node.apply_catalog_spec_overrides(&rt.catalog_spec_overrides);
         for ex in ExchangeId::ALL {
             node.risk_engine
                 .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));
         }
-        sync_worker_credentials(&node.credential_vault, rt);
-        if !rt.account_credentials.is_empty() {
-            let sub_creds: HashMap<String, crate::execution::live::SubAccountCredential> = rt
-                .account_credentials
-                .iter()
-                .map(|(acc_id, c)| {
-                    (
-                        acc_id.clone(),
-                        crate::execution::live::SubAccountCredential {
-                            account_id: c.account_id.clone(),
-                            exchange: c.exchange,
-                            is_testnet: c.is_testnet,
-                            api_key: c.api_key.clone(),
-                            api_secret: c.api_secret.clone(),
-                            passphrase: c.passphrase.clone(),
-                            clock_offset_ms: c.clock_offset_ms,
-                        },
-                    )
-                })
-                .collect();
+        let sub_creds = build_verified_sub_account_map(&rt.account_credentials);
+        if preserve_existing_credentials {
+            upsert_worker_default_credentials_preserving_existing(&node.credential_vault, rt);
+            upsert_sub_accounts_preserving_existing(&node.credential_vault, &sub_creds);
+        } else {
+            sync_worker_credentials(&node.credential_vault, rt);
             node.credential_vault.sync_sub_accounts(sub_creds);
         }
         if is_live_rt && (!rt.verified_perps.is_empty() || !rt.verified_perp_accounts.is_empty()) {
@@ -476,13 +515,20 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
                 rt.verified_perp_accounts.clone(),
             );
         }
+        node.trigger_background_leverage_sync_if_needed();
     } else if node.config_mgr.get().execution_mode == crate::config::ExecutionMode::Live {
         node.portfolio.set_live_mode_strict(true);
     }
 
     // 同步完凭证后，按当前节点实际承接的策略租约收敛行情订阅交易所；
-    // Live 模式下无活跃租约或排空态时休眠全部 6 所 WS 连接，避免空跑 Worker 占用同 IP 配额。
+    // Live 模式下无活跃租约或排空态时休眠全部 6 所 WS 连接，恢复任意未限定交易所租约（allowed_exchanges: []）时重新点亮非隔离交易所行情开关！
     let has_active_lease = !sync.drain_requested && sync.assigned_leases.iter().any(|l| l.enabled);
+    let isolated_set: HashSet<ExchangeId> = node
+        .risk_engine
+        .status_snapshot()
+        .isolated_venues
+        .into_iter()
+        .collect();
     if !has_active_lease {
         let _ = node.config_mgr.update_with(false, |cfg| {
             if cfg.feed_mode == crate::config::FeedMode::Live {
@@ -500,21 +546,56 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
         if active_exs.contains(&ExchangeId::Hyperliquid) {
             active_exs.insert(ExchangeId::Binance);
         }
-        let has_ast_key = node.credential_vault.get().astralx_key.is_some();
+        let has_ast_key = node.credential_vault.get().astralx_key.is_some()
+            || !node
+                .credential_vault
+                .all_configured_accounts_for(ExchangeId::Astralx)
+                .is_empty();
         let _ = node.config_mgr.update_with(false, |cfg| {
             let is_live_feed = cfg.feed_mode == crate::config::FeedMode::Live;
-            cfg.exchanges.binance.enabled = active_exs.contains(&ExchangeId::Binance);
-            cfg.exchanges.okx.enabled = active_exs.contains(&ExchangeId::Okx);
-            cfg.exchanges.bybit.enabled = active_exs.contains(&ExchangeId::Bybit);
-            cfg.exchanges.hotcoin.enabled = active_exs.contains(&ExchangeId::Hotcoin);
-            cfg.exchanges.hyperliquid.enabled = active_exs.contains(&ExchangeId::Hyperliquid);
+            cfg.exchanges.binance.enabled = active_exs.contains(&ExchangeId::Binance)
+                && !isolated_set.contains(&ExchangeId::Binance);
+            cfg.exchanges.okx.enabled =
+                active_exs.contains(&ExchangeId::Okx) && !isolated_set.contains(&ExchangeId::Okx);
+            cfg.exchanges.bybit.enabled = active_exs.contains(&ExchangeId::Bybit)
+                && !isolated_set.contains(&ExchangeId::Bybit);
+            cfg.exchanges.hotcoin.enabled = active_exs.contains(&ExchangeId::Hotcoin)
+                && !isolated_set.contains(&ExchangeId::Hotcoin);
+            cfg.exchanges.hyperliquid.enabled = active_exs.contains(&ExchangeId::Hyperliquid)
+                && !isolated_set.contains(&ExchangeId::Hyperliquid);
+            cfg.exchanges.astralx.enabled = active_exs.contains(&ExchangeId::Astralx)
+                && !isolated_set.contains(&ExchangeId::Astralx)
+                && (!is_live_feed || has_ast_key);
+            Ok(())
+        });
+    } else {
+        let has_ast_key = node.credential_vault.get().astralx_key.is_some()
+            || !node
+                .credential_vault
+                .all_configured_accounts_for(ExchangeId::Astralx)
+                .is_empty();
+        let _ = node.config_mgr.update_with(false, |cfg| {
+            let is_live_feed = cfg.feed_mode == crate::config::FeedMode::Live;
+            cfg.exchanges.binance.enabled = !isolated_set.contains(&ExchangeId::Binance);
+            cfg.exchanges.okx.enabled = !isolated_set.contains(&ExchangeId::Okx);
+            cfg.exchanges.bybit.enabled = !isolated_set.contains(&ExchangeId::Bybit);
+            cfg.exchanges.hotcoin.enabled = !isolated_set.contains(&ExchangeId::Hotcoin);
+            cfg.exchanges.hyperliquid.enabled = !isolated_set.contains(&ExchangeId::Hyperliquid);
             cfg.exchanges.astralx.enabled =
-                active_exs.contains(&ExchangeId::Astralx) && (!is_live_feed || has_ast_key);
+                !isolated_set.contains(&ExchangeId::Astralx) && (!is_live_feed || has_ast_key);
             Ok(())
         });
     }
 
-    node.rebuild_shard_index(&active_syms_vec, &strategy_bindings);
+    let target_shards = rt_opt.as_ref().and_then(|rt| rt.target_worker_shards);
+    node.rebuild_shard_index_with_target_shards(
+        &active_syms_vec,
+        &strategy_bindings,
+        target_shards,
+    );
+    if let Some(ref gov_sync) = rt_opt.as_ref().and_then(|rt| rt.subscription_governor.clone()) {
+        node.apply_subscription_governor_sync(gov_sync);
+    }
     node.sync_remote_kill_switch(quota.global_kill_switch, quota.global_kill_reason.clone());
 
     let should_pause = sync.drain_requested
@@ -599,6 +680,142 @@ pub(super) fn apply_control_plane_sync_with_fence_hold(
     }
 }
 
+/// 解析交易所默认主账户池对应的权威同步水位（优先取 `primary-*` / `venue-default` 主账户，否则取该交易所首个水合账户）。
+fn resolve_exchange_primary_sync_accounts(
+    hydrated_accounts: &[crate::types::HydratedAccountBalance],
+) -> HashMap<ExchangeId, (String, i64)> {
+    let mut primary_by_ex: HashMap<ExchangeId, (String, i64)> = HashMap::new();
+    for acct in hydrated_accounts {
+        let norm = acct.account_id.trim().to_ascii_lowercase();
+        let is_preferred_primary = norm.starts_with("primary-") || norm == "venue-default";
+        match primary_by_ex.get(&acct.exchange) {
+            None => {
+                primary_by_ex.insert(acct.exchange, (norm, acct.synced_at_ms));
+            }
+            Some((existing_norm, _))
+                if is_preferred_primary
+                    && !(existing_norm.starts_with("primary-")
+                        || existing_norm == "venue-default") =>
+            {
+                primary_by_ex.insert(acct.exchange, (norm, acct.synced_at_ms));
+            }
+            _ => {}
+        }
+    }
+    primary_by_ex
+}
+
+/// 构造单个子账户的永续仓位水合明细：优先使用交易所显式上报的 `perp_used_margins_usd`，
+/// 若交易所未报单仓位保证金明细，则将 `(perp_wallet_balance_usd - perp_collateral_usd).max(ZERO) - explicit_sum`
+/// 按各未归因仓位名义价值占比精确分摊回推（尾差归入最后一笔，保证总占用保证金 `1:1` 守恒）。
+fn build_hydrated_perp_position_details(
+    node: &WorkerExecutionNode,
+    acct: &crate::types::HydratedAccountBalance,
+) -> HashMap<String, arb_state::portfolio::HydratedPerpPositionDetail> {
+    use rust_decimal::Decimal;
+
+    let mut raw_entries: Vec<(String, Decimal, Option<Decimal>, Option<Decimal>)> = Vec::new();
+    let mut explicit_margin_sum = Decimal::ZERO;
+    for (s, &q) in &acct.perp_positions {
+        let sym_up = s.to_ascii_uppercase();
+        let entry_px = acct
+            .perp_entry_prices
+            .get(s)
+            .copied()
+            .or_else(|| acct.perp_entry_prices.get(&sym_up).copied())
+            .filter(|&p| p > Decimal::ZERO);
+        let explicit_margin = if q.is_zero() {
+            Some(Decimal::ZERO)
+        } else {
+            acct.perp_used_margins_usd
+                .get(s)
+                .copied()
+                .or_else(|| acct.perp_used_margins_usd.get(&sym_up).copied())
+                .filter(|&m| m > Decimal::ZERO)
+        };
+        if let Some(m) = explicit_margin {
+            explicit_margin_sum += m;
+        }
+        raw_entries.push((s.clone(), q, entry_px, explicit_margin));
+    }
+
+    let raw_quote_spot = acct
+        .spot_balances
+        .get("USDT")
+        .copied()
+        .unwrap_or(Decimal::ZERO)
+        + acct
+            .spot_balances
+            .get("USDC")
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+    let total_cash_basis = if acct.exchange.has_physically_isolated_perp_wallet() {
+        acct.perp_wallet_balance_usd.unwrap_or(Decimal::ZERO)
+    } else if raw_quote_spot > Decimal::ZERO {
+        raw_quote_spot
+    } else {
+        acct.perp_wallet_balance_usd.unwrap_or(Decimal::ZERO)
+    };
+    let implied_total_used_margin =
+        (total_cash_basis - acct.perp_collateral_usd).max(Decimal::ZERO);
+    let unattributed_pool = (implied_total_used_margin - explicit_margin_sum).max(Decimal::ZERO);
+
+    let mut unattributed_notionals: Vec<(usize, Decimal)> = Vec::new();
+    let mut unattributed_notional_sum = Decimal::ZERO;
+    if unattributed_pool > Decimal::ZERO {
+        for (idx, (sym, qty, entry_px, explicit_margin)) in raw_entries.iter().enumerate() {
+            if explicit_margin.is_some() || qty.is_zero() {
+                continue;
+            }
+            let ref_px = entry_px
+                .or_else(|| {
+                    node.store
+                        .get_book(acct.exchange, sym, crate::types::InstrumentType::Perp)
+                        .and_then(|b| b.mid_price())
+                        .filter(|&p| p > Decimal::ZERO)
+                })
+                .unwrap_or(Decimal::ONE);
+            let notional = node
+                .store
+                .quote_to_usd(sym, qty.abs() * ref_px)
+                .max(Decimal::ZERO);
+            if notional > Decimal::ZERO {
+                unattributed_notional_sum += notional;
+                unattributed_notionals.push((idx, notional));
+            }
+        }
+    }
+
+    if unattributed_pool > Decimal::ZERO && unattributed_notional_sum > Decimal::ZERO {
+        let mut allocated_so_far = Decimal::ZERO;
+        let last_pos = unattributed_notionals.len().saturating_sub(1);
+        for (pos_idx, (entry_idx, notional)) in unattributed_notionals.into_iter().enumerate() {
+            let share = if pos_idx == last_pos {
+                (unattributed_pool - allocated_so_far).max(Decimal::ZERO)
+            } else {
+                let piece = ((unattributed_pool * notional) / unattributed_notional_sum).round_dp(8);
+                allocated_so_far += piece;
+                piece
+            };
+            raw_entries[entry_idx].3 = Some(share);
+        }
+    }
+
+    raw_entries
+        .into_iter()
+        .map(|(sym, signed_qty, entry_price, used_margin_usd)| {
+            (
+                sym,
+                arb_state::portfolio::HydratedPerpPositionDetail {
+                    signed_qty,
+                    entry_price,
+                    used_margin_usd,
+                },
+            )
+        })
+        .collect()
+}
+
 /// 将 `arb-reconciler -> arb-control-plane` 下发的真实交易所现货余额与子账户现货/合约保证金/净头寸快照水合进本地 `AccountPortfolio`（彻底废除实盘 `$50,000` 仿真默认余额！）。
 fn hydrate_worker_portfolio_from_runtime_sync(
     node: &WorkerExecutionNode,
@@ -606,48 +823,314 @@ fn hydrate_worker_portfolio_from_runtime_sync(
     is_live_rt: bool,
 ) {
     node.sync_validation_store(rt.validation_store.clone());
+    let primary_by_ex = resolve_exchange_primary_sync_accounts(&rt.hydrated_accounts);
+
     for (&exchange, bal_tree) in &rt.exchange_spot_balances {
+        let default_fence_key = ("venue-default".to_string(), exchange);
+        let primary_sync_ts = primary_by_ex.get(&exchange).map(|(_, ts)| *ts).unwrap_or(0);
+        if let Some(fence_ts) = node
+            .wal_recovery_fence_ts
+            .get(&default_fence_key)
+            .map(|v| *v.value())
+        {
+            if primary_sync_ts > fence_ts {
+                node.wal_recovery_fence_ts.remove(&default_fence_key);
+            } else {
+                continue;
+            }
+        }
         let map: HashMap<String, rust_decimal::Decimal> =
             bal_tree.iter().map(|(a, &q)| (a.clone(), q)).collect();
         node.portfolio.replace_exchange_spot_balances(exchange, map);
     }
+
+    let mut aggregated_ex_order_fills: HashMap<
+        ExchangeId,
+        std::collections::BTreeMap<String, rust_decimal::Decimal>,
+    > = HashMap::new();
+
     for acct in &rt.hydrated_accounts {
-        let spot_map: HashMap<String, rust_decimal::Decimal> = acct
+        let acc_norm = acct.account_id.trim().to_ascii_lowercase();
+        let is_exchange_primary = primary_by_ex
+            .get(&acct.exchange)
+            .is_some_and(|(p_norm, _)| *p_norm == acc_norm);
+        let account_key = (acc_norm.clone(), acct.exchange);
+        if let Some(fence_ts) = node
+            .wal_recovery_fence_ts
+            .get(&account_key)
+            .map(|v| *v.value())
+        {
+            if acct.synced_at_ms > fence_ts {
+                node.wal_recovery_fence_ts.remove(&account_key);
+            } else {
+                // 权威对账快照尚早于本节点启动期 Crash-WAL 补齐或补平时刻：保留本地精确恢复后的 `AccountPortfolio`，等待下一轮新快照接管！
+                continue;
+            }
+        }
+        if is_exchange_primary {
+            let default_fence_key = ("venue-default".to_string(), acct.exchange);
+            if let Some(fence_ts) = node
+                .wal_recovery_fence_ts
+                .get(&default_fence_key)
+                .map(|v| *v.value())
+            {
+                if acct.synced_at_ms > fence_ts {
+                    node.wal_recovery_fence_ts.remove(&default_fence_key);
+                } else {
+                    continue;
+                }
+            }
+            node.hydrated_exchange_sync_ts
+                .insert(acct.exchange, acct.synced_at_ms);
+        }
+        if !acc_norm.is_empty() {
+            node.hydrated_account_sync_ts
+                .insert(account_key.clone(), acct.synced_at_ms);
+            node.hydrated_account_order_fills
+                .insert(account_key, acct.synced_order_filled_qty.clone());
+        }
+        if acct.synced_at_ms > 0 && !acct.synced_order_filled_qty.is_empty() {
+            let ex_entry = aggregated_ex_order_fills.entry(acct.exchange).or_default();
+            for (k, &qty) in &acct.synced_order_filled_qty {
+                ex_entry
+                    .entry(k.clone())
+                    .and_modify(|prev| *prev = (*prev).max(qty))
+                    .or_insert(qty);
+            }
+        }
+        let mut spot_map: HashMap<String, rust_decimal::Decimal> = acct
             .spot_balances
             .iter()
-            .map(|(a, &q)| (a.clone(), q))
+            .map(|(a, &q)| (a.trim().to_ascii_uppercase(), q))
             .collect();
-        let perp_map: HashMap<String, rust_decimal::Decimal> = acct
-            .perp_positions
-            .iter()
-            .map(|(s, &q)| (s.clone(), q))
-            .collect();
-        node.portfolio
-            .replace_account_spot_balances(&acct.account_id, acct.exchange, spot_map);
-        node.portfolio.replace_account_perp_collateral(
+        let perp_details = build_hydrated_perp_position_details(node, acct);
+
+        let uses_isolated_perp_wallet = acct.exchange.has_physically_isolated_perp_wallet();
+        if uses_isolated_perp_wallet {
+            node.portfolio
+                .replace_account_spot_balances(&acct.account_id, acct.exchange, spot_map);
+            node.portfolio.replace_account_perp_collateral(
+                &acct.account_id,
+                acct.exchange,
+                acct.perp_collateral_usd,
+            );
+        } else {
+            // 统一保证金现金池（OKX / Bybit UTA）：
+            // 1) 总占用保证金同时覆盖逐仓/全仓明细和与组合保证金账户级 `implied_total_used_margin`（`totalPositionIM` / `imr`）；
+            // 2) 每笔仓位占用保证金优先从对应结算稳定币（`*/USDC -> USDC`、`*/USDT -> USDT`）扣减，不足或未归属组合保证金差额再溢出扣减另一稳定币。
+            let raw_quote_spot = spot_map
+                .get("USDT")
+                .copied()
+                .unwrap_or(rust_decimal::Decimal::ZERO)
+                + spot_map
+                    .get("USDC")
+                    .copied()
+                    .unwrap_or(rust_decimal::Decimal::ZERO);
+            let total_cash_basis = if raw_quote_spot > rust_decimal::Decimal::ZERO {
+                raw_quote_spot
+            } else {
+                acct.perp_wallet_balance_usd
+                    .unwrap_or(rust_decimal::Decimal::ZERO)
+            };
+            let implied_total_used_margin =
+                (total_cash_basis - acct.perp_collateral_usd).max(rust_decimal::Decimal::ZERO);
+            let mut usdt_pos_margin = rust_decimal::Decimal::ZERO;
+            let mut usdc_pos_margin = rust_decimal::Decimal::ZERO;
+            for (sym, detail) in &perp_details {
+                let Some(m) = detail
+                    .used_margin_usd
+                    .filter(|&m| m > rust_decimal::Decimal::ZERO)
+                else {
+                    continue;
+                };
+                if crate::types::split_symbol(sym)
+                    .is_some_and(|(_, q)| q.eq_ignore_ascii_case("USDC"))
+                {
+                    usdc_pos_margin += m;
+                } else {
+                    usdt_pos_margin += m;
+                }
+            }
+            let pos_margin_sum = usdt_pos_margin + usdc_pos_margin;
+            let total_used_margin = pos_margin_sum.max(implied_total_used_margin);
+            let unattributed_extra =
+                (total_used_margin - pos_margin_sum).max(rust_decimal::Decimal::ZERO);
+            if raw_quote_spot > rust_decimal::Decimal::ZERO {
+                let mut rem_spill = unattributed_extra;
+                for (quote_key, target_margin) in
+                    [("USDC", usdc_pos_margin), ("USDT", usdt_pos_margin)]
+                {
+                    if target_margin <= rust_decimal::Decimal::ZERO {
+                        continue;
+                    }
+                    let deducted = if let Some(bal) = spot_map.get_mut(quote_key) {
+                        let d = (*bal).min(target_margin);
+                        *bal -= d;
+                        d
+                    } else {
+                        rust_decimal::Decimal::ZERO
+                    };
+                    rem_spill += (target_margin - deducted).max(rust_decimal::Decimal::ZERO);
+                }
+                for quote_key in ["USDT", "USDC"] {
+                    if rem_spill <= rust_decimal::Decimal::ZERO {
+                        break;
+                    }
+                    if let Some(bal) = spot_map.get_mut(quote_key) {
+                        let deduct = (*bal).min(rem_spill);
+                        *bal -= deduct;
+                        rem_spill -= deduct;
+                    }
+                }
+                spot_map.retain(|_, &mut v| v > rust_decimal::Decimal::ZERO);
+            } else if acct.perp_collateral_usd > rust_decimal::Decimal::ZERO
+                && acct
+                    .perp_wallet_balance_usd
+                    .is_none_or(|wb| wb > rust_decimal::Decimal::ZERO)
+            {
+                spot_map.insert("USDT".to_string(), acct.perp_collateral_usd);
+            }
+            node.portfolio
+                .clear_account_perp_collateral(&acct.account_id, acct.exchange);
+            node.portfolio
+                .replace_account_spot_balances(&acct.account_id, acct.exchange, spot_map);
+        }
+        node.portfolio.replace_account_perp_positions_with_details(
             &acct.account_id,
             acct.exchange,
-            acct.perp_collateral_usd,
+            perp_details,
         );
-        node.portfolio
-            .replace_account_perp_positions(&acct.account_id, acct.exchange, perp_map);
+    }
+    for (ex, ex_fills) in aggregated_ex_order_fills {
+        node.hydrated_exchange_order_fills.insert(ex, ex_fills);
     }
     if is_live_rt && !rt.live_perp_positions.is_empty() {
-        node.portfolio
-            .sync_live_perp_positions(&rt.live_perp_positions);
-        let lifecycle_syms = node.active_lifecycle_leased_symbols();
-        let scoped_pairs: Vec<_> = rt
-            .funding_perp_pairs
+        let unfenced_live_perps: Vec<_> = rt
+            .live_perp_positions
             .iter()
-            .filter(|(sym, _, _, _)| lifecycle_syms.contains(sym))
+            .filter(|(ex, _, _)| {
+                !node
+                    .wal_recovery_fence_ts
+                    .iter()
+                    .any(|entry| entry.key().1 == *ex)
+            })
             .cloned()
             .collect();
-        node.position_mgr.reconcile_from_live_perp_positions(
-            &rt.live_perp_positions,
-            &node.store,
-            &scoped_pairs,
-        );
-        latch_asymmetric_adl_pauses(node);
+        if !unfenced_live_perps.is_empty() {
+            node.portfolio
+                .sync_live_perp_positions(&unfenced_live_perps);
+            let lifecycle_syms = node.active_lifecycle_leased_symbols();
+            let scoped_pairs: Vec<_> = rt
+                .funding_perp_pairs
+                .iter()
+                .filter(|(sym, _, _, _)| lifecycle_syms.contains(sym))
+                .cloned()
+                .collect();
+            node.position_mgr.reconcile_from_live_perp_positions(
+                &unfenced_live_perps,
+                &node.store,
+                &scoped_pairs,
+            );
+            latch_asymmetric_adl_pauses(node);
+        }
+    }
+}
+
+fn build_verified_sub_account_map(
+    raw: &std::collections::BTreeMap<String, crate::types::LeasedAccountCredentials>,
+) -> HashMap<String, crate::execution::live::SubAccountCredential> {
+    raw.iter()
+        .filter(|(_, c)| {
+            c.validate_worker_trading_scope().is_ok()
+                && !(c.exchange == ExchangeId::Hyperliquid
+                    && crate::types::is_hyperliquid_l1_master_private_key(&c.api_key, &c.api_secret))
+        })
+        .map(|(acc_id, c)| {
+            (
+                acc_id.clone(),
+                crate::execution::live::SubAccountCredential {
+                    account_id: c.account_id.clone(),
+                    exchange: c.exchange,
+                    is_testnet: c.is_testnet,
+                    api_key: c.api_key.clone(),
+                    api_secret: c.api_secret.clone(),
+                    passphrase: c.passphrase.clone(),
+                    clock_offset_ms: c.clock_offset_ms,
+                },
+            )
+        })
+        .collect()
+}
+
+fn upsert_sub_accounts_preserving_existing(
+    vault: &crate::execution::live::CredentialVault,
+    incoming: &HashMap<String, crate::execution::live::SubAccountCredential>,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mut merged: HashMap<String, crate::execution::live::SubAccountCredential> = vault
+        .list_sub_accounts()
+        .into_iter()
+        .map(|c| (c.account_id.clone(), c))
+        .collect();
+    for (k, v) in incoming {
+        merged.insert(k.clone(), v.clone());
+    }
+    vault.sync_sub_accounts(merged);
+}
+
+fn upsert_worker_default_credentials_preserving_existing(
+    vault: &crate::execution::live::CredentialVault,
+    rt: &crate::types::WorkerRuntimeConfigSync,
+) {
+    use crate::execution::live::UpdateCredentialsPayload;
+    vault.update(UpdateCredentialsPayload {
+        binance_key: rt.binance_key.clone(),
+        binance_secret: rt.binance_secret.clone(),
+        okx_key: rt.okx_key.clone(),
+        okx_secret: rt.okx_secret.clone(),
+        okx_passphrase: rt.okx_passphrase.clone(),
+        bybit_key: rt.bybit_key.clone(),
+        bybit_secret: rt.bybit_secret.clone(),
+        astralx_key: rt.astralx_key.clone(),
+        astralx_secret: rt.astralx_secret.clone(),
+        hotcoin_key: rt.hotcoin_key.clone(),
+        hotcoin_secret: rt.hotcoin_secret.clone(),
+        hyperliquid_key: rt.hyperliquid_key.clone(),
+        hyperliquid_secret: rt.hyperliquid_secret.clone(),
+        clear_exchange: None,
+    });
+}
+
+/// 在 `RevokeStrategyLease` / `UnwindPositions` 控制撤单平仓指令执行完成后，同步擦除所有已收回租约的默认池密钥与子账户内存私钥（空字典同样 100% 清零）。
+pub(super) fn finalize_authoritative_credential_purge(
+    node: &WorkerExecutionNode,
+    rt_opt: Option<&crate::types::WorkerRuntimeConfigSync>,
+    meta_creds: &HashMap<String, crate::execution::live::SubAccountCredential>,
+) {
+    let Some(rt) = rt_opt else {
+        return;
+    };
+    sync_worker_credentials(&node.credential_vault, rt);
+    let mut authoritative_subs = build_verified_sub_account_map(&rt.account_credentials);
+    for (k, v) in meta_creds {
+        authoritative_subs.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    node.credential_vault.sync_sub_accounts(authoritative_subs);
+
+    let has_ast_key = node.credential_vault.get().astralx_key.is_some()
+        || !node
+            .credential_vault
+            .all_configured_accounts_for(ExchangeId::Astralx)
+            .is_empty();
+    if !has_ast_key {
+        let _ = node.config_mgr.update_with(false, |cfg| {
+            if cfg.feed_mode == crate::config::FeedMode::Live {
+                cfg.exchanges.astralx.enabled = false;
+            }
+            Ok(())
+        });
     }
 }
 

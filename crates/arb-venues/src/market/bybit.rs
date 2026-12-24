@@ -716,12 +716,12 @@ mod tests {
             "gapped Bybit orderbook must be invalidated immediately"
         );
 
-        // 重订阅后新 snapshot (u = 200) 恢复正常更新
+        // 重订阅后新多档 L2 snapshot (u = 200) 恢复正常更新
         let recovery_snap = json!({
             "topic": "orderbook.50.BTCUSDT",
             "type": "snapshot",
             "ts": now_ms + 30,
-            "data": { "s": "BTCUSDT", "b": [["95010", "3.0"]], "a": [["95011", "2.0"]], "u": 200, "seq": 5010 }
+            "data": { "s": "BTCUSDT", "b": [["95010", "3.0"], ["95009", "1.5"]], "a": [["95011", "2.0"], ["95012", "1.0"]], "u": 200, "seq": 5010 }
         })
         .to_string();
         assert_eq!(

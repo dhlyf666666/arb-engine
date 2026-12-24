@@ -1,36 +1,31 @@
-//! 实盘账户池自动抢占、同密钥物理冲突仲裁（方案 C + 自动降级方案 A）及按策略最优杠杆空仓双向对齐。
+//! 实盘账户池独占抢占、同物理密钥冲突仲裁（方案 C + 自动降级方案 A）与合约/现货子账户授权分发：
+//! 控制面物理剥离直写 6 所杠杆的后台轮询，唯一负责无冲突子账户独占分配与 `TradingOnlyAgent` 凭据封装；
+//! 实际交易所杠杆读取与对齐唯一归口持有有效 `lease_epoch` 租约的 `arb-worker` 执行节点。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
-use futures_util::future::try_join_all;
-use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use super::{ClusterFleetCoordinator, StrategyAssignmentLease};
 use crate::accounts::{AccountEnvironment, AccountRegistry, ExchangeAccount};
 use crate::alerts::AlertSeverity;
 use crate::config::ExecutionMode;
 use crate::engine::ArbitrageEngine;
-use crate::execution::leverage::{Leverage, PerpConfig};
-use crate::execution::live::WalletBalanceQuery;
+use crate::execution::leverage::Leverage;
 use crate::rules::{InstanceLifecycleStage, StrategyArchetype, StrategyInstance};
 use crate::types::{ArbitrageOpportunity, ExchangeId, InstrumentType, LeasedAccountCredentials};
 
 const MAX_LEVERAGE_CAP: Decimal = dec!(20);
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
-const RECHECK: Duration = Duration::from_secs(120);
-const RETRY: Duration = Duration::from_secs(25);
-const MAX_AGE: Duration = Duration::from_secs(240);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ALERT_COOLDOWN_MS: i64 = 300_000;
-const SYMBOL_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_AGE: Duration = Duration::from_secs(240);
+#[cfg(test)]
+const RECHECK: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const RETRY: Duration = Duration::from_secs(25);
 
 /// 实盘策略在账户池无空闲子账户、自动降级为「方案 A（同物理账户同币对互斥避让）」时的结构化冲突记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +124,7 @@ impl Scope {
     }
 
     /// 计算当前策略在该币对上兼顾风控上限与各参与所单币最高杠杆后的实际对齐目标倍数。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn effective_target(
         desired_leverage: Decimal,
         readings: &[Leverage],
@@ -155,6 +151,7 @@ pub(super) struct Check {
 }
 
 impl Check {
+    #[cfg(test)]
     fn due(&self) -> bool {
         self.last
             .is_none_or(|(at, ok)| at.elapsed() >= if ok { RECHECK } else { RETRY })
@@ -162,9 +159,10 @@ impl Check {
 
     pub(super) fn ready(&self) -> bool {
         !self.scope.pause_new_orders
-            && self
-                .last
-                .is_some_and(|(at, ok)| ok && at.elapsed() < MAX_AGE)
+            && match self.last {
+                None => true,
+                Some((at, ok)) => ok && at.elapsed() < MAX_AGE,
+            }
     }
 }
 
@@ -174,13 +172,6 @@ pub(super) struct VerifiedPerpBundle {
     pub verified_perps: Vec<(String, ExchangeId, String)>,
     pub verified_perp_accounts: Vec<(String, ExchangeId, String, String)>,
     pub account_credentials: BTreeMap<String, LeasedAccountCredentials>,
-}
-
-struct DecryptedScopeCredential {
-    api_key: String,
-    api_secret: String,
-    passphrase: String,
-    clock_offset_ms: i64,
 }
 
 struct PrecomputedAccountPools {
@@ -234,7 +225,7 @@ impl PrecomputedAccountPools {
 }
 
 impl ClusterFleetCoordinator {
-    /// 判断指定账户在某币对上是否存在未平永续仓位或活跃挂单（用于优先锁住存量持仓及禁止持仓中途改杠杆）。
+    /// 判断指定账户在某币对上是否存在未平永续仓位或未完成现货/合约挂单（用于优先锁住存量持仓及暂停新单模式下的平仓凭据授权）。
     fn account_symbol_has_live_exposure(
         engine: &ArbitrageEngine,
         acc: &ExchangeAccount,
@@ -243,6 +234,15 @@ impl ClusterFleetCoordinator {
         if engine
             .exchange_ledger
             .account_has_active_perp_exposure(&acc.account_id, symbol)
+        {
+            return true;
+        }
+        if engine
+            .exchange_ledger
+            .snapshot(50, 0)
+            .orders
+            .iter()
+            .any(|o| o.account_id == acc.account_id && o.symbol.eq_ignore_ascii_case(symbol))
         {
             return true;
         }
@@ -268,7 +268,7 @@ impl ClusterFleetCoordinator {
         inst: &StrategyInstance,
         ex: ExchangeId,
         symbol: &str,
-    ) -> Result<Option<Vec<ExchangeAccount>>> {
+    ) -> anyhow::Result<Option<Vec<ExchangeAccount>>> {
         let registry = &engine.account_registry;
         let rule = rules_by_sym.get(&symbol.to_uppercase());
         let uses_perp = inst.archetype.uses_perp();
@@ -305,12 +305,12 @@ impl ClusterFleetCoordinator {
                 .get(&ex)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            ensure!(!any_enabled.is_empty(), "{ex} 无执行账户");
-            ensure!(
+            anyhow::ensure!(!any_enabled.is_empty(), "{ex} 无执行账户");
+            anyhow::ensure!(
                 !any_enabled.iter().all(|a| a.withdraw_permission_warning),
                 "{ex} 账户开启了提币权限（违反零提币密钥红线），禁止实盘调度"
             );
-            ensure!(
+            anyhow::ensure!(
                 any_enabled
                     .iter()
                     .any(|a| a.environment == AccountEnvironment::Mainnet),
@@ -485,7 +485,9 @@ impl ClusterFleetCoordinator {
         }
 
         let mut claims: HashMap<(String, String), ClaimOwner> = HashMap::new();
-        let mut spot_claimed: HashSet<(String, String)> = HashSet::new();
+        // 物理现货子账户独占所有者映射（`physical_identity_key -> ClaimOwner`）：
+        // 严禁把同一物理现货子账户同时分给两个策略实例或 SG/TYO 两个工作节点并发抢单！
+        let mut spot_physical_owners: HashMap<String, ClaimOwner> = HashMap::new();
         let mut raw_conflicts: BTreeMap<ConflictKey, ConflictBucket> = BTreeMap::new();
         let mut active_sym_counts: HashMap<String, usize> = HashMap::new();
 
@@ -549,21 +551,32 @@ impl ClusterFleetCoordinator {
                                     }
                                 }
                             } else {
-                                let picked = pool
-                                    .iter()
-                                    .find(|acc| {
-                                        let key = (acc.physical_identity_key(), symbol.clone());
-                                        !claims.contains_key(&key) && !spot_claimed.contains(&key)
-                                    })
-                                    .or_else(|| {
-                                        pool.iter().find(|acc| {
-                                            let key = (acc.physical_identity_key(), symbol.clone());
-                                            !claims.contains_key(&key)
-                                        })
-                                    })
-                                    .or_else(|| pool.first());
+                                // 纯现货策略严禁 `.or_else(|| pool.first())` 跨节点/跨策略共享同一物理现货子账户：
+                                // 仅当该物理现货子账户未被其他策略实例占用且 `(phys_key, symbol)` 无合约占用时才允许独占抢占；
+                                // 现货池耗尽时 Fail-Closed 留空并登记 `StrategyPoolConflict` 告警！
+                                let picked = pool.iter().find(|acc| {
+                                    let phys_key = acc.physical_identity_key();
+                                    let sym_key = (phys_key.clone(), symbol.clone());
+                                    !claims.contains_key(&sym_key)
+                                        && spot_physical_owners
+                                            .get(&phys_key)
+                                            .is_none_or(|owner| owner.instance_id == inst.instance_id)
+                                });
                                 if let Some(acc) = picked {
                                     venue_claimed.insert(ex, acc.clone());
+                                } else if let Some(first_acc) = pool.first() {
+                                    let phys_key = first_acc.physical_identity_key();
+                                    let sym_key = (phys_key.clone(), symbol.clone());
+                                    if let Some(owner) = spot_physical_owners
+                                        .get(&phys_key)
+                                        .or_else(|| claims.get(&sym_key))
+                                    {
+                                        symbol_conflicts.push((
+                                            ex,
+                                            first_acc.clone(),
+                                            owner.clone(),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -581,20 +594,20 @@ impl ClusterFleetCoordinator {
                     &venue_claimed,
                 ) {
                     for acc in venue_claimed.values() {
-                        let key = (acc.physical_identity_key(), symbol.clone());
+                        let phys_key = acc.physical_identity_key();
+                        let key = (phys_key.clone(), symbol.clone());
+                        let owner = ClaimOwner {
+                            instance_id: inst.instance_id.clone(),
+                            instance_name: inst.name.clone(),
+                            target_leverage: target_lev,
+                            account_id: acc.account_id.clone(),
+                            account_label: acc.label.clone(),
+                        };
                         if uses_perp {
-                            claims.insert(
-                                key,
-                                ClaimOwner {
-                                    instance_id: inst.instance_id.clone(),
-                                    instance_name: inst.name.clone(),
-                                    target_leverage: target_lev,
-                                    account_id: acc.account_id.clone(),
-                                    account_label: acc.label.clone(),
-                                },
-                            );
+                            claims.insert(key, owner);
                         } else {
-                            spot_claimed.insert(key);
+                            claims.insert(key, owner.clone());
+                            spot_physical_owners.insert(phys_key, owner);
                         }
                         let entry = plan
                             .account_usage
@@ -665,12 +678,35 @@ impl ClusterFleetCoordinator {
         plan
     }
 
-    fn instance_has_live_symbol_exposure(
+    pub(super) fn instance_has_live_symbol_exposure(
         engine: &ArbitrageEngine,
         inst: &StrategyInstance,
         lease: &StrategyAssignmentLease,
         symbol: &str,
     ) -> bool {
+        if engine.position_mgr.all_positions().iter().any(|hp| {
+            hp.status.is_active_exposure()
+                && hp.symbol.eq_ignore_ascii_case(symbol)
+                && hp
+                    .opening_strategy_ids
+                    .iter()
+                    .any(|sid| sid == &inst.instance_id)
+        }) {
+            return true;
+        }
+        if engine
+            .rule_engine
+            .round_trip_ledger()
+            .list_round_trips()
+            .iter()
+            .any(|rt| {
+                rt.status != arb_ledger::RoundTripStatus::Closed
+                    && rt.instance_id == inst.instance_id
+                    && rt.symbol.eq_ignore_ascii_case(symbol)
+            })
+        {
+            return true;
+        }
         for &ex in &lease.allowed_exchanges {
             for acc in engine.account_registry.mainnet_pool_for_exchange(ex) {
                 if (inst.account_ids.is_empty() || inst.account_ids.contains(&acc.account_id))
@@ -773,71 +809,139 @@ impl ClusterFleetCoordinator {
             if !matches!(lease.stage_key.as_str(), "production_live" | "canary_live") {
                 continue;
             }
-            if is_spot_only {
-                if !lease.pause_new_orders {
-                    for spot_scope in plan
-                        .scopes
-                        .iter()
-                        .filter(|s| !s.uses_perp && s.instance_id == lease.instance_id)
+            lease.claimed_accounts.clear();
+
+            // 辅助闭包：仅将通过零提币核验且获独占池分配（plan.scopes）的账户装入 claimed_accounts 与 bundle.account_credentials
+            let mut grant_scope_account =
+                |ex: ExchangeId, sym: &str, acc: &ExchangeAccount| -> bool {
+                    if !lease.allowed_exchanges.contains(&ex)
+                        || !acc.is_zero_withdrawal_admitted_for_execution()
                     {
-                        if !lease.symbols.contains(&spot_scope.symbol) {
-                            continue;
-                        }
-                        for (&ex, acc) in &spot_scope.accounts {
-                            if !lease.allowed_exchanges.contains(&ex)
-                                || acc.withdraw_permission_warning
-                            {
-                                continue;
-                            }
-                            lease.claimed_accounts.insert(
-                                format!("{}:{}", ex.as_str(), spot_scope.symbol),
+                        return false;
+                    }
+                    lease.claimed_accounts.insert(
+                        format!("{}:{}", ex.as_str(), sym),
+                        acc.account_id.clone(),
+                    );
+                    lease
+                        .claimed_accounts
+                        .entry(format!("{}:*", ex.as_str()))
+                        .or_insert_with(|| acc.account_id.clone());
+                    if !bundle.account_credentials.contains_key(&acc.account_id) {
+                        if let Ok((k, s, p)) =
+                            engine.account_registry.decrypt_credentials(&acc.account_id)
+                        {
+                            match LeasedAccountCredentials::try_new_trading_only(
                                 acc.account_id.clone(),
-                            );
-                            lease
-                                .claimed_accounts
-                                .entry(format!("{}:*", ex.as_str()))
-                                .or_insert_with(|| acc.account_id.clone());
-                            if !bundle.account_credentials.contains_key(&acc.account_id) {
-                                if let Ok((k, s, p)) =
-                                    engine.account_registry.decrypt_credentials(&acc.account_id)
-                                {
-                                    bundle.account_credentials.insert(
-                                        acc.account_id.clone(),
-                                        LeasedAccountCredentials {
-                                            account_id: acc.account_id.clone(),
-                                            exchange: ex,
-                                            is_testnet: acc.environment
-                                                == AccountEnvironment::ExchangeTestnet,
-                                            api_key: k,
-                                            api_secret: s,
-                                            passphrase: p,
-                                            clock_offset_ms: acc.clock_offset_ms,
-                                        },
+                                ex,
+                                acc.environment == AccountEnvironment::ExchangeTestnet,
+                                k,
+                                s,
+                                p,
+                                acc.clock_offset_ms,
+                            ) {
+                                Ok(cred) => {
+                                    bundle
+                                        .account_credentials
+                                        .insert(acc.account_id.clone(), cred);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        account_id = %acc.account_id,
+                                        exchange = %ex,
+                                        error = %err,
+                                        "Skipped non-TradingOnlyAgent or Hyperliquid L1 master credential in worker bundle"
                                     );
+                                    return false;
                                 }
                             }
+                        } else {
+                            return false;
                         }
                     }
+                    true
+                };
+
+            if is_spot_only {
+                // 无论是否 pause_new_orders，均严格从 plan.scopes（在 pause_new_orders=true 时已过滤为仅含真实未平敞口且独占无冲突的币对）授权，彻底废除未经独占校验的 fallback_ids！
+                let mut granted_spot_symbols = Vec::new();
+                for spot_scope in plan
+                    .scopes
+                    .iter()
+                    .filter(|s| !s.uses_perp && s.instance_id == lease.instance_id)
+                {
+                    if !lease.symbols.contains(&spot_scope.symbol) {
+                        continue;
+                    }
+                    let mut scope_has_cred = false;
+                    for (&ex, acc) in &spot_scope.accounts {
+                        if grant_scope_account(ex, &spot_scope.symbol, acc) {
+                            scope_has_cred = true;
+                        }
+                    }
+                    if scope_has_cred && !granted_spot_symbols.contains(&spot_scope.symbol) {
+                        granted_spot_symbols.push(spot_scope.symbol.clone());
+                    }
                 }
+                lease.symbols = granted_spot_symbols;
+                let mut unique_accs: Vec<String> = Vec::new();
+                for aid in lease.claimed_accounts.values() {
+                    if !unique_accs.contains(aid) {
+                        unique_accs.push(aid.clone());
+                    }
+                }
+                lease.account_ids = unique_accs;
                 continue;
             }
             if !checks_legs {
                 lease.symbols.clear();
+                lease.account_ids.clear();
                 continue;
             }
             if lease.pause_new_orders {
+                // 暂停新单（维护存量）模式：不签发 verified_perps 新开仓授权，且仅对 plan.scopes 中确有未平敞口且通过独占池校验的账户下发平仓凭据！
+                let mut active_exposure_symbols = Vec::new();
+                for paused_scope in plan
+                    .scopes
+                    .iter()
+                    .filter(|s| s.uses_perp && s.instance_id == lease.instance_id)
+                {
+                    if !lease.symbols.contains(&paused_scope.symbol) {
+                        continue;
+                    }
+                    let mut scope_has_cred = false;
+                    for (&ex, acc) in &paused_scope.accounts {
+                        if grant_scope_account(ex, &paused_scope.symbol, acc) {
+                            scope_has_cred = true;
+                        }
+                    }
+                    if scope_has_cred && !active_exposure_symbols.contains(&paused_scope.symbol) {
+                        active_exposure_symbols.push(paused_scope.symbol.clone());
+                    }
+                }
+                lease.symbols = active_exposure_symbols;
+                let mut unique_accs: Vec<String> = Vec::new();
+                for aid in lease.claimed_accounts.values() {
+                    if !unique_accs.contains(aid) {
+                        unique_accs.push(aid.clone());
+                    }
+                }
+                lease.account_ids = unique_accs;
                 continue;
             }
+            let mut granted_perp_symbols = Vec::new();
             for check in checks.iter().filter(|check| check.ready()) {
                 if check.scope.instance_id != lease.instance_id
                     || !lease.symbols.contains(&check.scope.symbol)
                 {
                     continue;
                 }
+                let mut scope_granted = false;
                 for (&ex, acc) in &check.scope.accounts {
-                    if !lease.allowed_exchanges.contains(&ex) || acc.withdraw_permission_warning {
+                    if !grant_scope_account(ex, &check.scope.symbol, acc) {
                         continue;
                     }
+                    scope_granted = true;
                     bundle.verified_perps.push((
                         lease.instance_id.clone(),
                         ex,
@@ -849,36 +953,19 @@ impl ClusterFleetCoordinator {
                         check.scope.symbol.clone(),
                         acc.account_id.clone(),
                     ));
-                    lease.claimed_accounts.insert(
-                        format!("{}:{}", ex.as_str(), check.scope.symbol),
-                        acc.account_id.clone(),
-                    );
-                    lease
-                        .claimed_accounts
-                        .entry(format!("{}:*", ex.as_str()))
-                        .or_insert_with(|| acc.account_id.clone());
-
-                    if !bundle.account_credentials.contains_key(&acc.account_id) {
-                        if let Ok((k, s, p)) =
-                            engine.account_registry.decrypt_credentials(&acc.account_id)
-                        {
-                            bundle.account_credentials.insert(
-                                acc.account_id.clone(),
-                                LeasedAccountCredentials {
-                                    account_id: acc.account_id.clone(),
-                                    exchange: ex,
-                                    is_testnet: acc.environment
-                                        == AccountEnvironment::ExchangeTestnet,
-                                    api_key: k,
-                                    api_secret: s,
-                                    passphrase: p,
-                                    clock_offset_ms: acc.clock_offset_ms,
-                                },
-                            );
-                        }
-                    }
+                }
+                if scope_granted && !granted_perp_symbols.contains(&check.scope.symbol) {
+                    granted_perp_symbols.push(check.scope.symbol.clone());
                 }
             }
+            lease.symbols = granted_perp_symbols;
+            let mut unique_accs: Vec<String> = Vec::new();
+            for aid in lease.claimed_accounts.values() {
+                if !unique_accs.contains(aid) {
+                    unique_accs.push(aid.clone());
+                }
+            }
+            lease.account_ids = unique_accs;
         }
         bundle
     }
@@ -894,7 +981,7 @@ impl ClusterFleetCoordinator {
             .verified_perps
     }
 
-    /// 本地实盘执行入口逐腿核验当前策略是否持有该币对已对齐的开仓授权。
+    /// 本地实盘执行入口逐腿核验当前策略是否持有该币对已分配的开仓授权。
     pub(crate) fn permits_perp_entry(
         &self,
         instance: Option<&str>,
@@ -914,248 +1001,15 @@ impl ClusterFleetCoordinator {
             })
     }
 
-    /// 启动单一后台杠杆对齐任务，按币对限速串行推进，单币对跨交易所并发查询。
-    pub fn spawn_leverage_checks(
-        &self,
-        engine: ArbitrageEngine,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<JoinHandle<()>> {
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let fleet = self.clone();
-        Ok(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(POLL_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = ticker.tick() => fleet.check_due_leverage(&engine, &client, &shutdown).await,
-                }
-            }
-        }))
-    }
-
-    async fn check_due_leverage(
-        &self,
-        engine: &ArbitrageEngine,
-        client: &Client,
-        shutdown: &watch::Receiver<bool>,
-    ) {
-        self.refresh_leverage_scopes(engine);
-        let due: Vec<_> = self
-            .leverage_checks
-            .read()
-            .iter()
-            .filter(|c| c.due())
-            .map(|c| c.scope.clone())
-            .collect();
-        let total_due = due.len();
-        for (idx, scope) in due.into_iter().enumerate() {
-            if *shutdown.borrow()
-                || self.is_cluster_paused()
-                || engine.risk_engine.is_circuit_breaker_active()
-            {
-                break;
-            }
-            if !self.scope_active(&scope) {
-                continue;
-            }
-            let mut stop = shutdown.clone();
-            let outcome = tokio::select! {
-                _ = stop.changed() => break,
-                result = self.align_leverage(engine, client, &scope) => result,
-            };
-            self.record_check(&scope, outcome.is_ok());
-            if let Err(error) = outcome {
-                Self::leverage_alert(engine, &scope.symbol, &error);
-            }
-            if idx + 1 < total_due {
-                tokio::time::sleep(SYMBOL_INTERVAL).await;
-            }
-        }
-    }
-
-    fn scope_active(&self, scope: &Arc<Scope>) -> bool {
-        self.leverage_checks
-            .read()
-            .iter()
-            .any(|c| Arc::ptr_eq(&c.scope, scope))
-    }
-
-    pub(super) fn record_check(&self, scope: &Arc<Scope>, success: bool) {
-        let mut checks = self.leverage_checks.write();
-        if let Some(check) = checks.iter_mut().find(|c| Arc::ptr_eq(&c.scope, scope)) {
-            check.last = Some((Instant::now(), success));
-        }
-    }
-
-    /// 解密并校验当前策略币对作用域内全部参与账户的正式网执行凭据与时钟偏移。
-    fn decrypt_scope_credentials(
-        engine: &ArbitrageEngine,
-        scope: &Scope,
-    ) -> Result<Vec<DecryptedScopeCredential>> {
-        let mut keys = Vec::with_capacity(scope.accounts.len());
-        for acc in scope.accounts.values() {
-            let current = engine
-                .account_registry
-                .get(&acc.account_id)
-                .filter(|a| a.enabled && a.environment == AccountEnvironment::Mainnet)
-                .context("执行账户已禁用或切出正式网")?;
-            ensure!(current.same_credentials(acc), "执行账户凭据已变化");
-            let (api_key, api_secret, passphrase) = engine
-                .account_registry
-                .decrypt_credentials(&acc.account_id)
-                .map_err(|_| anyhow::anyhow!("账户凭据不可用"))?;
-            keys.push(DecryptedScopeCredential {
-                api_key,
-                api_secret,
-                passphrase,
-                clock_offset_ms: current.clock_offset_ms,
-            });
-        }
-        Ok(keys)
-    }
-
-    /// 读取抢占账户组当前杠杆并计算策略实际对齐目标，仅在空仓无挂单时双向调升/调降并回读全组确认。
-    async fn align_leverage(
-        &self,
-        engine: &ArbitrageEngine,
-        client: &Client,
-        scope: &Arc<Scope>,
-    ) -> Result<()> {
-        let cfg = engine.config_mgr.get();
-        let keys = Self::decrypt_scope_credentials(engine, scope)?;
-        let mut configs = Vec::with_capacity(scope.accounts.len());
-        for (acc, cred) in scope.accounts.values().zip(&keys) {
-            if acc.exchange == ExchangeId::Astralx {
-                // AstralX Perp 在每笔委托请求体中随单下发目标杠杆倍数，无需调用独立预设杠杆接口
-                continue;
-            }
-            let base = cfg
-                .exchanges
-                .get(acc.exchange)
-                .perp_rest_url
-                .trim_end_matches('/');
-            let wallet = WalletBalanceQuery {
-                exchange: acc.exchange,
-                is_testnet: false,
-                api_key: cred.api_key.trim(),
-                api_secret: cred.api_secret.trim(),
-                passphrase: cred.passphrase.trim(),
-                clock_offset_ms: cred.clock_offset_ms,
-            };
-            configs.push((
-                acc,
-                PerpConfig {
-                    client,
-                    wallet,
-                    base,
-                    symbol: &scope.symbol,
-                },
-            ));
-        }
-
-        if configs.is_empty() {
-            return Ok(());
-        }
-        let mut readings = Self::read_leverage(&configs).await?;
-        for ((_, perp_cfg), reading) in configs.iter().zip(readings.iter_mut()) {
-            if !reading.aligned(scope.desired_leverage) {
-                perp_cfg.enrich_max_leverage(reading).await;
-            }
-        }
-        let raw_target =
-            Scope::effective_target(scope.desired_leverage, &readings, MAX_LEVERAGE_CAP);
-        let whole_only = scope.accounts.keys().any(|ex| {
-            matches!(
-                ex,
-                ExchangeId::Binance | ExchangeId::Hyperliquid | ExchangeId::Hotcoin
-            )
-        });
-        let target = if whole_only {
-            raw_target.trunc().max(Decimal::ONE)
-        } else {
-            raw_target
-        };
-        if readings.iter().all(|v| v.aligned(target)) {
-            return Ok(());
-        }
-        self.record_check(scope, false);
-        self.apply_venue_leverage_updates(engine, scope, &configs, readings, target)
-            .await?;
-
-        let confirmed = Self::read_leverage(&configs).await?;
-        ensure!(
-            confirmed.iter().all(|v| v.aligned(target)),
-            "交易所杠杆回读不一致"
-        );
-        Ok(())
-    }
-
-    /// 逐交易所在确认空仓无挂单后向远端提交杠杆对齐请求。
-    async fn apply_venue_leverage_updates(
-        &self,
-        engine: &ArbitrageEngine,
-        scope: &Arc<Scope>,
-        configs: &[(&ExchangeAccount, PerpConfig<'_>)],
-        readings: Vec<Leverage>,
-        target: Decimal,
-    ) -> Result<()> {
-        for ((acc, perp_cfg), observed) in configs.iter().zip(readings) {
-            if observed.aligned(target) {
-                continue;
-            }
-            ensure!(
-                !Self::account_symbol_has_live_exposure(engine, acc, &scope.symbol),
-                "{} {} 存在在途持仓或未成交挂单，待空仓后再切换至 {}x 杠杆",
-                acc.exchange,
-                scope.symbol,
-                target
-            );
-            let flat_and_active = || {
-                self.refresh_leverage_scopes(engine);
-                let paused =
-                    self.is_cluster_paused() || engine.risk_engine.is_circuit_breaker_active();
-                self.scope_active(scope)
-                    && !paused
-                    && !Self::account_symbol_has_live_exposure(engine, acc, &scope.symbol)
-            };
-            perp_cfg
-                .align(observed, target, flat_and_active)
-                .await
-                .with_context(|| format!("{} 对齐 {}x 杠杆失败", perp_cfg.wallet.exchange, target))?;
-            tracing::info!(
-                instance = %scope.instance_id,
-                account = %acc.account_id,
-                symbol = %scope.symbol,
-                exchange = %perp_cfg.wallet.exchange,
-                %target,
-                "已完成策略最优合约杠杆对齐提交，等待全组回读确认"
-            );
-        }
-        Ok(())
-    }
-
-    async fn read_leverage(configs: &[(&ExchangeAccount, PerpConfig<'_>)]) -> Result<Vec<Leverage>> {
-        try_join_all(configs.iter().map(|(_, cfg)| async move {
-            cfg.read()
-                .await
-                .with_context(|| format!("{} 查询失败", cfg.wallet.exchange))
-        }))
-        .await
-    }
-
     fn leverage_alert(engine: &ArbitrageEngine, symbol: &str, error: &anyhow::Error) {
         let key = format!("leverage:{symbol}");
-        let message = format!("{symbol} 杠杆核对未通过，暂停相关新开仓。{error:#}");
+        let message = format!("{symbol} 账户池合约授权分配冲突，暂停相关新开仓。{error:#}");
         engine.alert_mgr.emit_deduped(
             &key,
             ALERT_COOLDOWN_MS,
             AlertSeverity::Warning,
             "leverage",
-            "合约杠杆核对失败",
+            "合约账户池分配告警",
             message,
         );
     }

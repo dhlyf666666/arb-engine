@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use arb_types::{decode_wire_v3_typed, DeskControlStreamFrame};
+use arb_types::{
+    decode_wire_v3_typed, DecodedWireFrameV3, DeskControlStreamFrame, MAX_WIRE_V3_ENVELOPE_BYTES,
+};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -11,6 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
@@ -76,15 +79,21 @@ async fn run_persistent_desk_stream(
         }
     }
 
+    let ws_cfg = WebSocketConfig {
+        max_message_size: Some(MAX_WIRE_V3_ENVELOPE_BYTES),
+        max_frame_size: Some(MAX_WIRE_V3_ENVELOPE_BYTES),
+        ..WebSocketConfig::default()
+    };
     let connect_res = timeout(
         Duration::from_millis(DESK_WS_CONNECT_TIMEOUT_MS),
-        tokio_tungstenite::connect_async(ws_req),
+        tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false),
     )
     .await;
     let Ok(Ok((mut socket, _))) = connect_res else {
         return false;
     };
-    info!("Connected persistent Snappy desk-stream to control-plane");
+    info!("Connected persistent Wire v3 binary desk-stream to control-plane");
+    let mut last_in_seq_id: u64 = 0;
 
     loop {
         tokio::select! {
@@ -95,20 +104,20 @@ async fn run_persistent_desk_stream(
             incoming = timeout(Duration::from_millis(DESK_WS_READ_WATCHDOG_MS), socket.next()) => {
                 match incoming {
                     Ok(Some(Ok(Message::Binary(raw)))) => {
-                        if let Some(frame) = decode_desk_stream_frame(&raw) {
-                            let need_http_rescue = apply_desk_stream_frame(state, frame);
-                            if need_http_rescue {
-                                poll_http_snapshot_fallback(state).await;
+                        match decode_desk_stream_frame_verified(&raw, &mut last_in_seq_id) {
+                            Some(frame) => {
+                                let need_http_rescue = apply_desk_stream_frame(state, frame);
+                                if need_http_rescue {
+                                    poll_http_snapshot_fallback(state).await;
+                                }
+                            }
+                            None => {
+                                warn!("Rejected invalid, CRC-corrupted, or out-of-order Wire v3 binary frame on desk-stream");
                             }
                         }
                     }
-                    Ok(Some(Ok(Message::Text(txt)))) => {
-                        if let Ok(frame) = serde_json::from_str::<DeskControlStreamFrame>(&txt) {
-                            let need_http_rescue = apply_desk_stream_frame(state, frame);
-                            if need_http_rescue {
-                                poll_http_snapshot_fallback(state).await;
-                            }
-                        }
+                    Ok(Some(Ok(Message::Text(_)))) => {
+                        warn!("Rejected legacy plaintext Message::Text on internal Wire v3 desk-stream (AW3\\x01 binary required)");
                     }
                     Ok(Some(Ok(Message::Ping(payload)))) => {
                         if socket.send(Message::Pong(payload)).await.is_err() {
@@ -135,9 +144,19 @@ fn build_desk_stream_ws_url(upstream_base: &str) -> Option<String> {
     }
 }
 
-/// 解码 v3 `AW3\x01` 强类型二进制总线帧（强制验证 CRC-32C 完整性，同时兼容滚动升级期 `S`/`J` 帧）。
-fn decode_desk_stream_frame(raw: &[u8]) -> Option<DeskControlStreamFrame> {
-    decode_wire_v3_typed::<DeskControlStreamFrame>(raw).map(|d| d.payload)
+/// 解码并校验 v3 `AW3\x01` 强类型二进制总线帧（强制验证魔数、CRC-32C 完整性与单调递增 `seq_id`，零明文 JSON 降级分支）。
+pub fn decode_desk_stream_frame_verified(
+    raw: &[u8],
+    last_seq_id: &mut u64,
+) -> Option<DeskControlStreamFrame> {
+    let DecodedWireFrameV3 {
+        seq_id, payload, ..
+    } = decode_wire_v3_typed::<DeskControlStreamFrame>(raw)?;
+    if seq_id == 0 || seq_id <= *last_seq_id {
+        return None;
+    }
+    *last_seq_id = seq_id;
+    Some(payload)
 }
 
 /// 消费管控面实时推送帧：更新连接保活时间戳、毫秒级驱逐被禁用/被踢出的观测会话，并广播最新脱敏快照；若仅收到 `KeepAlive` 且快照已陈旧则返回 `true` 触发 HTTP 兜底拉取。
@@ -173,7 +192,18 @@ fn apply_desk_stream_frame(state: &DeskAppState, frame: DeskControlStreamFrame) 
 fn publish_sanitized_snapshot_text(state: &DeskAppState, raw_text: String, now_ms: i64) {
     state.mark_snapshot_received(now_ms);
     if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text) {
-        let out_text = if DeskAppState::scrub_desk_snapshot_topology(&mut parsed) {
+        let next_seq = state
+            .local_snapshot_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let topo_mutated = DeskAppState::scrub_desk_snapshot_topology(&mut parsed);
+        let wm_mutated = DeskAppState::inject_fallback_watermarks(
+            &mut parsed,
+            &state.local_boot_epoch_id,
+            next_seq,
+            now_ms,
+        );
+        let out_text = if topo_mutated || wm_mutated {
             serde_json::to_string(&parsed).unwrap_or(raw_text)
         } else {
             raw_text

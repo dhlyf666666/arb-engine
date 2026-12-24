@@ -2,10 +2,10 @@
 
 use super::*;
 use super::region::resolve_detected_region;
-use crate::execution::hyperliquid_signer::{normalize_eth_address, HyperliquidEip712Signer};
+use crate::execution::hyperliquid_signer::HyperliquidEip712Signer;
 
-/// 解析交易所真实 API 权限查询响应（Binance `/sapi/v1/account/apiRestrictions`、OKX `/api/v5/account/config`、Bybit `/v5/user/query-api`），
-/// 检测当前 API Key 是否开启了高危提币（Withdraw）权限（零提币密钥红线）。
+/// 严格故障闭合（Fail-Closed）解析六大交易所真实 API 权限查询响应，检测 API Key 是否开启提币权限或缺少零提币证明：
+/// - 任何交易所只要查出开启了提币权限、响应状态非成功、或缺少显式禁用提币的权限字段，一律返回 `true`（阻断实盘准入）。
 pub fn detect_exchange_withdraw_permission(
     exchange: ExchangeId,
     payload: &serde_json::Value,
@@ -14,56 +14,123 @@ pub fn detect_exchange_withdraw_permission(
         ExchangeId::Binance => payload
             .get("enableWithdrawals")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
         ExchangeId::Okx => {
-            if let Some(perm) = payload.get("perm").and_then(serde_json::Value::as_str) {
-                if perm.to_ascii_lowercase().contains("withdraw") {
-                    return true;
-                }
+            if payload
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|c| c != "0")
+            {
+                return true;
             }
-            payload
+            if let Some(perm) = payload
+                .get("perm")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return perm
+                    .split(',')
+                    .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"));
+            }
+            let Some(arr) = payload
                 .get("data")
                 .and_then(serde_json::Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|item| {
-                        item.get("perm")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|p| p.to_ascii_lowercase().contains("withdraw"))
-                    })
-                })
+                .filter(|a| !a.is_empty())
+            else {
+                return true;
+            };
+            arr.iter().any(|item| {
+                let Some(perm) = item
+                    .get("perm")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return true;
+                };
+                perm.split(',')
+                    .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"))
+            })
         }
         ExchangeId::Bybit => {
+            if payload
+                .get("retCode")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|code| code != 0)
+            {
+                return true;
+            }
             let root = payload.get("result").unwrap_or(payload);
-            root.get("permissions")
-                .and_then(|p| p.get("Wallet"))
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .any(|entry| entry.to_ascii_lowercase().contains("withdraw"))
-                })
+            let Some(perms_obj) = root
+                .get("permissions")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return true;
+            };
+            let Some(wallet_val) = perms_obj.get("Wallet") else {
+                return false;
+            };
+            let Some(arr) = wallet_val.as_array() else {
+                return true;
+            };
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|entry| entry.to_ascii_lowercase().contains("withdraw"))
         }
-        _ => false,
+        ExchangeId::Hotcoin | ExchangeId::Astralx => {
+            parse_generic_withdraw_warning_fail_closed(payload).unwrap_or(true)
+        }
+        ExchangeId::Hyperliquid => {
+            if payload
+                .get("isAgentWallet")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                false
+            } else {
+                parse_generic_withdraw_warning_fail_closed(payload).unwrap_or(true)
+            }
+        }
     }
 }
 
-/// 检测 Hyperliquid 账户配置的私钥是否为拥有完整链上提币权的主钱包 L1 私钥（而非仅具挂撤单权限的 API Wallet Agent 子密钥）。
-pub fn is_hyperliquid_l1_master_private_key(api_key: &str, api_secret: &str) -> bool {
-    let trimmed_sec = api_secret.trim();
-    if trimmed_sec.is_empty() {
-        return false;
+/// 严格故障闭合解析通用交易所密钥权限 JSON（如 Hotcoin、AstralX 或 Hyperliquid 非 Agent 载荷）：
+/// 仅当显式给出提币关闭布尔字段或不含 `withdraw` 的非空权限数组时返回 `Some(false)`；缺字段或格式未知返回 `None`（由调用方 `.unwrap_or(true)` 阻断）。
+fn parse_generic_withdraw_warning_fail_closed(payload: &serde_json::Value) -> Option<bool> {
+    for root in [Some(payload), payload.get("data"), payload.get("result")]
+        .into_iter()
+        .flatten()
+    {
+        for bool_key in [
+            "enableWithdrawals",
+            "canWithdraw",
+            "withdrawEnabled",
+            "withdraw_enabled",
+            "allowWithdraw",
+        ] {
+            if let Some(flag) = root.get(bool_key).and_then(serde_json::Value::as_bool) {
+                return Some(flag);
+            }
+        }
+        for arr_key in ["permissions", "authorities", "scopes"] {
+            if let Some(arr) = root.get(arr_key).and_then(serde_json::Value::as_array) {
+                if arr.is_empty() {
+                    return None;
+                }
+                let has_withdraw = arr.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("withdraw"))
+                });
+                return Some(has_withdraw);
+            }
+        }
     }
-    let Ok(signer) = HyperliquidEip712Signer::from_private_key_hex(trimmed_sec) else {
-        return false;
-    };
-    let trimmed_key = api_key.trim();
-    if trimmed_key.is_empty() {
-        return true;
-    }
-    normalize_eth_address(trimmed_key)
-        .map(|master_addr| signer.address_hex().eq_ignore_ascii_case(&master_addr))
-        .unwrap_or(false)
+    None
 }
+
+/// 统一重导出 `arb_types::is_hyperliquid_l1_master_private_key` 唯一权威 Fail-Closed 单一事实源（消除旧版空/畸形私钥 Fail-Open 重复实现）。
+pub use arb_types::is_hyperliquid_l1_master_private_key;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountDiagnosticsReport {
@@ -236,49 +303,77 @@ impl AccountRegistry {
         let _ = self.verify_account_credential_report(account_id).await;
     }
 
-    /// 执行零下单鉴权与余额核验，并针对 OKX / Bybit / Hyperliquid 补充探测真实 API 提币权限位（Binance 已在 `verify_exchange_credentials` 内探测 `enableWithdrawals`）。
+    /// 执行零下单鉴权与余额核验，并对全部六家交易所执行严格 Fail-Closed 提币权限核验：
+    /// 任何密钥若查出开启提币权限、或权限探测接口报错/超时/无法确认无提币权限，一律标记 `withdraw_enabled_warning = true`。
     pub async fn verify_and_probe_withdraw_permissions(
         &self,
         client: &reqwest::Client,
         query: &WalletBalanceQuery<'_>,
     ) -> crate::execution::live::CredentialVerifyReport {
         let mut report = verify_exchange_credentials(client, query).await;
-        if query.exchange == ExchangeId::Hyperliquid
-            && is_hyperliquid_l1_master_private_key(query.api_key, query.api_secret)
-        {
-            report.withdraw_enabled_warning = true;
+        if query.exchange == ExchangeId::Hyperliquid {
+            let missing_or_master = query.api_secret.trim().is_empty()
+                || HyperliquidEip712Signer::from_private_key_hex(query.api_secret.trim()).is_err()
+                || is_hyperliquid_l1_master_private_key(query.api_key, query.api_secret);
+            if missing_or_master && !query.is_testnet {
+                report.withdraw_enabled_warning = true;
+            }
         }
-        if report.authenticated && !query.is_testnet {
-            match query.exchange {
-                ExchangeId::Okx => {
-                    if let Ok(cfg_json) = crate::execution::exchange_ledger::okx_get_json(
-                        client,
-                        "/api/v5/account/config",
-                        query,
-                    )
-                    .await
-                    {
-                        if detect_exchange_withdraw_permission(ExchangeId::Okx, &cfg_json) {
-                            report.withdraw_enabled_warning = true;
+        if !query.is_testnet {
+            if !report.authenticated {
+                // 主网鉴权或探测未通过时一律 Fail-Closed 保持提币风险阻断，严禁默认放行
+                report.withdraw_enabled_warning = true;
+            } else {
+                match query.exchange {
+                    ExchangeId::Okx => {
+                        match crate::execution::exchange_ledger::okx_get_json(
+                            client,
+                            "/api/v5/account/config",
+                            query,
+                        )
+                        .await
+                        {
+                            Ok(cfg_json) => {
+                                if detect_exchange_withdraw_permission(ExchangeId::Okx, &cfg_json) {
+                                    report.withdraw_enabled_warning = true;
+                                }
+                            }
+                            Err(err) => {
+                                report.withdraw_enabled_warning = true;
+                                report.detail = format!(
+                                    "{} · OKX /api/v5/account/config 提币权限探测失败（Fail-Closed: {}）",
+                                    report.detail, err
+                                );
+                            }
                         }
                     }
-                }
-                ExchangeId::Bybit => {
-                    if let Ok(api_json) = crate::execution::exchange_ledger::bybit_get_json(
-                        client,
-                        "https://api.bybit.com",
-                        "/v5/user/query-api",
-                        "",
-                        query,
-                    )
-                    .await
-                    {
-                        if detect_exchange_withdraw_permission(ExchangeId::Bybit, &api_json) {
-                            report.withdraw_enabled_warning = true;
+                    ExchangeId::Bybit => {
+                        match crate::execution::exchange_ledger::bybit_get_json(
+                            client,
+                            "https://api.bybit.com",
+                            "/v5/user/query-api",
+                            "",
+                            query,
+                        )
+                        .await
+                        {
+                            Ok(api_json) => {
+                                if detect_exchange_withdraw_permission(ExchangeId::Bybit, &api_json)
+                                {
+                                    report.withdraw_enabled_warning = true;
+                                }
+                            }
+                            Err(err) => {
+                                report.withdraw_enabled_warning = true;
+                                report.detail = format!(
+                                    "{} · Bybit /v5/user/query-api 提币权限探测失败（Fail-Closed: {}）",
+                                    report.detail, err
+                                );
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         report
@@ -293,64 +388,95 @@ impl AccountRegistry {
     ) {
         use crate::execution::live::CredentialVerifyOutcome;
 
-        let mut accounts = self.accounts.write();
-        let Some(slot) = accounts.get_mut(&tested.account_id) else {
-            return;
-        };
-        let outdated = slot
-            .credential_access
-            .is_some_and(|check| check.checked_at_ms > checked_at_ms);
-        if outdated || !slot.same_credentials(tested) {
-            return;
-        }
-        match report.outcome {
-            CredentialVerifyOutcome::Verified => {
-                slot.credentials_decryptable = true;
-                slot.credential_access = Some(CredentialAccess {
-                    authenticated: true,
-                    checked_at_ms,
-                });
-                slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
-                slot.last_verify_error = None;
-                let changed_warning = report.withdraw_enabled_warning != slot.withdraw_permission_warning;
-                if changed_warning {
+        let (candidate, governance_changed) = {
+            let accounts = self.accounts.read();
+            let Some(prev) = accounts.get(&tested.account_id) else {
+                return;
+            };
+            let outdated = prev
+                .credential_access
+                .is_some_and(|check| check.checked_at_ms > checked_at_ms);
+            if outdated || !prev.same_credentials(tested) {
+                return;
+            }
+            let mut slot = prev.clone();
+            match report.outcome {
+                CredentialVerifyOutcome::Verified => {
+                    slot.credentials_decryptable = true;
+                    slot.credential_access = Some(CredentialAccess {
+                        authenticated: true,
+                        checked_at_ms,
+                    });
+                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
+                    slot.last_verify_error = None;
                     slot.withdraw_permission_warning = report.withdraw_enabled_warning;
-                    slot.version = slot.version.max(1).saturating_add(1);
-                    let updated = slot.clone();
-                    drop(accounts);
-                    self.persist_account(&updated);
+                }
+                CredentialVerifyOutcome::TransportUnreachable => {
+                    slot.credentials_decryptable = true;
+                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::TransportUnreachable);
+                    slot.last_verify_error = Some(format!("{} ({})", report.summary, report.detail));
+                    if slot.credential_access.is_some_and(|c| c.authenticated) {
+                        tracing::warn!(
+                            account_id = %slot.account_id,
+                            exchange = %slot.exchange,
+                            summary = %report.summary,
+                            "零提币准入 Fail-Closed：本轮巡检遭遇网络不可达，Mainnet 密钥准入自动收紧闭合"
+                        );
+                    }
+                }
+                CredentialVerifyOutcome::DecryptionFailed => {
+                    slot.credentials_decryptable = false;
+                    slot.credential_access = Some(CredentialAccess {
+                        authenticated: false,
+                        checked_at_ms,
+                    });
+                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::DecryptionFailed);
+                    slot.last_verify_error = Some(report.detail.clone());
+                }
+                CredentialVerifyOutcome::AuthRejected | CredentialVerifyOutcome::IncompleteConfig => {
+                    slot.credentials_decryptable = true;
+                    slot.credential_access = Some(CredentialAccess {
+                        authenticated: false,
+                        checked_at_ms,
+                    });
+                    slot.last_verify_outcome = Some(report.outcome);
+                    slot.last_verify_error = Some(format!("{}: {}", report.summary, report.detail));
                 }
             }
-            CredentialVerifyOutcome::TransportUnreachable => {
-                slot.credentials_decryptable = true;
-                slot.last_verify_outcome = Some(CredentialVerifyOutcome::TransportUnreachable);
-                slot.last_verify_error = Some(format!("{} ({})", report.summary, report.detail));
-                if slot.credential_access.is_some_and(|c| c.authenticated) {
-                    tracing::warn!(
-                        account_id = %slot.account_id,
-                        exchange = %slot.exchange,
-                        summary = %report.summary,
-                        "保留已通过鉴权状态：本轮巡检遭遇瞬态网络超时"
-                    );
+            let gov_changed = prev.last_verify_outcome != slot.last_verify_outcome
+                || prev.withdraw_permission_warning != slot.withdraw_permission_warning
+                || prev.credentials_decryptable != slot.credentials_decryptable
+                || prev.credential_access.map(|c| c.authenticated)
+                    != slot.credential_access.map(|c| c.authenticated);
+            if gov_changed {
+                slot.version = prev.version.max(1).saturating_add(1);
+            }
+            (slot, gov_changed)
+        };
+
+        // 严格遵守「先构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」：持久层失败时内存与版本号纹丝不动
+        if governance_changed {
+            if let Err(err) = self.persist_account(&candidate) {
+                tracing::error!(
+                    account_id = %candidate.account_id,
+                    error = %err,
+                    "Write-Through persist_account failed in record_credential_verify_report; keeping memory untouched"
+                );
+                return;
+            }
+            let mut accounts = self.accounts.write();
+            if let Some(cur) = accounts.get_mut(&tested.account_id) {
+                if cur.same_credentials(tested) && cur.version < candidate.version {
+                    *cur = candidate;
                 }
             }
-            CredentialVerifyOutcome::DecryptionFailed => {
-                slot.credentials_decryptable = false;
-                slot.credential_access = Some(CredentialAccess {
-                    authenticated: false,
-                    checked_at_ms,
-                });
-                slot.last_verify_outcome = Some(CredentialVerifyOutcome::DecryptionFailed);
-                slot.last_verify_error = Some(report.detail.clone());
-            }
-            CredentialVerifyOutcome::AuthRejected | CredentialVerifyOutcome::IncompleteConfig => {
-                slot.credentials_decryptable = true;
-                slot.credential_access = Some(CredentialAccess {
-                    authenticated: false,
-                    checked_at_ms,
-                });
-                slot.last_verify_outcome = Some(report.outcome);
-                slot.last_verify_error = Some(format!("{}: {}", report.summary, report.detail));
+        } else {
+            let mut accounts = self.accounts.write();
+            if let Some(cur) = accounts.get_mut(&tested.account_id) {
+                if cur.same_credentials(tested) && cur.version == candidate.version {
+                    cur.credential_access = candidate.credential_access;
+                    cur.last_verify_error = candidate.last_verify_error;
+                }
             }
         }
     }
@@ -363,25 +489,43 @@ impl AccountRegistry {
         access: CredentialAccess,
         withdraw_warn: Option<bool>,
     ) {
-        let mut accounts = self.accounts.write();
-        let Some(slot) = accounts.get_mut(&tested.account_id) else {
-            return;
+        let outcome = if access.authenticated {
+            crate::execution::live::CredentialVerifyOutcome::Verified
+        } else {
+            crate::execution::live::CredentialVerifyOutcome::AuthRejected
         };
-        let outdated = slot
-            .credential_access
-            .is_some_and(|check| check.checked_at_ms > access.checked_at_ms);
-        if outdated || !slot.same_credentials(tested) {
+        let (candidate, gov_changed) = {
+            let accounts = self.accounts.read();
+            let Some(prev) = accounts.get(&tested.account_id) else {
+                return;
+            };
+            let outdated = prev
+                .credential_access
+                .is_some_and(|check| check.checked_at_ms > access.checked_at_ms);
+            if outdated || !prev.same_credentials(tested) {
+                return;
+            }
+            let mut slot = prev.clone();
+            slot.credential_access = Some(access);
+            slot.last_verify_outcome = Some(outcome);
+            if let Some(w) = withdraw_warn {
+                slot.withdraw_permission_warning = w;
+            }
+            let changed = prev.withdraw_permission_warning != slot.withdraw_permission_warning
+                || prev.last_verify_outcome != slot.last_verify_outcome;
+            if changed {
+                slot.version = prev.version.max(1).saturating_add(1);
+            }
+            (slot, changed)
+        };
+        if gov_changed && self.persist_account(&candidate).is_err() {
             return;
         }
-        slot.credential_access = Some(access);
-        let changed_warning =
-            withdraw_warn.filter(|warning| *warning != slot.withdraw_permission_warning);
-        if let Some(withdraw_warn) = changed_warning {
-            slot.withdraw_permission_warning = withdraw_warn;
-            slot.version = slot.version.max(1).saturating_add(1);
-            let updated = slot.clone();
-            drop(accounts);
-            self.persist_account(&updated);
+        let mut accounts = self.accounts.write();
+        if let Some(cur) = accounts.get_mut(&tested.account_id) {
+            if cur.same_credentials(tested) {
+                *cur = candidate;
+            }
         }
     }
 

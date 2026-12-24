@@ -29,6 +29,7 @@ fn make_leg_with_account(
 ) -> LegExecutionResult {
     LegExecutionResult {
         leg_index: 0,
+        client_order_id: "cid-0".into(),
         exchange,
         account_id: account_id.map(str::to_string),
         symbol: symbol.to_string(),
@@ -77,18 +78,24 @@ fn t1_swing_83_executions_never_drop_on_paused_lease_and_match_canonical_project
         let cfg = ConfigManager::new_in_memory(SystemConfig::paper_sandbox_default());
         let engine = ArbitrageEngine::try_new_with_persistence(cfg, Some(&dir)).unwrap();
 
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "swing-live-01".into(),
-            name: "Swing MTF CTA".into(),
-            archetype: StrategyArchetype::QuantMtfTrendTrailing,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            account_ids: vec!["bn-main".into()],
-            symbols: vec!["SOL/USDT".into()],
-            max_consecutive_losing_trades: 0, // 关闭连亏自动停机以完整观测 83 笔归因
-            max_drawdown_demotion_pct: Decimal::ZERO,
-            ..Default::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "swing-live-01".into(),
+                    name: "Swing MTF CTA".into(),
+                    archetype: StrategyArchetype::QuantMtfTrendTrailing,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    account_ids: vec!["bn-main".into()],
+                    symbols: vec!["SOL/USDT".into()],
+                    max_consecutive_losing_trades: 0, // 关闭连亏自动停机以完整观测 83 笔归因
+                    max_drawdown_demotion_pct: Decimal::ZERO,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
 
         // 41 组完整开平（82 笔）+ 1 笔在途开仓 = 共 83 笔成交，模拟生产 Swing 场景；
         // 第 2 笔之后刻意传入空 leased_ids(&[]) 模拟租约暂停/撤销/迁移后仍抵达的回报！
@@ -213,17 +220,23 @@ fn t1_settlement_reconciliation_0_02_usd_diff_triggers_break_alert_and_freezes_i
     let cfg = ConfigManager::new_in_memory(SystemConfig::paper_sandbox_default());
     let engine = ArbitrageEngine::try_new_with_persistence(cfg, None).unwrap();
 
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "live-reconcile-01".into(),
-        name: "Reconcile Guard Test".into(),
-        archetype: StrategyArchetype::QuantMtfTrendTrailing,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        pause_new_orders: false,
-        account_ids: vec!["bn-main".into()],
-        symbols: vec!["ETH/USDT".into()],
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "live-reconcile-01".into(),
+                name: "Reconcile Guard Test".into(),
+                archetype: StrategyArchetype::QuantMtfTrendTrailing,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                pause_new_orders: false,
+                account_ids: vec!["bn-main".into()],
+                symbols: vec!["ETH/USDT".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     let ts = 1_780_000_000_000i64;
     let rt_id = Uuid::new_v4();
@@ -361,17 +374,23 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
     let engine = ArbitrageEngine::try_new_with_persistence(cfg, None).unwrap();
 
     // 同一多交易所策略实例同时绑定 binance-sim 与 hyperliquid-main
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "cross-venue-carry".into(),
-        name: "Cross Venue Carry".into(),
-        archetype: StrategyArchetype::CrossPerpFundingArb,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        pause_new_orders: false,
-        account_ids: vec!["binance-sim".into(), "hyperliquid-main".into()],
-        symbols: vec!["ETH/USDT".into()],
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "cross-venue-carry".into(),
+                name: "Cross Venue Carry".into(),
+                archetype: StrategyArchetype::CrossPerpFundingArb,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                pause_new_orders: false,
+                account_ids: vec!["binance-sim".into(), "hyperliquid-main".into()],
+                symbols: vec!["ETH/USDT".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     let ts = 1_780_100_000_000i64;
     // 1. binance-sim 完成一笔闭环交易：买 1 ETH @ 2000，卖 1 ETH @ 2005，双边费 1.60 -> net = +3.40
@@ -515,6 +534,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     synced_at_ms: ts + 120_000,
                     sync_ok: true,
                     error_message: None,
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
+                    perp_initial_margin_usd: None,
                     positions: Vec::new(),
                     orders: Vec::new(),
                     trades: Vec::new(),
@@ -525,6 +547,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     Vec::new(),
                 )),
                 spot_balances: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 detected_fees: None,
             },
             ReconcilerAccountPullPayload {
@@ -534,6 +559,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     synced_at_ms: ts + 120_000,
                     sync_ok: true,
                     error_message: None,
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
+                    perp_initial_margin_usd: None,
                     positions: Vec::new(),
                     orders: Vec::new(),
                     trades: Vec::new(),
@@ -544,6 +572,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                     vec![hl_fund_rec],
                 )),
                 spot_balances: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 detected_fees: None,
             },
         ],
@@ -577,6 +608,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                 synced_at_ms: ts + 125_000,
                 sync_ok: true,
                 error_message: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 positions: Vec::new(),
                 orders: Vec::new(),
                 trades: Vec::new(),
@@ -587,6 +621,9 @@ async fn p0_b_real_reconciler_sync_reconciles_multi_account_independently_and_fr
                 Vec::new(),
             )),
             spot_balances: None,
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             detected_fees: None,
         }],
         trigger_catalog_sync: false,
@@ -615,18 +652,24 @@ fn p0_c_startup_hydrates_over_2000_executions_without_truncation() {
     {
         let cfg = ConfigManager::new_in_memory(SystemConfig::paper_sandbox_default());
         let engine = ArbitrageEngine::try_new_with_persistence(cfg, Some(&dir)).unwrap();
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "high-freq-2120".into(),
-            name: "High Count Hydration".into(),
-            archetype: StrategyArchetype::QuantMtfTrendTrailing,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            account_ids: vec!["bn-main".into()],
-            symbols: vec!["SOL/USDT".into()],
-            max_consecutive_losing_trades: 0,
-            max_drawdown_demotion_pct: Decimal::ZERO,
-            ..Default::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "high-freq-2120".into(),
+                    name: "High Count Hydration".into(),
+                    archetype: StrategyArchetype::QuantMtfTrendTrailing,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    account_ids: vec!["bn-main".into()],
+                    symbols: vec!["SOL/USDT".into()],
+                    max_consecutive_losing_trades: 0,
+                    max_drawdown_demotion_pct: Decimal::ZERO,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
         let base_ts = 1_780_200_000_000i64;
         for i in 0..total_pairs {
             let rt_id = Uuid::new_v4();
@@ -735,16 +778,22 @@ async fn p0_d_authoritative_funding_handles_post_close_sync_orphan_quarantine_an
     {
         let cfg = ConfigManager::new_in_memory(SystemConfig::paper_sandbox_default());
         let engine = ArbitrageEngine::try_new_with_persistence(cfg, Some(&dir)).unwrap();
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "funding-p0d".into(),
-            name: "Funding Carry P0-D".into(),
-            archetype: StrategyArchetype::DerivativesFundingLifecycle,
-            stage: InstanceLifecycleStage::ProductionLive,
-            enabled: true,
-            account_ids: vec!["binance-sim".into()],
-            symbols: vec!["BTC/USDT".into()],
-            ..Default::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "funding-p0d".into(),
+                    name: "Funding Carry P0-D".into(),
+                    archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                    stage: InstanceLifecycleStage::ProductionLive,
+                    enabled: true,
+                    account_ids: vec!["binance-sim".into()],
+                    symbols: vec!["BTC/USDT".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
 
         let entry = ExecutionReport {
             schema_version: arb_types::CURRENT_SCHEMA_VERSION,
@@ -835,6 +884,9 @@ async fn p0_d_authoritative_funding_handles_post_close_sync_orphan_quarantine_an
                     synced_at_ms: post_close_orphan_ts + 1_000,
                     sync_ok: true,
                     error_message: None,
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
+                    perp_initial_margin_usd: None,
                     positions: Vec::new(),
                     orders: Vec::new(),
                     trades: Vec::new(),
@@ -845,6 +897,9 @@ async fn p0_d_authoritative_funding_handles_post_close_sync_orphan_quarantine_an
                     vec![delayed_rec.clone(), orphan_rec.clone()],
                 )),
                 spot_balances: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 detected_fees: None,
             }],
             trigger_catalog_sync: false,
@@ -947,6 +1002,7 @@ fn p0_1_harvest_cost_table_requires_auth_fee_microstructure_and_isolates_maker_t
         let rt_id = Uuid::new_v4();
         let taker_leg = LegExecutionResult {
             leg_index: 0,
+            client_order_id: "cid-taker-0".into(),
             exchange: ExchangeId::Okx,
             account_id: Some("okx-main".into()),
             symbol: "SOL/USDT".into(),
@@ -977,6 +1033,7 @@ fn p0_1_harvest_cost_table_requires_auth_fee_microstructure_and_isolates_maker_t
         };
         let maker_leg = LegExecutionResult {
             leg_index: 1,
+            client_order_id: "cid-maker-1".into(),
             exchange: ExchangeId::Okx,
             account_id: Some("okx-main".into()),
             symbol: "SOL/USDT".into(),
@@ -1102,6 +1159,7 @@ async fn p0_1_real_position_manager_exit_captures_microstructure_and_harvests_ro
             };
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id,
                 exchange: req.exchange,
                 account_id: Some("bn-main".into()),
                 symbol: req.symbol,
@@ -1173,6 +1231,7 @@ async fn p0_1_real_position_manager_exit_captures_microstructure_and_harvests_ro
             total_fees_usd: dec!(0.25),
             leg_results: vec![LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-0".into(),
                 exchange: ExchangeId::Binance,
                 account_id: Some("bn-main".into()),
                 symbol: "SOL/USDT".into(),
@@ -1282,6 +1341,8 @@ async fn p0_1_real_position_manager_exit_captures_microstructure_and_harvests_ro
                 entry_order_type: arb_types::OrderType::IocLimit,
                 exit_order_type: arb_types::OrderType::IocLimit,
                 round_trip: true,
+                leg_weight: Decimal::ONE,
+                leg_notional_usd: dec!(500),
             }],
             dec!(500),
             now_ms,
@@ -1444,14 +1505,16 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             )
             .expect("ingest sol_spatial_l2_v1");
 
-        let mut inst = StrategyInstance::default();
-        inst.instance_id = "live-t4-spatial-01".into();
-        inst.name = "T4 Spatial".into();
-        inst.archetype = StrategyArchetype::SpatialTakerTaker;
-        inst.stage = InstanceLifecycleStage::CanaryLive;
-        inst.enabled = true;
-        inst.pause_new_orders = false;
-        engine.rule_engine.upsert_instance(inst);
+        let inst = StrategyInstance {
+            instance_id: "live-t4-spatial-01".into(),
+            name: "T4 Spatial".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            ..Default::default()
+        };
+        engine.rule_engine.upsert_instance_cas(inst, None).unwrap();
 
         // 通过真实成交采集生成带服务端 CSPRNG HMAC 封条的经验成本表（彻底禁止无溯源人工注册）
         let mut harvest_execs = Vec::new();
@@ -1459,6 +1522,7 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             let rt_id = Uuid::new_v4();
             let leg_okx = LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-okx-0".into(),
                 exchange: ExchangeId::Okx,
                 account_id: Some("okx-main".into()),
                 symbol: "SOL/USDT".into(),
@@ -1489,6 +1553,7 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             };
             let leg_bn = LegExecutionResult {
                 leg_index: 1,
+                client_order_id: "cid-bn-1".into(),
                 exchange: ExchangeId::Binance,
                 account_id: Some("bn-main".into()),
                 symbol: "SOL/USDT".into(),
@@ -1651,7 +1716,7 @@ fn t4_server_executed_raw_l2_validation_seal_append_only_restart_and_revocation(
             cost_model_version: cost_ver.into(),
             dataset_name: "sol_spatial_l2_v1".into(),
             symbol: "SOL/USDT".into(),
-            initial_capital_usd: dec!(50_000),
+            initial_capital_usd: dec!(5_000_000),
             order_notional_usd: dec!(1_000),
             min_net_spread_bps: dec!(5),
             network_latency_ms: 0,
@@ -2010,18 +2075,22 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         entry_order_type: arb_types::OrderType::IocLimit,
         exit_order_type: arb_types::OrderType::IocLimit,
         round_trip: false,
+        leg_weight: Decimal::ONE,
+        leg_notional_usd: dec!(100),
     };
     let small_est = prior_table
-        .estimate_round_trip(&[probe_q.clone()], dec!(100), now_ms)
+        .estimate_round_trip(std::slice::from_ref(&probe_q), dec!(100), now_ms)
         .expect("Small100 bucket covered");
     assert!(
         small_est.p90_bps > dec!(15.0),
         "Conservative prior P90 ({}) must exceed 1.5x VIP0 taker fee (15 bps)",
         small_est.p90_bps
     );
+    let mut big_probe_q = probe_q;
+    big_probe_q.leg_notional_usd = dec!(1000);
     assert!(
         prior_table
-            .estimate_round_trip(&[probe_q], dec!(1000), now_ms)
+            .estimate_round_trip(&[big_probe_q], dec!(1000), now_ms)
             .is_none(),
         "Standard2000 ($1000) bucket MUST NOT exist in ConservativePublicPrior"
     );
@@ -2057,7 +2126,7 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
                 cost_model_version: "prior_sol_v1".into(),
                 dataset_name: "sol_canary_prior_v1".into(),
                 symbol: "SOL/USDT".into(),
-                initial_capital_usd: dec!(10_000),
+                initial_capital_usd: dec!(500_000),
                 order_notional_usd: dec!(100),
                 min_net_spread_bps: dec!(5),
                 network_latency_ms: 0,
@@ -2135,21 +2204,27 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         symbols: vec!["SOL/USDT".into()],
         ..StrategyInstance::default()
     };
-    engine.rule_engine.upsert_instance(make_inst(
-        "prod-blocked",
-        InstanceLifecycleStage::ProductionLive,
-        dec!(100),
-    ));
-    engine.rule_engine.upsert_instance(make_inst(
-        "canary-too-big",
-        InstanceLifecycleStage::CanaryLive,
-        dec!(500),
-    ));
-    engine.rule_engine.upsert_instance(make_inst(
-        "canary-ok",
-        InstanceLifecycleStage::CanaryLive,
-        dec!(100),
-    ));
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            make_inst("prod-blocked", InstanceLifecycleStage::ProductionLive, dec!(100)),
+            None,
+        )
+        .unwrap();
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            make_inst("canary-too-big", InstanceLifecycleStage::CanaryLive, dec!(500)),
+            None,
+        )
+        .unwrap();
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            make_inst("canary-ok", InstanceLifecycleStage::CanaryLive, dec!(100)),
+            None,
+        )
+        .unwrap();
     assert!(engine
         .rule_engine
         .bind_instance_calibration("prod-blocked", "sha256:prior_model_01", "prior_sol_v1", now_ms)
@@ -2319,6 +2394,7 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
         let rt_id = Uuid::new_v4();
         let mk_leg = |idx: usize, ex: ExchangeId, side: Side, px: Decimal| LegExecutionResult {
             leg_index: idx,
+            client_order_id: format!("cid-{idx}"),
             exchange: ex,
             account_id: Some("acc-1".into()),
             symbol: "SOL/USDT".into(),
@@ -2394,7 +2470,7 @@ fn p0_b_conservative_public_prior_bootstraps_canary_blocks_production_and_hands_
                 cost_model_version: "live_harvest_sol_v1".into(),
                 dataset_name: "sol_canary_prior_v1".into(),
                 symbol: "SOL/USDT".into(),
-                initial_capital_usd: dec!(10_000),
+                initial_capital_usd: dec!(500_000),
                 order_notional_usd: dec!(100),
                 min_net_spread_bps: dec!(5),
                 network_latency_ms: 0,
@@ -2766,7 +2842,7 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
                     cost_model_version: cost_ver.into(),
                     dataset_name: "sol_reload_v1".into(),
                     symbol: "SOL/USDT".into(),
-                    initial_capital_usd: dec!(10_000),
+                    initial_capital_usd: dec!(500_000),
                     order_notional_usd: dec!(100),
                     min_net_spread_bps: dec!(5),
                     network_latency_ms: 0,
@@ -2815,17 +2891,23 @@ fn p0_1_reload_from_db_verifies_seals_and_blocks_live_admission_on_corrupted_key
                 now_ms,
             )
             .expect("register model");
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "canary-reload-01".into(),
-            name: "Canary Reload".into(),
-            archetype: StrategyArchetype::SpatialTakerTaker,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            pause_new_orders: false,
-            order_notional_usd: dec!(100),
-            symbols: vec!["SOL/USDT".into()],
-            ..StrategyInstance::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "canary-reload-01".into(),
+                    name: "Canary Reload".into(),
+                    archetype: StrategyArchetype::SpatialTakerTaker,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    pause_new_orders: false,
+                    order_notional_usd: dec!(100),
+                    symbols: vec!["SOL/USDT".into()],
+                    ..StrategyInstance::default()
+                },
+                None,
+            )
+            .unwrap();
         engine
             .rule_engine
             .bind_instance_calibration("canary-reload-01", model_hash, cost_ver, now_ms)
@@ -3177,19 +3259,26 @@ fn audit_20261222_negative_regressions_block_fake_l2_kline_bypass_and_anti_gamin
     assert!(forged_err.to_string().contains("missing per-tick raw_l2_provenance"));
 
     // B-02/B-03: Cross-module exclusivity blocks sharing (account_id, symbol) with main OMS
-    let mut oms_inst = StrategyInstance::default();
-    oms_inst.instance_id = "oms-btc-live".into();
-    oms_inst.stage = InstanceLifecycleStage::CanaryLive;
-    oms_inst.enabled = true;
-    oms_inst.account_ids = vec!["bn-main".into()];
-    oms_inst.symbols = vec!["BTC/USDT".into()];
-    engine.rule_engine.upsert_instance(oms_inst);
-    let mut conflict_inst = StrategyInstance::default();
-    conflict_inst.instance_id = "oms-btc-live-dup".into();
-    conflict_inst.stage = InstanceLifecycleStage::CanaryLive;
-    conflict_inst.enabled = true;
-    conflict_inst.account_ids = vec!["bn-main".into()];
-    conflict_inst.symbols = vec!["BTC/USDT".into()];
+    let oms_inst = StrategyInstance {
+        instance_id: "oms-btc-live".into(),
+        stage: InstanceLifecycleStage::CanaryLive,
+        enabled: true,
+        account_ids: vec!["bn-main".into()],
+        symbols: vec!["BTC/USDT".into()],
+        ..Default::default()
+    };
+    engine
+        .rule_engine
+        .upsert_instance_cas(oms_inst, None)
+        .unwrap();
+    let conflict_inst = StrategyInstance {
+        instance_id: "oms-btc-live-dup".into(),
+        stage: InstanceLifecycleStage::CanaryLive,
+        enabled: true,
+        account_ids: vec!["bn-main".into()],
+        symbols: vec!["BTC/USDT".into()],
+        ..Default::default()
+    };
     assert!(engine.validate_live_instance_exclusivity(&conflict_inst).is_err());
     assert!(engine
         .validate_account_symbol_exclusivity("bn-main", ExchangeId::Binance, &["BTC/USDT".into()], None)
@@ -3374,7 +3463,7 @@ fn audit_20261222_selective_revocation_config_drift_and_records_isolation() {
                     cost_model_version: cost_ver.into(),
                     dataset_name: "sol_sel_rev_v1".into(),
                     symbol: "SOL/USDT".into(),
-                    initial_capital_usd: dec!(10_000),
+                    initial_capital_usd: dec!(500_000),
                     order_notional_usd: dec!(100),
                     min_net_spread_bps: dec!(5),
                     network_latency_ms: 0,
@@ -3424,37 +3513,42 @@ fn audit_20261222_selective_revocation_config_drift_and_records_isolation() {
             )
             .expect("register valid model");
 
-        let mut inst_valid = StrategyInstance::default();
-        inst_valid.instance_id = "inst-valid".into();
-        inst_valid.archetype = StrategyArchetype::SpatialTakerTaker;
-        inst_valid.stage = InstanceLifecycleStage::CanaryLive;
-        inst_valid.enabled = true;
-        inst_valid.pause_new_orders = false;
-        inst_valid.order_notional_usd = dec!(100);
-        inst_valid.min_net_spread_bps = dec!(5);
-        inst_valid.symbols = vec!["SOL/USDT".into()];
-        engine.rule_engine.upsert_instance(inst_valid);
+        let inst_valid = StrategyInstance {
+            instance_id: "inst-valid".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            order_notional_usd: dec!(100),
+            min_net_spread_bps: dec!(5),
+            symbols: vec!["SOL/USDT".into()],
+            ..Default::default()
+        };
+        engine
+            .rule_engine
+            .upsert_instance_cas(inst_valid, None)
+            .unwrap();
         engine
             .rule_engine
             .bind_instance_calibration("inst-valid", valid_model_hash, cost_ver, now_ms)
             .expect("bind valid");
 
-        // 先写入未暂停的历史实例，待 engine 释放 redb 文件锁后再直接向底层库注入旧模型与历史 K 线账本
-        let mut inst_legacy = StrategyInstance::default();
-        inst_legacy.instance_id = "inst-legacy".into();
-        inst_legacy.archetype = StrategyArchetype::SpatialTakerTaker;
-        inst_legacy.stage = InstanceLifecycleStage::CanaryLive;
-        inst_legacy.enabled = true;
-        inst_legacy.pause_new_orders = false;
-        inst_legacy.approved_model_hash = Some(legacy_model_hash.into());
-        inst_legacy.approved_cost_model_version = Some(cost_ver.into());
-        engine.rule_engine.upsert_instance(inst_legacy);
-
         valid_model
     };
 
-    // engine 已释放 redb 独占锁后，直接注入历史 VerifiedExchangeArchive 模型与 K 线账本
+    // engine 已释放 redb 独占锁后，直接注入历史未暂停实例、VerifiedExchangeArchive 模型与 K 线账本
     {
+        let inst_legacy = StrategyInstance {
+            instance_id: "inst-legacy".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            approved_model_hash: Some(legacy_model_hash.into()),
+            approved_cost_model_version: Some(cost_ver.into()),
+            version: 1,
+            ..Default::default()
+        };
         let mut legacy_model = valid_model;
         legacy_model.model_id = "legacy-archive".into();
         legacy_model.model_hash = legacy_model_hash.into();
@@ -3462,6 +3556,14 @@ fn audit_20261222_selective_revocation_config_drift_and_records_isolation() {
         legacy_model.revoked = false;
         let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
             .expect("open redb");
+        rel_store
+            .upsert_instance_json(
+                &inst_legacy.instance_id,
+                inst_legacy.archetype.as_key(),
+                now_ms,
+                &serde_json::to_string(&inst_legacy).unwrap(),
+            )
+            .expect("inject legacy instance row");
         rel_store
             .insert_validation_model(&legacy_model)
             .expect("inject legacy archive model");
@@ -3503,6 +3605,7 @@ fn audit_20261222_selective_revocation_config_drift_and_records_isolation() {
             opened_bar_close_ms: now_ms,
             ladder_filled_rungs: 1,
             ladder_pending: Vec::new(),
+            entry_fee_usd: Decimal::ZERO,
             unrealized_pnl_usd: dec!(1),
         });
         paper_kline.recent_trades.push(TrialTradeRecord {
@@ -3710,7 +3813,7 @@ fn audit_20261222_migration_0007_and_source_code_drift_cold_restart() {
                     cost_model_version: "prior_m0007_valid".into(),
                     dataset_name: "sol_m0007_v1".into(),
                     symbol: "SOL/USDT".into(),
-                    initial_capital_usd: dec!(10_000),
+                    initial_capital_usd: dec!(500_000),
                     order_notional_usd: dec!(100),
                     min_net_spread_bps: dec!(5),
                     network_latency_ms: 0,
@@ -3761,30 +3864,25 @@ fn audit_20261222_migration_0007_and_source_code_drift_cold_restart() {
             )
             .expect("register valid model");
 
-        let mut inst_valid = StrategyInstance::default();
-        inst_valid.instance_id = "inst-m0007-valid".into();
-        inst_valid.archetype = StrategyArchetype::SpatialTakerTaker;
-        inst_valid.stage = InstanceLifecycleStage::CanaryLive;
-        inst_valid.enabled = true;
-        inst_valid.pause_new_orders = false;
-        inst_valid.order_notional_usd = dec!(100);
-        inst_valid.min_net_spread_bps = dec!(5);
-        inst_valid.symbols = vec!["SOL/USDT".into()];
-        engine.rule_engine.upsert_instance(inst_valid);
+        let inst_valid = StrategyInstance {
+            instance_id: "inst-m0007-valid".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            order_notional_usd: dec!(100),
+            min_net_spread_bps: dec!(5),
+            symbols: vec!["SOL/USDT".into()],
+            ..Default::default()
+        };
+        engine
+            .rule_engine
+            .upsert_instance_cas(inst_valid, None)
+            .unwrap();
         engine
             .rule_engine
             .bind_instance_calibration("inst-m0007-valid", valid_hash, "prior_m0007_valid", now_ms)
             .expect("bind valid");
-
-        let mut inst_old_code = StrategyInstance::default();
-        inst_old_code.instance_id = "inst-m0007-old-code".into();
-        inst_old_code.archetype = StrategyArchetype::SpatialTakerTaker;
-        inst_old_code.stage = InstanceLifecycleStage::CanaryLive;
-        inst_old_code.enabled = true;
-        inst_old_code.pause_new_orders = false;
-        inst_old_code.approved_model_hash = Some("sha256:m0007_old_code_model".into());
-        inst_old_code.approved_cost_model_version = Some("prior_m0007_valid".into());
-        engine.rule_engine.upsert_instance(inst_old_code);
 
         (valid_cost, valid_rep, valid_model, valid_hash.to_string())
     };
@@ -3794,6 +3892,25 @@ fn audit_20261222_migration_0007_and_source_code_drift_cold_restart() {
     {
         let rel_store = arb_control_plane::persistence::RelationalStore::open(Some(dir_path.as_path()))
             .expect("open redb");
+        let inst_old_code = StrategyInstance {
+            instance_id: "inst-m0007-old-code".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            approved_model_hash: Some("sha256:m0007_old_code_model".into()),
+            approved_cost_model_version: Some("prior_m0007_valid".into()),
+            version: 1,
+            ..Default::default()
+        };
+        rel_store
+            .upsert_instance_json(
+                &inst_old_code.instance_id,
+                inst_old_code.archetype.as_key(),
+                now_ms,
+                &serde_json::to_string(&inst_old_code).unwrap(),
+            )
+            .expect("inject historical old-code instance row");
         let raw_key_json = rel_store
             .load_governance_state_json("validation_report_seal_key_enc")
             .unwrap()
@@ -3830,7 +3947,7 @@ fn audit_20261222_migration_0007_and_source_code_drift_cold_restart() {
             "R5-01: current canonical_sha256 MUST equal authentic HEAD canonical digest"
         );
         let mut mac = HmacSha256::new_from_slice(&key_bytes).unwrap();
-        mac.update(legacy_cost.legacy_v2_seal_signing_payload().as_bytes());
+        mac.update(legacy_cost.seal_signing_payload().as_bytes());
         legacy_cost.provenance.as_mut().unwrap().server_seal_hmac =
             format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
         rel_store.insert_cost_model(&legacy_cost).unwrap();
@@ -4082,6 +4199,7 @@ async fn audit_20261222_round4_http_gates_chain_hmac_and_v2_harvest_hydration() 
                 opened_bar_close_ms: now_ms,
                 ladder_filled_rungs: 1,
                 ladder_pending: Vec::new(),
+                entry_fee_usd: Decimal::ZERO,
                 unrealized_pnl_usd: Decimal::ZERO,
             });
             rel_store.upsert_kline_trial_ledger(&legacy_live).unwrap();
@@ -4187,7 +4305,7 @@ async fn audit_20261222_round4_http_gates_chain_hmac_and_v2_harvest_hydration() 
                     cost_model_version: "prior_r4_valid".into(),
                     dataset_name: ds_name.into(),
                     symbol: "SOL/USDT".into(),
-                    initial_capital_usd: dec!(10_000),
+                    initial_capital_usd: dec!(500_000),
                     order_notional_usd: dec!(100),
                     min_net_spread_bps: dec!(5),
                     network_latency_ms: 0,
@@ -4268,17 +4386,22 @@ async fn audit_20261222_round4_http_gates_chain_hmac_and_v2_harvest_hydration() 
                 })
                 .expect("upsert account");
         }
-        let mut oms_inst = StrategyInstance::default();
-        oms_inst.instance_id = "oms-r4-existing".into();
-        oms_inst.archetype = StrategyArchetype::SpatialTakerTaker;
-        oms_inst.stage = InstanceLifecycleStage::CanaryLive;
-        oms_inst.enabled = true;
-        oms_inst.pause_new_orders = false;
-        oms_inst.order_notional_usd = dec!(100);
-        oms_inst.min_net_spread_bps = dec!(5);
-        oms_inst.account_ids = vec!["bn-r4".into(), "okx-r4".into()];
-        oms_inst.symbols = vec!["SOL/USDT".into()];
-        engine.rule_engine.upsert_instance(oms_inst);
+        let oms_inst = StrategyInstance {
+            instance_id: "oms-r4-existing".into(),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            pause_new_orders: false,
+            order_notional_usd: dec!(100),
+            min_net_spread_bps: dec!(5),
+            account_ids: vec!["bn-r4".into(), "okx-r4".into()],
+            symbols: vec!["SOL/USDT".into()],
+            ..Default::default()
+        };
+        engine
+        .rule_engine
+        .upsert_instance_cas(oms_inst, None)
+        .unwrap();
         engine
             .rule_engine
             .bind_instance_calibration("oms-r4-existing", valid_hash, "prior_r4_valid", now_ms)
@@ -4528,7 +4651,7 @@ async fn audit_20261222_round4_http_gates_chain_hmac_and_v2_harvest_hydration() 
             "HEAD legacy harvest cost JSON must omit new fields"
         );
         let mut mac = HmacSha256::new_from_slice(&key_bytes).unwrap();
-        mac.update(legacy_harvest.legacy_v2_seal_signing_payload().as_bytes());
+        mac.update(legacy_harvest.seal_signing_payload().as_bytes());
         legacy_harvest.provenance.as_mut().unwrap().server_seal_hmac =
             format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
         rel_store.insert_cost_model(&legacy_harvest).unwrap();
@@ -4651,16 +4774,18 @@ async fn audit_20261222_concurrent_live_upsert_exclusivity_lock() {
         let app_c = app.clone();
         let auth_c = bearer.clone();
         let b_c = Arc::clone(&barrier);
-        let mut race_inst = StrategyInstance::default();
-        race_inst.instance_id = format!("race-mt-eth-{idx}");
-        race_inst.name = format!("race-mt-eth-{idx}");
-        race_inst.archetype = StrategyArchetype::SpatialTakerTaker;
-        race_inst.stage = InstanceLifecycleStage::CanaryLive;
-        race_inst.enabled = true;
-        race_inst.symbols = vec!["ETH/USDT".into()];
-        race_inst.account_ids = vec!["bn-r6".into(), "okx-r6".into()];
-        race_inst.order_notional_usd = dec!(100);
-        race_inst.min_net_spread_bps = dec!(5);
+        let race_inst = StrategyInstance {
+            instance_id: format!("race-mt-eth-{idx}"),
+            name: format!("race-mt-eth-{idx}"),
+            archetype: StrategyArchetype::SpatialTakerTaker,
+            stage: InstanceLifecycleStage::CanaryLive,
+            enabled: true,
+            symbols: vec!["ETH/USDT".into()],
+            account_ids: vec!["bn-r6".into(), "okx-r6".into()],
+            order_notional_usd: dec!(100),
+            min_net_spread_bps: dec!(5),
+            ..Default::default()
+        };
         let payload = serde_json::to_string(&race_inst).unwrap();
         handles.push(tokio::spawn(async move {
             b_c.wait().await;
@@ -4838,7 +4963,7 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
     assert!(seeded >= 1);
 
     // 构造一个已启用且有凭据的 Binance Mainnet 账户和一个 local_paper 账户
-    engine
+    let bn_live_acc = engine
         .account_registry
         .upsert_cas(
             arb_control_plane::accounts::UpsertAccountPayload {
@@ -4864,6 +4989,26 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
             None,
         )
         .expect("create bn-live-kline");
+    engine.account_registry.record_credential_verify_report(
+        &bn_live_acc,
+        chrono::Utc::now().timestamp_millis(),
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Binance,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: std::collections::HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
+    engine.sync_registry_credentials_to_vault();
     engine
         .account_registry
         .upsert_cas(
@@ -4994,7 +5139,163 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
     .await;
     assert_eq!(skip_canary.status(), StatusCode::BAD_REQUEST);
 
-    // 3. 合法升级 BTC_4h_sig1_138 至 CanaryLive 成功并生成合法 HMAC 封条
+    // 2b. 仅凭 4 笔种子占位模拟交易未通过完整 6 关统计显著性检验时，必须严厉拒绝签发实盘封条
+    let seed_only_rejected = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_138",
+            "account_id": "bn-live-kline",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50",
+            "keep_paper_running": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        seed_only_rejected.status(),
+        StatusCode::BAD_REQUEST,
+        "4-trade seed placeholder trial without 6-gate OOS report must NEVER mint live seal"
+    );
+
+    // 登记通过完整 6 关且样本外闭合交易数 >= 12 的权威 OOS 筛选报告后方可准入
+    let make_six_gate_eval = |sid: &str| -> arb_strategy::screening_lab::CandidateScreeningResult {
+        let ledger = engine.kline_trials.get_ledger(sid).expect("seeded ledger");
+        arb_strategy::screening_lab::CandidateScreeningResult {
+            strategy_id: sid.to_string(),
+            title_zh: ledger.candidate.title_zh.clone(),
+            family: ledger.candidate.family,
+            symbols: ledger.candidate.symbols.clone(),
+            timeframe: ledger.candidate.timeframe,
+            param_summary_zh: ledger.candidate.param_summary_zh(),
+            is_return_pct: dec!(24.5),
+            oos_return_pct: dec!(18.4),
+            oos_benchmark_return_pct: dec!(4.2),
+            oos_sharpe: dec!(2.35),
+            oos_max_drawdown_pct: dec!(5.1),
+            full_max_drawdown_pct: dec!(7.8),
+            full_trades: 64,
+            oos_trades: 28,
+            oos_max_single_win_share_pct: Some(dec!(22.0)),
+            gate_results: [true; 6],
+            gates_passed: 6,
+            passed_first_four: true,
+            passed_all_six: true,
+            total_fees_usd: dec!(12.5),
+            funding_net_usd: dec!(1.2),
+            equity_curve: Vec::new(),
+            candidate: ledger.candidate,
+        }
+    };
+    engine
+        .kline_trials
+        .record_screening_report(arb_strategy::screening_lab::ScreeningLabReport {
+            run_id: "oos-verified-6gate-test".into(),
+            venue: ExchangeId::Binance,
+            lookback_days: 180,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            is_split_timestamp_ms: chrono::Utc::now().timestamp_millis() - 30 * 86_400_000,
+            total_candidates: 2,
+            funnel_counts: [2; 7],
+            family_summaries: Vec::new(),
+            leaderboard: vec![
+                make_six_gate_eval("BTC_4h_sig1_138"),
+                make_six_gate_eval("BTC_4h_sig1_141"),
+            ],
+            config: arb_strategy::screening_lab::ScreeningRunConfig::default(),
+            screening_tier: "verified_six_gate_oos".into(),
+            multiple_testing_trials: 24,
+            bonferroni_min_oos_sharpe: dec!(1.80),
+        })
+        .expect("record screening report");
+
+    // 2c. 无活跃服务端签封经验成本表时，promote-live 必须返回 422 Fail-Closed 拒绝晋级
+    let missing_cost_rejected = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_138",
+            "account_id": "bn-live-kline",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50",
+            "keep_paper_running": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        missing_cost_rejected.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "promote-live MUST Fail-Closed with 422 when ValidationStore has no valid empirical cost table"
+    );
+
+    // 采集并签封一份合法经验成本表 `cost_kline_promo_v1`
+    let now_for_cost = chrono::Utc::now().timestamp_millis();
+    let mut kline_cost_execs = Vec::new();
+    for i in 0..25i64 {
+        let eid = Uuid::new_v4();
+        kline_cost_execs.push(ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            execution_id: eid,
+            execution_instance_id: None,
+            opportunity_id: eid,
+            round_trip_id: eid,
+            execution_role: ExecutionRole::Entry,
+            cost_model_version: None,
+            strategy: StrategyKind::Dislocation,
+            summary: "cost-harvest".into(),
+            status: ExecutionStatus::Filled,
+            notional_usd: dec!(50),
+            calibrated_ev_usd: None,
+            realized_pnl_usd: Decimal::ZERO,
+            total_fees_usd: dec!(0.02),
+            leg_results: vec![LegExecutionResult {
+                leg_index: 0,
+                client_order_id: format!("cid-kl-cost-{i}"),
+                exchange: ExchangeId::Binance,
+                account_id: Some("bn-live-kline".into()),
+                symbol: "BTC/USDT".into(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                requested_qty: dec!(0.001),
+                filled_qty: dec!(0.001),
+                avg_fill_price: dec!(50000),
+                fee_usd: dec!(0.02),
+                authoritative_fee_usd: Some(dec!(0.02)),
+                quote_to_usd_fx: Some(Decimal::ONE),
+                fee_in_base_qty: Decimal::ZERO,
+                exchange_order_id: Some(format!("ex-kl-cost-{i}")),
+                latency_us: 80,
+                success: true,
+                certainty: OrderDeliveryCertainty::Confirmed,
+                is_rollback: false,
+                error: None,
+                execution_microstructure: Some(arb_types::LegExecutionMicrostructure {
+                    order_type: arb_types::OrderType::IocLimit,
+                    decision_expected_price: dec!(50000),
+                    decision_best_bid: dec!(49999),
+                    decision_best_ask: dec!(50000),
+                    book_vwap_price: dec!(50000),
+                    fill_best_bid: Some(dec!(49999)),
+                    fill_best_ask: Some(dec!(50000)),
+                }),
+            }],
+            rollback_results: Vec::new(),
+            total_latency_us: 80,
+            timestamp_ms: now_for_cost + i * 100,
+            notes: String::new(),
+        });
+    }
+    engine
+        .rule_engine
+        .harvest_cost_table_from_executions(
+            "cost_kline_promo_v1",
+            now_for_cost + 7 * 86_400_000,
+            &kline_cost_execs,
+            now_for_cost,
+        )
+        .expect("harvest cost_kline_promo_v1");
+
+    // 3. 合法升级 BTC_4h_sig1_138 至 CanaryLive 成功并生成合法 HMAC 封条与成本表版本绑定
     let ok_promo = post_json(
         "/api/admin/kline-lab/promote-live",
         serde_json::json!({
@@ -5013,6 +5314,10 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
         .get_instance("oms-kline-BTC_4h_sig1_138")
         .expect("oms-kline-BTC_4h_sig1_138 exists");
     assert_eq!(live_inst.stage, InstanceLifecycleStage::CanaryLive);
+    assert_eq!(
+        live_inst.approved_cost_model_version.as_deref(),
+        Some("cost_kline_promo_v1")
+    );
     assert!(live_inst.kline_live_seal.is_some());
     assert!(engine
         .rule_engine

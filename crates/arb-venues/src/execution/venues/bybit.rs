@@ -15,9 +15,10 @@ use sha2::Sha256;
 use crate::config::ExchangeEndpointConfig;
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
-    accumulate_signed_balance, parse_json_decimal, quantize_base_order_with_catalog,
-    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult,
-    VenuePlaceError,
+    accumulate_signed_balance, infer_default_fee_asset, is_within_order_archive_lag_window,
+    parse_json_decimal, quantize_base_order_with_catalog, resolve_fee_asset_or_default,
+    send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueCashAndEquityTuple, VenueOrderFill,
+    VenueOrderResult, VenuePlaceError,
 };
 use crate::execution::ws_trade::{WsPlaceOutcome, WsTradeGateway};
 use crate::types::{
@@ -72,7 +73,21 @@ pub async fn place_bybit_order(
                 order_id,
                 filled_qty,
                 avg_price,
-            } => return Ok(VenueOrderFill::new(order_id, filled_qty, avg_price)),
+                reported_fee,
+                reported_fee_asset,
+                trade_ids,
+                venue_updated_at_ms,
+            } => {
+                return Ok(VenueOrderFill {
+                    exchange_order_id: order_id,
+                    filled_qty,
+                    avg_fill_price: avg_price,
+                    reported_fee,
+                    reported_fee_asset,
+                    trade_ids,
+                    venue_updated_at_ms,
+                });
+            }
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 if req.order_type == OrderType::PostOnly {
                     return Ok(VenueOrderFill::new(
@@ -245,11 +260,65 @@ async fn await_bybit_taker_settlement(
     )))
 }
 
+/// 从 Bybit V5 订单条目中解析真实手续费与扣费币种：
+/// 1. 优先解析 UTA `cumFeeDetail` 币种明细对象（如 `{"BTC": "0.001"}` 或 `{"USDT": "0.95"}`）；
+/// 2. 其次解析 `cumExecFee` 与显式 `feeCurrency`；
+/// 3. 若订单未携带显式 `feeCurrency`（`explicit_fee_asset == false`），返回 `(Some(fee), None, false)` 以便上层先回查 `/v5/execution/list` 逐笔 `execFee + feeCurrency`，再回退交易所真实默认扣费币种，**绝对禁止硬编码标记为 `"USDT"`**！
+fn extract_bybit_order_item_fee(
+    item: &Value,
+    filled_qty: Decimal,
+) -> (Option<Decimal>, Option<String>, bool) {
+    if let Some(detail_obj) = item.get("cumFeeDetail").and_then(Value::as_object) {
+        let mut parsed_entries: Vec<(String, Decimal)> = Vec::new();
+        for (ccy, val) in detail_obj {
+            let clean_ccy = ccy.trim().to_ascii_uppercase();
+            if clean_ccy.is_empty() {
+                continue;
+            }
+            let amt = parse_json_decimal(Some(val)).abs();
+            if amt > Decimal::ZERO || (filled_qty > Decimal::ZERO && detail_obj.len() == 1) {
+                parsed_entries.push((clean_ccy, amt));
+            }
+        }
+        if parsed_entries.len() == 1 {
+            let (ccy, amt) = parsed_entries.remove(0);
+            return (Some(amt), Some(ccy), true);
+        }
+        if parsed_entries.len() > 1 {
+            return (None, None, true);
+        }
+    }
+
+    let fee_val = item.get("cumExecFee");
+    let raw_fee = fee_val
+        .map(|v| parse_json_decimal(Some(v)).abs())
+        .filter(|f| {
+            *f > Decimal::ZERO
+                || (filled_qty > Decimal::ZERO
+                    && fee_val.is_some_and(|v| !v.is_null() && v.as_str() != Some("")))
+        });
+    let explicit_ccy = item
+        .get("feeCurrency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let has_explicit = explicit_ccy.is_some();
+    (raw_fee, explicit_ccy, has_explicit)
+}
+
+fn finalize_bybit_default_fee_asset(req: &OrderRequest, prog: &mut MakerOrderProgress) {
+    if prog.reported_fee.is_some() && prog.reported_fee_asset.is_none() {
+        prog.reported_fee_asset =
+            infer_default_fee_asset(ExchangeId::Bybit, req.instrument, req.side, &req.symbol);
+    }
+}
+
 fn parse_bybit_list_progress(
     req: &OrderRequest,
     resp: &Value,
     fallback_id: &str,
-) -> Result<Option<MakerOrderProgress>> {
+) -> Result<Option<(MakerOrderProgress, bool)>> {
     if resp["retCode"].as_i64() != Some(0) {
         anyhow::bail!("Bybit V5 order query failed: {}", resp);
     }
@@ -266,36 +335,39 @@ fn parse_bybit_list_progress(
         .as_str()
         .and_then(|s| Decimal::from_str(s).ok())
         .unwrap_or(Decimal::ZERO);
+    let st = item["orderStatus"].as_str().unwrap_or_default();
+    let is_terminal = matches!(
+        st,
+        "Filled" | "Cancelled" | "PartiallyFilledCanceled" | "Rejected" | "Deactivated"
+    );
     let avg_px = item["avgPrice"]
         .as_str()
         .and_then(|s| Decimal::from_str(s).ok())
         .filter(|p| *p > Decimal::ZERO)
         .or_else(|| {
-            if filled > Decimal::ZERO {
+            if is_terminal && filled > Decimal::ZERO && req.order_type == OrderType::PostOnly {
                 req.limit_price
             } else {
                 None
             }
         })
         .unwrap_or(Decimal::ZERO);
-    let st = item["orderStatus"].as_str().unwrap_or_default();
-    let is_terminal = matches!(
-        st,
-        "Filled" | "Cancelled" | "PartiallyFilledCanceled" | "Rejected" | "Deactivated"
-    );
-    Ok(Some(MakerOrderProgress {
-        exchange_order_id: ord_id,
-        filled_qty: filled,
-        avg_fill_price: avg_px,
-        is_terminal,
-        reported_fee: item
-            .get("cumExecFee")
-            .map(|v| parse_json_decimal(Some(v)).abs())
-            .filter(|f| *f > Decimal::ZERO),
-        reported_fee_asset: item
-            .get("cumExecFee")
-            .map(|_| "USDT".to_string()),
-    }))
+    let (reported_fee, reported_fee_asset, has_explicit_fee_asset) =
+        extract_bybit_order_item_fee(item, filled);
+    let venue_updated_at_ms = crate::execution::venues::extract_venue_order_updated_at_ms(item);
+    Ok(Some((
+        MakerOrderProgress {
+            exchange_order_id: ord_id,
+            filled_qty: filled,
+            avg_fill_price: avg_px,
+            is_terminal,
+            reported_fee,
+            reported_fee_asset,
+            trade_ids: Vec::new(),
+            venue_updated_at_ms,
+        },
+        has_explicit_fee_asset,
+    )))
 }
 
 /// 按 `orderId` 查询或撤销 Bybit V5 订单（WS 撤单返回 `None` 或 `Err` 时强制回退 REST 撤单；`realtime` 归档为空时自动回退查询 `/v5/order/history`）。
@@ -364,7 +436,47 @@ pub async fn bybit_order_lifecycle(
             .await?
             .json()
             .await?;
-        if let Some(prog) = parse_bybit_list_progress(req, &resp, order_id)? {
+        if let Some((mut prog, has_explicit_fee_asset)) =
+            parse_bybit_list_progress(req, &resp, order_id)?
+        {
+            if prog.filled_qty > Decimal::ZERO
+                && (prog.trade_ids.is_empty()
+                    || !has_explicit_fee_asset
+                    || prog.avg_fill_price <= Decimal::ZERO)
+            {
+                if let Ok(Some(exec_prog)) = query_bybit_execution_list_progress(
+                    client,
+                    (&base_url, api_key, secret, offset_ms),
+                    req,
+                    (category, &symbol),
+                    (Some(prog.exchange_order_id.as_str()), None),
+                )
+                .await
+                {
+                    if prog.avg_fill_price <= Decimal::ZERO
+                        && exec_prog.avg_fill_price > Decimal::ZERO
+                    {
+                        prog.avg_fill_price = exec_prog.avg_fill_price;
+                    }
+                    if !has_explicit_fee_asset
+                        && exec_prog.reported_fee.is_some()
+                        && exec_prog.reported_fee_asset.is_some()
+                    {
+                        prog.reported_fee = exec_prog.reported_fee;
+                        prog.reported_fee_asset = exec_prog.reported_fee_asset;
+                    }
+                    if prog.venue_updated_at_ms.is_none() {
+                        prog.venue_updated_at_ms = exec_prog.venue_updated_at_ms;
+                    }
+                    for tid in exec_prog.trade_ids {
+                        if !prog.trade_ids.contains(&tid) {
+                            prog.trade_ids.push(tid);
+                        }
+                    }
+                }
+            }
+            finalize_bybit_default_fee_asset(req, &mut prog);
+            crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
             return Ok(prog);
         }
     }
@@ -374,19 +486,7 @@ pub async fn bybit_order_lifecycle(
     )
 }
 
-const BYBIT_ARCHIVE_LAG_GUARD_MS: i64 = 5_000;
-
-/// 凭幂等 `orderLinkId` 依次检索 Bybit `/v5/order/realtime`、`/v5/order/history` 与 `/v5/execution/list`；发单后 `< 5s` 归档延迟窗口内全空时保持 `is_terminal = false` 防误判。
-pub async fn reconcile_bybit_by_client_id(
-    client: &Client,
-    vault: &CredentialVault,
-    cfg: &ExchangeEndpointConfig,
-    req: &OrderRequest,
-) -> Result<MakerOrderProgress> {
-    reconcile_bybit_by_client_id_at(client, vault, cfg, req, 0).await
-}
-
-/// 带发单墙钟时间戳 `sent_at_ms` 的 Bybit `orderLinkId` 深度对账（含 `/v5/execution/list` 逐笔成交兜底与 `5s` 归档延迟护栏）。
+/// 带发单墙钟时间戳 `sent_at_ms` 的 Bybit `orderLinkId` 深度对账（含 `/v5/execution/list` 逐笔 `execFee + feeCurrency` 核实与 `10s` 归档延迟护栏）。
 pub async fn reconcile_bybit_by_client_id_at(
     client: &Client,
     vault: &CredentialVault,
@@ -425,24 +525,69 @@ pub async fn reconcile_bybit_by_client_id_at(
             .await?
             .json()
             .await?;
-        if let Some(prog) = parse_bybit_list_progress(req, &resp, &req.client_order_id)? {
+        if let Some((mut prog, has_explicit_fee_asset)) =
+            parse_bybit_list_progress(req, &resp, &req.client_order_id)?
+        {
+            if prog.filled_qty > Decimal::ZERO
+                && (prog.trade_ids.is_empty()
+                    || !has_explicit_fee_asset
+                    || prog.avg_fill_price <= Decimal::ZERO)
+            {
+                if let Ok(Some(exec_prog)) = query_bybit_execution_list_progress(
+                    client,
+                    (&base_url, api_key, secret, offset_ms),
+                    req,
+                    (category, &symbol),
+                    (
+                        Some(prog.exchange_order_id.as_str()),
+                        Some(req.client_order_id.as_str()),
+                    ),
+                )
+                .await
+                {
+                    if prog.avg_fill_price <= Decimal::ZERO
+                        && exec_prog.avg_fill_price > Decimal::ZERO
+                    {
+                        prog.avg_fill_price = exec_prog.avg_fill_price;
+                    }
+                    if !has_explicit_fee_asset
+                        && exec_prog.reported_fee.is_some()
+                        && exec_prog.reported_fee_asset.is_some()
+                    {
+                        prog.reported_fee = exec_prog.reported_fee;
+                        prog.reported_fee_asset = exec_prog.reported_fee_asset;
+                    }
+                    if prog.venue_updated_at_ms.is_none() {
+                        prog.venue_updated_at_ms = exec_prog.venue_updated_at_ms;
+                    }
+                    for tid in exec_prog.trade_ids {
+                        if !prog.trade_ids.contains(&tid) {
+                            prog.trade_ids.push(tid);
+                        }
+                    }
+                }
+            }
+            finalize_bybit_default_fee_asset(req, &mut prog);
+            crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
             return Ok(prog);
         }
     }
 
-    if let Some(exec_prog) = query_bybit_execution_list_by_link_id(
+    if let Some(mut exec_prog) = query_bybit_execution_list_progress(
         client,
         (&base_url, api_key, secret, offset_ms),
-        (category, &symbol, &req.client_order_id),
+        req,
+        (category, &symbol),
+        (None, Some(req.client_order_id.as_str())),
     )
     .await?
     {
+        crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut exec_prog);
         return Ok(exec_prog);
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let within_archive_lag =
-        sent_at_ms > 0 && now_ms.saturating_sub(sent_at_ms) < BYBIT_ARCHIVE_LAG_GUARD_MS;
+    let within_archive_lag = is_within_order_archive_lag_window(sent_at_ms, now_ms);
     Ok(MakerOrderProgress {
         exchange_order_id: req.client_order_id.clone(),
         filled_qty: Decimal::ZERO,
@@ -450,17 +595,27 @@ pub async fn reconcile_bybit_by_client_id_at(
         is_terminal: !within_archive_lag,
         reported_fee: None,
         reported_fee_asset: None,
+        trade_ids: Vec::new(),
+        venue_updated_at_ms: None,
     })
 }
 
-async fn query_bybit_execution_list_by_link_id(
+async fn query_bybit_execution_list_progress(
     client: &Client,
     auth: (&str, &str, &str, i64),
-    target: (&str, &str, &str),
+    req: &OrderRequest,
+    market: (&str, &str),
+    filter: (Option<&str>, Option<&str>),
 ) -> Result<Option<MakerOrderProgress>> {
     let (base_url, api_key, secret, offset_ms) = auth;
-    let (category, symbol, client_order_id) = target;
-    let exec_query = format!("category={}&symbol={}&limit=50", category, symbol);
+    let (category, symbol) = market;
+    let (order_id_filter, link_id_filter) = filter;
+    let exec_query = match order_id_filter.filter(|s| !s.is_empty()) {
+        Some(oid) if link_id_filter.is_none() => {
+            format!("category={}&symbol={}&orderId={}&limit=50", category, symbol, oid)
+        }
+        _ => format!("category={}&symbol={}&limit=50", category, symbol),
+    };
     let ts_e = Utc::now().timestamp_millis() + offset_ms;
     let sig_e = sign_bybit_v5_request(secret, ts_e, api_key, BYBIT_RECV_WINDOW_MS, &exec_query);
     let Ok(resp) = client
@@ -485,10 +640,27 @@ async fn query_bybit_execution_list_by_link_id(
     };
     let mut total_qty = Decimal::ZERO;
     let mut total_notional = Decimal::ZERO;
+    let mut total_fee = Decimal::ZERO;
+    let mut common_fee_asset: Option<String> = None;
+    let mut mixed_fee_asset = false;
+    let mut saw_fee_field = false;
     let mut matched_order_id = None;
     let mut min_leaves: Option<Decimal> = None;
+    let mut max_exec_ts: Option<i64> = None;
+    let mut trade_ids = Vec::with_capacity(list.len());
     for row in list {
-        if row["orderLinkId"].as_str() != Some(client_order_id) {
+        if let Some(exec_type) = row.get("execType").and_then(Value::as_str) {
+            if !exec_type.is_empty() && !exec_type.eq_ignore_ascii_case("Trade") {
+                continue;
+            }
+        }
+        let oid_matches = order_id_filter
+            .filter(|s| !s.is_empty())
+            .is_some_and(|oid| row.get("orderId").and_then(Value::as_str) == Some(oid));
+        let link_matches = link_id_filter
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| row.get("orderLinkId").and_then(Value::as_str) == Some(cid));
+        if !oid_matches && !link_matches {
             continue;
         }
         let eq = parse_json_decimal(row.get("execQty"));
@@ -496,6 +668,24 @@ async fn query_bybit_execution_list_by_link_id(
         if eq > Decimal::ZERO {
             total_qty += eq;
             total_notional += eq * ep;
+            if let Some(ets) = crate::execution::venues::extract_venue_order_updated_at_ms(row) {
+                max_exec_ts = Some(max_exec_ts.map_or(ets, |prev| prev.max(ets)));
+            }
+            if let Some(tid) = row
+                .get("execId")
+                .or_else(|| row.get("tradeId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+            {
+                if !trade_ids.contains(&tid) {
+                    trade_ids.push(tid);
+                }
+            }
             if matched_order_id.is_none() {
                 matched_order_id = row
                     .get("orderId")
@@ -507,6 +697,28 @@ async fn query_bybit_execution_list_by_link_id(
                 let lv = parse_json_decimal(row.get("leavesQty"));
                 min_leaves = Some(min_leaves.map_or(lv, |cur| cur.min(lv)));
             }
+            if let Some(ef_val) = row.get("execFee").filter(|v| !v.is_null() && v.as_str() != Some("")) {
+                saw_fee_field = true;
+                let ef = parse_json_decimal(Some(ef_val)).abs();
+                total_fee += ef;
+                if let Some(ccy) = resolve_fee_asset_or_default(
+                    row.get("feeCurrency").and_then(Value::as_str),
+                    ExchangeId::Bybit,
+                    req.instrument,
+                    req.side,
+                    &req.symbol,
+                ) {
+                    if let Some(ref existing) = common_fee_asset {
+                        if existing != &ccy {
+                            mixed_fee_asset = true;
+                        }
+                    } else {
+                        common_fee_asset = Some(ccy);
+                    }
+                } else if ef > Decimal::ZERO {
+                    mixed_fee_asset = true;
+                }
+            }
         }
     }
     if total_qty <= Decimal::ZERO {
@@ -517,31 +729,52 @@ async fn query_bybit_execution_list_by_link_id(
     } else {
         Decimal::ZERO
     };
+    let (reported_fee, reported_fee_asset) = match common_fee_asset {
+        Some(ccy) if saw_fee_field && !mixed_fee_asset => (Some(total_fee), Some(ccy)),
+        _ => (None, None),
+    };
+    let fallback_ord_id = link_id_filter
+        .or(order_id_filter)
+        .unwrap_or(&req.client_order_id)
+        .to_string();
     Ok(Some(MakerOrderProgress {
-        exchange_order_id: matched_order_id.unwrap_or_else(|| client_order_id.to_string()),
+        exchange_order_id: matched_order_id.unwrap_or(fallback_ord_id),
         filled_qty: total_qty.normalize(),
         avg_fill_price: avg_px,
         is_terminal: min_leaves.is_some_and(|lv| lv <= Decimal::ZERO),
-        reported_fee: None,
-        reported_fee_asset: None,
+        reported_fee,
+        reported_fee_asset,
+        trade_ids,
+        venue_updated_at_ms: max_exec_ts,
     }))
 }
 
 /// 解析 Bybit V5 `/v5/account/wallet-balance` 返回的统一交易账户币种余额（忠实保留负权益 `equity < 0` 与 `totalEquity < 0`）。
 pub fn parse_bybit_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
+    let (equity_map, _, _, _) = parse_bybit_cash_and_equity_breakdown(resp)?;
+    Ok(equity_map)
+}
+
+/// 物理分离解析 Bybit V5 `/v5/account/wallet-balance` 的币种总权益（含浮盈 `equity`）、纯已实现钱包现金余额（`walletBalance`，剔除 `unrealisedPnl`）、美元计价已实现现金总和与总权益。
+pub fn parse_bybit_cash_and_equity_breakdown(resp: &Value) -> Result<VenueCashAndEquityTuple> {
     if resp.get("retCode").and_then(Value::as_i64) != Some(0) {
         anyhow::bail!("Bybit balance query rejected: {}", resp);
     }
-    let mut out = HashMap::new();
+    let mut equity_out = HashMap::new();
+    let mut cash_out = HashMap::new();
+    let mut cash_usd = Decimal::ZERO;
+    let mut equity_usd = Decimal::ZERO;
     let Some(list) = resp
         .get("result")
         .and_then(|r| r.get("list"))
         .and_then(Value::as_array)
     else {
-        return Ok(out);
+        return Ok((equity_out, cash_out, cash_usd, equity_usd));
     };
     for row in list {
         let mut has_coin_entry = false;
+        let mut row_cash_usd = Decimal::ZERO;
+        let mut row_eq_usd = Decimal::ZERO;
         if let Some(coins) = row.get("coin").and_then(Value::as_array) {
             for item in coins {
                 let Some(coin) = item.get("coin").and_then(Value::as_str) else {
@@ -550,21 +783,95 @@ pub fn parse_bybit_balances(resp: &Value) -> Result<HashMap<String, Decimal>> {
                 let has_explicit_eq = item
                     .get("equity")
                     .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-                let total = if has_explicit_eq {
+                let has_explicit_wb = item
+                    .get("walletBalance")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                let upnl = parse_json_decimal(item.get("unrealisedPnl"));
+                let eq_val = if has_explicit_eq {
                     parse_json_decimal(item.get("equity"))
                 } else {
                     parse_json_decimal(item.get("walletBalance"))
                 };
-                if !total.is_zero() {
+                let wb_val = if has_explicit_wb {
+                    parse_json_decimal(item.get("walletBalance"))
+                } else {
+                    eq_val - upnl
+                };
+                if !eq_val.is_zero() {
                     has_coin_entry = true;
-                    accumulate_signed_balance(&mut out, coin, total);
+                    accumulate_signed_balance(&mut equity_out, coin, eq_val);
+                }
+                if !wb_val.is_zero() {
+                    accumulate_signed_balance(&mut cash_out, coin, wb_val);
+                }
+                if matches!(
+                    coin.trim().to_ascii_uppercase().as_str(),
+                    "USDT" | "USDC" | "USD"
+                ) {
+                    row_cash_usd += wb_val;
+                    row_eq_usd += eq_val;
                 }
             }
         }
         let total_eq = parse_json_decimal(row.get("totalEquity"));
+        let total_wb = parse_json_decimal(row.get("totalWalletBalance"));
         if !has_coin_entry && total_eq < Decimal::ZERO {
-            accumulate_signed_balance(&mut out, "USDT", total_eq);
+            accumulate_signed_balance(&mut equity_out, "USDT", total_eq);
+            let eff_wb = if !total_wb.is_zero() { total_wb } else { total_eq };
+            accumulate_signed_balance(&mut cash_out, "USDT", eff_wb);
+            cash_usd += eff_wb;
+            equity_usd += total_eq;
+        } else {
+            cash_usd += if !row_cash_usd.is_zero() || total_wb.is_zero() {
+                row_cash_usd
+            } else {
+                total_wb
+            };
+            equity_usd += if !row_eq_usd.is_zero() || total_eq.is_zero() {
+                row_eq_usd
+            } else {
+                total_eq
+            };
         }
     }
-    Ok(out)
+    Ok((equity_out, cash_out, cash_usd, equity_usd))
+}
+
+/// 解析 Bybit V5 `/v5/account/wallet-balance` 统一账户持仓初始保证金占用（USD，兼容 Portfolio Margin）：
+/// 优先汇总 `coin[USDT|USDC|USD].totalPositionIM`；若为 `0` 且顶层 `totalInitialMargin > 0`，回退 `(totalInitialMargin - totalOrderIM).max(0)`。
+pub fn parse_bybit_perp_initial_margin_usd(resp: &Value) -> Option<Decimal> {
+    if resp.get("retCode").and_then(Value::as_i64) != Some(0) {
+        return None;
+    }
+    let list = resp
+        .get("result")
+        .and_then(|r| r.get("list"))
+        .and_then(Value::as_array)?;
+    let mut total_pos_im = Decimal::ZERO;
+    for row in list {
+        let mut coin_pos_im = Decimal::ZERO;
+        if let Some(coins) = row.get("coin").and_then(Value::as_array) {
+            for item in coins {
+                let Some(coin) = item.get("coin").and_then(Value::as_str) else {
+                    continue;
+                };
+                if matches!(
+                    coin.trim().to_ascii_uppercase().as_str(),
+                    "USDT" | "USDC" | "USD"
+                ) {
+                    coin_pos_im += parse_json_decimal(item.get("totalPositionIM")).max(Decimal::ZERO);
+                }
+            }
+        }
+        if coin_pos_im > Decimal::ZERO {
+            total_pos_im += coin_pos_im;
+        } else {
+            let total_im = parse_json_decimal(row.get("totalInitialMargin"));
+            if total_im > Decimal::ZERO {
+                let order_im = parse_json_decimal(row.get("totalOrderIM")).max(Decimal::ZERO);
+                total_pos_im += (total_im - order_im).max(Decimal::ZERO);
+            }
+        }
+    }
+    Some(total_pos_im.round_dp(4))
 }

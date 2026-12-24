@@ -282,6 +282,7 @@ impl ClusterNonceTracker {
 }
 
 /// 校验入站集群 v2 签名头（强制要求非空集群主密钥、核对角色域、拒绝旧明文密钥头、校验 `±30s` 时间窗、强制校验请求体 SHA-256 与 65s Nonce 重放）。
+#[allow(clippy::too_many_arguments)]
 pub fn verify_cluster_request_v2(
     cluster_secret: &str,
     expected_role: ClusterPrincipalRole,

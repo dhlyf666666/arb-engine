@@ -17,9 +17,9 @@ use crate::catalog::InstrumentCatalog;
 use crate::config::ExchangeEndpointConfig;
 use crate::execution::venues::vault::CredentialVault;
 use crate::execution::venues::{
-    accumulate_positive_balance, parse_json_decimal, quantize_down_to_step,
-    quantize_price_to_tick, send_order_http, TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill,
-    VenueOrderResult, VenuePlaceError,
+    accumulate_positive_balance, is_within_order_archive_lag_window, parse_json_decimal,
+    quantize_down_to_step, quantize_price_to_tick, send_order_http,
+    TAKER_SETTLEMENT_POLL_DELAYS_MS, VenueOrderFill, VenueOrderResult, VenuePlaceError,
 };
 use crate::execution::ws_trade::{WsPlaceOutcome, WsTradeGateway};
 use crate::types::{
@@ -204,13 +204,28 @@ pub async fn place_binance_order(
     let cat_snap = ws_trade.catalog_snapshot();
     let req = quantize_order_request(cat_snap.as_ref(), client, cfg, raw_req).await?;
     if !vault.has_active_scoped_account(ExchangeId::Binance) {
+        let ws_sent_ms = Utc::now().timestamp_millis();
         match ws_trade.try_place_order_classified(&req).await {
             WsPlaceOutcome::Unavailable => {}
             WsPlaceOutcome::ConfirmedFill {
                 order_id,
                 filled_qty,
                 avg_price,
-            } => return Ok(VenueOrderFill::new(order_id, filled_qty, avg_price)),
+                reported_fee,
+                reported_fee_asset,
+                trade_ids,
+                venue_updated_at_ms,
+            } => {
+                return Ok(VenueOrderFill {
+                    exchange_order_id: order_id,
+                    filled_qty,
+                    avg_fill_price: avg_price,
+                    reported_fee,
+                    reported_fee_asset,
+                    trade_ids,
+                    venue_updated_at_ms,
+                });
+            }
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 if req.order_type == OrderType::PostOnly {
                     return Ok(VenueOrderFill::new(
@@ -226,7 +241,9 @@ pub async fn place_binance_order(
                 return Err(VenuePlaceError::rejected(err));
             }
             WsPlaceOutcome::Ambiguous(ws_err) => {
-                if let Ok(prog) = reconcile_binance_by_client_id(client, vault, cfg, &req).await {
+                if let Ok(prog) =
+                    reconcile_binance_by_client_id_at(client, vault, cfg, &req, ws_sent_ms).await
+                {
                     if prog.filled_qty > Decimal::ZERO
                         || (req.order_type == OrderType::PostOnly && !prog.is_terminal)
                     {
@@ -266,13 +283,39 @@ pub async fn place_binance_order(
     if req.order_type != OrderType::PostOnly && !is_sync_settled {
         return await_binance_taker_settlement(client, vault, cfg, ws_trade, (&req, &ord_id)).await;
     }
-    let (reported_fee, reported_fee_asset) = extract_binance_fills_reported_fee(&resp);
+    let (mut reported_fee, mut reported_fee_asset, mut trade_ids) =
+        extract_binance_fills_reported_fee_and_trades(&resp);
+    let venue_updated_at_ms = crate::execution::venues::extract_venue_order_updated_at_ms(&resp);
+    if exec_qty > Decimal::ZERO && trade_ids.is_empty() {
+        let offset_ms = vault.active_clock_offset_ms(ExchangeId::Binance);
+        if let Some((_, fee_opt, asset_opt, tids)) = fetch_binance_order_trades_summary(
+            client,
+            &base_url,
+            req.instrument,
+            &symbol,
+            &ord_id,
+            offset_ms,
+            (api_key, secret),
+        )
+        .await
+        {
+            if reported_fee.is_none() {
+                reported_fee = fee_opt;
+            }
+            if reported_fee_asset.is_none() {
+                reported_fee_asset = asset_opt;
+            }
+            trade_ids = tids;
+        }
+    }
     Ok(VenueOrderFill {
         exchange_order_id: ord_id,
         filled_qty: exec_qty,
         avg_fill_price: avg_px,
         reported_fee,
         reported_fee_asset,
+        trade_ids,
+        venue_updated_at_ms,
     })
 }
 
@@ -405,15 +448,34 @@ pub(crate) fn extract_binance_authoritative_fill_price(
     Decimal::ZERO
 }
 
-/// 从 Binance 现货/合约同步成交 `fills` 数组中聚合单一扣费币种手续费；
-/// 若各笔成交扣费币种不一致则严格 Fail-Closed 返回 `(None, None)`，避免跨币种错误相加。
-fn extract_binance_fills_reported_fee(resp: &Value) -> (Option<Decimal>, Option<String>) {
+/// 从 Binance REST/WS 现货与合约同步成交 `fills` 数组中提取逐笔 `tradeId` 列表并聚合单一扣费币种权威手续费；
+/// 若为 Maker 0 手续费且返回合法 `commissionAsset` 则保留 `Some(0)`，若各笔成交扣费币种不一致则手续费返回 `(None, None)`（Fail-Closed 防跨币种混加）。
+pub(crate) fn extract_binance_fills_reported_fee_and_trades(
+    resp: &Value,
+) -> (Option<Decimal>, Option<String>, Vec<String>) {
     let Some(fills) = resp.get("fills").and_then(Value::as_array) else {
-        return (None, None);
+        return (None, None, Vec::new());
     };
     let mut total_fee = Decimal::ZERO;
     let mut common_asset: Option<String> = None;
+    let mut fee_mixed_or_missing_asset = false;
+    let mut saw_any_fill = false;
+    let mut trade_ids = Vec::with_capacity(fills.len());
     for fill in fills {
+        if let Some(tid) = fill
+            .get("tradeId")
+            .or_else(|| fill.get("id"))
+            .and_then(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+            })
+            .filter(|s| !s.is_empty())
+        {
+            trade_ids.push(tid);
+        }
+        saw_any_fill = true;
         let fee = parse_json_decimal(fill.get("commission")).abs();
         let asset = fill
             .get("commissionAsset")
@@ -424,20 +486,24 @@ fn extract_binance_fills_reported_fee(resp: &Value) -> (Option<Decimal>, Option<
             continue;
         }
         let Some(asset_code) = asset else {
-            return (None, None);
+            fee_mixed_or_missing_asset = true;
+            continue;
         };
         if let Some(ref existing) = common_asset {
             if existing != &asset_code {
-                return (None, None);
+                fee_mixed_or_missing_asset = true;
             }
         } else {
             common_asset = Some(asset_code);
         }
         total_fee += fee;
     }
+    if fee_mixed_or_missing_asset {
+        return (None, None, trade_ids);
+    }
     match common_asset {
-        Some(asset) if total_fee > Decimal::ZERO => (Some(total_fee), Some(asset)),
-        _ => (None, None),
+        Some(asset) if saw_any_fill => (Some(total_fee), Some(asset), trade_ids),
+        _ => (None, None, trade_ids),
     }
 }
 
@@ -487,6 +553,7 @@ fn parse_binance_order_progress(
     resp: &Value,
     fallback_id: &str,
     allow_not_found_zero: bool,
+    within_archive_lag: bool,
 ) -> Result<MakerOrderProgress> {
     if let Some(code) = resp.get("code").and_then(Value::as_i64) {
         if allow_not_found_zero && code == -2013 {
@@ -494,9 +561,11 @@ fn parse_binance_order_progress(
                 exchange_order_id: fallback_id.to_string(),
                 filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
-                is_terminal: true,
+                is_terminal: !within_archive_lag,
                 reported_fee: None,
                 reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: None,
             });
         }
         anyhow::bail!("Binance query error [{}]: {}", code, resp);
@@ -506,28 +575,33 @@ fn parse_binance_order_progress(
         .map(|id| id.to_string())
         .unwrap_or_else(|| fallback_id.to_string());
     let filled = parse_json_decimal(resp.get("executedQty"));
+    let status = resp["status"].as_str().unwrap_or_default();
+    let is_terminal = is_binance_terminal_order_status(status);
     let auth_avg_px = extract_binance_authoritative_fill_price(resp, filled);
     let avg_px = if auth_avg_px > Decimal::ZERO {
         auth_avg_px
-    } else if req.order_type == OrderType::PostOnly {
+    } else if is_terminal && filled > Decimal::ZERO && req.order_type == OrderType::PostOnly {
         req.limit_price.unwrap_or(Decimal::ZERO)
     } else {
         Decimal::ZERO
     };
-    let status = resp["status"].as_str().unwrap_or_default();
-    let is_terminal = is_binance_terminal_order_status(status);
+    let (reported_fee, reported_fee_asset, trade_ids) =
+        extract_binance_fills_reported_fee_and_trades(resp);
+    let venue_updated_at_ms = crate::execution::venues::extract_venue_order_updated_at_ms(resp);
     Ok(MakerOrderProgress {
         exchange_order_id: ord_id,
         filled_qty: filled,
         avg_fill_price: avg_px,
         is_terminal,
-        reported_fee: None,
-        reported_fee_asset: None,
+        reported_fee,
+        reported_fee_asset,
+        trade_ids,
+        venue_updated_at_ms,
     })
 }
 
-/// 当订单查询尚未回填 `avgPrice`/`cumQuote` 但 `executedQty > 0` 时，按 `orderId` 拉取 `userTrades`/`myTrades` 计算精确逐笔成交 VWAP。
-async fn fetch_binance_order_trades_vwap(
+/// 当订单查询尚未回填 `avgPrice`/`cumQuote` 或缺少扣费币种明细时，按 `orderId` 拉取 `userTrades`/`myTrades` 计算精确逐笔成交 VWAP、权威手续费与成交单号列表。
+async fn fetch_binance_order_trades_summary(
     client: &Client,
     base_url: &str,
     instrument: InstrumentType,
@@ -535,7 +609,7 @@ async fn fetch_binance_order_trades_vwap(
     order_id: &str,
     offset_ms: i64,
     creds: (&str, &str),
-) -> Option<Decimal> {
+) -> Option<(Decimal, Option<Decimal>, Option<String>, Vec<String>)> {
     if order_id.parse::<i64>().is_err() {
         return None;
     }
@@ -563,15 +637,62 @@ async fn fetch_binance_order_trades_vwap(
     let trades = resp.as_array()?;
     let mut total_notional = Decimal::ZERO;
     let mut total_qty = Decimal::ZERO;
+    let mut total_fee = Decimal::ZERO;
+    let mut common_asset: Option<String> = None;
+    let mut mixed_asset = false;
+    let mut trade_ids = Vec::with_capacity(trades.len());
     for trade in trades {
         let px = parse_json_decimal(trade.get("price"));
         let qty = parse_json_decimal(trade.get("qty"));
         if px > Decimal::ZERO && qty > Decimal::ZERO {
             total_notional += px * qty;
             total_qty += qty;
+            if let Some(tid) = trade
+                .get("id")
+                .or_else(|| trade.get("tradeId"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                })
+            {
+                if !trade_ids.contains(&tid) {
+                    trade_ids.push(tid);
+                }
+            }
+        }
+        let fee = parse_json_decimal(trade.get("commission")).abs();
+        let asset = trade
+            .get("commissionAsset")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        if let Some(a) = asset {
+            if let Some(ref ex) = common_asset {
+                if ex != &a {
+                    mixed_asset = true;
+                }
+            } else {
+                common_asset = Some(a);
+            }
+            total_fee += fee;
+        } else if fee > Decimal::ZERO {
+            mixed_asset = true;
         }
     }
-    (total_qty > Decimal::ZERO).then(|| total_notional / total_qty)
+    if total_qty <= Decimal::ZERO {
+        return None;
+    }
+    let (fee_opt, asset_opt) = match common_asset {
+        Some(a) if !mixed_asset => (Some(total_fee), Some(a)),
+        _ => (None, None),
+    };
+    Some(((total_notional / total_qty), fee_opt, asset_opt, trade_ids))
 }
 
 /// 按 `orderId` 查询或撤销 Binance 挂单并返回最新成交进度（撤单遇到 `-2011` 自动紧跟 `GET` 查回已成终态，绝不伪造 `is_terminal`）。
@@ -625,9 +746,15 @@ pub async fn binance_order_lifecycle(
             .await?;
         // 若 DELETE 已直接返回合法的终态订单详情（无错误码），直接返回真实状态；若返回 -2011（可能刚满额成交），紧跟 GET 查单
         if del_resp.get("code").is_none() {
-            if let Ok(mut prog) = parse_binance_order_progress(req, &del_resp, order_id, false) {
-                if prog.filled_qty > Decimal::ZERO && prog.avg_fill_price <= Decimal::ZERO {
-                    if let Some(vwap) = fetch_binance_order_trades_vwap(
+            if let Ok(mut prog) =
+                parse_binance_order_progress(req, &del_resp, order_id, false, false)
+            {
+                if prog.filled_qty > Decimal::ZERO
+                    && (prog.trade_ids.is_empty()
+                        || prog.avg_fill_price <= Decimal::ZERO
+                        || prog.reported_fee_asset.is_none())
+                {
+                    if let Some((vwap, fee_opt, asset_opt, tids)) = fetch_binance_order_trades_summary(
                         client,
                         &base_url,
                         req.instrument,
@@ -638,14 +765,24 @@ pub async fn binance_order_lifecycle(
                     )
                     .await
                     {
-                        prog.avg_fill_price = vwap;
+                        if prog.avg_fill_price <= Decimal::ZERO {
+                            prog.avg_fill_price = vwap;
+                        }
+                        if prog.reported_fee.is_none() {
+                            prog.reported_fee = fee_opt;
+                        }
+                        if prog.reported_fee_asset.is_none() {
+                            prog.reported_fee_asset = asset_opt;
+                        }
+                        for tid in tids {
+                            if !prog.trade_ids.contains(&tid) {
+                                prog.trade_ids.push(tid);
+                            }
+                        }
                     }
                 }
-                if prog.is_terminal
-                    && (req.order_type == OrderType::PostOnly
-                        || prog.filled_qty <= Decimal::ZERO
-                        || prog.avg_fill_price > Decimal::ZERO)
-                {
+                crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
+                if prog.is_terminal {
                     return Ok(prog);
                 }
             }
@@ -666,12 +803,13 @@ pub async fn binance_order_lifecycle(
         .await?
         .json()
         .await?;
-    let mut prog = parse_binance_order_progress(req, &resp, order_id, false)?;
-    if req.order_type != OrderType::PostOnly
-        && prog.filled_qty > Decimal::ZERO
-        && prog.avg_fill_price <= Decimal::ZERO
+    let mut prog = parse_binance_order_progress(req, &resp, order_id, false, false)?;
+    if prog.filled_qty > Decimal::ZERO
+        && (prog.trade_ids.is_empty()
+            || (req.order_type != OrderType::PostOnly && prog.avg_fill_price <= Decimal::ZERO)
+            || prog.reported_fee_asset.is_none())
     {
-        if let Some(vwap) = fetch_binance_order_trades_vwap(
+        if let Some((vwap, fee_opt, asset_opt, tids)) = fetch_binance_order_trades_summary(
             client,
             &base_url,
             req.instrument,
@@ -682,18 +820,33 @@ pub async fn binance_order_lifecycle(
         )
         .await
         {
-            prog.avg_fill_price = vwap;
+            if prog.avg_fill_price <= Decimal::ZERO {
+                prog.avg_fill_price = vwap;
+            }
+            if prog.reported_fee.is_none() {
+                prog.reported_fee = fee_opt;
+            }
+            if prog.reported_fee_asset.is_none() {
+                prog.reported_fee_asset = asset_opt;
+            }
+            for tid in tids {
+                if !prog.trade_ids.contains(&tid) {
+                    prog.trade_ids.push(tid);
+                }
+            }
         }
     }
+    crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
     Ok(prog)
 }
 
-/// 凭幂等 `origClientOrderId` 向 Binance 反查超时状态未知的订单真实成交数量（`-2013` 确认未落库）。
-pub async fn reconcile_binance_by_client_id(
+/// 凭幂等 `origClientOrderId` 向 Binance 反查超时状态未知订单；发单 `< 10s` 归档延迟保护窗内遇 `-2013` 严格保持 `is_terminal = false`（`Ambiguous`）。
+pub async fn reconcile_binance_by_client_id_at(
     client: &Client,
     vault: &CredentialVault,
     cfg: &ExchangeEndpointConfig,
     req: &OrderRequest,
+    sent_at_ms: i64,
 ) -> Result<MakerOrderProgress> {
     let creds = vault.get();
     let api_key = creds.binance_key.as_deref().context("missing BINANCE_API_KEY")?;
@@ -722,12 +875,15 @@ pub async fn reconcile_binance_by_client_id(
         .await?
         .json()
         .await?;
-    let mut prog = parse_binance_order_progress(req, &resp, &req.client_order_id, true)?;
-    if req.order_type != OrderType::PostOnly
-        && prog.filled_qty > Decimal::ZERO
-        && prog.avg_fill_price <= Decimal::ZERO
+    let within_lag = is_within_order_archive_lag_window(sent_at_ms, Utc::now().timestamp_millis());
+    let mut prog =
+        parse_binance_order_progress(req, &resp, &req.client_order_id, true, within_lag)?;
+    if prog.filled_qty > Decimal::ZERO
+        && (prog.trade_ids.is_empty()
+            || (req.order_type != OrderType::PostOnly && prog.avg_fill_price <= Decimal::ZERO)
+            || prog.reported_fee_asset.is_none())
     {
-        if let Some(vwap) = fetch_binance_order_trades_vwap(
+        if let Some((vwap, fee_opt, asset_opt, tids)) = fetch_binance_order_trades_summary(
             client,
             &base_url,
             req.instrument,
@@ -738,9 +894,23 @@ pub async fn reconcile_binance_by_client_id(
         )
         .await
         {
-            prog.avg_fill_price = vwap;
+            if prog.avg_fill_price <= Decimal::ZERO {
+                prog.avg_fill_price = vwap;
+            }
+            if prog.reported_fee.is_none() {
+                prog.reported_fee = fee_opt;
+            }
+            if prog.reported_fee_asset.is_none() {
+                prog.reported_fee_asset = asset_opt;
+            }
+            for tid in tids {
+                if !prog.trade_ids.contains(&tid) {
+                    prog.trade_ids.push(tid);
+                }
+            }
         }
     }
+    crate::execution::venues::enforce_non_zero_fill_price_terminal_guard(req, &mut prog);
     Ok(prog)
 }
 
@@ -771,4 +941,26 @@ pub fn parse_binance_futures_balances(resp: &Value, out: &mut HashMap<String, De
             parse_json_decimal(item.get("balance")) + parse_json_decimal(item.get("crossUnPnl"));
         accumulate_positive_balance(out, asset, total);
     }
+}
+
+/// 从 Binance `/fapi/v2/balance` 精确拆解不含未实现盈亏 `crossUnPnl` 的合约已实现钱包现金余额（`perp_wallet_balance_usd`）与含浮盈总权益（`perp_equity_usd`）。
+pub fn parse_binance_futures_cash_and_equity_usd(resp: &Value) -> Option<(Decimal, Decimal)> {
+    let items = resp.as_array()?;
+    let mut cash_usd = Decimal::ZERO;
+    let mut equity_usd = Decimal::ZERO;
+    for item in items {
+        let Some(asset) = item.get("asset").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            asset.trim().to_ascii_uppercase().as_str(),
+            "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD"
+        ) {
+            let bal = parse_json_decimal(item.get("balance"));
+            let upnl = parse_json_decimal(item.get("crossUnPnl"));
+            cash_usd += bal;
+            equity_usd += bal + upnl;
+        }
+    }
+    Some((cash_usd, equity_usd))
 }

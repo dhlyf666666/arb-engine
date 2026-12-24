@@ -330,6 +330,7 @@ mod tests {
         reports[0].leg_results[1].filled_qty = dec!(0.92);
         reports[0].rollback_results.push(LegExecutionResult {
             leg_index: 1,
+            client_order_id: "cid-trim-ltc-1".into(),
             exchange: ExchangeId::Binance,
             symbol: "LTC/USDT".into(),
             instrument: InstrumentType::Perp,

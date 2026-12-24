@@ -64,10 +64,16 @@ fn main() {
     collect_rs_files(&src_dir.join("quant"), &src_dir, &mut quant_tree);
     quant_tree.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut kline_lab_tree = Vec::new();
+    collect_rs_files(&src_dir.join("screening_lab"), &src_dir, &mut kline_lab_tree);
+    kline_lab_tree.retain(|(rel, _)| !rel.ends_with("/tests.rs"));
+    kline_lab_tree.sort_by(|a, b| a.0.cmp(&b.0));
+
     for (_, abs) in top_level
         .iter()
         .chain(arb_tree.iter())
         .chain(quant_tree.iter())
+        .chain(kline_lab_tree.iter())
     {
         println!("cargo:rerun-if-changed={}", abs.display());
     }
@@ -76,6 +82,7 @@ fn main() {
     write_slice(&mut generated, "CORE_SHARED_SOURCES", &top_level);
     write_slice(&mut generated, "ARB_STRATEGY_TREE_SOURCES", &arb_tree);
     write_slice(&mut generated, "QUANT_STRATEGY_TREE_SOURCES", &quant_tree);
+    write_slice(&mut generated, "KLINE_SCREENING_LAB_SOURCES", &kline_lab_tree);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("strategy_sources_gen.rs"), generated)

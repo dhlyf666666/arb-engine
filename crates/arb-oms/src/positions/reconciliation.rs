@@ -43,9 +43,13 @@ impl PositionManager {
                 pos.close_reason = Some(report.notes.clone());
                 updated = Some(pos.clone());
             }
+            if updated.is_some() {
+                Self::prune_closed_hedged_positions_locked(&mut guard);
+            }
         }
         if let Some(saved) = updated {
-            let _ = self.persist_position(&saved);
+            self.persist_position_logged(&saved, "apply_worker_funding_close");
+            self.clear_hedged_reduce_only_freezes_if_no_degraded(&saved);
         }
     }
 
@@ -82,7 +86,7 @@ impl PositionManager {
             }
         }
         for pos in &persisted {
-            let _ = self.persist_position(pos);
+            self.persist_position_logged(pos, "sync_funding_cashflows_from_ledger");
         }
         deltas
     }
@@ -225,12 +229,16 @@ impl PositionManager {
                     }
                 }
             }
+            Self::prune_closed_hedged_positions_locked(&mut guard);
         }
         if !new_alerts.is_empty() {
             self.enqueue_asymmetric_alerts(new_alerts);
         }
         for pos in &updated {
-            let _ = self.persist_position(pos);
+            self.persist_position_logged(pos, "reconcile_with_live_portfolio");
+            if pos.status == PositionStatus::Closed {
+                self.clear_hedged_reduce_only_freezes_if_no_degraded(pos);
+            }
         }
     }
 
@@ -248,9 +256,13 @@ impl PositionManager {
                     closed_batch.push(pos.clone());
                 }
             }
+            if !closed_batch.is_empty() {
+                Self::prune_closed_hedged_positions_locked(&mut guard);
+            }
         }
         for pos in &closed_batch {
-            let _ = self.persist_position(pos);
+            self.persist_position_logged(pos, "mark_all_open_positions_closed");
+            self.clear_hedged_reduce_only_freezes_if_no_degraded(pos);
         }
         closed_batch.len()
     }
@@ -306,9 +318,10 @@ impl PositionManager {
                     guard.insert(0, rebuilt);
                 }
             }
+            Self::prune_closed_hedged_positions_locked(&mut guard);
         }
 
-        let mut removed_dir_ids = Vec::new();
+        let mut removed_dirs: Vec<DirectionalLivePosition> = Vec::new();
         let mut sighted_updates = Vec::new();
         {
             const DIRECTIONAL_RECONCILE_SIGHTING_GRACE_MS: i64 = 60_000;
@@ -339,7 +352,7 @@ impl PositionManager {
                 {
                     return true;
                 }
-                removed_dir_ids.push(d.id);
+                removed_dirs.push(d.clone());
                 false
             });
         }
@@ -348,13 +361,21 @@ impl PositionManager {
             self.enqueue_asymmetric_alerts(new_alerts);
         }
         for pos in &persisted_hedged {
-            let _ = self.persist_position(pos);
+            self.persist_position_logged(pos, "reconcile_from_live_perp_positions");
+            if pos.status == PositionStatus::Closed {
+                self.clear_hedged_reduce_only_freezes_if_no_degraded(pos);
+            }
         }
         for pos in &sighted_updates {
-            let _ = self.persist_directional_position(pos);
+            self.persist_directional_logged(pos, "reconcile_directional_sighted");
         }
-        for id in removed_dir_ids {
-            let _ = self.delete_directional_position(id);
+        for evicted in removed_dirs {
+            self.delete_directional_logged(evicted.id, "reconcile_directional_evict");
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &evicted.scoped_accounts,
+                evicted.exchange,
+                &evicted.symbol,
+            );
         }
     }
 
@@ -546,6 +567,7 @@ impl PositionManager {
             decision_expected_price: None,
             is_rollback: true,
             reduce_only: alert.surviving_instrument == InstrumentType::Perp,
+            effective_leverage: Decimal::ONE,
         };
         let res = Self::execute_scoped_exit_leg(
             &executor,
@@ -560,6 +582,7 @@ impl PositionManager {
             && !res.is_ambiguous()
             && (res.filled_qty + EXIT_FILL_EPSILON >= target_qty);
         let mut persisted_opt = None;
+        let mut convert_candidate: Option<(HedgedPosition, Decimal, Decimal)> = None;
         {
             let mut guard = self.positions.write();
             if let Some(pos) = guard.iter_mut().find(|p| p.id == alert.position_id) {
@@ -571,18 +594,49 @@ impl PositionManager {
                         "ASYMMETRIC_SINGLE_LEG_UNWOUND: missing={}, unwound={} qty={}",
                         alert.missing_exchange, alert.surviving_exchange, res.filled_qty
                     ));
+                    persisted_opt = Some(pos.clone());
                 } else {
                     let rem = (pos.base_qty - res.filled_qty).max(Decimal::ZERO).normalize();
                     pos.base_qty = rem;
+                    if !res.is_ambiguous() && rem > EXIT_FILL_EPSILON {
+                        let (rem_long, rem_short) = if alert.unwind_side == Side::Sell {
+                            (rem, Decimal::ZERO)
+                        } else {
+                            (Decimal::ZERO, rem)
+                        };
+                        convert_candidate = Some((pos.clone(), rem_long, rem_short));
+                    } else {
+                        persisted_opt = Some(pos.clone());
+                    }
                 }
-                persisted_opt = Some(pos.clone());
+            }
+            if persisted_opt.is_some() {
+                Self::prune_closed_hedged_positions_locked(&mut guard);
             }
         }
-        if let Some(ref saved) = persisted_opt {
-            let _ = self.persist_position(saved);
+        if let Some((cand_pos, rem_long, rem_short)) = convert_candidate {
+            let _ = self.convert_hedged_residual_legs_to_degraded_directional(
+                cand_pos,
+                rem_long,
+                rem_short,
+                format!(
+                    "CONVERTED_TO_DEGRADED_DIRECTIONAL_ESCAPE: ADL surviving leg partial unwind transferred to escape channel (surviving={})",
+                    alert.surviving_exchange
+                ),
+            );
+        } else if let Some(ref saved) = persisted_opt {
+            self.persist_position_logged(saved, "unwind_asymmetric_surviving_leg");
+            if saved.status == PositionStatus::Closed {
+                self.clear_hedged_reduce_only_freezes_if_no_degraded(saved);
+            }
         }
         let fx = store
-            .try_venue_quote_to_usdt_rate_at(alert.surviving_exchange, &alert.symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                alert.surviving_exchange,
+                &alert.symbol,
+                InstrumentType::Perp,
+                now_ms,
+            )
             .filter(|r| *r > Decimal::ZERO);
         let notional = fx
             .map(|rate| (res.filled_qty.max(target_qty) * ref_px * rate).round_dp(2))
@@ -659,10 +713,10 @@ impl PositionManager {
             _ => Decimal::ZERO,
         };
         let long_fx = store
-            .try_venue_quote_to_usdt_rate_at(long_ex, sym, now_ms)
+            .try_venue_quote_to_usdt_rate_at(long_ex, sym, InstrumentType::Perp, now_ms)
             .filter(|r| *r > Decimal::ZERO)?;
         let short_fx = store
-            .try_venue_quote_to_usdt_rate_at(short_ex, sym, now_ms)
+            .try_venue_quote_to_usdt_rate_at(short_ex, sym, InstrumentType::Perp, now_ms)
             .filter(|r| *r > Decimal::ZERO)?;
         let long_px_usdt = long_px * long_fx;
         let short_px_usdt = short_px * short_fx;

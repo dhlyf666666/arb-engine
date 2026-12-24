@@ -176,6 +176,7 @@ impl OmsAccountingEngine {
                 decision_expected_price: None,
                 is_rollback: false,
                 reduce_only: false,
+                effective_leverage: Decimal::ONE,
             };
             let res = executor.execute_order(idx, req).await;
             if res.success

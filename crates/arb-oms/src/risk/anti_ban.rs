@@ -99,6 +99,17 @@ pub struct OrderOutcomeFeedback<'a> {
     pub now_ms: i64,
 }
 
+/// 单子账户单交易所独立预留逃生限频预算实时水位快照（只读探测，不消耗配额）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscapeQuotaSnapshot {
+    pub used_per_sec: usize,
+    pub used_per_min: usize,
+    pub remaining_per_sec: usize,
+    pub remaining_per_min: usize,
+    pub cap_per_sec: usize,
+    pub cap_per_min: usize,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ConsecutiveRejectCounter {
     count: u32,
@@ -181,6 +192,42 @@ impl AntiBanGuard {
         }
         q.push_back(now_ms);
         Ok(())
+    }
+
+    /// 无消耗查询指定子账户与交易所当前独立逃生通道剩余限频预算（供逃生调度器观测水位）。
+    pub(crate) fn escape_quota_snapshot(
+        &mut self,
+        account_scope: &str,
+        exchange: ExchangeId,
+        now_ms: i64,
+    ) -> EscapeQuotaSnapshot {
+        let key = (normalize_account_scope(Some(account_scope)), exchange);
+        let (used_sec, used_min) = match self.escape_order_timestamps_ms.get_mut(&key) {
+            Some(q) => {
+                while q
+                    .front()
+                    .is_some_and(|&ts| now_ms.saturating_sub(ts) >= RATE_WINDOW_MIN_MS)
+                {
+                    q.pop_front();
+                }
+                let min_cnt = q.len();
+                let sec_cnt = q
+                    .iter()
+                    .rev()
+                    .take_while(|&&ts| now_ms.saturating_sub(ts) < RATE_WINDOW_SEC_MS)
+                    .count();
+                (sec_cnt, min_cnt)
+            }
+            None => (0, 0),
+        };
+        EscapeQuotaSnapshot {
+            used_per_sec: used_sec,
+            used_per_min: used_min,
+            remaining_per_sec: ESCAPE_HATCH_MAX_ORDERS_PER_SEC.saturating_sub(used_sec),
+            remaining_per_min: ESCAPE_HATCH_MAX_ORDERS_PER_MIN.saturating_sub(used_min),
+            cap_per_sec: ESCAPE_HATCH_MAX_ORDERS_PER_SEC,
+            cap_per_min: ESCAPE_HATCH_MAX_ORDERS_PER_MIN,
+        }
     }
 
     fn check_active_cooldowns(

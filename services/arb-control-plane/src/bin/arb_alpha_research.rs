@@ -681,8 +681,8 @@ fn run_r2_60d_5m_study(
             let gross_bps = two_leg(bn_ext, hl_ext);
             let mut mae = 0.0f64;
             let mut mfe = 0.0f64;
-            for j in (i + 1)..=(i + horizon_bars) {
-                let p = two_leg(synced[j].1, synced[j].2);
+            for &(_, bn_step, hl_step, _) in &synced[(i + 1)..=(i + horizon_bars)] {
+                let p = two_leg(bn_step, hl_step);
                 mae = mae.min(p);
                 mfe = mfe.max(p);
             }
@@ -893,7 +893,7 @@ fn main() -> Result<()> {
         hl_days = hl_span_days,
         sync_days = synced_span_days,
         cost_note = cost_baseline_note,
-        sp_rows = format!(
+        sp_rows = format_args!(
             "{}{}{}{}{}{}{}",
             fmt_row("1A Pre-Settle prev_fr>=0.5 (Unfiltered)", &r1_sp_pre_unfilt_05),
             fmt_row("1A Pre-Settle prev_fr>=0.5 (Basis>=-3)", &r1_sp_pre_filt_05),
@@ -903,7 +903,7 @@ fn main() -> Result<()> {
             fmt_row("1B Post-Settle obs_fr>=0.99 (8h Carry)", &r1_sp_post_carry_10),
             fmt_row("Placebo T-4h (Zero Funding)", &r1_sp_placebo),
         ),
-        cp_rows = format!(
+        cp_rows = format_args!(
             "{}{}{}{}{}",
             fmt_row("1A Cross-Perp |prev_diff|>=0.5 (Unfilt)", &r1_cp_pre_unfilt_05),
             fmt_row("1A Cross-Perp |prev_diff|>=0.5 (Basis>=-3)", &r1_cp_pre_filt_05),
@@ -1017,7 +1017,7 @@ fn main() -> Result<()> {
         pq_files = pq.files_count,
         pq_rows_n = pq.total_rows,
         pq_syms = pq.unique_symbols,
-        s2a_rows = format!(
+        s2a_rows = format_args!(
             "{}{}{}{}{}{}{}{}",
             fmt_r2("|z|>=3.0, h=5m", &r2_5m),
             fmt_r2("|z|>=3.0, h=15m", &r2_15m),

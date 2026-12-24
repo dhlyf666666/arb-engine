@@ -116,14 +116,16 @@ fn test_rt_p0_01_monotonic_lease_invariant_forbids_dual_master_overlap() {
 
 #[tokio::test]
 async fn test_sec_p0_01_cross_node_impersonation_blocked_and_canary_isolates_main_secret() {
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let engine = ArbitrageEngine::new(cfg);
     let secret = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
 
     // 注册主账户 bn-main 与独立金丝雀子账户 bn-canary
-    engine
+    let bn_main_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "bn-main".into(),
@@ -146,7 +148,7 @@ async fn test_sec_p0_01_cross_node_impersonation_blocked_and_canary_isolates_mai
             clear_credentials: false,
         })
         .unwrap();
-    engine
+    let bn_canary_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "bn-canary".into(),
@@ -169,18 +171,46 @@ async fn test_sec_p0_01_cross_node_impersonation_blocked_and_canary_isolates_mai
             clear_credentials: false,
         })
         .unwrap();
+    for acc in [&bn_main_acc, &bn_canary_acc] {
+        engine.account_registry.record_credential_verify_report(
+            acc,
+            Utc::now().timestamp_millis(),
+            &arb_control_plane::execution::live::CredentialVerifyReport {
+                exchange: acc.exchange,
+                environment: "mainnet".to_string(),
+                outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms: 1,
+                balance_summary: String::new(),
+                balances: std::collections::HashMap::new(),
+                summary: "ok".to_string(),
+                detail: String::new(),
+                detected_fees: None,
+            },
+        );
+    }
+    engine.sync_registry_credentials_to_vault();
 
     // 部署仅绑定 bn-canary 的金丝雀实盘策略
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "canary-tri".into(),
-        name: "Canary Triangular".into(),
-        archetype: StrategyArchetype::AutoGraphTriangular,
-        stage: InstanceLifecycleStage::CanaryLive,
-        enabled: true,
-        symbols: vec!["BTC/USDT".into(), "ETH/USDT".into(), "ETH/BTC".into()],
-        account_ids: vec!["bn-canary".into()],
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "canary-tri".into(),
+                name: "Canary Triangular".into(),
+                archetype: StrategyArchetype::AutoGraphTriangular,
+                stage: InstanceLifecycleStage::CanaryLive,
+                enabled: true,
+                symbols: vec!["BTC/USDT".into(), "ETH/USDT".into(), "ETH/BTC".into()],
+                account_ids: vec!["bn-canary".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     // 1. 节点 worker-evil 试图在注册载荷中冒充 worker-sg -> 必须 403 Forbidden
     let spoof_reg = WorkerRegisterRequest {
@@ -271,15 +301,21 @@ fn test_cp_p0_05_and_06_persisted_kill_switch_survives_restart_and_modal_save_pr
         engine.persist_risk_governance_state();
 
         // 创建并触发单策略亏损保护停机，验证旧弹窗快照保存不会抹除实时亏损与 loss_guard_tripped
-        let inst = engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "strat-loss-1".into(),
-            name: "Loss Guard Test".into(),
-            archetype: StrategyArchetype::SpatialTakerTaker,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            max_loss_usd: dec!(50),
-            ..Default::default()
-        });
+        let inst = engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "strat-loss-1".into(),
+                    name: "Loss Guard Test".into(),
+                    archetype: StrategyArchetype::SpatialTakerTaker,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    max_loss_usd: dec!(50),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
         let loss_exec_id = Uuid::new_v4();
         let loss_report = arb_control_plane::types::ExecutionReport {
             schema_version: arb_types::CURRENT_SCHEMA_VERSION,
@@ -299,6 +335,7 @@ fn test_cp_p0_05_and_06_persisted_kill_switch_survives_restart_and_modal_save_pr
             leg_results: vec![
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ETH/USDT".into(),
                     instrument: arb_control_plane::types::InstrumentType::Spot,
@@ -321,6 +358,7 @@ fn test_cp_p0_05_and_06_persisted_kill_switch_survives_restart_and_modal_save_pr
                 },
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 1,
+                    client_order_id: "cid-1".into(),
                     exchange: ExchangeId::Okx,
                     symbol: "ETH/USDT".into(),
                     instrument: arb_control_plane::types::InstrumentType::Spot,
@@ -388,8 +426,10 @@ fn test_cp_p0_05_and_06_persisted_kill_switch_survives_restart_and_modal_save_pr
 
 #[tokio::test]
 async fn test_sec_p0_04_rbac_separation_of_duties_and_live_mode_safety_gates() {
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let engine = ArbitrageEngine::new(cfg);
     // 为测试账号签发管理台会话
     let _ = engine.rbac.upsert_user(
@@ -483,7 +523,7 @@ async fn test_sec_p0_04_rbac_separation_of_duties_and_live_mode_safety_gates() {
         )
         .await
         .unwrap();
-    assert_eq!(fake_hedge_blocked.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fake_hedge_blocked.status(), StatusCode::FORBIDDEN);
 
     // 4. 顶栏紧急停机直达路由 `/api/control/trip-circuit-breaker` 必须返回 200 OK 且激活熔断
     let trip_ok = app
@@ -537,12 +577,14 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
     use arb_control_plane::rules::LossProtectionAction;
     use arb_control_plane::types::{ExchangeSyncedPosition, InstrumentType, WorkerControlCommand};
 
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let engine = ArbitrageEngine::new(cfg);
     let now = Utc::now().timestamp_millis();
 
-    engine
+    let okx_carry_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "okx-carry-01".into(),
@@ -565,19 +607,45 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
             clear_credentials: false,
         })
         .unwrap();
+    engine.account_registry.record_credential_verify_report(
+        &okx_carry_acc,
+        now,
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Okx,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: std::collections::HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
+    engine.sync_registry_credentials_to_vault();
 
-    let inst = engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "live-carry-eth".into(),
-        name: "Live ETH Funding Carry".into(),
-        archetype: StrategyArchetype::DerivativesFundingLifecycle,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        symbols: vec!["ETH/USDT".into()],
-        account_ids: vec!["okx-carry-01".into()],
-        max_loss_usd: dec!(50),
-        loss_protection_action: LossProtectionAction::StopAndUnwind,
-        ..Default::default()
-    });
+    let inst = engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "live-carry-eth".into(),
+                name: "Live ETH Funding Carry".into(),
+                archetype: StrategyArchetype::DerivativesFundingLifecycle,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                symbols: vec!["ETH/USDT".into()],
+                account_ids: vec!["okx-carry-01".into()],
+                max_loss_usd: dec!(50),
+                loss_protection_action: LossProtectionAction::StopAndUnwind,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
 
     // ETH rises from $3,000 -> $3,200: Perp short leg has -$200 uPnL, paired Spot long leg has +$200 uPnL => net $0!
     engine.store.update_book(make_test_book(
@@ -654,6 +722,9 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
         synced_at_ms: now,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![ExchangeSyncedPosition {
             uid: "okx-carry-01:okx:ETH/USDT:SHORT".into(),
             account_id: "okx-carry-01".into(),
@@ -683,6 +754,9 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
         synced_at_ms: now,
         sync_ok: true,
         error_message: None,
+        perp_wallet_balance_usd: None,
+        perp_equity_usd: None,
+        perp_initial_margin_usd: None,
         positions: vec![ExchangeSyncedPosition {
             uid: "okx-other-99:okx:ETH/USDT:LONG".into(),
             account_id: "okx-other-99".into(),
@@ -785,13 +859,15 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
     std::fs::create_dir_all(&dir_path).unwrap();
 
     let first_boot_epoch = {
-        let mut cfg = SystemConfig::default();
-        cfg.execution_mode = ExecutionMode::Live;
+        let cfg = SystemConfig {
+            execution_mode: ExecutionMode::Live,
+            ..Default::default()
+        };
         let engine = ArbitrageEngine::new_with_persistence(
             ConfigManager::new_in_memory(cfg),
             Some(&dir_path),
         );
-        engine
+        let bn_handoff_acc = engine
             .account_registry
             .upsert(UpsertAccountPayload {
                 account_id: "bn-handoff".into(),
@@ -814,24 +890,50 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
                 clear_credentials: false,
             })
             .unwrap();
+        engine.account_registry.record_credential_verify_report(
+            &bn_handoff_acc,
+            Utc::now().timestamp_millis(),
+            &arb_control_plane::execution::live::CredentialVerifyReport {
+                exchange: ExchangeId::Binance,
+                environment: "mainnet".to_string(),
+                outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+                authenticated: true,
+                spot_ready: true,
+                perp_ready: true,
+                withdraw_enabled_warning: false,
+                latency_ms: 1,
+                balance_summary: String::new(),
+                balances: std::collections::HashMap::new(),
+                summary: "ok".to_string(),
+                detail: String::new(),
+                detected_fees: None,
+            },
+        );
+        engine.sync_registry_credentials_to_vault();
         engine.portfolio.replace_account_spot_balances(
             "bn-handoff",
             ExchangeId::Binance,
             std::collections::HashMap::from([("USDT".into(), dec!(4200))]),
         );
 
-        engine.rule_engine.upsert_instance(StrategyInstance {
-            instance_id: "handoff-spot-tri".into(),
-            name: "Two-Phase Spot Triangular".into(),
-            archetype: StrategyArchetype::AutoGraphTriangular,
-            stage: InstanceLifecycleStage::CanaryLive,
-            enabled: true,
-            symbols: vec!["BTC/USDT".into(), "ETH/USDT".into(), "ETH/BTC".into()],
-            account_ids: vec!["bn-handoff".into()],
-            order_notional_usd: dec!(999_999), // Must be clamped against MasterRiskCeiling!
-            allocated_capital_usd: dec!(999_999),
-            ..Default::default()
-        });
+        engine
+            .rule_engine
+            .upsert_instance_cas(
+                StrategyInstance {
+                    instance_id: "handoff-spot-tri".into(),
+                    name: "Two-Phase Spot Triangular".into(),
+                    archetype: StrategyArchetype::AutoGraphTriangular,
+                    stage: InstanceLifecycleStage::CanaryLive,
+                    enabled: true,
+                    symbols: vec!["BTC/USDT".into(), "ETH/USDT".into(), "ETH/BTC".into()],
+                    account_ids: vec!["bn-handoff".into()],
+                    order_notional_usd: dec!(999_999), // Must be clamped against MasterRiskCeiling!
+                    allocated_capital_usd: dec!(999_999),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
 
         let sync_a = engine
             .fleet
@@ -946,6 +1048,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
                     realized_pnl_usd: dec!(-1500),
                     current_exposure_usd: Decimal::ZERO,
                     outbox_buffered: 0,
+                    active_exposure_instance_ids: vec![],
                     shard_runtime: None,
                     command_acks: vec![WorkerControlCommandAck {
                         command_id: revoke_cmd_id,
@@ -1037,6 +1140,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
             leg_results: vec![
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "BTC/USDT".into(),
                     instrument: arb_control_plane::types::InstrumentType::Spot,
@@ -1059,6 +1163,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
                 },
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 1,
+                    client_order_id: "cid-1".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ETH/BTC".into(),
                     instrument: arb_control_plane::types::InstrumentType::Spot,
@@ -1081,6 +1186,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
                 },
                 arb_control_plane::types::LegExecutionResult {
                     leg_index: 2,
+                    client_order_id: "cid-2".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ETH/USDT".into(),
                     instrument: arb_control_plane::types::InstrumentType::Spot,
@@ -1215,8 +1321,10 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
     ));
 
     // 2. Withdraw-enabled account flag persists across metadata edits and is excluded from Live placement
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let engine = ArbitrageEngine::new(cfg);
     let initial_unsafe = engine
         .account_registry
@@ -1286,16 +1394,22 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         .unwrap();
     assert!(updated_acc.withdraw_permission_warning);
 
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "live-withdraw-test".into(),
-        name: "Live Guard Test".into(),
-        archetype: StrategyArchetype::SpatialTakerTaker,
-        stage: InstanceLifecycleStage::CanaryLive,
-        enabled: true,
-        symbols: vec!["BTC/USDT".into()],
-        account_ids: vec!["bn-unsafe-withdraw".into()],
-        ..Default::default()
-    });
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "live-withdraw-test".into(),
+                name: "Live Guard Test".into(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::CanaryLive,
+                enabled: true,
+                symbols: vec!["BTC/USDT".into()],
+                account_ids: vec!["bn-unsafe-withdraw".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     let sync = engine
         .fleet
         .register_worker(
@@ -1320,12 +1434,14 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         "Account with withdraw_permission_warning == true must NEVER be placed or sent to workers in Live mode"
     );
 
-    // 3. Hyperliquid L1 master private key detection & Live HLP transfer refusal
+    // 3. Hyperliquid L1 master private key physical isolation:
+    //    AccountRegistry strictly rejects L1 master keys (trading accounts allow API Wallet Agent subkeys only),
+    //    and unprovisioned Live HLP transfer fails closed without reading AccountRegistry secrets.
     let raw_pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
     let signer = HyperliquidEip712Signer::from_private_key_hex(raw_pk).unwrap();
     let master_addr = signer.address_hex().to_string();
     assert!(is_hyperliquid_l1_master_private_key(&master_addr, raw_pk));
-    engine
+    let master_upsert_err = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "hl-l1-master".into(),
@@ -1347,7 +1463,12 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             raw_passphrase: None,
             clear_credentials: false,
         })
-        .unwrap();
+        .expect_err("AccountRegistry must physically block Hyperliquid L1 master private keys");
+    assert!(
+        master_upsert_err.to_string().contains("Zero-Withdrawal-Key")
+            || master_upsert_err.to_string().contains("L1")
+            || master_upsert_err.to_string().contains("TreasuryVaultMaster")
+    );
     let hlp_err = engine
         .treasury
         .hlp_vault
@@ -1362,9 +1483,10 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             Utc::now().timestamp_millis(),
         )
         .await
-        .expect_err("HLP Live mode must refuse L1 master private key with withdrawal privilege");
+        .expect_err("HLP Live mode must refuse transfer when isolated TreasuryVaultMaster slot is unprovisioned");
     assert!(
-        hlp_err.to_string().contains("Zero-Withdrawal-Key")
+        hlp_err.to_string().contains("TreasuryVaultMaster")
+            || hlp_err.to_string().contains("Zero-Withdrawal-Key")
             || hlp_err.to_string().contains("零提币")
             || hlp_err.to_string().contains("L1")
     );
@@ -1380,7 +1502,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         dec!(100),
         now,
     ));
-    engine
+    let okx_clean_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "okx-clean-01".into(),
@@ -1403,16 +1525,42 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             clear_credentials: false,
         })
         .unwrap();
-    engine.rule_engine.upsert_instance(StrategyInstance {
-        instance_id: "okx-sol-live".into(),
-        name: "OKX SOL Perp".into(),
-        archetype: StrategyArchetype::PerpSpatialTaker,
-        stage: InstanceLifecycleStage::ProductionLive,
-        enabled: true,
-        symbols: vec!["SOL/USDT".into()],
-        account_ids: vec!["okx-clean-01".into()],
-        ..Default::default()
-    });
+    engine.account_registry.record_credential_verify_report(
+        &okx_clean_acc,
+        now,
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Okx,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: std::collections::HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
+    engine.sync_registry_credentials_to_vault();
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "okx-sol-live".into(),
+                name: "OKX SOL Perp".into(),
+                archetype: StrategyArchetype::PerpSpatialTaker,
+                stage: InstanceLifecycleStage::ProductionLive,
+                enabled: true,
+                symbols: vec!["SOL/USDT".into()],
+                account_ids: vec!["okx-clean-01".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     engine.portfolio.replace_exchange_perp_positions(
         ExchangeId::Okx,
         std::collections::HashMap::from([("SOL/USDT".into(), dec!(4.0))]),
@@ -1431,12 +1579,18 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
                     synced_at_ms: now,
                     sync_ok: false,
                     error_message: Some("HTTP 502 Bad Gateway".into()),
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
+                    perp_initial_margin_usd: None,
                     positions: vec![],
                     orders: vec![],
                     trades: vec![],
                 },
                 settlement: None,
                 spot_balances: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 detected_fees: None,
             }],
             trigger_catalog_sync: false,
@@ -1462,6 +1616,9 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
                     synced_at_ms: now + 1000,
                     sync_ok: true,
                     error_message: None,
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
+                    perp_initial_margin_usd: None,
                     positions: vec![ExchangeSyncedPosition {
                         uid: "okx-clean-01:okx:SOL/USDT:LONG".into(),
                         account_id: "okx-clean-01".into(),
@@ -1486,6 +1643,9 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
                 },
                 settlement: None,
                 spot_balances: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 detected_fees: None,
             }],
             trigger_catalog_sync: false,
@@ -1509,8 +1669,10 @@ async fn test_track4_fail_closed_sealing_presets_ws_views_cookie_auth_and_strict
     };
     use arb_control_plane::web::ws_scope::{parse_ws_subscribe_view, view_data_keys};
 
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let engine = ArbitrageEngine::new(cfg);
 
     // 1. Production readiness gates fail on default admin123 and default cluster secret
@@ -1522,19 +1684,22 @@ async fn test_track4_fail_closed_sealing_presets_ws_views_cookie_auth_and_strict
         engine.fleet.seal_secret_for_reconciler("", "TOP_SECRET_RAW"),
         ""
     );
-    let mut rt = WorkerRuntimeConfigSync::default();
-    rt.binance_secret = Some("PLAINTEXT_BN_SEC".into());
+    let mut rt = WorkerRuntimeConfigSync {
+        binance_secret: Some("PLAINTEXT_BN_SEC".into()),
+        ..Default::default()
+    };
     rt.account_credentials.insert(
         "bn-1".into(),
-        LeasedAccountCredentials {
-            account_id: "bn-1".into(),
-            exchange: ExchangeId::Binance,
-            is_testnet: false,
-            api_key: "K".into(),
-            api_secret: "PLAINTEXT_SUB_SEC".into(),
-            passphrase: String::new(),
-            clock_offset_ms: 0,
-        },
+        LeasedAccountCredentials::try_new_trading_only(
+            "bn-1".into(),
+            ExchangeId::Binance,
+            false,
+            "K".into(),
+            "PLAINTEXT_SUB_SEC".into(),
+            String::new(),
+            0,
+        )
+        .expect("valid trading-only credential"),
     );
     let unsealed = WorkerCommandSyncResponse {
         ok: true,

@@ -1,18 +1,30 @@
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
 
 use crate::rcu::RcuSnapshotBroadcaster;
+use crate::ws_scope::ScopedSnapshotFrameCache;
 
 /// 控制面实时推送流允许免除每请求回源查用户状态的最大保活新鲜度窗口（12 秒）。
 pub const DESK_STREAM_FRESH_TTL_MS: i64 = 12_000;
 
 /// 控制面脱敏业务快照最大允许静止时间（20 秒）；若保活心跳仍到达但业务快照超过该窗口未刷新，自动触发 HTTP 回退拉取与陈旧告警。
 pub const DESK_SNAPSHOT_STALE_TTL_MS: i64 = 20_000;
+
+/// 观测端在线 24h 会话内存硬上限（防登录洪峰无界增长）。
+pub const MAX_DESK_ACTIVE_SESSIONS: usize = 4_096;
+
+/// 观测端 30s 一次性 WebSocket 票据内存硬上限（防票据申请洪峰耗尽内存）。
+pub const MAX_DESK_ACTIVE_TICKETS: usize = 4_096;
+
+/// 后台周期性清理过期票据与过期会话的扫描间隔（30 秒）。
+pub const DESK_SESSION_CLEANUP_INTERVAL_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,13 +50,34 @@ pub struct RbacUserPublic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeskSession {
     pub session_id: String,
+    /// 原始 Bearer Token 仅在登录签发当次存在于内存供一次性响应客户端，物理禁止序列化输出。
+    #[serde(skip_serializing, default)]
     pub token: String,
+    /// 服务端高熵密钥计算的不可逆 `HMAC-SHA-256` 会话摘要。
+    #[serde(default)]
+    pub token_hmac_sha256: String,
     pub username: String,
     pub display_name: String,
     pub role: UserRole,
     pub portal: String,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+}
+
+impl DeskSession {
+    /// 构造仅用于登录成功当次返回给浏览器的一次性会话载荷（不含内部 `token_hmac_sha256`）。
+    pub fn to_client_issue_payload(&self) -> Value {
+        json!({
+            "session_id": self.session_id,
+            "token": self.token,
+            "username": self.username,
+            "display_name": self.display_name,
+            "role": self.role,
+            "portal": self.portal,
+            "created_at_ms": self.created_at_ms,
+            "expires_at_ms": self.expires_at_ms,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,38 +125,117 @@ pub struct DeskAppState {
     pub cluster_secret: String,
     pub http_client: reqwest::Client,
     pub sessions: Arc<DashMap<String, DeskSession>>,
+    pub tickets: Arc<DashMap<String, DeskSession>>,
     pub disabled_users: Arc<DashMap<String, i64>>,
     pub last_upstream_ok_ms: Arc<AtomicI64>,
     pub last_snapshot_ok_ms: Arc<AtomicI64>,
+    pub local_boot_epoch_id: String,
+    pub local_snapshot_seq: Arc<AtomicU64>,
     pub latest_snapshot: Arc<RwLock<Value>>,
     pub rcu_broadcaster: RcuSnapshotBroadcaster,
+    pub scoped_frame_cache: ScopedSnapshotFrameCache,
     pub revocation_tx: tokio::sync::broadcast::Sender<DeskRevocationSignal>,
     pub strategy_records_cache: Arc<RwLock<Option<StrategyRecordsCacheEntry>>>,
 }
 
 impl DeskAppState {
-    /// 构造观测端全局共享状态容器（包含会话表、实时吊销广播通道、策略明细有界缓存与 RCU 广播器）。
+    /// 构造观测端全局共享状态容器（包含有界会话表、独立 30s 票据表、实时吊销广播通道、策略明细有界缓存与 RCU 广播器）。
     pub fn new(
         upstream_base: String,
         cluster_secret: String,
         http_client: reqwest::Client,
         mut initial_snapshot: Value,
     ) -> Self {
+        let local_boot_epoch_id = format!("desk-boot-{}", Uuid::new_v4());
+        let local_snapshot_seq = Arc::new(AtomicU64::new(1));
         Self::scrub_desk_snapshot_topology(&mut initial_snapshot);
+        Self::inject_fallback_watermarks(
+            &mut initial_snapshot,
+            &local_boot_epoch_id,
+            1,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let initial_text = serde_json::to_string(&initial_snapshot).unwrap_or_default();
+        let rcu_broadcaster = RcuSnapshotBroadcaster::new();
+        if !initial_text.is_empty() {
+            rcu_broadcaster.publish_frame(initial_text);
+        }
         let (revocation_tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             upstream_base,
             cluster_secret,
             http_client,
             sessions: Arc::new(DashMap::new()),
+            tickets: Arc::new(DashMap::new()),
             disabled_users: Arc::new(DashMap::new()),
             last_upstream_ok_ms: Arc::new(AtomicI64::new(0)),
             last_snapshot_ok_ms: Arc::new(AtomicI64::new(0)),
+            local_boot_epoch_id,
+            local_snapshot_seq,
             latest_snapshot: Arc::new(RwLock::new(initial_snapshot)),
-            rcu_broadcaster: RcuSnapshotBroadcaster::new(),
+            rcu_broadcaster,
+            scoped_frame_cache: ScopedSnapshotFrameCache::new(),
             revocation_tx,
             strategy_records_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// 确保任意观测快照 JSON 顶层恒携带单调水位三元组（`boot_epoch_id`、`snapshot_seq`、`generated_at_ms`），返回是否补写了缺失字段。
+    pub fn inject_fallback_watermarks(
+        val: &mut Value,
+        fallback_boot_epoch_id: &str,
+        fallback_seq: u64,
+        now_ms: i64,
+    ) -> bool {
+        let Some(obj) = val.as_object_mut() else {
+            return false;
+        };
+        let mut mutated = false;
+        if !obj
+            .get("boot_epoch_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            obj.insert(
+                "boot_epoch_id".to_string(),
+                Value::String(fallback_boot_epoch_id.to_string()),
+            );
+            mutated = true;
+        }
+        if obj.get("snapshot_seq").and_then(Value::as_u64).is_none() {
+            obj.insert("snapshot_seq".to_string(), json!(fallback_seq));
+            mutated = true;
+        }
+        if obj
+            .get("generated_at_ms")
+            .and_then(Value::as_i64)
+            .is_none_or(|ts| ts <= 0)
+        {
+            obj.insert("generated_at_ms".to_string(), json!(now_ms));
+            mutated = true;
+        }
+        mutated
+    }
+
+    /// 读取当前快照的顶层单调水位三元组（若上游尚未推送则回退本地纪元与单调序号）。
+    pub fn current_watermark(&self, now_ms: i64) -> (String, u64, i64) {
+        let snap = self.latest_snapshot.read();
+        let epoch = snap
+            .get("boot_epoch_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.local_boot_epoch_id)
+            .to_string();
+        let seq = snap
+            .get("snapshot_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| self.local_snapshot_seq.load(Ordering::Relaxed));
+        let gen_ms = snap
+            .get("generated_at_ms")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts > 0)
+            .unwrap_or(now_ms);
+        (epoch, seq, gen_ms)
     }
 
     /// 订阅观测端会话与账号吊销事件流。
@@ -186,11 +298,101 @@ impl DeskAppState {
         format!("dhmac:{}", hex::encode(mac.finalize().into_bytes()))
     }
 
-    /// 以 `HMAC-SHA-256` 摘要键保存会话，并擦除服务端结构体内原始 `token` 字段。
+    /// 计算观测端 30s 一次性 WS 临时票据的域隔离不可逆 `HMAC-SHA-256` 存储键。
+    pub fn hash_ticket_key(&self, raw_ticket: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.cluster_secret.as_bytes())
+            .expect("HMAC accepts arbitrary key length");
+        mac.update(b"desk_ws_ticket_hmac_v1:");
+        mac.update(raw_ticket.trim().as_bytes());
+        format!("dtkt:{}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// 清理所有已过期的 24h 会话与 30s 一次性 WS 票据，返回 `(evicted_sessions, evicted_tickets)`。
+    pub fn prune_expired_sessions_and_tickets(&self, now_ms: i64) -> (usize, usize) {
+        let sess_before = self.sessions.len();
+        self.sessions.retain(|_, s| s.expires_at_ms > now_ms);
+        let evicted_sess = sess_before.saturating_sub(self.sessions.len());
+
+        let tkt_before = self.tickets.len();
+        self.tickets.retain(|_, t| t.expires_at_ms > now_ms);
+        let evicted_tkt = tkt_before.saturating_sub(self.tickets.len());
+        (evicted_sess, evicted_tkt)
+    }
+
+    /// 启动后台每 30 秒运行一次的过期票据与 24h 过期会话清理守护协程。
+    pub fn spawn_periodic_cleanup_task(
+        &self,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(DESK_SESSION_CLEANUP_INTERVAL_SECS));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = interval.tick() => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let _ = state.prune_expired_sessions_and_tickets(now_ms);
+                    }
+                }
+            }
+        })
+    }
+
+    /// 以 `HMAC-SHA-256` 摘要键保存会话、擦除原始 `token` 字段，并在触及硬上限 `MAX_DESK_ACTIVE_SESSIONS` 时驱逐最早到期项。
     pub fn store_session(&self, raw_token: &str, mut sess: DeskSession) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if self.sessions.len() >= MAX_DESK_ACTIVE_SESSIONS {
+            self.sessions.retain(|_, s| s.expires_at_ms > now_ms);
+        }
+        while self.sessions.len() >= MAX_DESK_ACTIVE_SESSIONS {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|e| e.value().expires_at_ms)
+                .map(|e| e.key().clone());
+            let Some(k) = oldest else {
+                break;
+            };
+            self.sessions.remove(&k);
+        }
         let key = self.hash_token_key(raw_token);
         sess.token = String::new();
+        sess.token_hmac_sha256 = key.clone();
         self.sessions.insert(key, sess);
+    }
+
+    /// 以域隔离 `HMAC-SHA-256` 摘要键保存 30s 一次性 WS 票据，并执行 `MAX_DESK_ACTIVE_TICKETS` 容量硬上限保护。
+    pub fn store_ticket(&self, raw_ticket: &str, mut tkt_sess: DeskSession) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if self.tickets.len() >= MAX_DESK_ACTIVE_TICKETS {
+            self.tickets.retain(|_, t| t.expires_at_ms > now_ms);
+        }
+        while self.tickets.len() >= MAX_DESK_ACTIVE_TICKETS {
+            let oldest = self
+                .tickets
+                .iter()
+                .min_by_key(|e| e.value().expires_at_ms)
+                .map(|e| e.key().clone());
+            let Some(k) = oldest else {
+                break;
+            };
+            self.tickets.remove(&k);
+        }
+        let key = self.hash_ticket_key(raw_ticket);
+        tkt_sess.token = String::new();
+        tkt_sess.token_hmac_sha256 = key.clone();
+        self.tickets.insert(key, tkt_sess);
+    }
+
+    /// 原子消费并销毁 30s 一次性 WS 票据。
+    pub fn redeem_ticket(&self, raw_ticket: &str) -> Option<DeskSession> {
+        let key = self.hash_ticket_key(raw_ticket);
+        self.tickets.remove(&key).map(|(_, v)| v)
     }
 
     /// 按原始令牌计算 `HMAC-SHA-256` 摘要键并移除会话，同时广播会话吊销信号关闭其活跃 `/ws`。
@@ -208,6 +410,8 @@ impl DeskAppState {
         let target = username.trim().to_lowercase();
         self.sessions
             .retain(|_, sess| sess.username.trim().to_lowercase() != target);
+        self.tickets
+            .retain(|_, tkt| tkt.username.trim().to_lowercase() != target);
         if !target.is_empty() {
             let _ = self
                 .revocation_tx

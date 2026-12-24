@@ -77,10 +77,13 @@ pub struct StageQuantileSnapshot {
     pub max_us: u64,
 }
 
+type StageHistogramStripes = [CachePadded<Mutex<Histogram<u64>>>; NUM_HISTOGRAM_STRIPES];
+type StageHistogramMatrix = [StageHistogramStripes; 6];
+
 /// 六阶段分条带（`CachePadded` 8 条带隔离伪共享）高动态范围微秒级尾延迟直方图收集器。
 #[derive(Clone)]
 pub struct PipelineLatencyHistograms {
-    buckets: Arc<[[CachePadded<Mutex<Histogram<u64>>>; NUM_HISTOGRAM_STRIPES]; 6]>,
+    buckets: Arc<StageHistogramMatrix>,
     stripe_rr: Arc<[CachePadded<AtomicUsize>; 6]>,
 }
 

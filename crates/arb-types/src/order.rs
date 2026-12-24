@@ -72,9 +72,19 @@ pub struct MakerOrderProgress {
     /// 交易所订单查询回执携带的真实手续费扣费币种（未知时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_fee_asset: Option<String>,
+    /// 交易所查单或逐笔成交对账回执关联的逐笔成交单号列表（用于预认领 `SettledTradeIdDeduper` 阻断 WS 重复入账）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trade_ids: Vec<String>,
+    /// 交易所订单查询回执携带的原生最后更新毫秒时间戳（用于对齐未归因累计快照同源时钟与启动恢复因果上界）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_updated_at_ms: Option<i64>,
 }
 
-/// 发往交易所执行适配器的标准化单腿委托请求（显式区分只减仓 `reduce_only` 与异常回滚 `is_rollback`）。
+fn default_one_leverage() -> Decimal {
+    Decimal::ONE
+}
+
+/// 发往交易所执行适配器的标准化单腿委托请求（显式区分只减仓 `reduce_only`、异常回滚 `is_rollback` 与生效杠杆倍数 `effective_leverage`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderRequest {
     pub client_order_id: String,
@@ -92,6 +102,9 @@ pub struct OrderRequest {
     /// 是否强制只减仓/平仓（`reduceOnly` / `close`），防止平仓或修剪残差时在交易所意外反向开新仓或双向锁仓。
     #[serde(default)]
     pub reduce_only: bool,
+    /// 永续合约委托生效的目标杠杆倍数（默认 `1x`，供实时成交结算按真实杠杆锁定/释放初始保证金）。
+    #[serde(default = "default_one_leverage")]
+    pub effective_leverage: Decimal,
 }
 
 /// 单腿真实发单与成交时刻的盘口微观结构上下文（供 T2 经验成本模型分解真实半点差、L2 深度冲击、成交滑点与 Maker 逆向选择）。
@@ -158,6 +171,9 @@ pub struct LegExecutionResult {
     pub success: bool,
     pub is_rollback: bool,
     pub certainty: OrderDeliveryCertainty,
+    /// 实际发往交易所并与 Crash-WAL / 查单对账绑定的幂等客户端订单号。
+    #[serde(default)]
+    pub client_order_id: String,
     pub exchange_order_id: Option<String>,
     pub error: Option<String>,
     pub latency_us: u64,
@@ -375,6 +391,15 @@ pub struct ExchangeAccountLedgerStatus {
     pub synced_orders_count: usize,
     pub synced_trades_count: usize,
     pub open_positions_count: usize,
+    /// 不含未实现浮盈亏（`uPnL`）的合约已实现钱包纯现金余额（USD），与含浮盈的 `perp_equity_usd` 及纯现货钱包余额物理分离。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_wallet_balance_usd: Option<Decimal>,
+    /// 含未实现浮盈亏（`uPnL`）的合约账户总权益（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_equity_usd: Option<Decimal>,
+    /// 统一保证金账户级永续仓位总初始保证金占用（USD，如 Bybit UTA 组合保证金 `totalPositionIM` / OKX `imr`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_initial_margin_usd: Option<Decimal>,
     pub error_message: Option<String>,
 }
 

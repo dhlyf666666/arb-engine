@@ -13,6 +13,8 @@ pub mod positions;
 pub mod risk;
 pub mod wal;
 
+pub use crate::dispatcher::ExecutionLane;
+
 pub mod execution {
     pub use arb_venues::execution::*;
     pub use crate::coordinator;

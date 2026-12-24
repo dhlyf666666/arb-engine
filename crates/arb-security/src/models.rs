@@ -107,7 +107,12 @@ impl From<&RbacUser> for RbacUserPublic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSession {
     pub session_id: String,
+    /// 原始 Bearer Token 仅在登录签发当次存在于内存供一次性响应客户端，物理禁止序列化进任何数据库、缓存或日志 JSON。
+    #[serde(skip_serializing, default)]
     pub token: String,
+    /// 服务端高熵独立子密钥对原始 Bearer Token 计算的不可逆 `HMAC-SHA-256` 摘要（内存索引与持久化唯一标识）。
+    #[serde(default)]
+    pub token_hmac_sha256: String,
     pub username: String,
     pub display_name: String,
     pub role: UserRole,
@@ -116,6 +121,23 @@ pub struct UserSession {
     pub expires_at_ms: i64,
     #[serde(default)]
     pub totp_verified: bool,
+}
+
+impl UserSession {
+    /// 仅在登录认证成功签发会话的当次 HTTP 响应中构造返回给客户端的一次性载荷（绝不包含内部 `token_hmac_sha256`）。
+    pub fn to_client_issue_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": self.session_id,
+            "token": self.token,
+            "username": self.username,
+            "display_name": self.display_name,
+            "role": self.role,
+            "portal": self.portal,
+            "created_at_ms": self.created_at_ms,
+            "expires_at_ms": self.expires_at_ms,
+            "totp_verified": self.totp_verified,
+        })
+    }
 }
 
 /// 内存中暂存的待完成 Google Authenticator 二步验证挑战上下文（仅存最少定位字段，绝不保存原始令牌或密钥）。

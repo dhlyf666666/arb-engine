@@ -3,17 +3,18 @@
 //! 2. 多档 L2 深度全录；纯 1 档 BBO 按 `bbo_min_interval_ms`（默认 50ms）或买一/卖一价变动即时触发录制；
 //! 3. 后台专用线程按时间/行数阈值写 `*.parquet.tmp` -> `close()` 完成 `PAR1` Footer -> 原子 `rename` 封闭分片。
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -40,6 +41,26 @@ const DEFAULT_AUX_BATCH_ROWS: usize = 16_384;
 const DEFAULT_AUX_SEAL_MS: i64 = 900_000;
 const DEFAULT_OUTCOMES_BATCH_ROWS: usize = 8_192;
 const DEFAULT_OUTCOMES_SEAL_MS: i64 = 3_600_000;
+const NUM_BBO_VENUE_INSTRUMENT_SLOTS: usize = 12;
+const MAX_BBO_SYMBOLS_PER_SLOT: usize = 4_096;
+const WRITE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+
+#[inline]
+const fn bbo_venue_instrument_slot(ex: ExchangeId, inst: InstrumentType) -> usize {
+    let v = match ex {
+        ExchangeId::Binance => 0,
+        ExchangeId::Okx => 1,
+        ExchangeId::Bybit => 2,
+        ExchangeId::Astralx => 3,
+        ExchangeId::Hotcoin => 4,
+        ExchangeId::Hyperliquid => 5,
+    };
+    let i = match inst {
+        InstrumentType::Spot => 0,
+        InstrumentType::Perp => 1,
+    };
+    v * 2 + i
+}
 
 /// 封片器初始化配置（收敛入参个数，统一管理地域、节流与批次阈值）。
 #[derive(Debug, Clone)]
@@ -81,6 +102,7 @@ struct LastBboMark {
     best_ask: Decimal,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SpoolCmd {
     Orderbook(OrderBookTapeRow),
     MarketAux(MarketAuxTapeRow),
@@ -95,7 +117,8 @@ enum SpoolCmd {
 pub struct MarketTapeSpooler {
     cfg: Arc<SpoolerConfig>,
     tx: SyncSender<SpoolCmd>,
-    bbo_throttle: Arc<Mutex<HashMap<(ExchangeId, InstrumentType, String), LastBboMark>>>,
+    /// 12 槽 `(ExchangeId, InstrumentType)` × 分片无锁 `DashMap<Box<str>, LastBboMark>`：热路径按 `&str` 零分配无全局锁查询。
+    bbo_throttle: Arc<[DashMap<Box<str>, LastBboMark>; NUM_BBO_VENUE_INSTRUMENT_SLOTS]>,
     tape_paused: Arc<AtomicBool>,
     recorded_books: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
@@ -117,20 +140,24 @@ impl MarketTapeSpooler {
         let cfg_arc = Arc::new(cfg);
         let (tx, rx) = mpsc::sync_channel::<SpoolCmd>(DEFAULT_CHANNEL_CAPACITY);
         let sealed_files_total = Arc::new(AtomicU64::new(0));
+        let dropped_frames = Arc::new(AtomicU64::new(0));
         let worker_cfg = Arc::clone(&cfg_arc);
         let worker_sealed = Arc::clone(&sealed_files_total);
+        let worker_dropped = Arc::clone(&dropped_frames);
         let handle = std::thread::Builder::new()
             .name("arb-lake-spooler".to_string())
-            .spawn(move || run_spool_writer_loop(rx, worker_cfg, worker_sealed))
+            .spawn(move || run_spool_writer_loop(rx, worker_cfg, worker_sealed, worker_dropped))
             .context("spawn arb-lake-spooler thread")?;
 
         Ok(Self {
             cfg: cfg_arc,
             tx,
-            bbo_throttle: Arc::new(Mutex::new(HashMap::with_capacity(256))),
+            bbo_throttle: Arc::new(std::array::from_fn(|_| {
+                DashMap::with_capacity(64)
+            })),
             tape_paused: Arc::new(AtomicBool::new(false)),
             recorded_books: Arc::new(AtomicU64::new(0)),
-            dropped_frames: Arc::new(AtomicU64::new(0)),
+            dropped_frames,
             sealed_files_total,
             worker_thread: Arc::new(Mutex::new(Some(handle))),
         })
@@ -239,14 +266,14 @@ impl MarketTapeSpooler {
         }
     }
 
+    /// 分片无锁、热路径零 `String` 堆分配判定 1 档 BBO 是否满足发射间隔或发生最优价跳变。
     fn should_emit_bbo(&self, book: &OrderBookSnapshot, recv_ts_us: i64) -> bool {
         let (Some(bid), Some(ask)) = (book.bids.first(), book.asks.first()) else {
             return false;
         };
         let min_gap_us = self.cfg.bbo_min_interval_ms.max(0) * 1_000;
-        let key = (book.exchange, book.instrument, book.symbol.clone());
-        let mut guard = self.bbo_throttle.lock();
-        if let Some(prev) = guard.get_mut(&key) {
+        let slot = &self.bbo_throttle[bbo_venue_instrument_slot(book.exchange, book.instrument)];
+        if let Some(mut prev) = slot.get_mut(book.symbol.as_str()) {
             let price_changed = prev.best_bid != bid.price || prev.best_ask != ask.price;
             let gap_elapsed = recv_ts_us.saturating_sub(prev.last_recv_us) >= min_gap_us;
             if min_gap_us > 0 && !price_changed && !gap_elapsed {
@@ -259,9 +286,9 @@ impl MarketTapeSpooler {
             };
             return true;
         }
-        if guard.len() < 4_096 {
-            guard.insert(
-                key,
+        if slot.len() < MAX_BBO_SYMBOLS_PER_SLOT {
+            slot.insert(
+                Box::<str>::from(book.symbol.as_str()),
                 LastBboMark {
                     last_recv_us: recv_ts_us,
                     best_bid: bid.price,
@@ -276,10 +303,13 @@ impl MarketTapeSpooler {
 struct SpoolBuffers {
     ob_rows: Vec<OrderBookTapeRow>,
     ob_first_ms: i64,
+    ob_retry_after: Option<Instant>,
     aux_rows: Vec<MarketAuxTapeRow>,
     aux_first_ms: i64,
+    aux_retry_after: Option<Instant>,
     outcome_rows: Vec<TradeOutcomeTapeRow>,
     outcome_first_ms: i64,
+    outcome_retry_after: Option<Instant>,
 }
 
 impl SpoolBuffers {
@@ -287,10 +317,13 @@ impl SpoolBuffers {
         Self {
             ob_rows: Vec::with_capacity(cfg.orderbook_batch_rows.min(4_096)),
             ob_first_ms: 0,
+            ob_retry_after: None,
             aux_rows: Vec::with_capacity(cfg.aux_batch_rows.min(2_048)),
             aux_first_ms: 0,
+            aux_retry_after: None,
             outcome_rows: Vec::with_capacity(cfg.outcomes_batch_rows.min(1_024)),
             outcome_first_ms: 0,
+            outcome_retry_after: None,
         }
     }
 
@@ -306,19 +339,31 @@ impl SpoolBuffers {
         if !self.ob_rows.is_empty() {
             seal_orderbook_rows(cfg, ob_schema, &mut self.ob_rows, sealed_counter)?;
             self.ob_first_ms = 0;
+            self.ob_retry_after = None;
             count += 1;
         }
         if !self.aux_rows.is_empty() {
             seal_aux_rows(cfg, aux_schema, &mut self.aux_rows, sealed_counter)?;
             self.aux_first_ms = 0;
+            self.aux_retry_after = None;
             count += 1;
         }
         if !self.outcome_rows.is_empty() {
             seal_outcome_rows(cfg, out_schema, &mut self.outcome_rows, sealed_counter)?;
             self.outcome_first_ms = 0;
+            self.outcome_retry_after = None;
             count += 1;
         }
         Ok(count)
+    }
+}
+
+fn cap_retained_retry_buffer<T>(rows: &mut Vec<T>, batch_rows: usize, dropped_counter: &AtomicU64) {
+    let max_retained = batch_rows.max(1).saturating_mul(4).max(64);
+    if rows.len() > max_retained {
+        let excess = rows.len() - max_retained;
+        rows.drain(0..excess);
+        dropped_counter.fetch_add(excess as u64, Ordering::Relaxed);
     }
 }
 
@@ -326,6 +371,7 @@ fn run_spool_writer_loop(
     rx: Receiver<SpoolCmd>,
     cfg: Arc<SpoolerConfig>,
     sealed_counter: Arc<AtomicU64>,
+    dropped_counter: Arc<AtomicU64>,
 ) {
     let ob_schema = build_orderbook_l2_schema();
     let aux_schema = build_market_aux_schema();
@@ -340,15 +386,30 @@ fn run_spool_writer_loop(
                     bufs.ob_first_ms = ts_ms;
                 }
                 bufs.ob_rows.push(row);
+                cap_retained_retry_buffer(&mut bufs.ob_rows, cfg.orderbook_batch_rows, &dropped_counter);
                 let due = bufs.ob_rows.len() >= cfg.orderbook_batch_rows
                     || ts_ms.saturating_sub(bufs.ob_first_ms) >= cfg.orderbook_seal_interval_ms;
-                if due {
-                    if let Err(err) =
-                        seal_orderbook_rows(&cfg, &ob_schema, &mut bufs.ob_rows, &sealed_counter)
+                let backoff_ready = bufs
+                    .ob_retry_after
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+                if due && backoff_ready {
+                    match seal_orderbook_rows(&cfg, &ob_schema, &mut bufs.ob_rows, &sealed_counter)
                     {
-                        warn!(error = %err, "封口 orderbook_l2 Parquet 失败");
+                        Ok(()) => {
+                            bufs.ob_first_ms = 0;
+                            bufs.ob_retry_after = None;
+                        }
+                        Err(err) => {
+                            bufs.ob_first_ms =
+                                bufs.ob_rows.first().map_or(0, |first| first.exch_ts_ms);
+                            bufs.ob_retry_after = Some(Instant::now() + WRITE_RETRY_BACKOFF);
+                            warn!(
+                                retained_rows = bufs.ob_rows.len(),
+                                error = %err,
+                                "封口 orderbook_l2 Parquet 失败，已完整保留原批次待有界退避后重试"
+                            );
+                        }
                     }
-                    bufs.ob_first_ms = 0;
                 }
             }
             SpoolCmd::MarketAux(row) => {
@@ -357,15 +418,29 @@ fn run_spool_writer_loop(
                     bufs.aux_first_ms = ts_ms;
                 }
                 bufs.aux_rows.push(row);
+                cap_retained_retry_buffer(&mut bufs.aux_rows, cfg.aux_batch_rows, &dropped_counter);
                 let due = bufs.aux_rows.len() >= cfg.aux_batch_rows
                     || ts_ms.saturating_sub(bufs.aux_first_ms) >= cfg.aux_seal_interval_ms;
-                if due {
-                    if let Err(err) =
-                        seal_aux_rows(&cfg, &aux_schema, &mut bufs.aux_rows, &sealed_counter)
-                    {
-                        warn!(error = %err, "封口 market_aux Parquet 失败");
+                let backoff_ready = bufs
+                    .aux_retry_after
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+                if due && backoff_ready {
+                    match seal_aux_rows(&cfg, &aux_schema, &mut bufs.aux_rows, &sealed_counter) {
+                        Ok(()) => {
+                            bufs.aux_first_ms = 0;
+                            bufs.aux_retry_after = None;
+                        }
+                        Err(err) => {
+                            bufs.aux_first_ms =
+                                bufs.aux_rows.first().map_or(0, |first| first.recv_ts_ms);
+                            bufs.aux_retry_after = Some(Instant::now() + WRITE_RETRY_BACKOFF);
+                            warn!(
+                                retained_rows = bufs.aux_rows.len(),
+                                error = %err,
+                                "封口 market_aux Parquet 失败，已完整保留原批次待有界退避后重试"
+                            );
+                        }
                     }
-                    bufs.aux_first_ms = 0;
                 }
             }
             SpoolCmd::TradeOutcome(row) => {
@@ -374,18 +449,40 @@ fn run_spool_writer_loop(
                     bufs.outcome_first_ms = ts_ms;
                 }
                 bufs.outcome_rows.push(row);
+                cap_retained_retry_buffer(
+                    &mut bufs.outcome_rows,
+                    cfg.outcomes_batch_rows,
+                    &dropped_counter,
+                );
                 let due = bufs.outcome_rows.len() >= cfg.outcomes_batch_rows
                     || ts_ms.saturating_sub(bufs.outcome_first_ms) >= cfg.outcomes_seal_interval_ms;
-                if due {
-                    if let Err(err) = seal_outcome_rows(
+                let backoff_ready = bufs
+                    .outcome_retry_after
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+                if due && backoff_ready {
+                    match seal_outcome_rows(
                         &cfg,
                         &out_schema,
                         &mut bufs.outcome_rows,
                         &sealed_counter,
                     ) {
-                        warn!(error = %err, "封口 trade_outcomes Parquet 失败");
+                        Ok(()) => {
+                            bufs.outcome_first_ms = 0;
+                            bufs.outcome_retry_after = None;
+                        }
+                        Err(err) => {
+                            bufs.outcome_first_ms = bufs
+                                .outcome_rows
+                                .first()
+                                .map_or(0, |first| first.timestamp_ms);
+                            bufs.outcome_retry_after = Some(Instant::now() + WRITE_RETRY_BACKOFF);
+                            warn!(
+                                retained_rows = bufs.outcome_rows.len(),
+                                error = %err,
+                                "封口 trade_outcomes Parquet 失败，已完整保留原批次待有界退避后重试"
+                            );
+                        }
                     }
-                    bufs.outcome_first_ms = 0;
                 }
             }
             SpoolCmd::SealAll { ack } => {
@@ -396,7 +493,9 @@ fn run_spool_writer_loop(
             }
         }
     }
-    let _ = bufs.seal_all(&cfg, &ob_schema, &aux_schema, &out_schema, &sealed_counter);
+    if let Err(err) = bufs.seal_all(&cfg, &ob_schema, &aux_schema, &out_schema, &sealed_counter) {
+        warn!(error = %err, "arb-lake-spooler 退出排空封片失败");
+    }
 }
 
 fn seal_orderbook_rows(
@@ -405,10 +504,9 @@ fn seal_orderbook_rows(
     rows: &mut Vec<OrderBookTapeRow>,
     sealed_counter: &AtomicU64,
 ) -> Result<()> {
-    let taken = std::mem::take(rows);
-    let start_ms = taken.iter().map(|r| r.exch_ts_ms).min().unwrap_or(0);
-    let end_ms = taken.iter().map(|r| r.exch_ts_ms).max().unwrap_or(start_ms);
-    let batch = encode_orderbook_batch(schema, &taken)?;
+    let start_ms = rows.iter().map(|r| r.exch_ts_ms).min().unwrap_or(0);
+    let end_ms = rows.iter().map(|r| r.exch_ts_ms).max().unwrap_or(start_ms);
+    let batch = encode_orderbook_batch(schema, rows)?;
     let file_name = format!(
         "sealed_orderbook_l2_{}_{}_{}_{}_{}.parquet",
         cfg.region,
@@ -422,6 +520,8 @@ fn seal_orderbook_rows(
         .join(LakeDatasetKind::OrderbookL2.as_str())
         .join(file_name);
     write_parquet_atomically(&target, schema, &batch)?;
+    // 严格在落盘、fsync 与原子 rename 全部确认成功后才释放内存缓冲！
+    rows.clear();
     sealed_counter.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -432,10 +532,9 @@ fn seal_aux_rows(
     rows: &mut Vec<MarketAuxTapeRow>,
     sealed_counter: &AtomicU64,
 ) -> Result<()> {
-    let taken = std::mem::take(rows);
-    let start_ms = taken.iter().map(|r| r.recv_ts_ms).min().unwrap_or(0);
-    let end_ms = taken.iter().map(|r| r.recv_ts_ms).max().unwrap_or(start_ms);
-    let batch = encode_market_aux_batch(schema, &taken)?;
+    let start_ms = rows.iter().map(|r| r.recv_ts_ms).min().unwrap_or(0);
+    let end_ms = rows.iter().map(|r| r.recv_ts_ms).max().unwrap_or(start_ms);
+    let batch = encode_market_aux_batch(schema, rows)?;
     let file_name = format!(
         "sealed_market_aux_{}_{}_{}_{}_{}.parquet",
         cfg.region,
@@ -449,6 +548,7 @@ fn seal_aux_rows(
         .join(LakeDatasetKind::MarketAux.as_str())
         .join(file_name);
     write_parquet_atomically(&target, schema, &batch)?;
+    rows.clear();
     sealed_counter.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -459,10 +559,9 @@ fn seal_outcome_rows(
     rows: &mut Vec<TradeOutcomeTapeRow>,
     sealed_counter: &AtomicU64,
 ) -> Result<()> {
-    let taken = std::mem::take(rows);
-    let start_ms = taken.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
-    let end_ms = taken.iter().map(|r| r.timestamp_ms).max().unwrap_or(start_ms);
-    let batch = encode_trade_outcomes_batch(schema, &taken)?;
+    let start_ms = rows.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
+    let end_ms = rows.iter().map(|r| r.timestamp_ms).max().unwrap_or(start_ms);
+    let batch = encode_trade_outcomes_batch(schema, rows)?;
     let file_name = format!(
         "sealed_trade_outcomes_{}_{}_{}_{}_{}.parquet",
         cfg.region,
@@ -476,11 +575,12 @@ fn seal_outcome_rows(
         .join(LakeDatasetKind::TradeOutcomes.as_str())
         .join(file_name);
     write_parquet_atomically(&target, schema, &batch)?;
+    rows.clear();
     sealed_counter.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
-/// 原子写入 Snappy 压缩 Parquet 文件（写 `*.parquet.tmp` -> 刷新 Footer -> 原子 `rename`）。
+/// 原子写入 Snappy 压缩 Parquet 文件（写唯一 `*.parquet.*.tmp` -> 关闭 `PAR1` Footer -> `sync_all()` 刷盘确认 -> 原子 `rename`；失败自动清理临时残片）。
 pub fn write_parquet_atomically(
     target_path: &Path,
     schema: &Arc<Schema>,
@@ -489,20 +589,32 @@ pub fn write_parquet_atomically(
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = target_path.with_extension("parquet.tmp");
-    let props = WriterProperties::builder()
-        .set_compression(Compression::SNAPPY)
-        .set_created_by(CREATED_BY.to_string())
-        .build();
-    let file = File::create(&tmp_path)
-        .with_context(|| format!("create temp parquet {}", tmp_path.display()))?;
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))
-        .context("init ArrowWriter")?;
-    writer.write(batch).context("write Arrow RecordBatch")?;
-    let _meta = writer.close().context("finalize Parquet footer")?;
-    fs::rename(&tmp_path, target_path)
-        .with_context(|| format!("atomic rename parquet to {}", target_path.display()))?;
-    Ok(())
+    let tmp_path = target_path.with_extension(format!(
+        "parquet.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let res = (|| -> Result<()> {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_created_by(CREATED_BY.to_string())
+            .build();
+        let file = File::create(&tmp_path)
+            .with_context(|| format!("create temp parquet {}", tmp_path.display()))?;
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))
+            .context("init ArrowWriter")?;
+        writer.write(batch).context("write Arrow RecordBatch")?;
+        let flushed_file = writer.into_inner().context("finalize Parquet footer")?;
+        flushed_file
+            .sync_all()
+            .with_context(|| format!("fsync temp parquet {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, target_path)
+            .with_context(|| format!("atomic rename parquet to {}", target_path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 impl Drop for MarketTapeSpooler {

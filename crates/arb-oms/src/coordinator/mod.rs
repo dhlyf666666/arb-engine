@@ -1,6 +1,7 @@
 //! 多腿套利确定性执行协调器：统一编排单调 `OrderFsmRegistry`、本地 `ExecutionCrashWal` 发前强落盘、并发双腿吃单、被动 Maker 增量对冲、三角套利序列执行、超时未知单幂等对账与有界 `±150 bps` `IocLimit` 残差配平。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,14 +15,15 @@ use uuid::Uuid;
 use crate::catalog::InstrumentCatalog;
 use crate::config::{ExecutionMode, ExchangesConfig, SystemConfig};
 use crate::execution::live::CredentialVault;
+use crate::execution::portfolio::PortfolioInflightReservationGuard;
 use crate::execution::ExchangeExecutor;
 use crate::market::rtt_prober::ExchangeRttProber;
 use crate::market::store::MarketStore;
 use crate::oms::OmsAccountingEngine;
 use crate::order_fsm::{OrderFsmRegistry, OrderFsmUpdateInput, OrderLifecycleState};
 use crate::persistence::ConfigManager;
-use crate::positions::PositionManager;
-use crate::risk::{RiskEngine, DEFAULT_ACCOUNT_SCOPE};
+use crate::positions::{DegradedOrphanLegRegistration, PositionManager};
+use crate::risk::{InflightLegsGuard, RiskEngine, DEFAULT_ACCOUNT_SCOPE};
 use crate::types::{
     AlgorithmId, ArbitrageOpportunity, ExchangeId, ExecutionReport, ExecutionStatus,
     InstrumentType, LegExecutionResult, MakerOrderProgress, OrderDeliveryCertainty, OrderRequest,
@@ -45,8 +47,11 @@ const HIGH_RTT_ADAPTIVE_THRESHOLD_MS: u64 = 120;
 const MAX_RTT_CANCEL_LEAD_CUSHION_BPS: Decimal = dec!(2.5);
 const HIGH_LATENCY_ASYMMETRY_THRESHOLD_MS: u64 = 80;
 const MAX_RTT_LEAD_STAGGER_MS: u64 = 250;
-/// 紧急回滚、残差削平与被套对冲的有界 `IocLimit` 滑点保护领口（`±150 bps`，严禁发射无上限裸 `Market` 单砸穿空盘口）。
+/// 紧急回滚、残差削平与被套对冲的有界 `IocLimit` 最大滑点保护领口（`±150 bps`，严禁发射无上限裸 `Market` 单砸穿空盘口）。
 pub const EMERGENCY_COLLAR_SLIPPAGE_BPS: Decimal = dec!(150.0);
+/// 薄盘口紧急回滚与残差中性化有界阶梯递进价格保护带（最多 3 轮 IOC 扫单：`±50 -> ±100 -> ±150 bps`）。
+pub const EMERGENCY_STEPPED_COLLAR_SCHEDULE_BPS: [Decimal; 3] =
+    [dec!(50.0), dec!(100.0), dec!(150.0)];
 /// 超时/网关 5xx 状态未知订单发起幂等反查的阶梯退避间隔（毫秒，首轮强制 `>= 80ms` 规避读写分离从库延迟）。
 const AMBIGUOUS_RECONCILE_BACKOFF_MS: [u64; 4] = [85, 160, 300, 500];
 /// 触发双腿非对称部分成交残差自动配平的最小绝对数量差阈值。
@@ -74,6 +79,7 @@ impl<'a> ExecCycleContext<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn report(
         &self,
         status: ExecutionStatus,
@@ -191,6 +197,8 @@ pub struct ExecutionCoordinator {
     position_mgr: Arc<RwLock<Option<PositionManager>>>,
     oms_engine: Arc<RwLock<Option<OmsAccountingEngine>>>,
     catalog: Arc<RwLock<Option<InstrumentCatalog>>>,
+    instance_target_leverages: Arc<dashmap::DashMap<String, Decimal>>,
+    cancel_failure_count: Arc<AtomicU64>,
 }
 
 impl ExecutionCoordinator {
@@ -213,6 +221,17 @@ impl ExecutionCoordinator {
             position_mgr: Arc::new(RwLock::new(None)),
             oms_engine: Arc::new(RwLock::new(None)),
             catalog: Arc::new(RwLock::new(None)),
+            instance_target_leverages: Arc::new(dashmap::DashMap::new()),
+            cancel_failure_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 同步策略租约目标杠杆，使该实例发出的永续委托自动携带真实 `effective_leverage`。
+    pub fn set_instance_target_leverage(&self, instance_id: &str, leverage: Decimal) {
+        let inst = instance_id.trim();
+        if !inst.is_empty() {
+            self.instance_target_leverages
+                .insert(inst.to_string(), leverage.max(Decimal::ONE));
         }
     }
 
@@ -236,6 +255,12 @@ impl ExecutionCoordinator {
         &self.order_fsm
     }
 
+    /// 返回累计被动挂单撤单异常计数。
+    #[inline]
+    pub fn cancel_failure_count(&self) -> u64 {
+        self.cancel_failure_count.load(Ordering::Relaxed)
+    }
+
     /// 绑定实时无锁交易所 RTT 探测器。
     pub fn attach_rtt_prober(&self, prober: ExchangeRttProber) {
         *self.rtt_prober.write() = Some(prober);
@@ -248,6 +273,9 @@ impl ExecutionCoordinator {
         if let Some(ref cat) = *self.catalog.read() {
             wal.attach_catalog(cat.clone());
         }
+        if let Some(ref mgr) = *self.position_mgr.read() {
+            wal.attach_position_manager(mgr);
+        }
         *self.crash_wal.write() = Some(wal);
     }
 
@@ -256,8 +284,12 @@ impl ExecutionCoordinator {
         *self.credential_vault.write() = Some(vault);
     }
 
-    /// 挂载对冲持仓生命周期管理器句柄。
+    /// 挂载对冲持仓生命周期管理器句柄（同步注入 `RiskEngine` 与 `ExecutionCrashWal` 以支撑 `Degraded` 孤腿只减仓冻结）。
     pub fn attach_position_manager(&self, mgr: PositionManager) {
+        mgr.attach_risk_engine(self.risk.clone());
+        if let Some(ref wal) = *self.crash_wal.read() {
+            wal.attach_position_manager(&mgr);
+        }
         *self.position_mgr.write() = Some(mgr);
     }
 
@@ -312,13 +344,17 @@ impl ExecutionCoordinator {
         canceled_count
     }
 
-    /// 在发出任何入场订单前将完整意图（含真实 `instance_id` 与 `expected_legs_count`）强制持久化至本地 WAL；失败必须 Fail-Closed 拒单！
-    pub(super) fn persist_wal_intent(
+    /// 在发出任何入场订单前将完整意图通过专用 OS 写线程 Group-Commit 异步强一致落盘（零阻塞 Tokio 工作线程）；失败必须 Fail-Closed 拒单！
+    pub(super) async fn persist_wal_intent(
         &self,
         ctx: &ExecCycleContext<'_>,
-        legs: Vec<OrderRequest>,
+        mut legs: Vec<OrderRequest>,
     ) -> anyhow::Result<()> {
-        let Some(ref wal) = *self.crash_wal.read() else {
+        for leg in &mut legs {
+            self.stamp_instance_effective_leverage(ctx.instance_id, leg);
+        }
+        let wal_opt = self.crash_wal.read().clone();
+        let Some(wal) = wal_opt else {
             return Ok(());
         };
         let scoped_accounts = self
@@ -351,20 +387,22 @@ impl ExecutionCoordinator {
             phase: WalIntentPhase::DispatchedInFlight,
             recovery_note: None,
         };
-        wal.record_intent_before_dispatch(&rec)
+        wal.record_intent_before_dispatch_async(&rec).await
     }
 
-    /// 在发出任何回滚或残差配平委托前将其追加写入本地 WAL，确保崩溃恢复绝不重复反向开裸仓。
-    pub(super) fn persist_wal_rollback(
+    /// 在发出任何回滚或残差配平委托前通过 Group-Commit 异步追加落盘至本地 WAL（零阻塞 Tokio 工作线程）。
+    pub(super) async fn persist_wal_rollback(
         &self,
         intent_id: Uuid,
         rb_req: &OrderRequest,
         now_ms: i64,
     ) -> anyhow::Result<()> {
-        let Some(ref wal) = *self.crash_wal.read() else {
+        let wal_opt = self.crash_wal.read().clone();
+        let Some(wal) = wal_opt else {
             return Ok(());
         };
-        wal.record_rollback_before_dispatch(intent_id, rb_req, now_ms)
+        wal.record_rollback_before_dispatch_async(intent_id, rb_req, now_ms)
+            .await
     }
 
     pub(super) fn fail_closed_on_wal_error(
@@ -388,8 +426,9 @@ impl ExecutionCoordinator {
         )
     }
 
-    fn finalize_wal_after_report(&self, intent_id: Uuid, report: &ExecutionReport) {
-        let Some(ref wal) = *self.crash_wal.read() else {
+    async fn finalize_wal_after_report(&self, intent_id: Uuid, report: &ExecutionReport) {
+        let wal_opt = self.crash_wal.read().clone();
+        let Some(wal) = wal_opt else {
             return;
         };
         let has_ambiguous_leg = report
@@ -398,9 +437,71 @@ impl ExecutionCoordinator {
             .chain(report.rollback_results.iter())
             .any(|r| r.is_ambiguous());
         if report.status != ExecutionStatus::RollbackFailed && !has_ambiguous_leg {
-            if let Err(err) = wal.mark_intent_completed_clean(intent_id) {
-                warn!(%intent_id, error = %err, "Failed to archive completed WAL intent");
+            if let Err(err) = wal.mark_intent_completed_clean_async(intent_id).await {
+                error!(%intent_id, error = %err, "Failed to archive completed WAL intent cleanly");
             }
+        }
+    }
+
+    /// 当有界阶梯 IOC 回滚重试耗尽仍残留可交易未对冲净敞口时，显式激活局部只减仓冻结并登记为 `PositionStatus::Degraded` 孤腿持仓，严禁静默弃置裸敞口！
+    pub(super) fn register_unhedged_degraded_residual(
+        &self,
+        ctx: &ExecCycleContext<'_>,
+        leg: &PlannedLeg,
+        filled_res: &LegExecutionResult,
+        remaining_qty: Decimal,
+    ) {
+        if remaining_qty <= RESIDUAL_DELTA_TOLERANCE_QTY {
+            return;
+        }
+        let acc_scope = self.active_account_scope_for(filled_res.exchange);
+        let reason = format!(
+            "Stepped IOC emergency rollback exhausted on {} {} {:?}: unhedged residual {} remains",
+            filled_res.exchange, filled_res.symbol, filled_res.side, remaining_qty
+        );
+        self.risk.freeze_scope_reduce_only(
+            Some(&acc_scope),
+            filled_res.exchange,
+            &filled_res.symbol,
+            reason,
+        );
+        let entry_px = if filled_res.avg_fill_price > Decimal::ZERO {
+            filled_res.avg_fill_price
+        } else {
+            leg.expected_price
+        };
+        let notional_usd = self
+            .quote_notional_to_usd(
+                filled_res.exchange,
+                &filled_res.symbol,
+                filled_res.instrument,
+                remaining_qty * entry_px,
+                ctx.now_ms,
+            )
+            .unwrap_or_else(|| remaining_qty * entry_px);
+        let scoped_accounts = self
+            .credential_vault
+            .read()
+            .as_ref()
+            .map(|v| v.active_scoped_accounts_btree())
+            .unwrap_or_default();
+        if let Some(ref mgr) = *self.position_mgr.read() {
+            mgr.register_degraded_orphan_leg(DegradedOrphanLegRegistration {
+                position_id: ctx.opp.id,
+                opening_strategy_id: ctx.instance_id.map(str::to_string),
+                scoped_accounts,
+                strategy: ctx.opp.strategy,
+                algorithm: ctx.opp.resolved_algorithm(),
+                route_key: format!("degraded_orphan:{}", ctx.opp.route_key),
+                exchange: filled_res.exchange,
+                symbol: filled_res.symbol.clone(),
+                instrument: filled_res.instrument,
+                side: filled_res.side,
+                remaining_base_qty: remaining_qty,
+                entry_price: entry_px,
+                notional_usd,
+                opened_at_ms: ctx.now_ms,
+            });
         }
     }
 
@@ -422,14 +523,30 @@ impl ExecutionCoordinator {
         finalize_leg_microstructure_from_store(&self.store, pre, req, res)
     }
 
+    /// 将策略实例绑定的真实目标杠杆前置注入 `OrderRequest.effective_leverage`（早于一切 `persist_wal_intent` / `persist_wal_rollback` 落盘与 `resolve_ambiguous_leg_outcome` 调用，彻底根除退化为 `1x` 抽干保证金）。
+    pub(super) fn stamp_instance_effective_leverage(
+        &self,
+        instance_id: Option<&str>,
+        req: &mut OrderRequest,
+    ) {
+        if req.instrument == InstrumentType::Perp && req.effective_leverage <= Decimal::ONE {
+            if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(lev) = self.instance_target_leverages.get(inst) {
+                    req.effective_leverage = (*lev.value()).max(Decimal::ONE);
+                }
+            }
+        }
+    }
+
     /// 统一订单下发网关：自动推进 `OrderFsmRegistry`（`PendingNew -> Open/PartiallyFilled/Filled/Canceled/Rejected/Ambiguous`），并为回滚/只减仓单扣减独立逃生配额。
     pub(super) async fn dispatch_tracked_order(
         &self,
         instance_id: Option<&str>,
         leg_index: usize,
-        req: OrderRequest,
+        mut req: OrderRequest,
         sent_ms: i64,
     ) -> LegExecutionResult {
+        self.stamp_instance_effective_leverage(instance_id, &mut req);
         let acc_scope = self.active_account_scope_for(req.exchange);
         if req.is_rollback || req.reduce_only {
             if let Err(reason) = self.risk.check_and_consume_escape_quota(
@@ -446,6 +563,7 @@ impl ExecutionCoordinator {
                 );
                 return LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id,
                     exchange: req.exchange,
                     account_id: self
                         .credential_vault
@@ -480,6 +598,9 @@ impl ExecutionCoordinator {
             sent_ms,
         );
         let mut res = self.executor.execute_order(leg_index, req.clone()).await;
+        if res.client_order_id.is_empty() {
+            res.client_order_id = req.client_order_id.clone();
+        }
         if res.execution_microstructure.is_none() {
             res.execution_microstructure =
                 self.finalize_leg_microstructure(pre_micro, &req, &res);
@@ -564,10 +685,21 @@ impl ExecutionCoordinator {
         let _ = self
             .order_fsm
             .mark_pending_cancel(&req.client_order_id, now_ms);
-        let prog = self
+        let Some(prog) = self
             .executor
             .cancel_maker_order(req, exchange_order_id)
-            .await?;
+            .await
+        else {
+            self.cancel_failure_count.fetch_add(1, Ordering::Relaxed);
+            error!(
+                exchange = %req.exchange,
+                symbol = %req.symbol,
+                coid = %req.client_order_id,
+                exchange_order_id,
+                "被动挂单撤单请求失败或超时（cancel_maker_order 返回 None），已计入撤单异常并交由状态反查兜底"
+            );
+            return None;
+        };
         self.sync_maker_progress_to_fsm(req, &prog);
         Some(prog)
     }
@@ -606,15 +738,19 @@ impl ExecutionCoordinator {
             .record_leg_order_outcome_for_account(Some(&scope), res, now_ms);
     }
 
-    /// 单源计价金额转美元（彻底根除乘完 `venue_quote_to_usdt_rate` 后再调 `quote_to_usd` 的二次汇率乘算 Bug！）。
+    /// 单源计价金额转美元（按 `InstrumentType` 精确区分 Hyperliquid 永续 `USDC` 结算别名与现货原生 `USDT0` `1.0` 计价）。
     pub(super) fn quote_notional_to_usd(
         &self,
         exchange: ExchangeId,
         symbol: &str,
+        instrument: InstrumentType,
         quote_amount: Decimal,
         now_ms: i64,
     ) -> Option<Decimal> {
-        if exchange == ExchangeId::Hyperliquid && symbol.to_ascii_uppercase().ends_with("/USDT") {
+        if exchange == ExchangeId::Hyperliquid
+            && instrument == InstrumentType::Perp
+            && symbol.to_ascii_uppercase().ends_with("/USDT")
+        {
             return self
                 .store
                 .try_usdc_to_usdt_rate_at(now_ms)
@@ -680,6 +816,40 @@ impl ExecutionCoordinator {
         }
         let dp = if raw_px < dec!(0.01) { 10 } else { 6 };
         raw_px.round_dp(dp).normalize()
+    }
+
+    /// 按交易所权威 `reported_fee_asset` 精确核算现货买单基础币扣减量：
+    /// 当 `reported_fee_asset` 非空且不等于基础币（如 `"BNB"` 平台币抵扣或 `"USDT"` 计价币扣费）时严格返回 `0`。
+    pub fn compute_reconciled_spot_buy_fee_in_base(
+        req: &OrderRequest,
+        filled_qty: Decimal,
+        fee_rate: Decimal,
+        prog: &MakerOrderProgress,
+    ) -> Decimal {
+        if req.instrument != InstrumentType::Spot
+            || req.side != Side::Buy
+            || filled_qty <= Decimal::ZERO
+        {
+            return Decimal::ZERO;
+        }
+        let base_opt = crate::types::split_symbol(&req.symbol).map(|(b, _)| b);
+        if let Some(fa) = prog
+            .reported_fee_asset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !base_opt.is_some_and(|b| fa.eq_ignore_ascii_case(b)) {
+                return Decimal::ZERO;
+            }
+            if let Some(rf) = prog.reported_fee {
+                return rf.abs().min(filled_qty).normalize();
+            }
+        }
+        if prog.reported_fee == Some(Decimal::ZERO) || fee_rate <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        (filled_qty * fee_rate).min(filled_qty).normalize()
     }
 
     pub(super) fn effective_unwindable_qty(&self, res: &LegExecutionResult) -> Decimal {
@@ -772,7 +942,35 @@ impl ExecutionCoordinator {
             self.risk
                 .record_realized_pnl(report.realized_pnl_usd, report.timestamp_ms);
         }
-        self.finalize_wal_after_report(opp.id, &report);
+        self.finalize_wal_after_report(opp.id, &report).await;
+        report
+    }
+
+    /// 携带已预扣的 `InflightLegsGuard` 与 `PortfolioInflightReservationGuard` 执行机会：
+    /// 若任一腿最终处于 `OrderDeliveryCertainty::Ambiguous`，自动将子账户在途预扣句柄移交 `RiskEngine` 托管池持有，绝不提前释放！
+    pub async fn execute_opportunity_with_reservation(
+        &self,
+        opp: &ArbitrageOpportunity,
+        instance_id: Option<String>,
+        risk_guard: Option<InflightLegsGuard>,
+        portfolio_guard: PortfolioInflightReservationGuard,
+    ) -> ExecutionReport {
+        let report = self
+            .execute_opportunity_pre_reserved(opp, instance_id.clone())
+            .await;
+        let ambiguous_coids: Vec<String> = self
+            .order_fsm
+            .active_open_orders(instance_id.as_deref())
+            .into_iter()
+            .filter(|rec| rec.state == OrderLifecycleState::Ambiguous)
+            .map(|rec| rec.client_order_id)
+            .collect();
+        let _ = self.risk.escrow_if_report_ambiguous(
+            &report,
+            ambiguous_coids,
+            risk_guard,
+            portfolio_guard,
+        );
         report
     }
 
@@ -783,13 +981,14 @@ impl ExecutionCoordinator {
     ) -> ExecutionReport {
         let ctx = ExecCycleContext::new(opp, instance_id);
         let leg0 = &opp.legs[0];
-        let req0 = self.build_edge_bounded_taker_request(
+        let mut req0 = self.build_edge_bounded_taker_request(
             leg0,
             leg0.quantity,
             opp.effective_ranking_bps(),
             false,
         );
-        if let Err(err) = self.persist_wal_intent(&ctx, vec![req0.clone()]) {
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut req0);
+        if let Err(err) = self.persist_wal_intent(&ctx, vec![req0.clone()]).await {
             return self.fail_closed_on_wal_error(&ctx, err);
         }
         let raw_res0 = self
@@ -834,12 +1033,28 @@ impl ExecutionCoordinator {
         )
     }
 
-    /// 构造有界滑点保护（`±150 bps` `OrderType::IocLimit` 围绕最新参考 BBO）的紧急回滚/残差配平请求，彻底废除无上限裸 `OrderType::Market` 委托！
+    /// 构造最大紧急滑点领口（`±150 bps` `OrderType::IocLimit`）的回滚/残差配平请求。
     pub(super) fn build_bounded_emergency_rollback_request(
         &self,
         leg: &PlannedLeg,
         qty: Decimal,
         fallback_fill_px: Decimal,
+    ) -> Option<OrderRequest> {
+        self.build_stepped_emergency_rollback_request(
+            leg,
+            qty,
+            fallback_fill_px,
+            EMERGENCY_COLLAR_SLIPPAGE_BPS,
+        )
+    }
+
+    /// 按显式阶梯滑点领口（上限严格锁死 `±150 bps` `EMERGENCY_COLLAR_SLIPPAGE_BPS`）构造 `OrderType::IocLimit` 紧急回滚/残差配平委托。
+    pub(super) fn build_stepped_emergency_rollback_request(
+        &self,
+        leg: &PlannedLeg,
+        qty: Decimal,
+        fallback_fill_px: Decimal,
+        collar_bps: Decimal,
     ) -> Option<OrderRequest> {
         let unwind_side = leg.side.opposite();
         let ref_px = self
@@ -853,7 +1068,8 @@ impl ExecutionCoordinator {
             .or_else(|| (fallback_fill_px > Decimal::ZERO).then_some(fallback_fill_px))
             .or_else(|| (leg.expected_price > Decimal::ZERO).then_some(leg.expected_price))?;
 
-        let collar = EMERGENCY_COLLAR_SLIPPAGE_BPS / dec!(10000);
+        let eff_collar = collar_bps.clamp(dec!(5.0), EMERGENCY_COLLAR_SLIPPAGE_BPS);
+        let collar = eff_collar / dec!(10000);
         let raw_limit = match unwind_side {
             Side::Buy => ref_px * (Decimal::ONE + collar),
             Side::Sell => ref_px * (Decimal::ONE - collar),
@@ -877,6 +1093,7 @@ impl ExecutionCoordinator {
             decision_expected_price: Some(ref_px),
             is_rollback: true,
             reduce_only: leg.instrument == InstrumentType::Perp,
+            effective_leverage: Decimal::ONE,
         })
     }
 
@@ -1020,6 +1237,7 @@ impl ExecutionCoordinator {
                 .then_some(leg.expected_price),
             is_rollback,
             reduce_only,
+            effective_leverage: Decimal::ONE,
         }
     }
 
@@ -1042,6 +1260,7 @@ impl ExecutionCoordinator {
                 .then_some(leg.expected_price),
             is_rollback: false,
             reduce_only: leg.instrument == InstrumentType::Perp && leg.reduce_only,
+            effective_leverage: Decimal::ONE,
         }
     }
 }

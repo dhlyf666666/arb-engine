@@ -48,10 +48,19 @@ const MIN_FULL_15S_SPAN_MS: i64 = 12_000;
 const MAX_SERIES_BARS: usize = 216;
 /// 中周期波段 1 分钟聚合 K 线环形窗口上限（256 根 = 4 小时 16 分钟，原生支撑 15m/1h/4h 多周期共振）。
 const MAX_MINUTE_SWING_BARS: usize = 256;
-/// 中周期波段信号最小预热 1 分钟 K 线根数（12 根 = 12 分钟）。
-const MIN_SWING_WARM_MINUTES: usize = 12;
-/// 中周期波段信号最小预热真实时间跨度（11 分钟 = `660_000ms`）。
-const MIN_SWING_WARM_SPAN_MS: i64 = 660_000;
+/// 中周期波段信号（`15m` 基础周期）最小预热 1 分钟 K 线根数（15 根 = 15 分钟）。
+const MIN_SWING_WARM_MINUTES: usize = 15;
+/// 中周期波段信号（`15m` 基础周期）最小预热真实时间跨度（14 分钟 = `840_000ms`，容忍桶边界对齐）。
+pub const MIN_SWING_WARM_SPAN_MS: i64 = 840_000;
+/// `30m` 波段指标所需的最小真实时间跨度（29 分钟 = `1_740_000ms`）与最小 1 分钟桶数。
+pub const MIN_SWING_30M_SPAN_MS: i64 = 1_740_000;
+const MIN_SWING_30M_BARS: usize = 28;
+/// `1h` 波段指标所需的最小真实时间跨度（58 分钟 = `3_480_000ms`）与最小 1 分钟桶数。
+pub const MIN_SWING_1H_SPAN_MS: i64 = 3_480_000;
+const MIN_SWING_1H_BARS: usize = 55;
+/// `4h` 波段指标所需的最小真实时间跨度（236 分钟 = `14_160_000ms`）与最小 1 分钟桶数。
+pub const MIN_SWING_4H_SPAN_MS: i64 = 14_160_000;
+const MIN_SWING_4H_BARS: usize = 220;
 const MINUTE_BUCKET_MS: i64 = 60_000;
 /// 慢频日线级统计套利小时聚合桶间隔（1 小时 = `3_600_000ms`）。
 const HOUR_BUCKET_MS: i64 = 3_600_000;
@@ -67,8 +76,8 @@ const MAX_OU_HALF_LIFE_HOURS: f64 = 120.0;
 const MAX_LIVE_BOOK_STALENESS_MS: i64 = 4_500;
 /// 实盘一级流动主所（Binance / OKX / Bybit）盘口特征最大陈旧毫秒数。
 const MAX_TIER1_LIVE_BOOK_STALENESS_MS: i64 = 1_500;
-/// 离线历史回放与仿真数据源允许的最大盘口陈旧毫秒数（62 分钟，兼容 15m/1h 归档采样帧）。
-const MAX_SIM_BOOK_STALENESS_MS: i64 = 3_720_000;
+/// 离线历史回放与仿真数据源允许的最大因果盘口陈旧毫秒数（与 `MarketStore` 5,000ms 口径严格统一，彻底终结 62 分钟僵尸盘口）。
+const MAX_SIM_BOOK_STALENESS_MS: i64 = 5_000;
 const MAX_ONCHAIN_TELEMETRY_STALENESS_MS: i64 = 90_000;
 
 /// 特征可用性位掩码：`BTC` 1 分钟领航收益率已完成预热且可用。
@@ -92,9 +101,12 @@ pub const FEAT_HAS_CROSS_FUNDING: u16 = 1 << 8;
 /// 特征可用性位掩码：Hyperliquid 与 Binance 永续双边基差及 Z-Score 已预热且有效。
 pub const FEAT_HAS_HL_BN_BASIS: u16 = 1 << 9;
 
-/// 判断盘口快照在特征提取层是否满足新鲜度硬门禁（实盘一级所 `1.5s`、非一级所 `4.5s`，仿真回放 `65s`）。
+/// 判断盘口快照在特征提取层是否满足因果性与新鲜度硬门禁（实盘一级所 `1.5s`、非一级所 `4.5s`，仿真回放 `5.0s`）。
 fn is_book_fresh_for_features(book: &OrderBookSnapshot, ex: ExchangeId, now_ms: i64) -> bool {
     let age_ms = now_ms.saturating_sub(book.timestamp_ms);
+    if book.timestamp_ms > now_ms {
+        return false;
+    }
     let max_ms = if book.source == FeedSource::Simulated {
         MAX_SIM_BOOK_STALENESS_MS
     } else if matches!(ex, ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit) {
@@ -374,7 +386,8 @@ struct MinuteSwingBar {
     funding_bps: f32,
 }
 
-/// 中周期（15m / 1h / 4h）严格因果无前视多周期波段特征快照。
+/// 中周期（15m / 30m / 1h / 4h）严格因果无前视多周期波段特征快照：
+/// 未真实覆盖对应时间跨度的周期字段统一置为 `NaN`，严禁以短预热窗口冒充长周期共振。
 #[derive(Debug, Clone, Copy)]
 pub struct SwingHorizonSnapshot {
     pub ema_15m: f64,
@@ -395,6 +408,28 @@ pub struct SwingHorizonSnapshot {
     /// 前半段与后半段 15m 价格动量与 CVD 净流入背离度（正值表示价格新低但主动买盘吸收，负值表示价格新高但主动卖盘派发）。
     pub cvd_half_divergence: f32,
     pub warm_minutes: usize,
+    /// 首个分钟桶至当前评估时刻的真实时间跨度（毫秒）。
+    pub span_ms: i64,
+}
+
+impl SwingHorizonSnapshot {
+    /// 判断滚动分钟序列是否真实覆盖完整 `30m` 跨度。
+    #[inline]
+    pub fn has_30m_span(&self) -> bool {
+        self.span_ms >= MIN_SWING_30M_SPAN_MS && self.warm_minutes >= MIN_SWING_30M_BARS
+    }
+
+    /// 判断滚动分钟序列是否真实覆盖完整 `1h` 跨度。
+    #[inline]
+    pub fn has_1h_span(&self) -> bool {
+        self.span_ms >= MIN_SWING_1H_SPAN_MS && self.warm_minutes >= MIN_SWING_1H_BARS
+    }
+
+    /// 判断滚动分钟序列是否真实覆盖完整 `4h` 跨度。
+    #[inline]
+    pub fn has_4h_span(&self) -> bool {
+        self.span_ms >= MIN_SWING_4H_SPAN_MS && self.warm_minutes >= MIN_SWING_4H_BARS
+    }
 }
 
 /// 维护全币池最近 18 分钟（216 个 5 秒高频切片）与 4.2 小时（256 根 1 分钟聚合桶）的价格、订单流、主动成交 CVD 与链上持仓量（OI）序列。
@@ -411,6 +446,8 @@ pub struct RollingFeatureTracker {
     prev_taker_flow: HashMap<(ExchangeId, String), (f64, f64)>,
     /// 上一观测点 `(ts_ms, leader_mid_usd, follower_avg_mid_usd)`，用于计算真正因果滞后收益率创新 `lead_lag_div_bps`。
     prev_peer_mids: HashMap<String, (i64, f64, f64)>,
+    /// 记录各币对上一次采样绑定的主参考交易所，主所故障切换时立即清空旧所滚动基线以杜绝跨所假涨跌。
+    last_primary_venue: HashMap<String, ExchangeId>,
 }
 
 impl RollingFeatureTracker {
@@ -784,7 +821,8 @@ impl RollingFeatureTracker {
         hydrated
     }
 
-    /// 计算单币对严格因果（仅使用已完成或当前 `<= now_ms` 1 分钟聚合桶）的 15m/1h/4h 多周期波段特征；预热不足时严格 Fail-Closed 返回 `None`。
+    /// 计算单币对严格因果（仅使用 `<= now_ms` 1 分钟聚合桶）的 15m/30m/1h/4h 多周期波段特征；
+    /// 真实样本跨度不足 `15m` 时严格 Fail-Closed 返回 `None`，且 `30m/1h/4h` 子指标仅在真实覆盖对应时间跨度时才赋有限值。
     pub fn compute_swing_horizon_snapshot(
         &self,
         symbol: &str,
@@ -797,10 +835,26 @@ impl RollingFeatureTracker {
         let ring = self.minute_bars.get(symbol)?;
         let first_bucket = ring.front()?.bucket_ms;
         let span_ms = now_ms.saturating_sub(first_bucket);
-        if ring.len() < MIN_SWING_WARM_MINUTES && span_ms < MIN_SWING_WARM_SPAN_MS {
+        if ring.len() < MIN_SWING_WARM_MINUTES || span_ms < MIN_SWING_WARM_SPAN_MS {
             return None;
         }
-        Some(build_swing_horizon_snapshot(ring, cur_mid_usd))
+        let snap = build_swing_horizon_snapshot(ring, cur_mid_usd, now_ms, span_ms);
+        if !snap.ret_15m_bps.is_finite() {
+            return None;
+        }
+        Some(snap)
+    }
+
+    /// 当主参考交易所发生故障切换（如 Binance 断流切向 OKX/Bybit）时清空该币对旧所滚动差分基线，杜绝跨所价格基差伪造涨跌突破信号。
+    fn reset_symbol_rolling_baselines(&mut self, symbol: &str) {
+        self.series.remove(symbol);
+        self.oi_series.remove(symbol);
+        self.basis_series.remove(symbol);
+        self.prev_lob.remove(symbol);
+        self.minute_bars.remove(symbol);
+        self.hourly_bars.remove(symbol);
+        self.prev_peer_mids.remove(symbol);
+        self.prev_taker_flow.retain(|(_, sym), _| sym != symbol);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -934,6 +988,11 @@ impl RollingFeatureTracker {
     ) -> Option<SymbolFeatureSnapshot> {
         let (primary_ex, primary_fx, primary_book, venue_mids_usd) =
             select_primary_perp_and_peers(symbol, store, exchanges, now_ms)?;
+        if let Some(prev_ex) = self.last_primary_venue.insert(symbol.to_string(), primary_ex) {
+            if prev_ex != primary_ex {
+                self.reset_symbol_rolling_baselines(symbol);
+            }
+        }
         let bid = primary_book.best_bid()?.price.to_f64()?;
         let ask = primary_book.best_ask()?.price.to_f64()?;
         if bid <= 0.0 || ask <= 0.0 || ask < bid {
@@ -1123,11 +1182,21 @@ impl RollingFeatureTracker {
         }
         let (Some(bn_fx), Some(hl_fx)) = (
             store
-                .try_venue_quote_to_usdt_rate_at(ExchangeId::Binance, symbol, now_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    ExchangeId::Binance,
+                    symbol,
+                    InstrumentType::Perp,
+                    now_ms,
+                )
                 .and_then(|d| d.to_f64())
                 .filter(|v| v.is_finite() && *v > 0.0),
             store
-                .try_venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, symbol, now_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    ExchangeId::Hyperliquid,
+                    symbol,
+                    InstrumentType::Perp,
+                    now_ms,
+                )
                 .and_then(|d| d.to_f64())
                 .filter(|v| v.is_finite() && *v > 0.0),
         ) else {
@@ -1298,7 +1367,7 @@ fn select_primary_perp_and_peers(
             continue;
         }
         let Some(fx) = store
-            .try_venue_quote_to_usdt_rate_at(ex, symbol, now_ms)
+            .try_venue_quote_to_usdt_rate_at(ex, symbol, InstrumentType::Perp, now_ms)
             .and_then(|d| d.to_f64())
             .filter(|v| v.is_finite() && *v > 0.0)
         else {
@@ -1493,7 +1562,7 @@ fn compute_spot_perp_basis_bps(
     }
     let spot_mid_native = spot_book.mid_price().and_then(|d| d.to_f64())?;
     let fx = store
-        .try_venue_quote_to_usdt_rate_at(ex, symbol, now_ms)
+        .try_venue_quote_to_usdt_rate_at(ex, symbol, InstrumentType::Spot, now_ms)
         .and_then(|d| d.to_f64())
         .filter(|v| v.is_finite() && *v > 0.0)?;
     let spot_mid_usd = spot_mid_native * fx;
@@ -1927,19 +1996,57 @@ fn compute_residual_zscore_stats(
 fn build_swing_horizon_snapshot(
     ring: &VecDeque<MinuteSwingBar>,
     cur_mid_usd: f64,
+    now_ms: i64,
+    span_ms: i64,
 ) -> SwingHorizonSnapshot {
+    let has_30m = span_ms >= MIN_SWING_30M_SPAN_MS && ring.len() >= MIN_SWING_30M_BARS;
+    let has_1h = span_ms >= MIN_SWING_1H_SPAN_MS && ring.len() >= MIN_SWING_1H_BARS;
+    let has_4h = span_ms >= MIN_SWING_4H_SPAN_MS && ring.len() >= MIN_SWING_4H_BARS;
+
     let ema_15m = compute_ema_over_minutes(ring, 15, cur_mid_usd);
-    let ema_1h = compute_ema_over_minutes(ring, 60, cur_mid_usd);
-    let ema_4h = compute_ema_over_minutes(ring, 240, cur_mid_usd);
-    let ret_15m_bps = minute_return_bps(ring, 15, cur_mid_usd);
-    let ret_30m_bps = minute_return_bps(ring, 30, cur_mid_usd);
-    let ret_1h_bps = minute_return_bps(ring, 60, cur_mid_usd);
-    let ret_4h_bps = minute_return_bps(ring, 240, cur_mid_usd);
+    let ema_1h = if has_1h {
+        compute_ema_over_minutes(ring, 60, cur_mid_usd)
+    } else {
+        f64::NAN
+    };
+    let ema_4h = if has_4h {
+        compute_ema_over_minutes(ring, 240, cur_mid_usd)
+    } else {
+        f64::NAN
+    };
+    let ret_15m_bps = minute_return_bps_by_span(ring, now_ms, MIN_SWING_WARM_SPAN_MS, cur_mid_usd);
+    let ret_30m_bps = if has_30m {
+        minute_return_bps_by_span(ring, now_ms, MIN_SWING_30M_SPAN_MS, cur_mid_usd)
+    } else {
+        f32::NAN
+    };
+    let ret_1h_bps = if has_1h {
+        minute_return_bps_by_span(ring, now_ms, MIN_SWING_1H_SPAN_MS, cur_mid_usd)
+    } else {
+        f32::NAN
+    };
+    let ret_4h_bps = if has_4h {
+        minute_return_bps_by_span(ring, now_ms, MIN_SWING_4H_SPAN_MS, cur_mid_usd)
+    } else {
+        f32::NAN
+    };
     let atr_15m_bps = compute_minute_atr_bps(ring, 15, cur_mid_usd);
-    let efficiency_ratio_30m = compute_kaufman_er(ring, 30);
-    let (donchian_high_30m, donchian_low_30m) = compute_prior_donchian(ring, 30, cur_mid_usd);
-    let oi_change_15m_pct = compute_minute_oi_change_pct(ring, 15);
-    let oi_change_1h_pct = compute_minute_oi_change_pct(ring, 60);
+    let efficiency_ratio_30m = if has_30m {
+        compute_kaufman_er(ring, 30)
+    } else {
+        f32::NAN
+    };
+    let (donchian_high_30m, donchian_low_30m) = if has_30m {
+        compute_prior_donchian(ring, 30, cur_mid_usd)
+    } else {
+        (f64::NAN, f64::NAN)
+    };
+    let oi_change_15m_pct = compute_minute_oi_change_pct_by_span(ring, now_ms, MIN_SWING_WARM_SPAN_MS);
+    let oi_change_1h_pct = if has_1h {
+        compute_minute_oi_change_pct_by_span(ring, now_ms, MIN_SWING_1H_SPAN_MS)
+    } else {
+        f32::NAN
+    };
     let cvd_5m_norm = compute_minute_cvd_norm(ring, 5);
     let cvd_15m_norm = compute_minute_cvd_norm(ring, 15);
     let cvd_half_divergence = compute_cvd_half_divergence(ring);
@@ -1962,6 +2069,7 @@ fn build_swing_horizon_snapshot(
         cvd_15m_norm,
         cvd_half_divergence,
         warm_minutes: ring.len(),
+        span_ms,
     }
 }
 
@@ -1981,13 +2089,22 @@ fn compute_ema_over_minutes(
     ema
 }
 
-fn minute_return_bps(ring: &VecDeque<MinuteSwingBar>, lookback: usize, cur_mid: f64) -> f32 {
-    let idx = ring.len().saturating_sub(lookback.max(1) + 1);
-    let Some(anchor) = ring.get(idx) else {
-        return 0.0;
+/// 严格按真实时间跨度查找 `now_ms - bar.bucket_ms >= min_span_ms` 的最近历史分钟锚点计算涨跌幅（未覆盖真实跨度时返回 `NaN`，严禁回退 `ring[0]`）。
+fn minute_return_bps_by_span(
+    ring: &VecDeque<MinuteSwingBar>,
+    now_ms: i64,
+    min_span_ms: i64,
+    cur_mid: f64,
+) -> f32 {
+    let anchor = ring
+        .iter()
+        .rev()
+        .find(|b| now_ms.saturating_sub(b.bucket_ms) >= min_span_ms);
+    let Some(anchor) = anchor else {
+        return f32::NAN;
     };
     if anchor.close <= 1e-12 {
-        return 0.0;
+        return f32::NAN;
     }
     (((cur_mid - anchor.close) / anchor.close) * 10_000.0).clamp(-3_000.0, 3_000.0) as f32
 }
@@ -2054,16 +2171,24 @@ fn compute_prior_donchian(ring: &VecDeque<MinuteSwingBar>, period: usize, fallba
     }
 }
 
-fn compute_minute_oi_change_pct(ring: &VecDeque<MinuteSwingBar>, lookback: usize) -> f32 {
+/// 严格按真实时间跨度查找 `now_ms - bar.bucket_ms >= min_span_ms` 的历史 OI 锚点计算持仓变化率（未覆盖真实跨度时返回 `NaN`）。
+fn compute_minute_oi_change_pct_by_span(
+    ring: &VecDeque<MinuteSwingBar>,
+    now_ms: i64,
+    min_span_ms: i64,
+) -> f32 {
     let Some(cur) = ring.back() else {
         return 0.0;
     };
     if cur.oi_base <= 1e-12 {
         return 0.0;
     }
-    let idx = ring.len().saturating_sub(lookback.max(1) + 1);
-    let Some(anchor) = ring.get(idx) else {
-        return 0.0;
+    let anchor = ring
+        .iter()
+        .rev()
+        .find(|b| now_ms.saturating_sub(b.bucket_ms) >= min_span_ms);
+    let Some(anchor) = anchor else {
+        return f32::NAN;
     };
     if anchor.oi_base <= 1e-12 {
         return 0.0;

@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::AlertsConfig;
-use crate::persistence::{ConfigManager, SqliteStore};
+use crate::persistence::{ConfigManager, RelationalStore};
 
 const WEBHOOK_HTTP_TIMEOUT_SECS: u64 = 6;
 const MAX_RECENT_ALERTS: usize = 100;
@@ -49,20 +49,21 @@ pub struct SystemAlert {
 #[derive(Clone)]
 pub struct AlertManager {
     config_mgr: ConfigManager,
-    db: SqliteStore,
+    db: RelationalStore,
     recent: Arc<Mutex<VecDeque<SystemAlert>>>,
     dedup_last_ms: Arc<Mutex<HashMap<String, i64>>>,
     http: Client,
 }
 
 impl AlertManager {
-    pub fn new(config_mgr: ConfigManager, db: SqliteStore) -> Self {
+    pub fn new(config_mgr: ConfigManager, db: RelationalStore) -> Self {
         let initial = db.load_recent_alerts(MAX_RECENT_ALERTS).unwrap_or_default();
         let mut deque = VecDeque::with_capacity(MAX_RECENT_ALERTS + 20);
         for a in initial {
             deque.push_back(a);
         }
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(WEBHOOK_HTTP_TIMEOUT_SECS))
             .build()
             .expect("failed to build webhook http client");

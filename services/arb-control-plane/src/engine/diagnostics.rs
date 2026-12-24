@@ -26,7 +26,6 @@ pub struct RuntimeDiagnosticsReport {
     pub live_funding_total: usize,
     pub db_driver: String,
     pub db_connected: bool,
-    pub db_using_fallback: bool,
     pub db_ping_ms: u64,
     pub host_performance: crate::observability::HostPerformanceSnapshot,
     pub pipeline_performance: crate::observability::PipelinePerformanceSnapshot,
@@ -36,7 +35,71 @@ pub struct RuntimeDiagnosticsReport {
 }
 
 impl ArbitrageEngine {
+    /// 提取近期执行流水中出现过的全部腿与回滚腿绑定 `account_id`，供只读观测台脱敏器构建完整敏感账户字典。
+    pub(crate) fn recent_execution_account_ids(&self) -> Vec<String> {
+        let tel = self.telemetry.read();
+        let mut out = Vec::new();
+        for ex in &tel.recent_executions {
+            for leg in &ex.leg_results {
+                if let Some(ref aid) = leg.account_id {
+                    out.push(aid.clone());
+                }
+            }
+            for leg in &ex.rollback_results {
+                if let Some(ref aid) = leg.account_id {
+                    out.push(aid.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// 导出近期执行流水，保留原始状态及列顺序，追加实际执行实例和逐腿回报。
+    /// 面向只读观测台（Desk）导出单向 HMAC 脱敏后的历史执行 CSV（剥离内部 `instance_id` 线索、自定义子账户名、外部订单号与链上 `0x...` 地址）。
+    pub fn export_desk_executions_csv(&self) -> String {
+        let known_account_ids = crate::web::desk_read_model::collect_engine_known_account_ids(self);
+        let reports = self.telemetry.read().recent_executions.clone();
+        let mut out = String::from(concat!(
+            "execution_id,timestamp_ms,strategy,status,notional_usd,calibrated_ev_usd,",
+            "realized_pnl_usd,total_fees_usd,latency_us,summary,execution_instance_id,leg_results,rollback_results\n"
+        ));
+        for ex in reports.iter().rev() {
+            let public_ex =
+                crate::web::desk_read_model::scrub_execution_report_for_desk(ex, &known_account_ids);
+            let leg_vals: Vec<serde_json::Value> = public_ex
+                .leg_results
+                .iter()
+                .filter_map(|l| serde_json::to_value(l).ok())
+                .collect();
+            let rb_vals: Vec<serde_json::Value> = public_ex
+                .rollback_results
+                .iter()
+                .filter_map(|l| serde_json::to_value(l).ok())
+                .collect();
+            let fields = [
+                public_ex.execution_id.to_string(),
+                public_ex.timestamp_ms.to_string(),
+                format!("{:?}", public_ex.strategy),
+                format!("{:?}", public_ex.status),
+                public_ex.notional_usd.to_string(),
+                public_ex
+                    .calibrated_ev_usd
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                public_ex.realized_pnl_usd.to_string(),
+                public_ex.total_fees_usd.to_string(),
+                public_ex.total_latency_us.to_string(),
+                Self::csv_text(&public_ex.summary),
+                Self::csv_text(public_ex.execution_instance_id.as_deref().unwrap_or_default()),
+                Self::csv_text(&serde_json::Value::Array(leg_vals).to_string()),
+                Self::csv_text(&serde_json::Value::Array(rb_vals).to_string()),
+            ];
+            out.push_str(&fields.join(","));
+            out.push('\n');
+        }
+        out
+    }
+
     pub fn export_executions_csv(&self) -> String {
         let reports = self.telemetry.read().recent_executions.clone();
         let mut out = String::from(concat!(
@@ -325,7 +388,6 @@ impl ArbitrageEngine {
             live_funding_total: self.store.all_funding().len(),
             db_driver: db_status.active_driver.as_str().to_string(),
             db_connected: db_status.connected,
-            db_using_fallback: db_status.using_sqlite_fallback,
             db_ping_ms: db_status.ping_ms,
             host_performance: host_perf,
             pipeline_performance: pipe_perf,
@@ -533,12 +595,12 @@ impl ArbitrageEngine {
                         .to_string(),
             });
         }
-        if db_status.using_sqlite_fallback {
+        if !db_status.connected {
             issues.push(DiagnosticIssue {
-                code: "db_sqlite_fallback".to_string(),
+                code: "db_disconnected".to_string(),
                 severity: "critical".to_string(),
                 component: "database".to_string(),
-                summary: format!("云数据库连接异常，当前已降级至本地 SQLite ({})", db_status.status_note),
+                summary: format!("云数据库连接异常 ({})", db_status.status_note),
                 recommendation: "检查 ARB_DATABASE_URL / Aiven PostgreSQL 网络白名单与 TLS 证书状态".to_string(),
             });
         }
@@ -1052,8 +1114,10 @@ mod tests {
 
     #[test]
     fn delta_patrol_exempts_directional_quant_positions_but_flags_unhedged_arb_legs() {
-        let mut cfg = crate::config::SystemConfig::default();
-        cfg.execution_mode = ExecutionMode::Live;
+        let cfg = crate::config::SystemConfig {
+            execution_mode: ExecutionMode::Live,
+            ..Default::default()
+        };
         let engine = ArbitrageEngine::new(cfg);
 
         let quant_inst = StrategyInstance {
@@ -1067,7 +1131,10 @@ mod tests {
             order_notional_usd: dec!(25),
             ..StrategyInstance::default()
         };
-        engine.rule_engine.upsert_instance(quant_inst);
+        engine
+            .rule_engine
+            .upsert_instance_cas(quant_inst, None)
+            .unwrap();
 
         let arb_inst = StrategyInstance {
             instance_id: "inst-perp-arb".to_string(),
@@ -1080,7 +1147,10 @@ mod tests {
             order_notional_usd: dec!(25),
             ..StrategyInstance::default()
         };
-        engine.rule_engine.upsert_instance(arb_inst);
+        engine
+            .rule_engine
+            .upsert_instance_cas(arb_inst, None)
+            .unwrap();
 
         let mk_pos = |sym: &str, notional: Decimal| ExchangeSyncedPosition {
             uid: format!("acc-bn:binance:{sym}:LONG"),
@@ -1110,6 +1180,9 @@ mod tests {
                 synced_at_ms: Utc::now().timestamp_millis(),
                 sync_ok: true,
                 error_message: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 positions: vec![mk_pos("ARB/USDT", dec!(24.5)), mk_pos("BTC/USDT", dec!(25.0))],
                 orders: vec![],
                 trades: vec![],

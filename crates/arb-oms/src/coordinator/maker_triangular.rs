@@ -21,9 +21,10 @@ impl ExecutionCoordinator {
         let maker_leg = &opp.legs[0];
         let anchor_leg = &opp.legs[1];
 
-        let maker_req = Self::build_post_only_request(maker_leg);
+        let mut maker_req = Self::build_post_only_request(maker_leg);
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut maker_req);
         // 发单前强制持久化 `expected_legs_count = 2` 与真实 `instance_id`；若此时崩溃，WAL 恢复必将其识别为未配平双腿首腿平掉！
-        if let Err(err) = self.persist_wal_intent(&ctx, vec![maker_req.clone()]) {
+        if let Err(err) = self.persist_wal_intent(&ctx, vec![maker_req.clone()]).await {
             return self.fail_closed_on_wal_error(&ctx, err);
         }
 
@@ -116,13 +117,14 @@ impl ExecutionCoordinator {
         let ctx = ExecCycleContext::new(opp, instance_id);
         let maker_leg = &opp.legs[0];
         let mut maker_req = Self::build_post_only_request(maker_leg);
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut maker_req);
         if let Some(raw_px) = maker_req.limit_price {
             let aligned = self.quantize_passive_maker_price(maker_leg, raw_px);
             if aligned > Decimal::ZERO {
                 maker_req.limit_price = Some(aligned);
             }
         }
-        if let Err(err) = self.persist_wal_intent(&ctx, vec![maker_req.clone()]) {
+        if let Err(err) = self.persist_wal_intent(&ctx, vec![maker_req.clone()]).await {
             return self.fail_closed_on_wal_error(&ctx, err);
         }
 
@@ -320,6 +322,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 maker_leg.exchange,
                 &maker_leg.symbol,
+                maker_leg.instrument,
                 res0.filled_qty * res0.avg_fill_price,
                 now_ms,
             )
@@ -480,6 +483,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 anchor_leg.exchange,
                 &anchor_leg.symbol,
+                anchor_leg.instrument,
                 step_qty * ref_px,
                 Utc::now().timestamp_millis(),
             )
@@ -489,11 +493,12 @@ impl ExecutionCoordinator {
         }
 
         let is_live = self.config_mgr.get_arc().execution_mode == ExecutionMode::Live;
-        let inc_req = self.build_adaptive_taker_request(anchor_leg, step_qty, false, is_live);
+        let mut inc_req = self.build_adaptive_taker_request(anchor_leg, step_qty, false, is_live);
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut inc_req);
         let mut wal_legs = vec![maker_req.clone()];
         wal_legs.extend(incremental_hedge_reqs.iter().cloned());
         wal_legs.push(inc_req.clone());
-        if self.persist_wal_intent(ctx, wal_legs).is_err() {
+        if self.persist_wal_intent(ctx, wal_legs).await.is_err() {
             return Some(true);
         }
 
@@ -598,6 +603,10 @@ impl ExecutionCoordinator {
         res0.filled_qty = prog.filled_qty.normalize();
         if prog.avg_fill_price > Decimal::ZERO {
             res0.avg_fill_price = prog.avg_fill_price.normalize();
+        } else if prog.filled_qty > Decimal::ZERO && maker_req.order_type == OrderType::PostOnly {
+            if let Some(lim_px) = maker_req.limit_price.filter(|&p| p > Decimal::ZERO) {
+                res0.avg_fill_price = lim_px.normalize();
+            }
         }
         if !prog.exchange_order_id.is_empty() && res0.exchange_order_id.is_none() {
             res0.exchange_order_id = Some(prog.exchange_order_id.clone());
@@ -612,6 +621,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 maker_req.exchange,
                 &maker_req.symbol,
+                maker_req.instrument,
                 res0.filled_qty * res0.avg_fill_price,
                 now_ms,
             )
@@ -624,6 +634,7 @@ impl ExecutionCoordinator {
                 .resolve_reported_fee_usd(crate::market::store::ReportedFillFeeInput {
                     exchange: maker_req.exchange,
                     symbol: &maker_req.symbol,
+                    instrument: maker_req.instrument,
                     filled_qty: res0.filled_qty,
                     avg_fill_price: res0.avg_fill_price,
                     reported_fee: prog.reported_fee,
@@ -632,14 +643,8 @@ impl ExecutionCoordinator {
                 })
                 .or(res0.authoritative_fee_usd)
         };
-        res0.fee_in_base_qty = if maker_req.instrument == InstrumentType::Spot
-            && maker_req.side == Side::Buy
-            && fee_rate > Decimal::ZERO
-        {
-            (res0.filled_qty * fee_rate).normalize()
-        } else {
-            Decimal::ZERO
-        };
+        res0.fee_in_base_qty =
+            Self::compute_reconciled_spot_buy_fee_in_base(maker_req, res0.filled_qty, fee_rate, prog);
     }
 
     pub(super) fn is_anchor_hedge_still_viable(
@@ -696,6 +701,7 @@ impl ExecutionCoordinator {
         let maker_px_usdt = self.quote_notional_to_usd(
             maker_leg.exchange,
             &maker_leg.symbol,
+            maker_leg.instrument,
             maker_leg.expected_price,
             now_ms,
         )?;
@@ -707,6 +713,7 @@ impl ExecutionCoordinator {
                 let anchor_bid_usdt = self.quote_notional_to_usd(
                     anchor_leg.exchange,
                     &anchor_leg.symbol,
+                    anchor_leg.instrument,
                     anchor_book.best_bid()?.price,
                     now_ms,
                 )?;
@@ -716,6 +723,7 @@ impl ExecutionCoordinator {
                 let anchor_ask_usdt = self.quote_notional_to_usd(
                     anchor_leg.exchange,
                     &anchor_leg.symbol,
+                    anchor_leg.instrument,
                     anchor_book.best_ask()?.price,
                     now_ms,
                 )?;
@@ -819,12 +827,13 @@ impl ExecutionCoordinator {
 
         if !hedge_aborted && rem_hedge_qty >= min_qty && rem_hedge_qty > Decimal::ZERO {
             let is_live = self.config_mgr.get_arc().execution_mode == ExecutionMode::Live;
-            let rem_req =
+            let mut rem_req =
                 self.build_adaptive_taker_request(anchor_leg, rem_hedge_qty, false, is_live);
+            self.stamp_instance_effective_leverage(ctx.instance_id, &mut rem_req);
             let mut wal_legs = vec![maker_req.clone()];
             wal_legs.extend(inc_reqs.iter().cloned());
             wal_legs.push(rem_req.clone());
-            if let Err(err) = self.persist_wal_intent(ctx, wal_legs) {
+            if let Err(err) = self.persist_wal_intent(ctx, wal_legs).await {
                 return self.fail_closed_on_wal_error(ctx, err);
             }
             let sent_ms = Utc::now().timestamp_millis();
@@ -938,6 +947,11 @@ impl ExecutionCoordinator {
         };
         LegExecutionResult {
             leg_index: 1,
+            client_order_id: hedges
+                .iter()
+                .rev()
+                .find_map(|h| (!h.client_order_id.is_empty()).then(|| h.client_order_id.clone()))
+                .unwrap_or_default(),
             exchange: anchor_leg.exchange,
             account_id: hedges.iter().find_map(|h| h.account_id.clone()),
             symbol: anchor_leg.symbol.clone(),
@@ -980,8 +994,13 @@ impl ExecutionCoordinator {
         );
         let is_live = self.config_mgr.get_arc().execution_mode == ExecutionMode::Live;
         let hedge_sent_ms = Utc::now().timestamp_millis();
-        let hedge_req = self.build_adaptive_taker_request(anchor_leg, hedge_qty, false, is_live);
-        if let Err(err) = self.persist_wal_intent(ctx, vec![maker_req.clone(), hedge_req.clone()]) {
+        let mut hedge_req =
+            self.build_adaptive_taker_request(anchor_leg, hedge_qty, false, is_live);
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut hedge_req);
+        if let Err(err) = self
+            .persist_wal_intent(ctx, vec![maker_req.clone(), hedge_req.clone()])
+            .await
+        {
             return self.fail_closed_on_wal_error(ctx, err);
         }
         let raw_res1 = self
@@ -994,11 +1013,13 @@ impl ExecutionCoordinator {
 
         // 零仿真字符串特判！仅当第一笔对冲单确认零敞口、且实时盘口确实跳出首单 `25..50 bps` 限价但仍处于 `±150 bps` 紧急保护领口内时，才发射有界 `±150 bps` `OrderType::IocLimit` 补打对冲（严禁无上限裸 `OrderType::Market` 扫空盘口！）
         if !res1.success && res1.is_confirmed_zero_exposure() {
-            if let Some(collar_req) =
+            if let Some(mut collar_req) =
                 self.try_build_bounded_anchor_collar_hedge(anchor_leg, &hedge_req, hedge_qty)
             {
+                self.stamp_instance_effective_leverage(ctx.instance_id, &mut collar_req);
                 if self
                     .persist_wal_intent(ctx, vec![maker_req.clone(), collar_req.clone()])
+                    .await
                     .is_ok()
                 {
                     let fb_sent_ms = Utc::now().timestamp_millis();
@@ -1121,6 +1142,7 @@ impl ExecutionCoordinator {
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: anchor_leg.instrument == InstrumentType::Perp && anchor_leg.reduce_only,
+            effective_leverage: first_hedge_req.effective_leverage,
         })
     }
 
@@ -1141,6 +1163,7 @@ impl ExecutionCoordinator {
             .quote_notional_to_usd(
                 res0.exchange,
                 &res0.symbol,
+                res0.instrument,
                 target_unwind_qty * ref_px,
                 ctx.now_ms,
             )
@@ -1169,9 +1192,15 @@ impl ExecutionCoordinator {
             );
         }
 
-        let Some(rb_req) =
-            self.build_bounded_emergency_rollback_request(maker_leg, target_unwind_qty, ref_px)
-        else {
+        let unwind = self
+            .execute_stepped_emergency_unwind(ctx, 0, maker_leg, &res0, target_unwind_qty, ref_px)
+            .await;
+
+        if let Some(err) = unwind.wal_error {
+            return self.fail_closed_on_wal_error(ctx, err);
+        }
+        if unwind.missing_collar_price && unwind.rollback_results.is_empty() {
+            self.register_unhedged_degraded_residual(ctx, maker_leg, &res0, target_unwind_qty);
             self.risk
                 .trip_circuit_breaker("Maker emergency rollback reference price unavailable");
             return ctx.report(
@@ -1181,44 +1210,35 @@ impl ExecutionCoordinator {
                 res0.fee_usd,
                 vec![res0, res1],
                 Vec::new(),
-                "[PAUSE_STRATEGY_ALERT] Maker emergency rollback collar unavailable",
+                "[PAUSE_STRATEGY_ALERT] Maker emergency rollback collar unavailable; registered Degraded orphan leg",
             );
-        };
-
-        let rb_sent_ms = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb_req, rb_sent_ms) {
-            return self.fail_closed_on_wal_error(ctx, err);
         }
-        let raw_rb = self
-            .dispatch_tracked_order(ctx.instance_id, 0, rb_req.clone(), rb_sent_ms)
-            .await;
-        let rb_res = self
-            .resolve_ambiguous_leg_outcome(&rb_req, raw_rb, rb_sent_ms)
-            .await;
-        self.record_leg_outcome(&rb_res, Utc::now().timestamp_millis());
-        let rb_ok = rb_res.success
-            && !rb_res.is_ambiguous()
-            && (rb_res.filled_qty + RESIDUAL_DELTA_TOLERANCE_QTY >= target_unwind_qty);
-        let total_fees = res0.fee_usd + rb_res.fee_usd;
-        let realized_pnl = if rb_res.success && rb_res.filled_qty > Decimal::ZERO {
-            self.compute_unwind_spread_usd(&res0, &rb_res, rb_res.filled_qty, ctx.now_ms)
-                - total_fees
-        } else {
-            -total_fees
-        };
+
+        let rb_ok = !unwind.encountered_ambiguous
+            && unwind.remaining_qty <= RESIDUAL_DELTA_TOLERANCE_QTY;
+        let total_fees = res0.fee_usd + unwind.total_unwind_fees_usd;
+        let realized_pnl = unwind.total_spread_pnl_usd - total_fees;
         let (status, note) = if rb_ok {
             self.risk
                 .record_execution_failure("Anchor hedge failed after Maker fill; rolled back");
             (
                 ExecutionStatus::RolledBack,
-                "Anchor hedge failed; bounded ±150bps IocLimit unwind on Maker venue completed",
+                "Anchor hedge failed; stepped bounded ±150bps IocLimit unwind on Maker venue completed",
             )
         } else {
+            if !unwind.encountered_ambiguous {
+                self.register_unhedged_degraded_residual(
+                    ctx,
+                    maker_leg,
+                    &res0,
+                    unwind.remaining_qty,
+                );
+            }
             self.risk
-                .trip_circuit_breaker("Maker-Taker bounded ±150bps emergency unwind failed");
+                .trip_circuit_breaker("Maker-Taker stepped bounded ±150bps emergency unwind failed");
             (
                 ExecutionStatus::RollbackFailed,
-                "[PAUSE_STRATEGY_ALERT] CRITICAL: Anchor hedge and bounded ±150bps Maker unwind both failed",
+                "[PAUSE_STRATEGY_ALERT] CRITICAL: Anchor hedge and stepped ±150bps Maker unwind incomplete; registered Degraded orphan leg & frozen Reduce-Only",
             )
         };
         let maker_notional = (res0.filled_qty * res0.avg_fill_price).round_dp(2);
@@ -1228,7 +1248,7 @@ impl ExecutionCoordinator {
             realized_pnl,
             total_fees,
             vec![res0, res1],
-            vec![rb_res],
+            unwind.rollback_results,
             note,
         )
     }
@@ -1498,7 +1518,8 @@ impl ExecutionCoordinator {
         leg: &PlannedLeg,
         qty: Decimal,
     ) -> anyhow::Result<(OrderRequest, LegExecutionResult)> {
-        let req = self.build_adaptive_taker_request(leg, qty, false, false);
+        let mut req = self.build_adaptive_taker_request(leg, qty, false, false);
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut req);
         if qty <= Decimal::ZERO {
             return Ok((
                 req,
@@ -1510,7 +1531,7 @@ impl ExecutionCoordinator {
             ));
         }
         prior_reqs.push(req.clone());
-        self.persist_wal_intent(ctx, prior_reqs)?;
+        self.persist_wal_intent(ctx, prior_reqs).await?;
         let sent_ms = Utc::now().timestamp_millis();
         let raw = self
             .dispatch_tracked_order(ctx.instance_id, leg_idx, req.clone(), sent_ms)
@@ -1566,7 +1587,7 @@ impl ExecutionCoordinator {
             .get_arc()
             .exchanges
             .taker_fee_rate_for(leg0.exchange, &leg0.symbol, leg0.instrument);
-        let Some((rb0_req, rb0_target_qty)) =
+        let Some((mut rb0_req, rb0_target_qty)) =
             self.build_reverse_hop_unwind_request(leg0, held_asset0, held_qty0)
         else {
             self.risk
@@ -1581,8 +1602,9 @@ impl ExecutionCoordinator {
                 "CRITICAL: Triangular Leg 0 unwind collar unavailable",
             );
         };
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut rb0_req);
         let sent_ms = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb0_req, sent_ms) {
+        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb0_req, sent_ms).await {
             return self.fail_closed_on_wal_error(ctx, err);
         }
         let raw_rb0 = self
@@ -1658,7 +1680,7 @@ impl ExecutionCoordinator {
             .get_arc()
             .exchanges
             .taker_fee_rate_for(leg1.exchange, &leg1.symbol, leg1.instrument);
-        let Some((rb1_req, rb1_target_qty)) =
+        let Some((mut rb1_req, rb1_target_qty)) =
             self.build_reverse_hop_unwind_request(leg1, held_asset1, held_qty1)
         else {
             let fees = res0.fee_usd + res1.fee_usd;
@@ -1674,8 +1696,9 @@ impl ExecutionCoordinator {
                 "CRITICAL: Triangular Leg 1 unwind collar unavailable",
             );
         };
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut rb1_req);
         let sent_ms1 = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb1_req, sent_ms1) {
+        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb1_req, sent_ms1).await {
             return self.fail_closed_on_wal_error(ctx, err);
         }
         let raw_rb1 = self
@@ -1708,7 +1731,7 @@ impl ExecutionCoordinator {
         let (mid_asset, recovered_asset0) =
             Self::compute_post_fee_hop_output(&leg1.symbol, rb1_req.side, &rb1, fee_rate);
         let total_asset0 = recovered_asset0 + unspent_asset0;
-        let Some((rb0_req, rb0_target_qty)) =
+        let Some((mut rb0_req, rb0_target_qty)) =
             self.build_reverse_hop_unwind_request(leg0, &mid_asset, total_asset0)
         else {
             let total_fees = res0.fee_usd + res1.fee_usd + rb1.fee_usd;
@@ -1724,8 +1747,9 @@ impl ExecutionCoordinator {
                 "CRITICAL: Triangular Leg 0 unwind collar unavailable",
             );
         };
+        self.stamp_instance_effective_leverage(ctx.instance_id, &mut rb0_req);
         let sent_ms0 = Utc::now().timestamp_millis();
-        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb0_req, sent_ms0) {
+        if let Err(err) = self.persist_wal_rollback(ctx.opp.id, &rb0_req, sent_ms0).await {
             return self.fail_closed_on_wal_error(ctx, err);
         }
         let raw_rb0 = self

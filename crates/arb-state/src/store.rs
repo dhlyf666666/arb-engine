@@ -44,8 +44,8 @@ pub const LIVE_FOLLOWER_MAX_STALENESS_MS: i64 = 4_500;
 const LIVE_FOLLOWER_SOCKET_LIVENESS_MS: i64 = 5_500;
 /// 资金费率低频建仓扫描实盘最大允许盘口年龄（毫秒）。
 const LIVE_FUNDING_BOOK_MAX_STALENESS_MS: i64 = 5_000;
-/// 模拟行情与历史归档回放最大允许盘口年龄（62 分钟，兼容 15m/1h 归档帧；实盘 `LiveWs` 阈值不受影响）。
-const SIMULATED_BOOK_MAX_STALENESS_MS: i64 = 3_720_000;
+/// 模拟行情与历史回放严格因果新鲜度阈值（5,000 毫秒；基于回放帧参考时钟 `reference_now_ms` 校验，严禁放宽至 62 分钟）。
+pub const CAUSAL_SIMULATED_BOOK_MAX_STALENESS_MS: i64 = 5_000;
 
 const MICRO_TOXICITY_RING_CAP: usize = 8;
 const MICRO_SAMPLE_MIN_GAP_MS: i64 = 20;
@@ -259,10 +259,14 @@ const fn compute_hot_slot_index(
     Some(venue_instrument_slot_index(ex, inst) * MAX_HOT_INTERNED_SYMBOLS + s)
 }
 
-/// 单个预分配缓存行隔离的行情热槽位：聚合无锁盘口指针、单调版本号与独立微观毒性环，热写入零 `DashMap` 哈希争用。
+/// 单个预分配缓存行隔离的行情热槽位：聚合无锁盘口指针、单调版本号、L2 增量流接管标记与断序重同步原子围栏，热写入零 `DashMap` 哈希争用。
 struct HotBookSlot {
     book: ArcSwapOption<OrderBookSnapshot>,
     revision: AtomicU64,
+    /// 该槽位是否已由多档 L2 深度流接管（接管后一旦断序失效，必须等待新多档 L2 快照恢复）。
+    l2_managed: AtomicBool,
+    /// L2 断序失效重同步原子围栏：置 `true` 期间严禁 1 档 L1 BBO 报文覆写复活残缺盘口。
+    awaiting_l2_resync: AtomicBool,
     toxicity: Mutex<MicroToxicityRing>,
 }
 
@@ -271,6 +275,8 @@ impl HotBookSlot {
         Self {
             book: ArcSwapOption::empty(),
             revision: AtomicU64::new(0),
+            l2_managed: AtomicBool::new(false),
+            awaiting_l2_resync: AtomicBool::new(false),
             toxicity: Mutex::new(MicroToxicityRing::default()),
         }
     }
@@ -302,6 +308,7 @@ pub struct MarketStore {
     interner: SymbolInterner,
     hot_slots: Arc<Vec<CachePadded<HotBookSlot>>>,
     overflow_books: Arc<DashMap<MarketKey, (u64, Arc<OrderBookSnapshot>)>>,
+    overflow_l2_fences: Arc<DashMap<MarketKey, (bool, bool)>>,
     overflow_toxicity: Arc<DashMap<MarketKey, MicroToxicityRing>>,
     funding: Arc<DashMap<(ExchangeId, String), Arc<FundingRateTick>>>,
     funding_revisions: Arc<DashMap<(ExchangeId, String), u64>>,
@@ -339,6 +346,7 @@ impl MarketStore {
             interner: SymbolInterner::new(),
             hot_slots: Arc::new(slots),
             overflow_books: Arc::new(DashMap::new()),
+            overflow_l2_fences: Arc::new(DashMap::new()),
             overflow_toxicity: Arc::new(DashMap::new()),
             funding: Arc::new(DashMap::new()),
             funding_revisions: Arc::new(DashMap::new()),
@@ -374,6 +382,7 @@ impl MarketStore {
     }
 
     /// 绑定直通分片路由器，消除热路径额外的异步任务跳转。
+    #[allow(clippy::too_many_arguments)]
     pub fn record_taker_trade(
         &self,
         exchange: ExchangeId,
@@ -432,6 +441,7 @@ impl MarketStore {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn observe_micro_tick_slot(
         &self,
         exchange: ExchangeId,
@@ -549,7 +559,45 @@ impl MarketStore {
         }
     }
 
-    /// 在遇到停牌空盘口、买卖倒挂交叉盘或序列号断裂重同步期间主动清空指定交易对旧盘口快照，强制执行 Fail-Closed 保护。
+    #[inline]
+    fn is_slot_awaiting_l2_resync(
+        &self,
+        hot_idx: Option<usize>,
+        ex: ExchangeId,
+        symbol: &str,
+        inst: InstrumentType,
+    ) -> bool {
+        if let Some(idx) = hot_idx {
+            return self.hot_slots[idx]
+                .awaiting_l2_resync
+                .load(Ordering::Acquire);
+        }
+        self.overflow_l2_fences
+            .get(&MarketKey::new(ex, symbol, inst))
+            .is_some_and(|e| e.value().1)
+    }
+
+    /// 查询指定 `(exchange, symbol, instrument)` 槽位当前是否处于 L2 断序失效等待多档快照重建围栏态。
+    pub fn is_awaiting_l2_resync(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> bool {
+        if let Some(sym_id) = self.interner.lookup(symbol) {
+            if let Some(idx) = compute_hot_slot_index(exchange, instrument, sym_id) {
+                return self.hot_slots[idx]
+                    .awaiting_l2_resync
+                    .load(Ordering::Acquire);
+            }
+        }
+        self.overflow_l2_fences
+            .get(&MarketKey::new(exchange, symbol, instrument))
+            .is_some_and(|e| e.value().1)
+    }
+
+    /// 在遇到停牌空盘口、买卖倒挂交叉盘或序列号断裂重同步期间主动清空指定交易对旧盘口快照，强制执行 Fail-Closed 保护；
+    /// 若该槽位已由多档 L2 深度流接管，同步开启 `awaiting_l2_resync` 原子围栏，阻断 1 档 L1 BBO 提前写活残缺盘口。
     pub fn invalidate_book(
         &self,
         exchange: ExchangeId,
@@ -557,21 +605,30 @@ impl MarketStore {
         instrument: InstrumentType,
         reason: &str,
     ) {
-        if let Some(sym_id) = self.interner.lookup(symbol) {
+        if let Some(sym_id) = self.interner.intern(symbol) {
             if let Some(idx) = compute_hot_slot_index(exchange, instrument, sym_id) {
                 let rev = self.write_revision.fetch_add(1, Ordering::Relaxed) + 1;
-                self.hot_slots[idx].book.store(None);
-                self.hot_slots[idx].revision.store(rev, Ordering::Release);
+                let slot = &self.hot_slots[idx];
+                if slot.l2_managed.load(Ordering::Acquire) {
+                    slot.awaiting_l2_resync.store(true, Ordering::Release);
+                }
+                slot.book.store(None);
+                slot.revision.store(rev, Ordering::Release);
             }
         }
-        self.overflow_books
-            .remove(&MarketKey::new(exchange, symbol, instrument));
+        let mkey = MarketKey::new(exchange, symbol, instrument);
+        if let Some(mut fence) = self.overflow_l2_fences.get_mut(&mkey) {
+            if fence.0 {
+                fence.1 = true;
+            }
+        }
+        self.overflow_books.remove(&mkey);
         if !reason.is_empty() {
             self.record_feed_error(exchange, format!("{} {} {}: {}", exchange, instrument, symbol, reason));
         }
     }
 
-    /// 写入多档盘口快照；遇到单边空盘口或交叉盘立即清空旧快照（Fail-Closed），并拦截异常未来时间戳污染。
+    /// 写入多档盘口快照；遇到单边空盘口或交叉盘立即清空旧快照（Fail-Closed），并拦截异常未来时间戳与 L2 重同步期间的 1 档 BBO 污染。
     pub fn update_book(&self, snapshot: OrderBookSnapshot) {
         let ex = snapshot.exchange;
         let inst = snapshot.instrument;
@@ -610,6 +667,12 @@ impl MarketStore {
         }
         let (hot_idx, existing_opt) =
             self.resolve_slot_and_existing(ex, inst, &snapshot.symbol);
+        let is_multi_level_l2 = snapshot.bids.len() >= 2 || snapshot.asks.len() >= 2;
+        if !is_multi_level_l2
+            && self.is_slot_awaiting_l2_resync(hot_idx, ex, &snapshot.symbol, inst)
+        {
+            return;
+        }
 
         if let Some(ref existing) = existing_opt {
             if ts_ms < existing.timestamp_ms {
@@ -641,6 +704,16 @@ impl MarketStore {
         }
 
         let sym_str = snapshot.symbol.clone();
+        if is_multi_level_l2 {
+            if let Some(idx) = hot_idx {
+                let slot = &self.hot_slots[idx];
+                slot.l2_managed.store(true, Ordering::Release);
+                slot.awaiting_l2_resync.store(false, Ordering::Release);
+            } else {
+                self.overflow_l2_fences
+                    .insert(MarketKey::new(ex, &sym_str, inst), (true, false));
+            }
+        }
         let arc_snap = Arc::new(snapshot);
         if let Some(obs) = self.tape_observer.load_full() {
             obs.on_orderbook(&arc_snap, Utc::now().timestamp_micros());
@@ -733,6 +806,10 @@ impl MarketStore {
         self.has_live_ws_books.store(true, Ordering::Relaxed);
         let (hot_idx, existing_opt) =
             self.resolve_slot_and_existing(tick.exchange, tick.instrument, tick.symbol);
+        // 若该槽位已由多档 L2 流接管且正处于断序重同步围栏期，严禁 1 档 L1 BBO 提前覆写复活残缺盘口！
+        if self.is_slot_awaiting_l2_resync(hot_idx, tick.exchange, tick.symbol, tick.instrument) {
+            return;
+        }
         let Some((bids, asks, next_seq)) = Self::merge_bbo_levels(existing_opt.as_deref(), &tick)
         else {
             return;
@@ -915,10 +992,10 @@ impl MarketStore {
             })
     }
 
-    /// 计算指定盘口在「主从非对称新鲜度」规则下的最大允许年龄（毫秒）。
+    /// 计算指定盘口在「主从非对称新鲜度 + 回测严格毫秒因果」规则下的最大允许年龄（毫秒）。
     pub fn max_book_staleness_ms(book: &OrderBookSnapshot, is_funding_scan: bool) -> i64 {
         if book.source == FeedSource::Simulated {
-            return SIMULATED_BOOK_MAX_STALENESS_MS;
+            return CAUSAL_SIMULATED_BOOK_MAX_STALENESS_MS;
         }
         if is_funding_scan {
             return LIVE_FUNDING_BOOK_MAX_STALENESS_MS;
@@ -934,18 +1011,26 @@ impl MarketStore {
         }
     }
 
-    /// 按主从非对称双时钟（单币对盘口年龄 + 底层 WS 连接存活时钟）获取可安全用于策略计算的盘口快照。
+    /// 按评估基准时钟 `reference_now_ms`（实盘传当前毫秒时钟，回测传当前回放帧时钟）与主从非对称双时钟获取可安全用于策略计算的盘口快照。
     pub fn get_fresh_strategy_book(
         &self,
         exchange: ExchangeId,
         symbol: &str,
         instrument: InstrumentType,
-        now_ms: i64,
+        reference_now_ms: i64,
         is_funding_scan: bool,
     ) -> Option<Arc<OrderBookSnapshot>> {
         let book = self.get_book(exchange, symbol, instrument)?;
+        if book.source == FeedSource::Simulated && book.timestamp_ms > reference_now_ms {
+            return None;
+        }
+        if book.source == FeedSource::LiveWs
+            && book.timestamp_ms > reference_now_ms.saturating_add(MAX_FUTURE_HEARTBEAT_DRIFT_MS)
+        {
+            return None;
+        }
         let max_book_ms = Self::max_book_staleness_ms(&book, is_funding_scan);
-        if now_ms.saturating_sub(book.timestamp_ms) > max_book_ms {
+        if reference_now_ms.saturating_sub(book.timestamp_ms) > max_book_ms {
             return None;
         }
         if book.source == FeedSource::LiveWs && !is_funding_scan {
@@ -957,20 +1042,20 @@ impl MarketStore {
             let last_sock = self.venue_last_frame_ms
                 [venue_instrument_slot_index(exchange, instrument)]
             .load(Ordering::Relaxed);
-            if last_sock > 0 && now_ms.saturating_sub(last_sock) > socket_limit {
+            if last_sock > 0 && reference_now_ms.saturating_sub(last_sock) > socket_limit {
                 return None;
             }
         }
         Some(book)
     }
 
-    /// 校验交易腿盘口是否满足风控与主从非对称毫秒级新鲜度上限；过期时返回 `(actual_age_ms, limit_ms)`。
+    /// 按评估基准时钟 `reference_now_ms` 校验交易腿盘口是否满足风控与毫秒级新鲜度上限；过期或未来前视越界时返回 `(actual_age_ms, limit_ms)`。
     pub fn validate_leg_freshness(
         &self,
         exchange: ExchangeId,
         symbol: &str,
         instrument: InstrumentType,
-        now_ms: i64,
+        reference_now_ms: i64,
         is_funding: bool,
         risk_cap_ms: i64,
     ) -> Result<(), (i64, i64)> {
@@ -978,7 +1063,10 @@ impl MarketStore {
             return Err((i64::MAX, risk_cap_ms));
         };
         let eff_limit = Self::max_book_staleness_ms(&book, is_funding).min(risk_cap_ms);
-        let age_ms = now_ms.saturating_sub(book.timestamp_ms).max(0);
+        if book.source == FeedSource::Simulated && book.timestamp_ms > reference_now_ms {
+            return Err((i64::MAX, eff_limit));
+        }
+        let age_ms = reference_now_ms.saturating_sub(book.timestamp_ms).max(0);
         if age_ms > eff_limit {
             return Err((age_ms, eff_limit));
         }
@@ -992,7 +1080,7 @@ impl MarketStore {
                 [venue_instrument_slot_index(exchange, instrument)]
             .load(Ordering::Relaxed);
             if last_sock > 0 {
-                let sock_age = now_ms.saturating_sub(last_sock).max(0);
+                let sock_age = reference_now_ms.saturating_sub(last_sock).max(0);
                 if sock_age > socket_limit {
                     return Err((sock_age, socket_limit));
                 }
@@ -1129,18 +1217,13 @@ impl MarketStore {
     /// 严格故障闭合（Fail-Closed）查询 `1 USDC` 折合 `USDT` 汇率：
     /// - 若任意锚定所存在新鲜 `USDC/USDT` 盘口且价格位于 `[0.97, 1.03]` 理性区间，返回其中间价；
     /// - 若无盘口、盘口超时过期或发生脱锚，一律返回 `None` 熔断拒单（严禁静默回退 `1.0`）。
-    pub fn try_usdc_to_usdt_rate_at(&self, now_ms: i64) -> Option<Decimal> {
+    pub fn try_usdc_to_usdt_rate_at(&self, reference_now_ms: i64) -> Option<Decimal> {
         for ex in [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit] {
             let Some(book) = self.get_book(ex, "USDC/USDT", InstrumentType::Spot) else {
                 continue;
             };
-            let max_fx_age_ms = if book.source == FeedSource::Simulated {
-                SIMULATED_BOOK_MAX_STALENESS_MS
-            } else {
-                MAX_FRESH_FX_PEG_AGE_MS
-            };
-            if now_ms < book.timestamp_ms
-                || now_ms.saturating_sub(book.timestamp_ms) > max_fx_age_ms
+            if reference_now_ms < book.timestamp_ms
+                || reference_now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS
             {
                 continue;
             }
@@ -1165,11 +1248,12 @@ impl MarketStore {
     }
 }
 
-/// 交易所成交回执手续费换算入参：收敛成交标的、成交量价与原始扣费币种明细。
+/// 交易所成交回执手续费换算入参：收敛成交标的、市场品种（区分 Hyperliquid `Spot` `USDT0` 与 `Perp` `USDC`）、成交量价与原始扣费币种明细。
 #[derive(Debug, Clone, Copy)]
 pub struct ReportedFillFeeInput<'a> {
     pub exchange: ExchangeId,
     pub symbol: &'a str,
+    pub instrument: InstrumentType,
     pub filled_qty: Decimal,
     pub avg_fill_price: Decimal,
     pub reported_fee: Option<Decimal>,
@@ -1181,19 +1265,39 @@ pub struct ReportedFillFeeInput<'a> {
 const MAX_SANITY_REPORTED_FEE_BPS: Decimal = dec!(250);
 
 impl MarketStore {
-    /// 严格故障闭合（Fail-Closed）获取指定交易所盘口原始计价单位折算至 `USDT` 的乘数（脱锚或缺失时返回 `None`）。
+    /// 按给定参考时钟 `reference_now_ms` 与最大允许年龄 `max_age_ms` 校验盘口快照因果新鲜度（阻断未来漂移超限或过期盘口）。
+    #[inline]
+    pub fn is_book_fresh_at(
+        &self,
+        book: &OrderBookSnapshot,
+        reference_now_ms: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        book.timestamp_ms <= reference_now_ms.saturating_add(MAX_FUTURE_HEARTBEAT_DRIFT_MS)
+            && reference_now_ms.saturating_sub(book.timestamp_ms) <= max_age_ms
+    }
+
+    /// 严格故障闭合（Fail-Closed）获取指定交易所与品种盘口原始计价单位折算至 `USDT` 的乘数：
+    /// 仅当 `exchange == ExchangeId::Hyperliquid && instrument == InstrumentType::Perp` 时将统一符号 `"*/USDT"` 映射至原生 `USDC` 结算汇率，
+    /// 确保 Hyperliquid `Spot` `"BTC/USDT"`（`USDT0`）严格保持 `1.0`，脱锚或缺失时返回 `None`。
     pub fn try_venue_quote_to_usdt_rate_at(
         &self,
         exchange: ExchangeId,
         symbol: &str,
+        instrument: InstrumentType,
         now_ms: i64,
     ) -> Option<Decimal> {
         let quote = split_symbol(symbol).map_or("USDT", |(_, q)| q);
-        if (exchange == ExchangeId::Hyperliquid && quote.eq_ignore_ascii_case("USDT"))
+        if (exchange == ExchangeId::Hyperliquid
+            && instrument == InstrumentType::Perp
+            && quote.eq_ignore_ascii_case("USDT"))
             || quote.eq_ignore_ascii_case("USDC")
         {
             self.try_usdc_to_usdt_rate_at(now_ms)
-        } else if quote.eq_ignore_ascii_case("USDT") || quote.eq_ignore_ascii_case("USD") {
+        } else if quote.eq_ignore_ascii_case("USDT")
+            || quote.eq_ignore_ascii_case("USD")
+            || quote.eq_ignore_ascii_case("USDH")
+        {
             Some(Decimal::ONE)
         } else {
             self.estimate_usd_price_at(quote, now_ms)
@@ -1215,6 +1319,7 @@ impl MarketStore {
         let (base, quote) = split_symbol(input.symbol)?;
         let is_native_quote = fee_asset.eq_ignore_ascii_case(quote)
             || (input.exchange == ExchangeId::Hyperliquid
+                && input.instrument == InstrumentType::Perp
                 && quote.eq_ignore_ascii_case("USDT")
                 && fee_asset.eq_ignore_ascii_case("USDC"));
         let bps = if is_native_quote {
@@ -1224,7 +1329,12 @@ impl MarketStore {
             (raw_fee / input.filled_qty) * dec!(10_000)
         } else {
             let quote_fx = self
-                .try_venue_quote_to_usdt_rate_at(input.exchange, input.symbol, input.now_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    input.exchange,
+                    input.symbol,
+                    input.instrument,
+                    input.now_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO)?;
             let notional_usd = input.filled_qty * input.avg_fill_price * quote_fx;
             let fee_asset_usd = self
@@ -1240,29 +1350,45 @@ impl MarketStore {
     pub fn resolve_reported_fee_usd(&self, input: ReportedFillFeeInput<'_>) -> Option<Decimal> {
         let bps = self.resolve_reported_fee_bps(input)?;
         let quote_fx = self
-            .try_venue_quote_to_usdt_rate_at(input.exchange, input.symbol, input.now_ms)
+            .try_venue_quote_to_usdt_rate_at(
+                input.exchange,
+                input.symbol,
+                input.instrument,
+                input.now_ms,
+            )
             .filter(|r| *r > Decimal::ZERO)?;
         let notional_usd = input.filled_qty * input.avg_fill_price * quote_fx;
         Some(((notional_usd * bps) / dec!(10_000)).round_dp(6))
     }
 
-    /// 按指定参考毫秒时间戳将交易所盘口原始计价单位折算为统一 `USDT` 计价乘数（仅处理 Hyperliquid 原生 USDC 报价对 `*/USDT` 的汇率映射）。
+    /// 按指定参考毫秒时间戳与市场品种将交易所盘口原始计价单位折算为统一 `USDT` 计价乘数（仅 Hyperliquid `Perp` 的 `*/USDT` 映射原生 `USDC` 汇率，Hyperliquid `Spot` `BTC/USDT` 保持 `1.0`）。
     pub fn venue_quote_to_usdt_rate_at(
         &self,
         exchange: ExchangeId,
         symbol: &str,
+        instrument: InstrumentType,
         now_ms: i64,
     ) -> Decimal {
-        if exchange == ExchangeId::Hyperliquid && symbol.ends_with("/USDT") {
+        let quote = split_symbol(symbol).map_or("USDT", |(_, q)| q);
+        if (exchange == ExchangeId::Hyperliquid
+            && instrument == InstrumentType::Perp
+            && quote.eq_ignore_ascii_case("USDT"))
+            || quote.eq_ignore_ascii_case("USDC")
+        {
             self.usdc_to_usdt_rate_at(now_ms)
         } else {
             Decimal::ONE
         }
     }
 
-    /// 将指定交易所盘口原始计价单位折算为统一 `USDT` 计价乘数。
-    pub fn venue_quote_to_usdt_rate(&self, exchange: ExchangeId, symbol: &str) -> Decimal {
-        self.venue_quote_to_usdt_rate_at(exchange, symbol, Utc::now().timestamp_millis())
+    /// 将指定交易所与品种盘口原始计价单位折算为统一 `USDT` 计价乘数。
+    pub fn venue_quote_to_usdt_rate(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Decimal {
+        self.venue_quote_to_usdt_rate_at(exchange, symbol, instrument, Utc::now().timestamp_millis())
     }
 
     pub fn has_fresh_live_book(
@@ -1300,7 +1426,10 @@ impl MarketStore {
 
     /// 按指定参考时间戳严格故障闭合估算资产的 USD 单价（USDC 脱锚或基础行情缺失时返回 `None`，绝不伪造 `$1.00`）。
     pub fn estimate_usd_price_at(&self, asset: &str, now_ms: i64) -> Option<Decimal> {
-        if asset.eq_ignore_ascii_case("USDT") || asset.eq_ignore_ascii_case("USD") {
+        if asset.eq_ignore_ascii_case("USDT")
+            || asset.eq_ignore_ascii_case("USD")
+            || asset.eq_ignore_ascii_case("USDH")
+        {
             return Some(dec!(1));
         }
         if asset.eq_ignore_ascii_case("USDC") {
@@ -1313,15 +1442,15 @@ impl MarketStore {
                 let Some(book) = self.get_book(ex, &pair, inst) else {
                     continue;
                 };
-                if book.timestamp_ms <= now_ms
-                    && now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS
+                if book.timestamp_ms > now_ms
+                    || now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS
                 {
                     continue;
                 }
                 let Some(mid) = book.mid_price() else {
                     continue;
                 };
-                let fx = if ex == ExchangeId::Hyperliquid {
+                let fx = if ex == ExchangeId::Hyperliquid && inst == InstrumentType::Perp {
                     self.try_usdc_to_usdt_rate_at(now_ms)?
                 } else {
                     Decimal::ONE

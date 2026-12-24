@@ -50,7 +50,6 @@ pub struct DatabaseStatusSnapshot {
     pub configured_driver: DatabaseDriver,
     pub active_driver: DatabaseDriver,
     pub connected: bool,
-    pub using_sqlite_fallback: bool,
     pub endpoint_masked: String,
     pub max_connections: u32,
     pub fallback_to_sqlite: bool,
@@ -64,18 +63,15 @@ enum StorageBackend {
     Postgres(Arc<CloudSqlPool>),
     Embedded {
         inner: Arc<EmbeddedRedbBackend>,
-        is_fallback: bool,
-        fallback_reason: String,
+        status_reason: String,
     },
 }
 
-/// 统一持久化句柄（无 C 依赖、无隐藏第二 Runtime、无每查询建线程阻塞）。
+/// 统一持久化句柄（无 C 依赖、治理态强一致 Write-Through、高频遥测有界背压异步批写）。
 #[derive(Clone)]
 pub struct RelationalStore {
     backend: Arc<RwLock<StorageBackend>>,
 }
-
-pub type SqliteStore = RelationalStore;
 
 impl Default for RelationalStore {
     fn default() -> Self {
@@ -89,8 +85,7 @@ impl RelationalStore {
         Ok(Self {
             backend: Arc::new(RwLock::new(StorageBackend::Embedded {
                 inner: Arc::new(emb),
-                is_fallback: false,
-                fallback_reason: String::new(),
+                status_reason: String::new(),
             })),
         })
     }
@@ -100,8 +95,7 @@ impl RelationalStore {
         Ok(Self {
             backend: Arc::new(RwLock::new(StorageBackend::Embedded {
                 inner: Arc::new(emb),
-                is_fallback: false,
-                fallback_reason: String::new(),
+                status_reason: String::new(),
             })),
         })
     }
@@ -121,12 +115,11 @@ impl RelationalStore {
                 );
             }
             let emb = EmbeddedRedbBackend::open_path(data_dir)?;
-            let is_fallback = effective != DatabaseDriver::Sqlite;
+            let is_dev_empty_url = effective != DatabaseDriver::Sqlite;
             return Ok(Self {
                 backend: Arc::new(RwLock::new(StorageBackend::Embedded {
                     inner: Arc::new(emb),
-                    is_fallback,
-                    fallback_reason: if is_fallback {
+                    status_reason: if is_dev_empty_url {
                         "DATABASE_URL empty; running on embedded redb dev store".to_string()
                     } else {
                         String::new()
@@ -197,24 +190,21 @@ impl RelationalStore {
                 configured_driver: configured.driver,
                 active_driver: DatabaseDriver::Postgres,
                 connected: true,
-                using_sqlite_fallback: false,
                 endpoint_masked: pool.masked_endpoint().to_string(),
                 max_connections: pool.max_connections(),
                 fallback_to_sqlite: false,
                 ping_ms: 0,
-                server_version: "PostgreSQL (Native Async v7)".to_string(),
-                status_note: "Managed via environment (POSTGRES v7 Normalized)".to_string(),
+                server_version: "PostgreSQL (Native Async v7 Write-Through)".to_string(),
+                status_note: "Managed via environment (POSTGRES v7 Write-Through SSOT)".to_string(),
                 counts: pool.cached_counts(),
             },
             StorageBackend::Embedded {
                 inner,
-                is_fallback,
-                fallback_reason,
+                status_reason,
             } => DatabaseStatusSnapshot {
                 configured_driver: configured.driver,
                 active_driver: DatabaseDriver::Sqlite,
                 connected: true,
-                using_sqlite_fallback: *is_fallback,
                 endpoint_masked: if configured.url.trim().is_empty() {
                     inner.db_path_label.clone()
                 } else {
@@ -224,8 +214,8 @@ impl RelationalStore {
                 fallback_to_sqlite: configured.fallback_to_sqlite,
                 ping_ms: 0,
                 server_version: "Embedded Pure-Rust redb v2".to_string(),
-                status_note: if *is_fallback {
-                    fallback_reason.clone()
+                status_note: if !status_reason.is_empty() {
+                    status_reason.clone()
                 } else {
                     format!("Embedded Pure-Rust redb ({})", inner.db_path_label)
                 },
@@ -247,7 +237,7 @@ impl RelationalStore {
                             true,
                             ms,
                             ver,
-                            format!("Active Async PostgreSQL v7 Pool ({} ms RTT)", ms),
+                            format!("Active Async PostgreSQL v7 Write-Through Pool ({} ms RTT)", ms),
                         ),
                         Err(e) => (false, 0, String::new(), format!("Connection degraded: {}", e)),
                     };
@@ -256,7 +246,6 @@ impl RelationalStore {
                     configured_driver: configured.driver,
                     active_driver: DatabaseDriver::Postgres,
                     connected,
-                    using_sqlite_fallback: false,
                     endpoint_masked: pool.masked_endpoint().to_string(),
                     max_connections: pool.max_connections(),
                     fallback_to_sqlite: false,
@@ -267,6 +256,32 @@ impl RelationalStore {
                 }
             }
             Err(_) => self.lightweight_status_snapshot(configured),
+        }
+    }
+
+    /// 供对抗性混沌测试注入指定次数的治理态写库故障（模拟数据库断连/写事务失败，验证内存缓存零超前毒化）。
+    pub fn inject_governance_write_failures(&self, count: usize) {
+        if let Err(emb) = self.clone_active() {
+            emb.inject_governance_write_failures(count);
+        }
+    }
+
+    /// 供对抗性混沌测试注入指定次数的闭环建链写库故障（模拟 `insert_execution` 成功而 `upsert_round_trip*` 失败）。
+    pub fn inject_round_trip_write_failures(&self, count: usize) {
+        if let Err(emb) = self.clone_active() {
+            emb.inject_round_trip_write_failures(count);
+        }
+    }
+
+    /// 供对抗性混沌测试模拟外部进程/并发控制面绕过本地内存直接推进持久层 CAS 版本号。
+    pub fn force_raw_persisted_instance_json_for_test(
+        &self,
+        instance_id: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(_) => anyhow::bail!("raw test override is supported on embedded test backend only"),
+            Err(emb) => emb.force_raw_kv_for_test("strategy_instances", instance_id, payload_json),
         }
     }
 
@@ -636,6 +651,42 @@ impl RelationalStore {
         }
     }
 
+    /// 单事务原子提交 `executions` + `round_trips` + `round_trip_executions`，并同步维护内存热滑窗上限（消除未建链孤儿成交与倒置崩溃窗口）。
+    pub fn persist_execution_with_round_trip(
+        &self,
+        exec: &ExecutionReport,
+        rt_and_link: Option<(
+            &arb_ledger::CanonicalRoundTrip,
+            &arb_ledger::RoundTripExecutionLink,
+        )>,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.persist_execution_with_round_trip(exec, rt_and_link),
+            Err(emb) => emb.persist_execution_with_round_trip(exec, rt_and_link),
+        }
+    }
+
+    /// 单事务原子持久化成交回报及可选闭环实体与关联链接（支持开平仓建链、未归属成交及权威手续费回灌更新）。
+    pub fn persist_execution_and_round_trip(
+        &self,
+        exec: &ExecutionReport,
+        rt: Option<&arb_ledger::CanonicalRoundTrip>,
+        link: Option<&arb_ledger::RoundTripExecutionLink>,
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.persist_execution_and_round_trip(exec, rt, link),
+            Err(emb) => emb.persist_execution_and_round_trip(exec, rt, link),
+        }
+    }
+
+    /// 强制对底层水合内存缓存（`HydratedGovernanceCache` / `EmbeddedRedbBackend` `mem.v7`）执行 `pinned_exec_ids ∪ latest 4,096` 热滑窗裁剪。
+    pub fn enforce_hot_history_bounds(&self) {
+        match self.clone_active() {
+            Ok(pool) => pool.enforce_hot_history_bounds(),
+            Err(emb) => emb.enforce_hot_history_bounds(),
+        }
+    }
+
     pub fn upsert_round_trip(
         &self,
         rt: &arb_ledger::CanonicalRoundTrip,
@@ -644,6 +695,18 @@ impl RelationalStore {
         match self.clone_active() {
             Ok(pool) => pool.upsert_round_trip(rt, link),
             Err(emb) => emb.upsert_round_trip(rt, link),
+        }
+    }
+
+    /// 单事务批量持久化驻留规范闭环与关联成交链接（供启动水合 Step 2 一次性钉住活跃及热保留闭环）。
+    pub fn batch_upsert_round_trips(
+        &self,
+        rts: &[arb_ledger::CanonicalRoundTrip],
+        links: &[arb_ledger::RoundTripExecutionLink],
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.batch_upsert_round_trips(rts, links),
+            Err(emb) => emb.batch_upsert_round_trips(rts, links),
         }
     }
 
@@ -690,15 +753,58 @@ impl RelationalStore {
         }
     }
 
+    pub async fn load_all_executions_unbounded_async(&self) -> Result<Vec<ExecutionReport>> {
+        match self.clone_active() {
+            Ok(pool) => pool.load_all_executions_unbounded_async().await,
+            Err(emb) => emb.load_all_executions_unbounded(),
+        }
+    }
+
+    /// 热启动专用成交加载：PostgreSQL 与嵌入式 `redb` 模式下均直接返回水合内存热滑窗缓存（`pinned_exec_ids ∪ latest 4,096`，零全表 SQL / 全盘 `redb` 扫描）。
+    pub fn load_hot_executions_for_hydration(&self) -> Result<Vec<ExecutionReport>> {
+        match self.clone_active() {
+            Ok(pool) => Ok(pool.load_hot_executions_cached()),
+            Err(emb) => Ok(emb.load_hot_executions_cached()),
+        }
+    }
+
+    /// 单事务原子落盘已归档闭环快照（含实例摘要、账户小时桶切片与事件墓碑）并按 `evicted_round_trip_ids` 精准删除已驱逐闭环及关联记录。
+    pub fn archive_and_prune_round_trips(
+        &self,
+        updated_at_ms: i64,
+        archived_snapshot_json: &str,
+        evicted_round_trip_ids: &[Uuid],
+    ) -> Result<()> {
+        match self.clone_active() {
+            Ok(pool) => pool.archive_and_prune_round_trips(
+                updated_at_ms,
+                archived_snapshot_json,
+                evicted_round_trip_ids,
+            ),
+            Err(emb) => {
+                emb.archive_and_prune_round_trips(archived_snapshot_json, evicted_round_trip_ids)
+            }
+        }
+    }
+
+    /// 仅供离线全量重建使用：单事务原子替换闭环表与已归档账本摘要基线。
     pub fn replace_all_round_trips(
         &self,
+        updated_at_ms: i64,
         rts: &[arb_ledger::CanonicalRoundTrip],
         links: &[arb_ledger::RoundTripExecutionLink],
         events: &[arb_ledger::AuthoritativeFundingEvent],
+        archived_snapshot_json: &str,
     ) -> Result<()> {
         match self.clone_active() {
-            Ok(pool) => pool.replace_all_round_trips(rts, links, events),
-            Err(emb) => emb.replace_all_round_trips(rts, links, events),
+            Ok(pool) => pool.replace_all_round_trips(
+                updated_at_ms,
+                rts,
+                links,
+                events,
+                archived_snapshot_json,
+            ),
+            Err(emb) => emb.replace_all_round_trips(rts, links, events, archived_snapshot_json),
         }
     }
 
@@ -949,6 +1055,8 @@ pub struct AuditStore {
     db: RelationalStore,
     async_wal: Arc<RwLock<Option<arb_runtime::AsyncBatchWriter<WalPersistenceOp>>>>,
     observability: Option<crate::observability::SystemObservability>,
+    /// 异步 WAL 队列满载主动丢弃计数（严禁满载时回退为同步 `redb` / DB 阻塞写盘）。
+    shed_count: Arc<AtomicU64>,
 }
 
 impl Default for AuditStore {
@@ -969,6 +1077,25 @@ impl AuditStore {
             db,
             async_wal: Arc::new(RwLock::new(None)),
             observability: None,
+            shed_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 返回异步 WAL 通道满载时主动丢弃的非治理流水累计次数。
+    pub fn shed_count(&self) -> u64 {
+        self.shed_count.load(Ordering::Relaxed)
+    }
+
+    fn record_wal_queue_full(&self, op_kind: &'static str) {
+        let total_shed = self.shed_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let msg = format!(
+            "AsyncBatchWriter queue saturated; shed {op_kind} (total_shed={total_shed}) without synchronous disk fallback"
+        );
+        if let Some(ref obs) = self.observability {
+            obs.record_db_error("async_wal_queue_full", msg.clone());
+        }
+        if total_shed == 1 || total_shed.is_multiple_of(128) {
+            warn!(op_kind = %op_kind, total_shed = total_shed, "{msg}");
         }
     }
 
@@ -1043,10 +1170,11 @@ impl AuditStore {
         }
         let writer_opt = self.async_wal.read().clone();
         if let Some(writer) = writer_opt {
-            if let Err(WalPersistenceOp::Audit(fallback)) =
-                writer.try_enqueue(WalPersistenceOp::Audit(entry.clone()))
+            if writer
+                .try_enqueue(WalPersistenceOp::Audit(entry.clone()))
+                .is_err()
             {
-                let _ = self.db.insert_audit(&fallback);
+                self.record_wal_queue_full("audit_entry");
             }
         } else {
             let _ = self.db.insert_audit(&entry);
@@ -1057,10 +1185,11 @@ impl AuditStore {
     pub fn persist_execution(&self, report: &ExecutionReport) {
         let writer_opt = self.async_wal.read().clone();
         if let Some(writer) = writer_opt {
-            if let Err(WalPersistenceOp::Execution(fallback)) =
-                writer.try_enqueue(WalPersistenceOp::Execution(Box::new(report.clone())))
+            if writer
+                .try_enqueue(WalPersistenceOp::Execution(Box::new(report.clone())))
+                .is_err()
             {
-                let _ = self.db.insert_execution(&fallback);
+                self.record_wal_queue_full("execution_report");
             }
         } else {
             let _ = self.db.insert_execution(report);
@@ -1160,21 +1289,21 @@ pub fn write_sanitized_toml_atomic(target_path: &Path, sanitized_toml: &str) -> 
     write_res
 }
 
-impl arb_security::RbacStorageBackend for SqliteStore {
+impl arb_security::RbacStorageBackend for RelationalStore {
     fn load_rbac_users_json(&self) -> anyhow::Result<Vec<String>> {
-        SqliteStore::load_rbac_users_json(self)
+        RelationalStore::load_rbac_users_json(self)
     }
 
     fn upsert_rbac_user_json(&self, username: &str, payload_json: &str) -> anyhow::Result<()> {
-        SqliteStore::upsert_rbac_user_json(self, username, payload_json)
+        RelationalStore::upsert_rbac_user_json(self, username, payload_json)
     }
 
     fn delete_rbac_user(&self, username: &str) -> anyhow::Result<()> {
-        SqliteStore::delete_rbac_user(self, username).map(|_| ())
+        RelationalStore::delete_rbac_user(self, username).map(|_| ())
     }
 
     fn load_active_rbac_sessions_json(&self, now_ms: i64) -> anyhow::Result<Vec<(String, String)>> {
-        SqliteStore::load_active_rbac_sessions_json(self, now_ms)
+        RelationalStore::load_active_rbac_sessions_json(self, now_ms)
     }
 
     fn upsert_rbac_session_json(
@@ -1184,21 +1313,68 @@ impl arb_security::RbacStorageBackend for SqliteStore {
         expires_at_ms: i64,
         payload_json: &str,
     ) -> anyhow::Result<()> {
-        SqliteStore::upsert_rbac_session_json(self, token_hmac, username, expires_at_ms, payload_json)
+        RelationalStore::upsert_rbac_session_json(
+            self,
+            token_hmac,
+            username,
+            expires_at_ms,
+            payload_json,
+        )
     }
 
     fn delete_rbac_session(&self, token_hmac: &str) -> anyhow::Result<()> {
-        SqliteStore::delete_rbac_session(self, token_hmac).map(|_| ())
+        RelationalStore::delete_rbac_session(self, token_hmac).map(|_| ())
     }
 
     fn delete_rbac_sessions_by_username(&self, username: &str) -> anyhow::Result<()> {
-        SqliteStore::delete_rbac_sessions_by_username(self, username).map(|_| ())
+        RelationalStore::delete_rbac_sessions_by_username(self, username).map(|_| ())
+    }
+
+    fn load_deleted_rbac_usernames(&self) -> anyhow::Result<Vec<String>> {
+        const TOMBSTONE_KEY: &str = "rbac_deleted_usernames_v1";
+        let Some(raw) = RelationalStore::load_governance_state_json(self, TOMBSTONE_KEY)? else {
+            return Ok(Vec::new());
+        };
+        let map: std::collections::BTreeMap<String, i64> = serde_json::from_str(&raw)?;
+        Ok(map.into_keys().collect())
+    }
+
+    fn insert_deleted_rbac_username(
+        &self,
+        username: &str,
+        deleted_at_ms: i64,
+    ) -> anyhow::Result<()> {
+        const TOMBSTONE_KEY: &str = "rbac_deleted_usernames_v1";
+        let mut map: std::collections::BTreeMap<String, i64> =
+            match RelationalStore::load_governance_state_json(self, TOMBSTONE_KEY)? {
+                Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                None => std::collections::BTreeMap::new(),
+            };
+        map.insert(username.trim().to_lowercase(), deleted_at_ms);
+        let raw = serde_json::to_string(&map)?;
+        RelationalStore::upsert_governance_state_json(self, TOMBSTONE_KEY, deleted_at_ms, &raw)
+    }
+
+    fn remove_deleted_rbac_username(&self, username: &str) -> anyhow::Result<()> {
+        const TOMBSTONE_KEY: &str = "rbac_deleted_usernames_v1";
+        let Some(existing) = RelationalStore::load_governance_state_json(self, TOMBSTONE_KEY)?
+        else {
+            return Ok(());
+        };
+        let mut map: std::collections::BTreeMap<String, i64> =
+            serde_json::from_str(&existing).unwrap_or_default();
+        if map.remove(&username.trim().to_lowercase()).is_some() {
+            let raw = serde_json::to_string(&map)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            RelationalStore::upsert_governance_state_json(self, TOMBSTONE_KEY, now_ms, &raw)?;
+        }
+        Ok(())
     }
 }
 
-impl arb_ledger::LedgerStorageBackend for SqliteStore {
+impl arb_ledger::LedgerStorageBackend for RelationalStore {
     fn load_exchange_ledgers_json(&self) -> anyhow::Result<Vec<String>> {
-        SqliteStore::load_exchange_ledgers_json(self)
+        RelationalStore::load_exchange_ledgers_json(self)
     }
 
     fn upsert_exchange_ledger_json(
@@ -1208,7 +1384,7 @@ impl arb_ledger::LedgerStorageBackend for SqliteStore {
         updated_at_ms: i64,
         payload_json: &str,
     ) -> anyhow::Result<()> {
-        SqliteStore::upsert_exchange_ledger_json(
+        RelationalStore::upsert_exchange_ledger_json(
             self,
             account_id,
             exchange,
@@ -1218,7 +1394,7 @@ impl arb_ledger::LedgerStorageBackend for SqliteStore {
     }
 
     fn delete_exchange_ledger(&self, account_id: &str) -> anyhow::Result<bool> {
-        SqliteStore::delete_exchange_ledger(self, account_id)
+        RelationalStore::delete_exchange_ledger(self, account_id)
     }
 }
 

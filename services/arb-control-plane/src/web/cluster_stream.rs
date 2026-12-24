@@ -16,7 +16,7 @@ use crate::fleet::ClusterFleetCoordinator;
 use crate::types::{
     compute_crc32c, decode_wire_v3_typed, encode_wire_v3_typed, DeskControlStreamFrame,
     WorkerCommandSyncResponse, WorkerHeartbeatRequest, WorkerRegisterRequest,
-    WorkerTelemetryAckResponse, MAX_WIRE_V3_PAYLOAD_BYTES, WIRE_V3_BOUNDED_CHANNEL_CAPACITY,
+    WorkerTelemetryAckResponse, MAX_WIRE_V3_ENVELOPE_BYTES, WIRE_V3_BOUNDED_CHANNEL_CAPACITY,
 };
 use crate::web::enterprise::{
     apply_worker_telemetry_envelope, verify_cluster_stream_handshake,
@@ -25,12 +25,12 @@ use crate::web::enterprise::{
 
 /// 面向只读观测端 `arb-desk-api` 常驻压缩流的空闲保活帧发送间隔（秒）。
 const DESK_STREAM_KEEPALIVE_INTERVAL_SECS: u64 = 5;
-/// 远端上报帧解压后的最大允许字节上限（4 MiB，防止畸形压缩帧耗尽内存）。
-const MAX_CLUSTER_WS_DECOMPRESSED_BYTES: usize = MAX_WIRE_V3_PAYLOAD_BYTES;
+/// 远端上报帧与下行 Wire v3 信封最大允许字节上限（严格对齐 `MAX_WIRE_V3_ENVELOPE_BYTES`）。
+const MAX_CLUSTER_WS_DECOMPRESSED_BYTES: usize = MAX_WIRE_V3_ENVELOPE_BYTES;
 
 static GLOBAL_WIRE_V3_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_wire_v3_seq() -> u64 {
+pub(crate) fn next_wire_v3_seq() -> u64 {
     GLOBAL_WIRE_V3_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -243,17 +243,13 @@ async fn run_worker_stream_session(
                             }
                         }
                     }
-                    Message::Text(txt) => {
-                        let Ok(frame) = serde_json::from_str::<UpstreamWorkerFrame>(&txt) else {
-                            continue;
-                        };
-                        let reply = dispatch_upstream_frame(frame, &engine, &authenticated_node_id).await;
-                        observe_outbound_sync_state(&reply, &mut worker_registered, &mut last_pushed_digest);
-                        if let Some(encoded) = encode_session_frame(&reply, &mut session_out_seq, last_in_seq) {
-                            if socket.send(Message::Binary(encoded)).await.is_err() {
-                                break;
-                            }
-                        }
+                    Message::Text(_) => {
+                        tracing::warn!(
+                            node_id = %authenticated_node_id,
+                            "Rejected plaintext Message::Text frame on strict AW3\\x01 Wire v3 worker stream; closing session"
+                        );
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
                     }
                     Message::Ping(payload) => {
                         if socket.send(Message::Pong(payload)).await.is_err() {
@@ -331,7 +327,7 @@ async fn handle_binary_frame(
     Some((decoded.seq_id, reply))
 }
 
-/// 按当前连接会话维护严格单调递增的 `seq_id` 与对端最近确认号 `ack_seq_id`，封装 `AW3\x01` 压缩帧。
+/// 按当前连接会话维护严格单调递增的 `seq_id` 与对端最近确认号 `ack_seq_id`，封装 `AW3\x01` 压缩帧；超限或序列化失败时显式记录告警。
 fn encode_session_frame<T: Serialize>(
     frame: &T,
     session_out_seq: &mut u64,
@@ -340,13 +336,31 @@ fn encode_session_frame<T: Serialize>(
     let seq = *session_out_seq;
     *session_out_seq = session_out_seq.wrapping_add(1).max(1);
     let _ = next_wire_v3_seq();
-    encode_wire_v3_typed(frame, seq, ack_seq_id, Utc::now().timestamp_millis())
+    match encode_wire_v3_typed(frame, seq, ack_seq_id, Utc::now().timestamp_millis()) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            tracing::warn!(
+                seq = seq,
+                ack_seq_id = ack_seq_id,
+                error = %err,
+                "Wire v3 outbound session frame encoding failed; dropping oversized/invalid frame"
+            );
+            None
+        }
+    }
 }
 
 /// 将下行帧封装为 `AW3\x01` `bincode` 信封 + `CRC-32C` + `Snappy` 压缩帧（附带单调递增 `seq_id`）。
 #[cfg(test)]
 pub(crate) fn encode_downstream_frame<T: Serialize>(frame: &T) -> Option<Vec<u8>> {
-    encode_wire_v3_typed(frame, next_wire_v3_seq(), 0, Utc::now().timestamp_millis())
+    let seq = next_wire_v3_seq();
+    match encode_wire_v3_typed(frame, seq, 0, Utc::now().timestamp_millis()) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            tracing::warn!(seq = seq, error = %err, "Wire v3 downstream frame encoding failed");
+            None
+        }
+    }
 }
 
 /// 处理工作节点注册、合并心跳遥测脉冲或独立即时成交流水帧，强制校验帧内 `node_id` 与握手认证主体一致。

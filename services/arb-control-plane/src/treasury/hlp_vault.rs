@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use parking_lot::RwLock;
 use reqwest::Client;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -13,9 +14,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::accounts::{AccountEnvironment, AccountRegistry};
-use crate::execution::hyperliquid_signer::normalize_eth_address;
+use crate::execution::hyperliquid_signer::{normalize_eth_address, HyperliquidEip712Signer};
 use crate::execution::portfolio::AccountPortfolio;
-use crate::types::ExchangeId;
+use crate::security::SecretCipher;
+use crate::types::{ExchangeId, KeyPrivilegeScope};
 
 /// Hyperliquid 官方做市金库（HLP）主网地址。
 pub const HLP_OFFICIAL_VAULT_ADDRESS: &str = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303";
@@ -138,11 +140,23 @@ impl Default for HlpVaultState {
     }
 }
 
-/// 负责同步 Hyperliquid 官方 HLP 做市金库实时 APR/TVL/锁仓状态，并执行带 96 小时锁定期保护的人工 USDC 存入与赎回。
+/// 与交易账户注册表 `AccountRegistry` 物理隔离的 HLP 金库专用主钥槽位：
+/// 强制绑定 `KeyPrivilegeScope::TreasuryVaultMaster`，仅驻留于管控面金库进程加密内存，绝不进入 `AccountRegistry` 或下发 `arb-worker`。
+#[derive(Clone)]
+struct IsolatedHlpVaultMasterSlot {
+    privilege_scope: KeyPrivilegeScope,
+    master_address: String,
+    encrypted_private_key: String,
+}
+
+/// 负责同步 Hyperliquid 官方 HLP 做市金库实时 APR/TVL/锁仓状态，并基于独立 `TreasuryVaultMaster` 密钥域执行带 96 小时锁定期保护的 HLP 金库申赎签名。
 #[derive(Clone)]
 pub struct HlpVaultManager {
     state: Arc<RwLock<HlpVaultState>>,
+    isolated_vault_master: Arc<RwLock<Option<IsolatedHlpVaultMasterSlot>>>,
+    cipher: SecretCipher,
     client: Client,
+    api_base_override: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for HlpVaultManager {
@@ -152,26 +166,99 @@ impl Default for HlpVaultManager {
 }
 
 impl HlpVaultManager {
-    /// 创建带超时保护 HTTP 客户端的 HLP 金库管理器。
+    /// 创建带连接/请求双超时保护及独立 `TreasuryVaultMaster` 密钥槽位的 HLP 金库管理器。
     pub fn new() -> Self {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_millis(5_000))
             .build()
             .unwrap_or_default();
-        Self {
+        let cipher = SecretCipher::from_env();
+        let mgr = Self {
             state: Arc::new(RwLock::new(HlpVaultState::default())),
+            isolated_vault_master: Arc::new(RwLock::new(None)),
+            cipher,
             client,
+            api_base_override: Arc::new(RwLock::new(None)),
+        };
+        if let Ok(raw_pk) = std::env::var("ARB_HLP_TREASURY_MASTER_PRIVATE_KEY") {
+            let trimmed = raw_pk.trim();
+            if !trimmed.is_empty() {
+                if let Ok(signer) = HyperliquidEip712Signer::from_private_key_hex(trimmed) {
+                    let _ = mgr.provision_isolated_vault_master_key(signer.address_hex(), trimmed);
+                }
+            }
         }
+        mgr
+    }
+
+    /// 显式向物理隔离的 `TreasuryVaultMaster` 金库主钥槽位注入 L1 主钱包私钥（严禁从 `AccountRegistry` 读取交易密钥）。
+    pub fn provision_isolated_vault_master_key(
+        &self,
+        master_address: &str,
+        raw_l1_private_key: &str,
+    ) -> Result<String> {
+        let norm_addr = normalize_eth_address(master_address.trim())?;
+        if !arb_types::is_hyperliquid_l1_master_private_key(&norm_addr, raw_l1_private_key) {
+            bail!(
+                "TreasuryVaultMaster 槽位校验失败：提供的私钥与主钱包地址 {} 不匹配",
+                norm_addr
+            );
+        }
+        let enc = self.cipher.encrypt(raw_l1_private_key.trim())?;
+        *self.isolated_vault_master.write() = Some(IsolatedHlpVaultMasterSlot {
+            privilege_scope: KeyPrivilegeScope::TreasuryVaultMaster,
+            master_address: norm_addr.clone(),
+            encrypted_private_key: enc,
+        });
+        Ok(norm_addr)
+    }
+
+    /// 清空独立 `TreasuryVaultMaster` 金库主钥槽位。
+    pub fn clear_isolated_vault_master_key(&self) {
+        *self.isolated_vault_master.write() = None;
+    }
+
+    /// 查询当前独立 `TreasuryVaultMaster` 金库槽位的权限域枚举（绝不返回私钥）。
+    pub fn isolated_vault_key_scope(&self) -> Option<KeyPrivilegeScope> {
+        self.isolated_vault_master
+            .read()
+            .as_ref()
+            .map(|s| s.privilege_scope)
+    }
+
+    /// 查询当前独立 `TreasuryVaultMaster` 金库槽位是否已配置（绝不返回私钥）。
+    pub fn isolated_vault_master_address(&self) -> Option<String> {
+        self.isolated_vault_master
+            .read()
+            .as_ref()
+            .filter(|s| s.privilege_scope == KeyPrivilegeScope::TreasuryVaultMaster)
+            .map(|s| s.master_address.clone())
+    }
+
+    /// 仅供本地模拟交易所回归测试覆盖 Hyperliquid API 基地址。
+    pub fn set_api_base_override_for_test(&self, api_base: Option<String>) {
+        *self.api_base_override.write() = api_base;
+    }
+
+    /// 同步引擎级执行模式（`ExecutionMode::Live` 时强制禁止回退 `LOCAL_PAPER_SIM`，未配置隔离金库槽位时严格 Fail-Closed）。
+    pub fn set_live_execution_mode(&self, is_live: bool) {
+        self.state.write().is_live_account = is_live;
     }
 
     /// 按指定毫秒时间戳读取当前 HLP 金库状态快照与解锁剩余秒数。
     pub fn snapshot_at(&self, now_ms: i64) -> HlpVaultSnapshot {
+        let has_isolated_vault_key = self.isolated_vault_master_address().is_some();
         let g = self.state.read();
         let (equity, locked_until, mode_label) = if g.is_live_account {
             (
                 g.live_equity_usdc,
                 g.live_locked_until_ms,
-                "READONLY_ZERO_WITHDRAW_KEY".to_string(),
+                if has_isolated_vault_key {
+                    "ISOLATED_TREASURY_VAULT_MASTER".to_string()
+                } else {
+                    "READONLY_ZERO_WITHDRAW_KEY".to_string()
+                },
             )
         } else {
             (
@@ -210,15 +297,24 @@ impl HlpVaultManager {
         self.snapshot_at(Utc::now().timestamp_millis())
     }
 
-    /// 从 Hyperliquid `/info` 同步 HLP 官方金库公开 APR/TVL 及当前绑定主钱包的实盘金库份额与解锁时间戳。
+    /// 从 Hyperliquid `/info` 同步 HLP 官方金库公开 APR/TVL 及当前绑定主钱包（优先取独立 `TreasuryVaultMaster` 槽位地址）的实盘金库份额与解锁时间戳。
     pub async fn refresh_remote_telemetry(&self, registry: &AccountRegistry) {
         let resolved = resolve_hyperliquid_account_creds(registry);
-        let api_base = if resolved.is_testnet {
-            HL_TESTNET_API_BASE
-        } else {
-            HL_MAINNET_API_BASE
-        };
-        let info_url = format!("{}/info", api_base);
+        let api_base = self
+            .api_base_override
+            .read()
+            .clone()
+            .unwrap_or_else(|| {
+                if resolved.is_testnet {
+                    HL_TESTNET_API_BASE.to_string()
+                } else {
+                    HL_MAINNET_API_BASE.to_string()
+                }
+            });
+        let info_url = format!("{}/info", api_base.trim_end_matches('/'));
+        let target_user_addr = self
+            .isolated_vault_master_address()
+            .or(resolved.user_address.clone());
 
         let details_res = self
             .client
@@ -230,7 +326,7 @@ impl HlpVaultManager {
             .send()
             .await;
 
-        let user_eq_res = if let Some(ref addr) = resolved.user_address {
+        let user_eq_res = if let Some(ref addr) = target_user_addr {
             Some(
                 self.client
                     .post(&info_url)
@@ -325,7 +421,10 @@ impl HlpVaultManager {
         }
 
         let resolved = resolve_hyperliquid_account_creds(registry);
-        if resolved.is_live_mode {
+        let is_live = resolved.is_live_mode
+            || self.state.read().is_live_account
+            || self.isolated_vault_master_address().is_some();
+        if is_live {
             self.execute_live_l1_transfer(&req, amount, &resolved, now_ms)
                 .await
         } else {
@@ -382,10 +481,105 @@ impl HlpVaultManager {
         resolved: &ResolvedHlCredentials,
         now_ms: i64,
     ) -> Result<HlpVaultTransferRecord> {
-        let _ = (req, amount, resolved, now_ms);
-        bail!(
-            "零提币密钥安全门禁（Zero-Withdrawal-Key）：实盘模式严禁在服务端存储或调用具备链上提币权的 Hyperliquid L1 主钱包私钥签名 vaultTransfer！请使用硬件钱包前往 app.hyperliquid.xyz 官方金库页执行存取，管控面将通过公开主钱包地址（ARB_HLP_LEADER_ADDRESS）只读同步 HLP 净值与 96h 解锁倒计时"
-        )
+        // 严格从物理隔离的 `TreasuryVaultMaster` 槽位读取金库签名私钥，绝对禁止读取 `AccountRegistry`！
+        let slot = self.isolated_vault_master.read().clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "零提币密钥域隔离门禁（Zero-Withdrawal-Key / TreasuryVaultMaster）：交易账户表 AccountRegistry 已物理隔离并禁止持有 Hyperliquid L1 主钱包私钥，且当前独立金库主钥槽位（ARB_HLP_TREASURY_MASTER_PRIVATE_KEY）未配置！请配置隔离金库槽位或使用硬件钱包操作"
+            )
+        })?;
+        if slot.privilege_scope != KeyPrivilegeScope::TreasuryVaultMaster {
+            bail!("Security Gate: invalid privilege scope on isolated HLP vault slot");
+        }
+        let raw_pk = self.cipher.decrypt(&slot.encrypted_private_key)?;
+        if !arb_types::is_hyperliquid_l1_master_private_key(&slot.master_address, &raw_pk) {
+            bail!("Security Gate: isolated HLP vault master key failed address binding check");
+        }
+
+        {
+            let g = self.state.read();
+            if req.is_deposit && !g.allow_deposits {
+                bail!("HLP 官方金库当前暂停接受新存款 (allowDeposits=false)");
+            }
+            if !req.is_deposit {
+                enforce_withdraw_lockup_and_balance(
+                    amount,
+                    g.live_equity_usdc,
+                    g.live_locked_until_ms,
+                    now_ms,
+                )?;
+            }
+        }
+
+        let usd_micro = (amount * dec!(1_000_000))
+            .round_dp(0)
+            .to_u64()
+            .filter(|v| *v >= 5_000_000)
+            .ok_or_else(|| anyhow::anyhow!("invalid HLP transfer micro-USDC amount"))?;
+        let signer = HyperliquidEip712Signer::from_private_key_hex(&raw_pk)?;
+        let signed = signer.sign_vault_transfer_action(
+            HLP_OFFICIAL_VAULT_ADDRESS,
+            req.is_deposit,
+            usd_micro,
+            now_ms.max(1) as u64,
+            !resolved.is_testnet,
+        )?;
+        let api_base = self
+            .api_base_override
+            .read()
+            .clone()
+            .unwrap_or_else(|| {
+                if resolved.is_testnet {
+                    HL_TESTNET_API_BASE.to_string()
+                } else {
+                    HL_MAINNET_API_BASE.to_string()
+                }
+            });
+        let resp = self
+            .client
+            .post(format!("{}/exchange", api_base.trim_end_matches('/')))
+            .json(&signed)
+            .send()
+            .await?;
+        let http_status = resp.status();
+        let body_val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !http_status.is_success()
+            || body_val
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != "ok")
+        {
+            bail!(
+                "Hyperliquid HLP vaultTransfer L1 链上提交被拒绝 (HTTP {}): {}",
+                http_status,
+                body_val
+            );
+        }
+
+        let mut g = self.state.write();
+        g.is_live_account = true;
+        g.user_wallet_address = Some(slot.master_address.clone());
+        if req.is_deposit {
+            g.live_equity_usdc = (g.live_equity_usdc + amount).round_dp(2);
+            g.live_locked_until_ms = now_ms + HLP_LOCKUP_MS;
+        } else {
+            g.live_equity_usdc = (g.live_equity_usdc - amount).max(Decimal::ZERO).round_dp(2);
+        }
+        let rec = HlpVaultTransferRecord {
+            transfer_id: Uuid::new_v4(),
+            is_deposit: req.is_deposit,
+            amount_usdc: amount,
+            execution_mode: "ISOLATED_TREASURY_VAULT_MASTER".to_string(),
+            status: "COMPLETED".to_string(),
+            tx_note: format!(
+                "通过独立隔离 TreasuryVaultMaster 槽位 ({}) 完成链上 HLP {}",
+                slot.master_address,
+                if req.is_deposit { "存入" } else { "赎回" }
+            ),
+            timestamp_ms: now_ms,
+            locked_until_ms: g.live_locked_until_ms,
+        };
+        push_transfer_record(&mut g.recent_transfers, rec.clone());
+        Ok(rec)
     }
 }
 
@@ -437,7 +631,13 @@ fn resolve_hyperliquid_account_creds(registry: &AccountRegistry) -> ResolvedHlCr
         .find(|a| a.exchange == ExchangeId::Hyperliquid && a.enabled);
 
     let Some(acc) = hl_acc else {
-        let is_live = env_public_addr.is_some() || crate::config::is_live_execution_env();
+        let has_any_live_venue = registry
+            .list()
+            .into_iter()
+            .any(|a| a.enabled && a.environment != AccountEnvironment::LocalPaper);
+        let is_live = env_public_addr.is_some()
+            || has_any_live_venue
+            || crate::config::is_live_execution_env();
         return ResolvedHlCredentials {
             is_live_mode: is_live,
             is_testnet: false,
@@ -459,7 +659,7 @@ fn resolve_hyperliquid_account_creds(registry: &AccountRegistry) -> ResolvedHlCr
         .or(env_public_addr);
 
     ResolvedHlCredentials {
-        is_live_mode: is_live_env && (user_address.is_some() || acc.has_api_secret),
+        is_live_mode: is_live_env,
         is_testnet,
         user_address,
     }

@@ -57,6 +57,7 @@ hdrhistogram = { version = "7.5", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 k256 = { version = "0.13", features = ["ecdsa"] }
+libc = "0.2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 parking_lot = "0.12"
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }

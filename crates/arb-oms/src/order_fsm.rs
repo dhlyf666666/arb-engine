@@ -1,6 +1,9 @@
-//! 确定性单调订单有限状态机（`OrderFsm` / `OrderFsmRegistry`）：
+//! 确定性严格单调订单有限状态机（`OrderFsm` / `OrderFsmRegistry`）：
 //! 统一协调 REST 发单回执、私有 WebSocket 毫秒级 `OrderUpdate` 推送与超时对账结果，
-//! 严格保证终态（`Filled` / `Canceled` / `Rejected`）不可逆退回在途态，且累计成交量单调不减、绝不双计。
+//! 严格保证偏序层级 `PendingNew < Open < PartiallyFilled < PendingCancel < Ambiguous < Terminal` 单调前向跃迁：
+//! - 终态（`Filled` / `Canceled` / `Rejected` / `Expired`）绝对不可被迟到乱序报文回退；
+//! - `PendingCancel` / `Ambiguous` 绝对不可被迟到 `PendingNew` / `Open` / `PartiallyFilled` 倒退；
+//! - 外部 `"CLOSED"` / `"CANCELED"` 且 `0 <= filled_qty < orig_qty` 精确映射为 `Canceled` 并保留已成交量，严禁误标为 `Filled`。
 
 use std::sync::Arc;
 
@@ -15,7 +18,7 @@ use arb_venues::user_stream::PrivateUserStreamEvent;
 const FSM_PRUNE_WATERMARK: usize = 8_192;
 const FSM_TERMINAL_RETENTION_MS: i64 = 600_000;
 
-/// 订单确定性生命周期状态枚举（偏序单调跃迁）。
+/// 订单确定性生命周期状态枚举（严格偏序单调前向跃迁）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderLifecycleState {
@@ -27,46 +30,107 @@ pub enum OrderLifecycleState {
     Filled,
     Canceled,
     Rejected,
+    Expired,
 }
 
 impl OrderLifecycleState {
-    /// 判断当前状态是否已进入不可逆终态。
+    /// 判断当前状态是否已进入不可逆吸收终态。
+    #[inline]
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Filled | Self::Canceled | Self::Rejected)
+        matches!(
+            self,
+            Self::Filled | Self::Canceled | Self::Rejected | Self::Expired
+        )
     }
 
-    /// 将交易所原始状态字符串映射为标准状态机节点。
-    pub fn from_venue_status(raw_status: &str, filled_qty: Decimal, requested_qty: Decimal) -> Self {
-        if requested_qty > Decimal::ZERO && filled_qty >= requested_qty {
+    /// 返回状态在单调偏序格中的层级秩（低秩报文绝不可覆盖高秩在途或终态节点）。
+    #[inline]
+    pub const fn monotonic_rank(self) -> u8 {
+        match self {
+            Self::PendingNew => 0,
+            Self::Open => 1,
+            Self::PartiallyFilled => 2,
+            Self::PendingCancel => 3,
+            Self::Ambiguous => 4,
+            Self::Filled | Self::Canceled | Self::Rejected | Self::Expired => 5,
+        }
+    }
+
+    /// 将交易所原始状态字符串映射为标准状态机节点：
+    /// 当外部状态为 `"CLOSED"` / `"CANCELED"` 且 `0 <= filled_qty < requested_qty` 时严格映射为 `Canceled`，绝不误判满额 `Filled`。
+    pub fn from_venue_status(
+        raw_status: &str,
+        filled_qty: Decimal,
+        requested_qty: Decimal,
+    ) -> Self {
+        let clean_filled = filled_qty.max(Decimal::ZERO);
+        if requested_qty > Decimal::ZERO && clean_filled >= requested_qty {
             return Self::Filled;
         }
-        match raw_status.trim().to_uppercase().as_str() {
-            "FILLED" => Self::Filled,
-            "PARTIALLY_FILLED" | "PARTIAL_FILL" => Self::PartiallyFilled,
-            "CANCELED" | "CANCELLED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "MMP_CANCELED"
-            | "MARGINCANCELED" => {
-                if requested_qty > Decimal::ZERO && filled_qty >= requested_qty {
+        match raw_status.trim().to_ascii_uppercase().as_str() {
+            "FILLED" => {
+                if requested_qty > Decimal::ZERO && clean_filled < requested_qty {
+                    if clean_filled > Decimal::ZERO {
+                        Self::PartiallyFilled
+                    } else {
+                        Self::Open
+                    }
+                } else {
                     Self::Filled
-                } else {
-                    Self::Canceled
                 }
             }
-            "REJECTED" => {
-                if filled_qty > Decimal::ZERO {
-                    Self::Canceled
-                } else {
-                    Self::Rejected
-                }
-            }
-            "PENDING_CANCEL" => Self::PendingCancel,
-            "AMBIGUOUS" => Self::Ambiguous,
-            _ => {
-                if filled_qty > Decimal::ZERO {
+            "PARTIALLY_FILLED" | "PARTIAL_FILL" | "PARTIALLY-FILLED" => {
+                if clean_filled > Decimal::ZERO {
                     Self::PartiallyFilled
                 } else {
                     Self::Open
                 }
             }
+            "CLOSED" | "CANCELED" | "CANCELLED" | "MMP_CANCELED" | "MARGINCANCELED"
+            | "USER_CANCELED" | "SYSTEM_CANCELED" => Self::Canceled,
+            "EXPIRED" | "EXPIRED_IN_MATCH" | "IOC_EXPIRED" | "FOK_EXPIRED" => Self::Expired,
+            "REJECTED" | "FAILED" => {
+                if clean_filled > Decimal::ZERO {
+                    Self::Canceled
+                } else {
+                    Self::Rejected
+                }
+            }
+            "PENDING_CANCEL" | "CANCELING" => Self::PendingCancel,
+            "AMBIGUOUS" | "UNKNOWN" => Self::Ambiguous,
+            "PENDING_NEW" => {
+                if clean_filled > Decimal::ZERO {
+                    Self::PartiallyFilled
+                } else {
+                    Self::PendingNew
+                }
+            }
+            _ => {
+                if clean_filled > Decimal::ZERO {
+                    Self::PartiallyFilled
+                } else {
+                    Self::Open
+                }
+            }
+        }
+    }
+
+    /// 结合交易所终态布尔标记与状态字符串进行安全映射：即使 `is_venue_terminal == true` 且存在部分成交，只要 `filled_qty < requested_qty` 也绝不误标为 `Filled`。
+    pub fn from_venue_report(
+        raw_status: &str,
+        filled_qty: Decimal,
+        requested_qty: Decimal,
+        is_venue_terminal: bool,
+    ) -> Self {
+        let mapped = Self::from_venue_status(raw_status, filled_qty, requested_qty);
+        if mapped.is_terminal() || !is_venue_terminal {
+            return mapped;
+        }
+        let clean_filled = filled_qty.max(Decimal::ZERO);
+        if requested_qty > Decimal::ZERO && clean_filled >= requested_qty {
+            Self::Filled
+        } else {
+            Self::Canceled
         }
     }
 }
@@ -91,6 +155,8 @@ pub struct OrderFsmRecord {
     pub is_rollback: bool,
     #[serde(default)]
     pub reduce_only: bool,
+    #[serde(default = "default_fsm_leverage")]
+    pub effective_leverage: Decimal,
     pub requested_qty: Decimal,
     pub cumulative_filled_qty: Decimal,
     pub avg_fill_price: Decimal,
@@ -102,6 +168,10 @@ pub struct OrderFsmRecord {
 
 fn default_fsm_order_type() -> OrderType {
     OrderType::IocLimit
+}
+
+fn default_fsm_leverage() -> Decimal {
+    Decimal::ONE
 }
 
 impl OrderFsmRecord {
@@ -119,6 +189,7 @@ impl OrderFsmRecord {
             decision_expected_price: None,
             is_rollback: self.is_rollback,
             reduce_only: self.reduce_only,
+            effective_leverage: self.effective_leverage.max(Decimal::ONE),
         }
     }
 }
@@ -189,6 +260,7 @@ impl OrderFsmRegistry {
                 limit_price: req.limit_price,
                 is_rollback: req.is_rollback,
                 reduce_only: req.reduce_only,
+                effective_leverage: req.effective_leverage.max(Decimal::ONE),
                 requested_qty: req.quantity,
                 cumulative_filled_qty: Decimal::ZERO,
                 avg_fill_price: Decimal::ZERO,
@@ -199,31 +271,31 @@ impl OrderFsmRegistry {
             });
     }
 
-    /// 标记订单进入撤单在途态（`PendingCancel`），仅在非终态时生效。
+    /// 标记订单进入撤单在途态（`PendingCancel`），仅当当前状态秩严格低于 `PendingCancel` 时单调晋升（终态与 `Ambiguous` 不回退）。
     pub fn mark_pending_cancel(
         &self,
         client_order_id: &str,
         now_ms: i64,
     ) -> Option<OrderFsmRecord> {
         let mut entry = self.orders.get_mut(client_order_id)?;
-        if !entry.state.is_terminal() {
+        if entry.state.monotonic_rank() < OrderLifecycleState::PendingCancel.monotonic_rank() {
             entry.state = OrderLifecycleState::PendingCancel;
             entry.updated_at_ms = entry.updated_at_ms.max(now_ms);
         }
         Some(entry.clone())
     }
 
-    /// 标记订单进入网络超时未知状态（`Ambiguous`），仅当尚未收到私有 WS 终态推送时生效。
+    /// 标记订单进入网络超时未知状态（`Ambiguous`），仅当尚未进入吸收终态时单调晋升。
     pub fn mark_ambiguous(&self, client_order_id: &str, now_ms: i64) -> Option<OrderFsmRecord> {
         let mut entry = self.orders.get_mut(client_order_id)?;
-        if !entry.state.is_terminal() {
+        if entry.state.monotonic_rank() < OrderLifecycleState::Ambiguous.monotonic_rank() {
             entry.state = OrderLifecycleState::Ambiguous;
             entry.updated_at_ms = entry.updated_at_ms.max(now_ms);
         }
         Some(entry.clone())
     }
 
-    /// 按收敛参数结构应用订单状态更新，返回本次严格单调新增的成交数量 `newly_filled_delta`。
+    /// 按收敛参数结构应用订单状态更新，保证终态与高秩在途态绝不回退，并返回本次严格单调新增的成交量 `newly_filled_delta`。
     pub fn apply_update_input(
         &self,
         client_order_id: &str,
@@ -238,7 +310,24 @@ impl OrderFsmRegistry {
             }
         }
 
-        let clean_filled = input.reported_cum_filled.max(Decimal::ZERO);
+        if was_terminal {
+            rec.updated_at_ms = rec.updated_at_ms.max(input.event_ts_ms);
+            return Some(OrderFsmTransition {
+                record: rec.clone(),
+                newly_filled_delta: Decimal::ZERO,
+                newly_charged_fee_usd: Decimal::ZERO,
+                entered_terminal: false,
+            });
+        }
+
+        let clean_filled = if rec.requested_qty > Decimal::ZERO {
+            input
+                .reported_cum_filled
+                .max(Decimal::ZERO)
+                .min(rec.requested_qty)
+        } else {
+            input.reported_cum_filled.max(Decimal::ZERO)
+        };
         let newly_filled_delta = if clean_filled > rec.cumulative_filled_qty {
             let delta = clean_filled - rec.cumulative_filled_qty;
             rec.cumulative_filled_qty = clean_filled;
@@ -259,12 +348,9 @@ impl OrderFsmRegistry {
             Decimal::ZERO
         };
 
-        if !was_terminal {
-            Self::advance_non_terminal_state(&mut rec, input.next_state);
-        }
-
+        Self::advance_non_terminal_state(&mut rec, input.next_state);
         rec.updated_at_ms = rec.updated_at_ms.max(input.event_ts_ms);
-        let entered_terminal = !was_terminal && rec.state.is_terminal();
+        let entered_terminal = rec.state.is_terminal();
         Some(OrderFsmTransition {
             record: rec.clone(),
             newly_filled_delta,
@@ -273,18 +359,41 @@ impl OrderFsmRegistry {
         })
     }
 
+    /// 严格按偏序秩推进非终态订单：
+    /// 1. 累计成交达到请求量自动晋升 `Filled`；
+    /// 2. 外部报告 `Filled` 但已知 `cumulative_filled_qty < requested_qty` 时降级保护为 `PartiallyFilled`/`Open`，防止部分成交误判满成；
+    /// 3. 任何低秩非终态（如旧 `Open` / `PartiallyFilled`）绝不可将 `PendingCancel` 或 `Ambiguous` 倒退回低秩状态。
     fn advance_non_terminal_state(rec: &mut OrderFsmRecord, next_state: OrderLifecycleState) {
         if rec.requested_qty > Decimal::ZERO && rec.cumulative_filled_qty >= rec.requested_qty {
             rec.state = OrderLifecycleState::Filled;
             return;
         }
-        let regresses_partial = rec.state == OrderLifecycleState::PartiallyFilled
-            && matches!(
-                next_state,
-                OrderLifecycleState::PendingNew | OrderLifecycleState::Open
-            );
-        if next_state.is_terminal() || !regresses_partial {
-            rec.state = next_state;
+        let sanitized_next = match next_state {
+            OrderLifecycleState::Filled
+                if rec.requested_qty > Decimal::ZERO
+                    && rec.cumulative_filled_qty < rec.requested_qty =>
+            {
+                if rec.cumulative_filled_qty > Decimal::ZERO {
+                    OrderLifecycleState::PartiallyFilled
+                } else {
+                    OrderLifecycleState::Open
+                }
+            }
+            OrderLifecycleState::Rejected if rec.cumulative_filled_qty > Decimal::ZERO => {
+                OrderLifecycleState::Canceled
+            }
+            OrderLifecycleState::PendingNew | OrderLifecycleState::Open
+                if rec.cumulative_filled_qty > Decimal::ZERO =>
+            {
+                OrderLifecycleState::PartiallyFilled
+            }
+            other => other,
+        };
+
+        if sanitized_next.is_terminal()
+            || sanitized_next.monotonic_rank() >= rec.state.monotonic_rank()
+        {
+            rec.state = sanitized_next;
         }
     }
 
@@ -325,6 +434,7 @@ impl OrderFsmRegistry {
             filled_qty,
             avg_fill_price,
             fee_usd,
+            is_terminal,
             timestamp_ms,
             ..
         } = event
@@ -339,7 +449,12 @@ impl OrderFsmRegistry {
             .get(client_order_id)
             .map(|r| r.requested_qty)
             .unwrap_or(Decimal::ZERO);
-        let mapped = OrderLifecycleState::from_venue_status(venue_status, *filled_qty, req_qty);
+        let mapped = OrderLifecycleState::from_venue_report(
+            venue_status,
+            *filled_qty,
+            req_qty,
+            *is_terminal,
+        );
         self.apply_update_input(
             client_order_id,
             OrderFsmUpdateInput {
@@ -403,22 +518,27 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    #[test]
-    fn order_fsm_is_monotonic_against_out_of_order_ws_and_rest_races() {
-        let fsm = OrderFsmRegistry::new();
-        let req = OrderRequest {
-            client_order_id: "cl-race-001".into(),
+    fn sample_order_req(coid: &str, qty: Decimal) -> OrderRequest {
+        OrderRequest {
+            client_order_id: coid.into(),
             exchange: ExchangeId::Binance,
             symbol: "BTC/USDT".into(),
             instrument: InstrumentType::Perp,
             side: Side::Buy,
-            order_type: OrderType::IocLimit,
-            quantity: dec!(0.10),
+            order_type: OrderType::PostOnly,
+            quantity: qty,
             limit_price: Some(dec!(95000)),
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: false,
-        };
+            effective_leverage: Decimal::ONE,
+        }
+    }
+
+    #[test]
+    fn order_fsm_is_monotonic_against_out_of_order_ws_and_rest_races() {
+        let fsm = OrderFsmRegistry::new();
+        let req = sample_order_req("cl-race-001", dec!(0.10));
         fsm.register_pending_order_for_instance("bn-sub-01", Some("inst-1"), &req, 1_000);
         assert_eq!(fsm.active_open_orders(Some("inst-1")).len(), 1);
         assert_eq!(fsm.active_open_orders(Some("inst-2")).len(), 0);
@@ -458,5 +578,114 @@ mod tests {
         assert_eq!(t2.newly_charged_fee_usd, Decimal::ZERO);
         assert_eq!(t2.record.state, OrderLifecycleState::Filled);
         assert!(!t2.entered_terminal);
+    }
+
+    #[test]
+    fn order_fsm_rejects_pending_cancel_and_ambiguous_regression_and_maps_closed_partial_fill_to_canceled() {
+        let fsm = OrderFsmRegistry::new();
+
+        // 1. PendingCancel 收到迟到的旧 Open / PartiallyFilled 报文绝不可倒退回 Open / PartiallyFilled
+        let req1 = sample_order_req("cl-pc-001", dec!(1.0));
+        fsm.register_pending_order("acc-1", &req1, 1_000);
+        fsm.apply_update("cl-pc-001", Some("ex-1"), OrderLifecycleState::Open, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 1_005);
+        fsm.mark_pending_cancel("cl-pc-001", 1_010).unwrap();
+        let stale_open = fsm
+            .apply_update(
+                "cl-pc-001",
+                Some("ex-1"),
+                OrderLifecycleState::Open,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                1_002,
+            )
+            .unwrap();
+        assert_eq!(stale_open.record.state, OrderLifecycleState::PendingCancel);
+
+        // 撤单在途期间产生 0.4 部分成交：累计成交增量正常入账，但状态仍锁定 PendingCancel 不倒退
+        let in_cancel_partial = fsm
+            .apply_update(
+                "cl-pc-001",
+                Some("ex-1"),
+                OrderLifecycleState::PartiallyFilled,
+                dec!(0.4),
+                dec!(95000),
+                dec!(0.5),
+                1_015,
+            )
+            .unwrap();
+        assert_eq!(in_cancel_partial.newly_filled_delta, dec!(0.4));
+        assert_eq!(in_cancel_partial.record.state, OrderLifecycleState::PendingCancel);
+
+        // 2. 外部回报 "CLOSED" 且 filled_qty = 0.4 < 1.0 (is_terminal = true) -> 必须映射为 Canceled 且保留 filled_qty = 0.4，严禁误判 Filled！
+        let closed_ws = PrivateUserStreamEvent::OrderUpdate {
+            account_id: "acc-1".into(),
+            exchange: ExchangeId::Binance,
+            symbol: "BTC/USDT".into(),
+            instrument: InstrumentType::Perp,
+            client_order_id: "cl-pc-001".into(),
+            exchange_order_id: "ex-1".into(),
+            venue_status: "CLOSED".into(),
+            filled_qty: dec!(0.4),
+            avg_fill_price: dec!(95000),
+            fee_usd: dec!(0.5),
+            is_terminal: true,
+            timestamp_ms: 1_020,
+        };
+        let closed_tr = fsm.ingest_private_ws_event(&closed_ws).unwrap();
+        assert_eq!(closed_tr.record.state, OrderLifecycleState::Canceled);
+        assert_eq!(closed_tr.record.cumulative_filled_qty, dec!(0.4));
+        assert_eq!(closed_tr.newly_filled_delta, Decimal::ZERO);
+        assert!(closed_tr.entered_terminal);
+
+        // 3. Ambiguous 收到旧 Open / PendingCancel 绝不可倒退，且 Expired / Canceled / Rejected / Filled 全终态不可回退
+        let req2 = sample_order_req("cl-ambig-002", dec!(1.0));
+        fsm.register_pending_order("acc-1", &req2, 2_000);
+        fsm.mark_ambiguous("cl-ambig-002", 2_010).unwrap();
+        fsm.mark_pending_cancel("cl-ambig-002", 2_015).unwrap();
+        assert_eq!(fsm.get("cl-ambig-002").unwrap().state, OrderLifecycleState::Ambiguous);
+        let stale_after_ambig = fsm
+            .apply_update(
+                "cl-ambig-002",
+                Some("ex-2"),
+                OrderLifecycleState::Open,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                2_012,
+            )
+            .unwrap();
+        assert_eq!(stale_after_ambig.record.state, OrderLifecycleState::Ambiguous);
+
+        // IOC 过期终态 Expired 不可被旧 Open 回退
+        let expired_ws = PrivateUserStreamEvent::OrderUpdate {
+            account_id: "acc-1".into(),
+            exchange: ExchangeId::Binance,
+            symbol: "BTC/USDT".into(),
+            instrument: InstrumentType::Perp,
+            client_order_id: "cl-ambig-002".into(),
+            exchange_order_id: "ex-2".into(),
+            venue_status: "EXPIRED".into(),
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: Decimal::ZERO,
+            fee_usd: Decimal::ZERO,
+            is_terminal: true,
+            timestamp_ms: 2_030,
+        };
+        let exp_tr = fsm.ingest_private_ws_event(&expired_ws).unwrap();
+        assert_eq!(exp_tr.record.state, OrderLifecycleState::Expired);
+        assert!(exp_tr.record.state.is_terminal());
+        let post_exp = fsm
+            .apply_update(
+                "cl-ambig-002",
+                Some("ex-2"),
+                OrderLifecycleState::Open,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                2_040,
+            )
+            .unwrap();
+        assert_eq!(post_exp.record.state, OrderLifecycleState::Expired);
     }
 }

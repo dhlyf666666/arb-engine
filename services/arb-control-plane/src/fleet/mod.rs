@@ -7,8 +7,11 @@ mod placement;
 pub use auth_guard::{
     CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER, CLUSTER_TOKEN_HEADER,
 };
-pub use data_lake::DataLakeCoordinator;
+pub use data_lake::{
+    DataLakeCoordinator, DATA_NODE_HEARTBEAT_TIMEOUT_MS, DATA_NODE_LEASE_TTL_MS,
+};
 pub use leverage::{AccountClaimedStrategySummary, AccountPoolUsageView, StrategyPoolConflict};
+pub use crate::types::AssignStrategyNodeRequest;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
@@ -30,7 +33,7 @@ use crate::config::{ExecutionMode, FeedMode, RiskConfig};
 use crate::engine::ArbitrageEngine;
 use crate::rules::{StrategyArchetype, StrategyInstance};
 use crate::types::{
-    AccountFeeOverride, AssignStrategyNodeRequest, ClusterInboundHeaderView, ClusterNonceTracker,
+    AccountFeeOverride, ClusterInboundHeaderView, ClusterNonceTracker,
     ClusterPrincipalRole, ClusterRuntimeSnapshot, ExchangeId, ExecutionStatus,
     FailoverAuditEvent, FleetClusterSnapshot, FleetPolicyUpdateRequest, HydratedAccountBalance,
     NodeRiskQuota, PlacementPolicy, PlaneNodeHealth, ShardWorkerSnapshot,
@@ -42,7 +45,9 @@ use crate::types::{
 
 use auth_guard::DEFAULT_DEV_CLUSTER_SECRET;
 
-/// 两阶段策略租约迁移挂起记录：在旧节点 `from_node_id` 确认撤销租约或旧租约物理过期（`+500ms` 时钟偏斜护栏）前，严禁向新节点 `to_node_id` 激活租约或下发私钥。
+/// 两阶段策略租约迁移挂起记录：
+/// - 唯有旧节点 `from_node_id` 明确确认 `ack.success == true` 或旧节点已进入 `Offline` 且其本机单调租约 TTL（`+500ms` 时钟偏斜护栏）已归零后，方可解除并放行 `to_node_id`；
+/// - 收到 `ack.success == false` 时按 `250ms -> 500ms -> 1s -> 2s` 指数退避重发，严禁 500Hz WS 撤单风暴与 `6.5s` 超时对仍在线节点盲目双主解锁！
 #[derive(Debug, Clone)]
 pub struct PendingLeaseHandoff {
     pub instance_id: String,
@@ -51,6 +56,10 @@ pub struct PendingLeaseHandoff {
     pub revoked_lease_epoch: u64,
     pub command_id: Uuid,
     pub fence_deadline_ms: i64,
+    pub retry_count: u32,
+    pub next_retry_not_before_ms: i64,
+    pub retry_dispatched: bool,
+    pub timed_out_quarantined: bool,
 }
 
 const CLUSTER_EPOCH_RESTART_STEP: u64 = 1_000;
@@ -88,6 +97,14 @@ pub struct ClusterFleetCoordinator {
     heartbeat_timeout_ms: Arc<AtomicI64>,
     admin_api_origin: Arc<RwLock<String>>,
     desk_api_origin: Arc<RwLock<String>>,
+    /// 当前持有活跃对冲头寸（`HedgedPosition`）、未闭合 `CanonicalRoundTrip` 或未决挂单的策略实例集合（开启跨地域防迁移粘性）。
+    sticky_in_position_instances: Arc<RwLock<HashSet<String>>>,
+    /// 控制面下发的目标活跃执行分片数治理上限（持久化于 `governance_state` 并随 `WorkerRuntimeConfigSync` 下发）。
+    target_worker_shards: Arc<RwLock<Option<usize>>>,
+    /// 控制面手工覆盖的交易对合约乘数与步长规格列表（持久化于 `governance_state` 并随 `WorkerRuntimeConfigSync` 下发）。
+    catalog_spec_overrides: Arc<RwLock<Vec<arb_types::CatalogSpecOverrideSync>>>,
+    /// 控制面统一下发的订阅治理配置快照（持久化于 `governance_state` 并随 `WorkerRuntimeConfigSync` 下发）。
+    subscription_governor_sync: Arc<RwLock<Option<arb_types::SubscriptionGovernorSync>>>,
 }
 
 impl Default for ClusterFleetCoordinator {
@@ -130,8 +147,8 @@ impl ClusterFleetCoordinator {
             ))),
             ack_waiters: Arc::new(DashMap::new()),
             recent_execution_ids: Arc::new(Mutex::new((
-                VecDeque::with_capacity(1024),
-                HashSet::with_capacity(1024),
+                VecDeque::with_capacity(crate::persistence::cloud_sql::HOT_CLOSED_HISTORY_CAP),
+                HashSet::with_capacity(crate::persistence::cloud_sql::HOT_CLOSED_HISTORY_CAP),
             ))),
             recent_instance_leases: Arc::new(DashMap::new()),
             cluster_lease_epoch: Arc::new(AtomicU64::new(CLUSTER_EPOCH_RESTART_STEP)),
@@ -144,10 +161,14 @@ impl ClusterFleetCoordinator {
             heartbeat_timeout_ms: Arc::new(AtomicI64::new(10_000)),
             admin_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8080".to_string())),
             desk_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8081".to_string())),
+            sticky_in_position_instances: Arc::new(RwLock::new(HashSet::new())),
+            target_worker_shards: Arc::new(RwLock::new(None)),
+            catalog_spec_overrides: Arc::new(RwLock::new(Vec::new())),
+            subscription_governor_sync: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// 绑定治理存储并在管控面启动时将全局单调租约世代号向上跨步递增 `+1_000` 并立即落盘，使重启前残存旧 `epoch` 的分区僵尸节点被 100% 拒绝。
+    /// 绑定治理存储并在管控面启动时水合集群分片/订阅治理/规格覆盖项，同时将全局单调租约世代号向上跨步递增 `+1_000` 并立即落盘。
     pub fn attach_governance_db(&self, db: crate::persistence::RelationalStore) {
         let loaded = db
             .load_governance_state_json("cluster_lease_epoch")
@@ -160,8 +181,219 @@ impl ClusterFleetCoordinator {
             .saturating_add(CLUSTER_EPOCH_RESTART_STEP)
             .max(CLUSTER_EPOCH_RESTART_STEP);
         self.cluster_lease_epoch.store(bumped, Ordering::SeqCst);
+
+        if let Some(raw_shards) = db
+            .load_governance_state_json("target_worker_shards")
+            .ok()
+            .flatten()
+        {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_shards) {
+                if let Some(n) = val.get("worker_shards").and_then(|x| x.as_u64()) {
+                    *self.target_worker_shards.write() = Some((n as usize).clamp(1, 32));
+                }
+            }
+        }
+        if let Some(raw_specs) = db
+            .load_governance_state_json("catalog_spec_overrides")
+            .ok()
+            .flatten()
+        {
+            if let Ok(specs) =
+                serde_json::from_str::<Vec<arb_types::CatalogSpecOverrideSync>>(&raw_specs)
+            {
+                *self.catalog_spec_overrides.write() = specs;
+            }
+        }
+        if let Some(raw_sub) = db
+            .load_governance_state_json("subscription_governor_config")
+            .ok()
+            .flatten()
+        {
+            if let Ok(sub) = serde_json::from_str::<arb_types::SubscriptionGovernorSync>(&raw_sub) {
+                *self.subscription_governor_sync.write() = Some(sub);
+            }
+        }
+
         *self.governance_db.write() = Some(db);
         self.persist_cluster_lease_epoch(bumped);
+    }
+
+    /// 更新并持久化目标工作节点活跃分片数上限，同时唤醒集群同步。
+    pub fn set_target_worker_shards(&self, shards: usize) -> anyhow::Result<()> {
+        let clamped = shards.clamp(1, 32);
+        if let Some(db) = self.governance_db.read().clone() {
+            let raw = serde_json::json!({ "worker_shards": clamped }).to_string();
+            db.upsert_governance_state_json(
+                "target_worker_shards",
+                Utc::now().timestamp_millis(),
+                &raw,
+            )?;
+        }
+        *self.target_worker_shards.write() = Some(clamped);
+        self.notify_control_change();
+        Ok(())
+    }
+
+    pub fn target_worker_shards(&self) -> Option<usize> {
+        *self.target_worker_shards.read()
+    }
+
+    /// 更新并持久化订阅治理下发配置快照，同时唤醒集群同步。
+    pub fn set_subscription_governor_sync(
+        &self,
+        sync: arb_types::SubscriptionGovernorSync,
+    ) -> anyhow::Result<()> {
+        if let Some(db) = self.governance_db.read().clone() {
+            let raw = serde_json::to_string(&sync)?;
+            db.upsert_governance_state_json(
+                "subscription_governor_config",
+                Utc::now().timestamp_millis(),
+                &raw,
+            )?;
+        }
+        *self.subscription_governor_sync.write() = Some(sync);
+        self.notify_control_change();
+        Ok(())
+    }
+
+    pub fn subscription_governor_sync(&self) -> Option<arb_types::SubscriptionGovernorSync> {
+        self.subscription_governor_sync.read().clone()
+    }
+
+    /// 新增或更新单个合约规格手工覆盖项并持久化于 `governance_state`，同时唤醒集群同步。
+    pub fn upsert_catalog_spec_override(
+        &self,
+        spec: arb_types::CatalogSpecOverrideSync,
+    ) -> anyhow::Result<()> {
+        let mut next = self.catalog_spec_overrides.read().clone();
+        next.retain(|item| {
+            !(item.exchange == spec.exchange
+                && item.instrument == spec.instrument
+                && item.symbol.eq_ignore_ascii_case(&spec.symbol))
+        });
+        next.push(spec);
+        if let Some(db) = self.governance_db.read().clone() {
+            let raw = serde_json::to_string(&next)?;
+            db.upsert_governance_state_json(
+                "catalog_spec_overrides",
+                Utc::now().timestamp_millis(),
+                &raw,
+            )?;
+        }
+        *self.catalog_spec_overrides.write() = next;
+        self.notify_control_change();
+        Ok(())
+    }
+
+    pub fn catalog_spec_overrides(&self) -> Vec<arb_types::CatalogSpecOverrideSync> {
+        self.catalog_spec_overrides.read().clone()
+    }
+
+    /// 显式标记或清除指定策略实例的在仓防迁移节点粘性（供实时成交/平仓与回归测试精确驱动）。
+    pub fn set_instance_in_position_sticky(&self, instance_id: &str, sticky: bool) {
+        let mut guard = self.sticky_in_position_instances.write();
+        if sticky {
+            guard.insert(instance_id.to_string());
+        } else {
+            guard.remove(instance_id);
+        }
+    }
+
+    pub fn is_instance_in_position_sticky(&self, instance_id: &str) -> bool {
+        self.sticky_in_position_instances.read().contains(instance_id)
+    }
+
+    /// 从 `PositionManager` 活跃敞口对冲仓（含 `Open / Closing / Degraded / ManualInterventionRequired`）、`CanonicalRoundTripLedger` 未闭合闭环及 `ExchangeLedgerStore` 在途持仓/未成交挂单刷新全量策略在仓粘性集合。
+    pub fn sync_sticky_in_position_instances(&self, engine: &ArbitrageEngine) {
+        let mut next: HashSet<String> = HashSet::new();
+        for hp in engine.position_mgr.all_positions() {
+            if !hp.status.is_active_exposure() {
+                continue;
+            }
+            for sid in hp.opening_strategy_ids {
+                if !sid.trim().is_empty() {
+                    next.insert(sid);
+                }
+            }
+        }
+        for rt in engine.rule_engine.round_trip_ledger().list_round_trips() {
+            if rt.status != arb_ledger::RoundTripStatus::Closed
+                && !rt.instance_id.trim().is_empty()
+                && rt.instance_id != arb_ledger::round_trip::UNATTRIBUTED_INSTANCE_ID
+            {
+                next.insert(rt.instance_id);
+            }
+        }
+        let ledger_snap = engine.exchange_ledger.position_evidence();
+        if !ledger_snap.positions.is_empty() || ledger_snap.open_orders_count > 0 {
+            let assigns = self.assignments.read();
+            for inst in engine.rule_engine.list_instances() {
+                if !inst.enabled {
+                    continue;
+                }
+                if let Some(lease) = assigns.get(&inst.instance_id) {
+                    let has_exp = inst.symbols.iter().any(|sym| {
+                        Self::instance_has_live_symbol_exposure(engine, &inst, lease, sym)
+                    });
+                    if has_exp {
+                        next.insert(inst.instance_id);
+                    }
+                }
+            }
+        }
+        *self.sticky_in_position_instances.write() = next;
+    }
+
+    /// 向所有在线/排空中的工作节点广播 `ResetP99Sandbox` 隔离沙盒复位指令。
+    pub fn enqueue_reset_p99_sandbox_all(&self, strategy_id: &str) -> usize {
+        let targets: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.value().status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for nid in &targets {
+            self.enqueue_worker_command(
+                nid,
+                WorkerControlCommand::ResetP99Sandbox {
+                    command_id: Uuid::new_v4(),
+                    sandbox_id: strategy_id.to_string(),
+                    reason: "Operator reset P99 sandbox via Admin Console".to_string(),
+                },
+            );
+        }
+        self.notify_control_change();
+        targets.len()
+    }
+
+    /// 查询当前占用指定子账户 `account_id` 且处于活跃运行态（非暂停新单）的实盘策略实例 ID 列表（供内部保证金划转并发安全门禁核验）。
+    pub fn active_unpaused_live_leases_using_account(&self, account_id: &str) -> Vec<String> {
+        let target = account_id.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut holders = Vec::new();
+        for lease in self.assignments.read().values() {
+            if !lease.enabled
+                || lease.pause_new_orders
+                || !matches!(lease.stage_key.as_str(), "canary_live" | "production_live")
+                || lease.assigned_node_id.is_none()
+            {
+                continue;
+            }
+            let uses_acc = lease.account_ids.iter().any(|a| a == target)
+                || lease.claimed_accounts.values().any(|a| a == target);
+            if uses_acc {
+                holders.push(lease.instance_id.clone());
+            }
+        }
+        holders.sort();
+        holders
     }
 
     fn persist_cluster_lease_epoch(&self, epoch: u64) {
@@ -210,10 +442,22 @@ impl ClusterFleetCoordinator {
         match cmd {
             WorkerControlCommand::EmergencyKillSwitch { command_id, .. }
             | WorkerControlCommand::RevokeStrategyLease { command_id, .. }
-            | WorkerControlCommand::UnwindPositions { command_id, .. } => *command_id,
+            | WorkerControlCommand::UnwindPositions { command_id, .. }
+            | WorkerControlCommand::ResetP99Sandbox { command_id, .. } => *command_id,
         }
     }
 
+    #[inline]
+    pub(crate) fn is_critical_fencing_command(cmd: &WorkerControlCommand) -> bool {
+        matches!(
+            cmd,
+            WorkerControlCommand::EmergencyKillSwitch { .. }
+                | WorkerControlCommand::RevokeStrategyLease { .. }
+                | WorkerControlCommand::UnwindPositions { .. }
+        )
+    }
+
+    /// 向指定工作节点入队控制指令：满载时严禁淘汰 `EmergencyKillSwitch / RevokeStrategyLease / UnwindPositions` 高优围栏/逃生指令！
     pub fn enqueue_worker_command(&self, node_id: &str, cmd: WorkerControlCommand) {
         {
             let mut entry = self
@@ -222,6 +466,23 @@ impl ClusterFleetCoordinator {
                 .or_default();
             if let WorkerControlCommand::EmergencyKillSwitch { .. } = cmd {
                 entry.retain(|c| !matches!(c, WorkerControlCommand::EmergencyKillSwitch { .. }));
+            } else if let WorkerControlCommand::RevokeStrategyLease {
+                ref instance_id,
+                revoked_lease_epoch,
+                ..
+            } = cmd
+            {
+                // 合并同一策略实例更早世代的重复吊销指令，避免挤占队列槽位
+                entry.retain(|c| {
+                    !matches!(
+                        c,
+                        WorkerControlCommand::RevokeStrategyLease {
+                            instance_id: prev_id,
+                            revoked_lease_epoch: prev_ep,
+                            ..
+                        } if prev_id == instance_id && *prev_ep <= revoked_lease_epoch
+                    )
+                });
             }
             let target_id = Self::control_command_id(&cmd);
             if !entry
@@ -229,7 +490,15 @@ impl ClusterFleetCoordinator {
                 .any(|c| Self::control_command_id(c) == target_id)
             {
                 if entry.len() >= MAX_PENDING_COMMANDS_PER_NODE {
-                    entry.remove(0);
+                    if let Some(low_idx) = entry
+                        .iter()
+                        .position(|c| !Self::is_critical_fencing_command(c))
+                    {
+                        entry.remove(low_idx);
+                    } else if !Self::is_critical_fencing_command(&cmd) {
+                        // 队列内全部为高优围栏/平仓指令时，直接丢弃低优指令（如 ResetP99Sandbox），绝不挤出围栏逃生通道！
+                        return;
+                    }
                 }
                 entry.push(cmd);
             }
@@ -309,11 +578,20 @@ impl ClusterFleetCoordinator {
         ids
     }
 
-    /// 按策略租约归属向持有该策略的工作节点入队 `UnwindPositions` 平仓/卖币指令；若当前无在线节点持有租约则暂存待节点重连后即时派发。
+    /// 查询指定策略实例当前在租约表中分配的目标执行节点 ID。
+    pub fn assigned_node_for_instance(&self, instance_id: &str) -> Option<String> {
+        self.assignments
+            .read()
+            .get(instance_id)
+            .and_then(|l| l.assigned_node_id.clone())
+    }
+
+    /// 按策略租约归属向持有该策略的工作节点入队 `UnwindPositions` 平仓/卖币指令；支持传入租约吊销前捕获的 `preferred_node_id` 以防吊销后误路由至无关在线节点。
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_strategy_unwind(
+    pub fn enqueue_strategy_unwind_to_preferred_node(
         &self,
         instance_id: &str,
+        preferred_node_id: Option<&str>,
         account_id: Option<String>,
         exchange: Option<ExchangeId>,
         symbol: Option<String>,
@@ -334,32 +612,30 @@ impl ClusterFleetCoordinator {
             max_slippage_bps,
             reason: reason.to_string(),
         };
-        let assigned_opt = self
-            .assignments
-            .read()
-            .get(instance_id)
-            .and_then(|l| l.assigned_node_id.clone());
-        let target_node = assigned_opt
-            .filter(|nid| {
-                self.nodes.get(nid).is_some_and(|n| {
-                    matches!(
-                        n.status,
-                        WorkerNodeStatus::Online | WorkerNodeStatus::Draining
-                    )
-                })
+        let is_node_live = |nid: &str| -> bool {
+            self.nodes.get(nid).is_some_and(|n| {
+                matches!(
+                    n.status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
             })
+        };
+        let assigned_opt = preferred_node_id
+            .filter(|nid| is_node_live(nid))
+            .map(str::to_string)
+            .or_else(|| {
+                self.assignments
+                    .read()
+                    .get(instance_id)
+                    .and_then(|l| l.assigned_node_id.clone())
+                    .filter(|nid| is_node_live(nid))
+            });
+        let target_node = assigned_opt
             .or_else(|| {
                 self.pending_handoffs
                     .get(instance_id)
                     .map(|h| h.from_node_id.clone())
-                    .filter(|nid| {
-                        self.nodes.get(nid).is_some_and(|n| {
-                            matches!(
-                                n.status,
-                                WorkerNodeStatus::Online | WorkerNodeStatus::Draining
-                            )
-                        })
-                    })
+                    .filter(|nid| is_node_live(nid))
             })
             .or_else(|| {
                 self.nodes
@@ -376,7 +652,12 @@ impl ClusterFleetCoordinator {
         } else {
             let mut guard = self.deferred_strategy_commands.write();
             if guard.len() >= MAX_PENDING_COMMANDS_PER_NODE {
-                guard.remove(0);
+                if let Some(low_idx) = guard
+                    .iter()
+                    .position(|(_, c)| !Self::is_critical_fencing_command(c))
+                {
+                    guard.remove(low_idx);
+                }
             }
             guard.push((instance_id.to_string(), cmd));
             self.notify_control_change();
@@ -384,11 +665,40 @@ impl ClusterFleetCoordinator {
         (target_node, cid)
     }
 
-    /// 处理工作节点在心跳或遥测帧中回传的 `command_acks`，移除已确认指令并在收到 `RevokeStrategyLease` 确认时立即解锁两阶段租约切换。
+    /// 按策略租约归属向持有该策略的工作节点入队 `UnwindPositions` 平仓/卖币指令；若当前无在线节点持有租约则暂存待节点重连后即时派发。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_strategy_unwind(
+        &self,
+        instance_id: &str,
+        account_id: Option<String>,
+        exchange: Option<ExchangeId>,
+        symbol: Option<String>,
+        close_perp: bool,
+        liquidate_spot: bool,
+        max_slippage_bps: Decimal,
+        reason: &str,
+    ) -> (Option<String>, Uuid) {
+        self.enqueue_strategy_unwind_to_preferred_node(
+            instance_id,
+            None,
+            account_id,
+            exchange,
+            symbol,
+            close_perp,
+            liquidate_spot,
+            max_slippage_bps,
+            reason,
+        )
+    }
+
+    /// 处理工作节点回传的 `command_acks`：
+    /// 收到 `RevokeStrategyLease` 回执时严格校验 `ack.success == true` 方可解除 `pending_handoffs` 放行新节点；
+    /// 若 `ack.success == false`，保持租约移交冻结并按 `250ms -> 500ms -> 1s -> 2s` 指数退避调度重试，根除 500Hz WS 撤单风暴。
     pub fn process_command_acks(&self, node_id: &str, acks: &[WorkerControlCommandAck]) {
         if acks.is_empty() {
             return;
         }
+        let now_ms = Utc::now().timestamp_millis();
         let mut unlocked_handoff = false;
         if let Some(mut entry) = self.pending_commands.get_mut(node_id) {
             for ack in acks {
@@ -396,7 +706,7 @@ impl ClusterFleetCoordinator {
             }
         }
         for ack in acks {
-            let remove_inst = self
+            let matched_inst = self
                 .pending_handoffs
                 .iter()
                 .find(|h| {
@@ -411,9 +721,26 @@ impl ClusterFleetCoordinator {
                                     .is_none_or(|ep| ep >= h.value().revoked_lease_epoch)))
                 })
                 .map(|h| h.key().clone());
-            if let Some(inst_id) = remove_inst {
-                self.pending_handoffs.remove(&inst_id);
-                unlocked_handoff = true;
+            if let Some(inst_id) = matched_inst {
+                if ack.success {
+                    self.pending_handoffs.remove(&inst_id);
+                    unlocked_handoff = true;
+                } else if let Some(mut handoff) = self.pending_handoffs.get_mut(&inst_id) {
+                    let backoff_ms = (250_i64 << handoff.retry_count.min(3)).min(2_000);
+                    handoff.retry_count = handoff.retry_count.saturating_add(1);
+                    handoff.command_id = Uuid::new_v4();
+                    handoff.next_retry_not_before_ms = now_ms.saturating_add(backoff_ms);
+                    handoff.retry_dispatched = false;
+                    warn!(
+                        node_id = %node_id,
+                        instance_id = %inst_id,
+                        revoked_lease_epoch = handoff.revoked_lease_epoch,
+                        retry_count = handoff.retry_count,
+                        backoff_ms = backoff_ms,
+                        detail = %ack.message,
+                        "RevokeStrategyLease ACK returned success=false; keeping pending_handoffs frozen with exponential backoff"
+                    );
+                }
             }
             {
                 let mut recent = self.recent_command_acks.write();
@@ -430,9 +757,49 @@ impl ClusterFleetCoordinator {
                 }
             }
         }
+        self.flush_due_handoff_retries(now_ms);
         if unlocked_handoff {
             self.notify_control_change();
         }
+    }
+
+    /// 将已到达指数退避到期时间的 `RevokeStrategyLease` 挂起重试指令重新投递给仍在线的源工作节点。
+    pub fn flush_due_handoff_retries(&self, now_ms: i64) -> usize {
+        let mut due_cmds: Vec<(String, WorkerControlCommand)> = Vec::new();
+        for mut entry in self.pending_handoffs.iter_mut() {
+            let handoff = entry.value_mut();
+            if handoff.retry_dispatched || now_ms < handoff.next_retry_not_before_ms {
+                continue;
+            }
+            let source_alive = self.nodes.get(&handoff.from_node_id).is_some_and(|n| {
+                matches!(
+                    n.status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
+            });
+            if !source_alive {
+                continue;
+            }
+            handoff.retry_dispatched = true;
+            due_cmds.push((
+                handoff.from_node_id.clone(),
+                WorkerControlCommand::RevokeStrategyLease {
+                    command_id: handoff.command_id,
+                    instance_id: handoff.instance_id.clone(),
+                    revoked_lease_epoch: handoff.revoked_lease_epoch,
+                    cancel_resting_orders: true,
+                    reason: format!(
+                        "Exponential backoff retry #{} fencing revocation on {}",
+                        handoff.retry_count, handoff.from_node_id
+                    ),
+                },
+            ));
+        }
+        let count = due_cmds.len();
+        for (nid, cmd) in due_cmds {
+            self.enqueue_worker_command(&nid, cmd);
+        }
+        count
     }
 
     /// 异步等待指定控制指令 `command_id` 的工作节点执行回执，超时后清理等待者并返回 `None`。
@@ -682,6 +1049,8 @@ impl ClusterFleetCoordinator {
             realized_pnl_usd: Decimal::ZERO,
             current_exposure_usd: Decimal::ZERO,
             outbox_buffered: 0,
+            in_flight_legs: 0,
+            active_exposure_instance_ids: Vec::new(),
             binary_version: req.binary_version,
         };
         self.nodes.insert(req.node_id.clone(), info);
@@ -765,17 +1134,22 @@ impl ClusterFleetCoordinator {
             node.realized_pnl_usd = req.realized_pnl_usd;
             node.current_exposure_usd = req.current_exposure_usd;
             node.outbox_buffered = req.outbox_buffered;
+            node.in_flight_legs = req.in_flight_legs;
+            node.active_exposure_instance_ids = req.active_exposure_instance_ids.clone();
             node.last_heartbeat_ms = now_ms;
             node.lease_expires_at_ms = now_ms + ttl;
 
             if node.status == WorkerNodeStatus::Draining
                 && req.in_flight_legs == 0
+                && req.active_exposure_instance_ids.is_empty()
                 && node.assigned_instance_ids.is_empty()
             {
                 node.status = WorkerNodeStatus::Drained;
             }
             was_offline
         };
+        self.flush_due_handoff_retries(now_ms);
+        self.enforce_handoff_fencing_timeouts(Some(engine), now_ms);
         self.sync_best_latencies_to_accounts(engine);
 
         let cfg = engine.config_mgr.get();
@@ -896,18 +1270,226 @@ impl ClusterFleetCoordinator {
                 exec.notes = format!("[node:{}] {}", req.node_id, exec.notes);
             }
 
-            if sys_cfg.execution_mode == ExecutionMode::Paper {
-                for leg in exec.leg_results.iter().chain(exec.rollback_results.iter()) {
-                    if leg.success && leg.filled_qty > Decimal::ZERO {
-                        engine.portfolio.apply_fill(
-                            leg.exchange,
-                            &leg.symbol,
-                            leg.instrument,
-                            leg.side,
-                            leg.filled_qty,
-                            leg.avg_fill_price,
-                            leg.fee_usd,
-                        );
+            let bound_inst = exec
+                .execution_instance_id
+                .as_deref()
+                .and_then(|id| engine.rule_engine.get_instance(id));
+            let target_lev = bound_inst
+                .as_ref()
+                .map(|i| i.effective_target_leverage())
+                .unwrap_or(Decimal::ONE);
+
+            for leg in exec.leg_results.iter().chain(exec.rollback_results.iter()) {
+                if !leg.success
+                    || leg.filled_qty <= Decimal::ZERO
+                    || leg.certainty == arb_types::OrderDeliveryCertainty::AmbiguousTimeout
+                {
+                    continue;
+                }
+                if sys_cfg.execution_mode == ExecutionMode::Paper {
+                    engine.portfolio.apply_fill(
+                        leg.exchange,
+                        &leg.symbol,
+                        leg.instrument,
+                        leg.side,
+                        leg.filled_qty,
+                        leg.avg_fill_price,
+                        leg.fee_usd,
+                    );
+                } else {
+                    // Live 模式同样按幂等 execution_id 将已确认实盘成交同步累加至控制面期望账本基线，
+                    // 杜绝正常实盘 >$10 成交在下一轮 arb-reconciler 权威快照到达时被误判为外部未归因漂移误熔断！
+                    let resolved_acc = leg
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            bound_inst.as_ref().and_then(|inst| {
+                                let matching: Vec<&String> = inst
+                                    .account_ids
+                                    .iter()
+                                    .filter(|aid| {
+                                        engine
+                                            .account_registry
+                                            .get(aid)
+                                            .is_some_and(|a| a.exchange == leg.exchange)
+                                    })
+                                    .collect();
+                                (matching.len() == 1).then(|| matching[0].clone())
+                            })
+                        });
+                    let sub_hydrated = resolved_acc
+                        .as_deref()
+                        .is_some_and(|aid| engine.portfolio.is_subaccount_hydrated(aid, leg.exchange));
+                    let eff_fee_usd = arb_ledger::round_trip::effective_leg_fee_usd(leg);
+                    if leg.instrument == arb_types::InstrumentType::Spot {
+                        if sub_hydrated {
+                            engine.portfolio.apply_account_fill_with_leverage(
+                                resolved_acc.as_deref(),
+                                leg.exchange,
+                                &leg.symbol,
+                                leg.instrument,
+                                leg.side,
+                                leg.filled_qty,
+                                leg.avg_fill_price,
+                                eff_fee_usd,
+                                leg.fee_in_base_qty,
+                                target_lev,
+                            );
+                            if let Some(ref aid) = resolved_acc {
+                                engine.treasury.apply_confirmed_live_uta_spot_cash_delta(
+                                    aid,
+                                    leg.exchange,
+                                    -eff_fee_usd,
+                                );
+                            }
+                        }
+                    } else {
+                        // 永续合约实盘成交期望账本：
+                        // 1. 开仓仅扣减已实现手续费（绝不从现货/总权益中扣减冻结初始保证金！）；
+                        // 2. 平仓按保留的真实 avg_entry_price 结算已实现价差损益并扣减手续费；
+                        // 3. 物理分仓交易所（Binance / Hyperliquid）严格不改动现货余额，UTA 交易所（OKX / Bybit）仅将已实现现金净变动同步至统一现金余额。
+                        if let Some(ref aid) = resolved_acc {
+                            let prev_pos = engine.portfolio.perp_position_for_account(
+                                aid,
+                                leg.exchange,
+                                &leg.symbol,
+                            );
+                            let prev_ep = engine.portfolio.perp_position_entry_price_for_account(
+                                aid,
+                                leg.exchange,
+                                &leg.symbol,
+                            );
+                            let (realized_cash_delta, next_qty, next_ep) =
+                                engine.treasury.apply_confirmed_live_perp_fill(
+                                    aid,
+                                    leg.exchange,
+                                    &leg.symbol,
+                                    leg.side,
+                                    leg.filled_qty,
+                                    leg.avg_fill_price,
+                                    eff_fee_usd,
+                                    prev_pos,
+                                    prev_ep,
+                                );
+                            let mut cur_details: HashMap<
+                                String,
+                                arb_state::portfolio::HydratedPerpPositionDetail,
+                            > = HashMap::new();
+                            let sym_up = leg.symbol.trim().to_uppercase();
+                            for w in engine.portfolio.snapshot_wallets(&engine.store) {
+                                if w.exchange == leg.exchange {
+                                    for sym in w.perp_positions.keys() {
+                                        let su = sym.trim().to_uppercase();
+                                        if su != sym_up {
+                                            let q = engine.portfolio.perp_position_for_account(
+                                                aid,
+                                                leg.exchange,
+                                                &su,
+                                            );
+                                            if q.abs() > rust_decimal_macros::dec!(0.0000001) {
+                                                let ep = engine
+                                                    .portfolio
+                                                    .perp_position_entry_price_for_account(
+                                                        aid,
+                                                        leg.exchange,
+                                                        &su,
+                                                    );
+                                                cur_details.insert(
+                                                    su,
+                                                    arb_state::portfolio::HydratedPerpPositionDetail {
+                                                        signed_qty: q,
+                                                        entry_price: ep,
+                                                        used_margin_usd: None,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if next_qty.abs() > rust_decimal_macros::dec!(0.0000001) {
+                                let next_used_margin =
+                                    (next_qty.abs() * next_ep) / target_lev.max(Decimal::ONE);
+                                cur_details.insert(
+                                    sym_up,
+                                    arb_state::portfolio::HydratedPerpPositionDetail {
+                                        signed_qty: next_qty,
+                                        entry_price: (next_ep > Decimal::ZERO).then_some(next_ep),
+                                        used_margin_usd: Some(next_used_margin),
+                                    },
+                                );
+                            }
+                            engine.portfolio.replace_account_perp_positions_with_details(
+                                aid,
+                                leg.exchange,
+                                cur_details,
+                            );
+                            if crate::treasury::TreasuryEngine::is_unified_cash_pool_exchange(
+                                leg.exchange,
+                            ) {
+                                if sub_hydrated && !realized_cash_delta.is_zero() {
+                                    let settle_asset = leg
+                                        .symbol
+                                        .split('/')
+                                        .nth(1)
+                                        .unwrap_or("USDT")
+                                        .trim()
+                                        .to_uppercase();
+                                    let mut spot_map = HashMap::new();
+                                    for w in engine.portfolio.snapshot_wallets(&engine.store) {
+                                        if w.exchange == leg.exchange {
+                                            for asset in w.spot_balances.keys() {
+                                                let q = engine
+                                                    .portfolio
+                                                    .spot_balance_for_account(aid, leg.exchange, asset);
+                                                if q > Decimal::ZERO {
+                                                    spot_map.insert(asset.to_uppercase(), q);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let cur_q = spot_map
+                                        .get(&settle_asset)
+                                        .copied()
+                                        .unwrap_or(Decimal::ZERO);
+                                    let next_q = (cur_q + realized_cash_delta).max(Decimal::ZERO);
+                                    spot_map.insert(settle_asset, next_q);
+                                    engine.portfolio.replace_account_spot_balances(
+                                        aid,
+                                        leg.exchange,
+                                        spot_map,
+                                    );
+                                }
+                            } else if let Some(exp_cash) = engine
+                                .treasury
+                                .expected_perp_wallet_balance_usd(aid, leg.exchange)
+                            {
+                                let used_m = engine
+                                    .portfolio
+                                    .perp_used_margin_for_account(aid, leg.exchange);
+                                engine.portfolio.replace_account_perp_collateral(
+                                    aid,
+                                    leg.exchange,
+                                    (exp_cash - used_m).max(Decimal::ZERO),
+                                );
+                            }
+                        } else {
+                            engine.portfolio.apply_account_fill_with_leverage(
+                                None,
+                                leg.exchange,
+                                &leg.symbol,
+                                leg.instrument,
+                                leg.side,
+                                leg.filled_qty,
+                                leg.avg_fill_price,
+                                eff_fee_usd,
+                                leg.fee_in_base_qty,
+                                target_lev,
+                            );
+                        }
                     }
                 }
             }
@@ -949,6 +1531,7 @@ impl ClusterFleetCoordinator {
 
             engine.record_execution(exec);
         }
+        self.sync_sticky_in_position_instances(engine);
 
         // Cluster-Wide Aggregate Exposure & Drawdown Check
         let cluster_pnl: Decimal = self.nodes.iter().map(|n| n.value().realized_pnl_usd).sum();

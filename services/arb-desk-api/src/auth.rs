@@ -57,9 +57,14 @@ pub async fn verify_desk_session(
     };
 
     let now = Utc::now().timestamp_millis();
-    let hmac_key = state.hash_token_key(tok);
-    let sess_opt = if tok.starts_with("desk-tkt-") {
-        state.sessions.remove(&hmac_key).map(|(_, v)| v)
+    let is_ticket = tok.starts_with("desk-tkt-");
+    let hmac_key = if is_ticket {
+        state.hash_ticket_key(tok)
+    } else {
+        state.hash_token_key(tok)
+    };
+    let sess_opt = if is_ticket {
+        state.redeem_ticket(tok)
     } else {
         state.sessions.get(&hmac_key).map(|e| e.value().clone())
     };

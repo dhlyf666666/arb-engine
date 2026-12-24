@@ -130,6 +130,7 @@ impl OssClient {
     pub fn new(cfg: OssConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(OSS_REQUEST_TIMEOUT_SECS))
             .build()
             .context("build reqwest client for OssClient")?;
@@ -339,18 +340,19 @@ impl OssClient {
                 resp.status()
             );
         }
-        // reqwest 对 HEAD 响应体返回 content_length() == Some(0)，必须直接解析 HTTP Content-Length 响应头获取真实对象大小。
-        let remote_len = resp
+        // reqwest 对 HEAD 响应体返回 content_length() == Some(0)，必须直接解析 HTTP Content-Length 响应头获取真实对象大小（缺失时严格 Fail-Closed）。
+        let Some(len) = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if let Some(len) = remote_len {
-            if len != expected_size {
-                bail!(
-                    "OSS existing object size mismatch for {clean_key}: local={expected_size}, remote={len}"
-                );
-            }
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            bail!("FAIL-CLOSED missing Content-Length header on OSS HEAD for {clean_key}");
+        };
+        if len != expected_size {
+            bail!(
+                "OSS existing object size mismatch for {clean_key}: local={expected_size}, remote={len}"
+            );
         }
         verify_crc64_header(resp.headers(), expected_crc, clean_key)?;
         Ok(true)
@@ -483,10 +485,15 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
 
 fn verify_crc64_header(headers: &HeaderMap, expected_crc: &str, key: &str) -> Result<()> {
     let Some(raw) = headers.get("x-oss-hash-crc64ecma") else {
-        return Ok(());
+        bail!(
+            "FAIL-CLOSED missing x-oss-hash-crc64ecma integrity header for {key} (expected={expected_crc})"
+        );
     };
-    let remote = raw.to_str().unwrap_or_default().trim();
-    if remote != expected_crc {
+    let remote = raw
+        .to_str()
+        .map_err(|_| anyhow::anyhow!("FAIL-CLOSED non-ASCII x-oss-hash-crc64ecma header for {key}"))?
+        .trim();
+    if remote.is_empty() || remote != expected_crc {
         bail!(
             "FAIL-CLOSED CRC64 mismatch for {key}: local={expected_crc}, remote={remote}"
         );
@@ -588,4 +595,34 @@ fn env_non_empty(key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_crc64_header_fails_closed_when_missing_empty_or_mismatched() {
+        let expected = compute_crc64_ecma_decimal(b"parquet-payload");
+        let empty_headers = HeaderMap::new();
+        assert!(
+            verify_crc64_header(&empty_headers, &expected, "v1/sample.parquet").is_err(),
+            "missing x-oss-hash-crc64ecma header must fail closed"
+        );
+
+        let mut blank_headers = HeaderMap::new();
+        blank_headers.insert("x-oss-hash-crc64ecma", HeaderValue::from_static("   "));
+        assert!(verify_crc64_header(&blank_headers, &expected, "v1/sample.parquet").is_err());
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-oss-hash-crc64ecma", HeaderValue::from_static("12345"));
+        assert!(verify_crc64_header(&bad_headers, &expected, "v1/sample.parquet").is_err());
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(
+            "x-oss-hash-crc64ecma",
+            HeaderValue::from_str(&expected).unwrap(),
+        );
+        assert!(verify_crc64_header(&ok_headers, &expected, "v1/sample.parquet").is_ok());
+    }
 }

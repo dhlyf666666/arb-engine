@@ -6,6 +6,13 @@ use super::*;
 /// 避免跨洋心跳短时抖动（5~15s）触发策略漂移至另一节点引发双节点持仓割裂。
 const STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS: i64 = 90_000;
 
+/// 下发给工作节点的子账户余额、交易所现货余额与独立费率覆盖水合三元组。
+type WorkerHydrationBundle = (
+    Vec<HydratedAccountBalance>,
+    BTreeMap<ExchangeId, BTreeMap<String, Decimal>>,
+    Vec<AccountFeeOverride>,
+);
+
 impl ClusterFleetCoordinator {
     pub fn determine_primary_affinity(archetype: StrategyArchetype) -> ExchangeId {
         match archetype {
@@ -148,22 +155,95 @@ impl ClusterFleetCoordinator {
         }
     }
 
-    /// 清理已超过旧租约物理过期时间窗（`+500ms` 时钟偏斜护栏）或源节点已确认下线的挂起两阶段迁移锁。
+    /// 清理已确认源节点彻底离线（`Offline` 且其本机单调租约 TTL + 500ms 偏斜已归零）或源节点已排空（`Drained`/注销）的挂起迁移锁：
+    /// 关键防脑裂铁律：只要源节点 `from_node_id` 仍处于 `Online / Draining` 且未确认 `ack.success == true`，
+    /// 即使超过 `fence_deadline_ms` 也严禁删除 `PendingLeaseHandoff` 盲目放行 `to_node_id` 双主并发！
     pub(super) fn prune_expired_handoffs(&self, now_ms: i64) -> bool {
         let before = self.pending_handoffs.len();
         self.pending_handoffs.retain(|_, handoff| {
-            if now_ms > handoff.fence_deadline_ms {
-                return false;
-            }
             match self.nodes.get(&handoff.from_node_id) {
-                Some(from_node) => {
-                    !(from_node.status == WorkerNodeStatus::Offline
-                        && now_ms > from_node.lease_expires_at_ms.saturating_add(500))
-                }
                 None => false,
+                Some(from_node) => match from_node.status {
+                    WorkerNodeStatus::Drained => false,
+                    WorkerNodeStatus::Offline => {
+                        let safe_offline_unlock_ms = handoff
+                            .fence_deadline_ms
+                            .max(from_node.lease_expires_at_ms.saturating_add(500));
+                        now_ms <= safe_offline_unlock_ms
+                    }
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining => {
+                        // 源节点仍在线/排空但未回传 ack.success == true：严禁按超时解锁新节点！
+                        true
+                    }
+                },
             }
         });
         self.pending_handoffs.len() != before
+    }
+
+    /// 对超过 `fence_deadline_ms` 仍未收到在线源节点 `ack.success == true` 的挂起迁移，自动将对应实例锁定为「暂停开新单」告警态并安排 2s 退避催收。
+    pub(super) fn enforce_handoff_fencing_timeouts(
+        &self,
+        engine: Option<&ArbitrageEngine>,
+        now_ms: i64,
+    ) {
+        self.prune_expired_handoffs(now_ms);
+        let mut timed_out_instances: Vec<(String, String, String)> = Vec::new();
+        for mut entry in self.pending_handoffs.iter_mut() {
+            let handoff = entry.value_mut();
+            if now_ms <= handoff.fence_deadline_ms {
+                continue;
+            }
+            let source_online = self.nodes.get(&handoff.from_node_id).is_some_and(|n| {
+                matches!(
+                    n.status,
+                    WorkerNodeStatus::Online | WorkerNodeStatus::Draining
+                )
+            });
+            if !source_online {
+                continue;
+            }
+            if handoff.retry_dispatched
+                && now_ms.saturating_sub(handoff.next_retry_not_before_ms) >= 2_000
+            {
+                handoff.retry_count = handoff.retry_count.saturating_add(1);
+                handoff.command_id = Uuid::new_v4();
+                handoff.next_retry_not_before_ms = now_ms;
+                handoff.retry_dispatched = false;
+            }
+            if !handoff.timed_out_quarantined {
+                handoff.timed_out_quarantined = true;
+                timed_out_instances.push((
+                    handoff.instance_id.clone(),
+                    handoff.from_node_id.clone(),
+                    handoff.to_node_id.clone(),
+                ));
+            }
+        }
+        self.flush_due_handoff_retries(now_ms);
+        for (inst_id, from_nid, to_nid) in timed_out_instances {
+            if let Some(lease) = self.assignments.write().get_mut(&inst_id) {
+                lease.pause_new_orders = true;
+            }
+            if let Some(eng) = engine {
+                let _ = eng.rule_engine.set_instance_pause_new_orders_with_cause(
+                    &inst_id,
+                    true,
+                    Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+                );
+                eng.alert_mgr.emit_deduped(
+                    &format!("fencing_handoff_timeout:{inst_id}"),
+                    60_000,
+                    crate::alerts::AlertSeverity::Critical,
+                    "fleet_fencing",
+                    format!("Lease Handoff Revocation Timeout ({inst_id})"),
+                    format!(
+                        "Source worker '{}' remains Online/Draining past fence_deadline_ms without RevokeStrategyLease ACK; keeping target '{}' blocked and pausing new orders on '{}'",
+                        from_nid, to_nid, inst_id
+                    ),
+                );
+            }
+        }
     }
 
     /// Reconciles all `StrategyInstance` assignments against currently `Online` worker nodes,
@@ -290,8 +370,11 @@ impl ClusterFleetCoordinator {
                 .unwrap_or_else(|| "l2_top5".to_string());
 
             let rem_loss_budget = inst.remaining_loss_budget_usd(Decimal::ZERO);
-            let effective_enabled =
-                inst.enabled && rem_loss_budget.is_none_or(|rem| rem > Decimal::ZERO);
+            let drift_frozen = inst.pause_new_orders_cause
+                == Some(crate::rules::PauseNewOrdersCause::ReconciliationDriftFreeze);
+            let effective_enabled = inst.enabled
+                && !drift_frozen
+                && rem_loss_budget.is_none_or(|rem| rem > Decimal::ZERO);
 
             let entry = assign_guard
                 .entry(inst.instance_id.clone())
@@ -380,7 +463,7 @@ impl ClusterFleetCoordinator {
                         }
                     }
                 }
-                if online_set.is_empty() {
+                if online_set.is_empty() || drift_frozen {
                     entry.assigned_node_id = None;
                 }
                 entry.lease_ttl_remaining_ms = (entry.lease_expires_at_ms - now_ms).max(0) as u64;
@@ -395,6 +478,21 @@ impl ClusterFleetCoordinator {
                     | crate::rules::InstanceLifecycleStage::CanaryLive
             ) && (inst.archetype.is_intentional_unhedged_perp_strategy()
                 || inst.kline_live_seal.is_some());
+            // 全量带仓策略（涵盖全部双腿对冲策略与单腿方向策略）在仓节点粘性：
+            // 取控制面活跃敞口仓位与 Worker 心跳实时上报 `active_exposure_instance_ids` / `in_flight_legs > 0` 的并集锁定节点粘性！
+            let worker_reported_sticky = prev_node
+                .as_deref()
+                .and_then(|nid| nodes_map.get(nid))
+                .is_some_and(|n| {
+                    n.in_flight_legs > 0
+                        || n.active_exposure_instance_ids
+                            .iter()
+                            .any(|id| id == &inst.instance_id)
+                });
+            let has_active_position_or_inflight = self
+                .is_instance_in_position_sticky(&inst.instance_id)
+                || worker_reported_sticky
+                || (is_stateful_directional_live && inst.trades_count > 0);
             let needs_reassignment = forced
                 || match &prev_node {
                     Some(nid) => {
@@ -404,7 +502,7 @@ impl ClusterFleetCoordinator {
                                 true
                             } else if !auto_fo {
                                 false
-                            } else if is_stateful_directional_live {
+                            } else if is_stateful_directional_live || has_active_position_or_inflight {
                                 node_opt.is_none_or(|n| {
                                     now_ms.saturating_sub(n.last_heartbeat_ms)
                                         >= STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS
@@ -417,8 +515,11 @@ impl ClusterFleetCoordinator {
                                 .pinned_node_id
                                 .as_deref()
                                 .is_some_and(|p| p != nid && online_set.contains(p))
-                        } else if is_stateful_directional_live && inst.trades_count > 0 {
-                            // 已有成交状态的有状态单腿方向性策略禁止因 RTT 波动在节点间来回漂移
+                        } else if has_active_position_or_inflight
+                            || nodes_map
+                                .get(nid)
+                                .is_some_and(|n| n.outbox_buffered > 0)
+                        {
                             false
                         } else if is_stateful_directional_live
                             && entry.placement_policy == PlacementPolicy::LatencyAffinity
@@ -669,9 +770,10 @@ impl ClusterFleetCoordinator {
             Some((WorkerNodeStatus::Offline, exp_ms)) => {
                 (now_ms <= exp_ms.saturating_add(500), exp_ms)
             }
-            Some((_, exp_ms)) => {
-                let max_exp = old_lease_expires.max(exp_ms);
-                (now_ms <= max_exp.saturating_add(500), max_exp)
+            Some((WorkerNodeStatus::Drained, _)) => (false, 0),
+            Some((WorkerNodeStatus::Online | WorkerNodeStatus::Draining, exp_ms)) => {
+                let max_exp = old_lease_expires.max(exp_ms).max(now_ms);
+                (true, max_exp)
             }
             None => (false, 0),
         };
@@ -693,6 +795,10 @@ impl ClusterFleetCoordinator {
                 revoked_lease_epoch: old_lease_epoch,
                 command_id: cmd_id,
                 fence_deadline_ms,
+                retry_count: 0,
+                next_retry_not_before_ms: now_ms,
+                retry_dispatched: true,
+                timed_out_quarantined: false,
             },
         ));
         revocation_commands.push((
@@ -713,18 +819,14 @@ impl ClusterFleetCoordinator {
         engine: &ArbitrageEngine,
     ) -> (Option<String>, Option<String>, Option<String>) {
         let is_live = engine.config_mgr.get().execution_mode == ExecutionMode::Live;
-        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount if keys are stored (AstralX supports single API Key);
-        //    in Live mode, strictly refuse any account flagged with withdraw_permission_warning!
+        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount passing Default-Closed zero-withdrawal admission!
         if let Some(acc) = engine
             .account_registry
-            .list()
-            .into_iter()
-            .find(|a| {
-                a.exchange == ex
-                    && a.enabled
-                    && (!is_live || !a.withdraw_permission_warning)
-                    && !a.encrypted_api_key.is_empty()
-                    && (ex == ExchangeId::Astralx || !a.encrypted_api_secret.is_empty())
+            .primary_for_exchange(ex)
+            .filter(|a| {
+                a.enabled
+                    && (!is_live || a.is_zero_withdrawal_admitted_for_execution())
+                    && a.has_api_credentials()
             })
         {
             if let Ok((k, s, p)) = engine.account_registry.decrypt_credentials(&acc.account_id) {
@@ -744,7 +846,11 @@ impl ClusterFleetCoordinator {
                 .account_registry
                 .list()
                 .iter()
-                .any(|a| a.exchange == ex && a.enabled && a.withdraw_permission_warning)
+                .any(|a| {
+                    a.exchange == ex
+                        && a.enabled
+                        && !a.is_zero_withdrawal_admitted_for_execution()
+                })
         {
             return (None, None, None);
         }
@@ -809,7 +915,7 @@ impl ClusterFleetCoordinator {
         use rust_decimal_macros::dec;
 
         let now_ms = Utc::now().timestamp_millis();
-        self.prune_expired_handoffs(now_ms);
+        self.enforce_handoff_fencing_timeouts(Some(engine), now_ms);
 
         let mut node = self
             .nodes
@@ -843,9 +949,11 @@ impl ClusterFleetCoordinator {
             .values()
             .filter(|l| l.enabled && l.assigned_node_id.as_deref() == Some(node_id))
             .filter(|l| {
-                !self.pending_handoffs.get(&l.instance_id).is_some_and(|h| {
-                    h.to_node_id == node_id && now_ms <= h.fence_deadline_ms
-                })
+                // 只要 PendingLeaseHandoff 尚未由源节点 ACK 解锁或确认源节点 Offline 过 TTL，无论是否超过 fence_deadline_ms 均严禁向 to_node_id 激活租约！
+                !self
+                    .pending_handoffs
+                    .get(&l.instance_id)
+                    .is_some_and(|h| h.to_node_id == node_id)
             })
             .filter_map(|l| {
                 engine
@@ -933,6 +1041,22 @@ impl ClusterFleetCoordinator {
             node.status,
             WorkerNodeStatus::Draining | WorkerNodeStatus::Drained
         );
+
+        // 关键顺序不变量：必须先执行 `verified_perp_bundle` 与账户池独占抢占裁决，再调用 `collect_worker_leased_exchanges` 与 `resolve_scoped_creds`！
+        // 彻底封死纯现货池耗尽时默认池策略提前将主账户 API Key/Secret 注入顶层 `runtime_config` 及 `pause_new_orders` 未校验 `fallback_ids` 两条泄漏路径！
+        let perp_bundle = if cfg.execution_mode == ExecutionMode::Live && !drain_requested {
+            let checks_legs = node.tags.iter().any(|tag| tag == "perp-leverage-v1");
+            self.verified_perp_bundle(engine, &mut assigned_leases, checks_legs)
+        } else {
+            for lease in &mut assigned_leases {
+                if let Some(inst) = engine.rule_engine.get_instance(&lease.instance_id) {
+                    lease.target_leverage = inst.effective_target_leverage();
+                    lease.pause_new_orders = inst.pause_new_orders;
+                }
+            }
+            leverage::VerifiedPerpBundle::default()
+        };
+
         let (leased_feed_exchanges, leased_live_exchanges, shared_pool_live_exchanges) =
             Self::collect_worker_leased_exchanges(
                 &assigned_leases,
@@ -1024,59 +1148,6 @@ impl ClusterFleetCoordinator {
         } else {
             Vec::new()
         };
-
-        // 保留原始租约的平仓凭据，仅对新开仓下发已核验的合约范围与抢占子账户凭据；同时为显式绑定子账户的现货/合约租约下发对应子账户密钥（绝不混入未授权主账户）。
-        let mut perp_bundle = if cfg.execution_mode == ExecutionMode::Live && !drain_requested {
-            let checks_legs = node.tags.iter().any(|tag| tag == "perp-leverage-v1");
-            self.verified_perp_bundle(engine, &mut assigned_leases, checks_legs)
-        } else {
-            for lease in &mut assigned_leases {
-                if let Some(inst) = engine.rule_engine.get_instance(&lease.instance_id) {
-                    lease.target_leverage = inst.effective_target_leverage();
-                    lease.pause_new_orders = inst.pause_new_orders;
-                }
-            }
-            leverage::VerifiedPerpBundle::default()
-        };
-        if cfg.execution_mode == ExecutionMode::Live && !drain_requested {
-            for lease in assigned_leases.iter().filter(|l| {
-                l.enabled && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
-            }) {
-                let bound_ids = lease
-                    .account_ids
-                    .iter()
-                    .chain(lease.claimed_accounts.values());
-                for acc_id in bound_ids {
-                    if perp_bundle.account_credentials.contains_key(acc_id) {
-                        continue;
-                    }
-                    let Some(acc) = engine.account_registry.get(acc_id) else {
-                        continue;
-                    };
-                    if !acc.enabled
-                        || acc.withdraw_permission_warning
-                        || !leased_live_exchanges.contains(&acc.exchange)
-                    {
-                        continue;
-                    }
-                    if let Ok((k, s, p)) = engine.account_registry.decrypt_credentials(acc_id) {
-                        perp_bundle.account_credentials.insert(
-                            acc.account_id.clone(),
-                            crate::types::LeasedAccountCredentials {
-                                account_id: acc.account_id.clone(),
-                                exchange: acc.exchange,
-                                is_testnet: acc.environment
-                                    == crate::accounts::AccountEnvironment::ExchangeTestnet,
-                                api_key: k,
-                                api_secret: s,
-                                passphrase: p,
-                                clock_offset_ms: acc.clock_offset_ms,
-                            },
-                        );
-                    }
-                }
-            }
-        }
         let (hydrated_accounts, exchange_spot_balances, account_fee_overrides) = self
             .build_worker_hydration_bundle(
                 engine,
@@ -1091,7 +1162,32 @@ impl ClusterFleetCoordinator {
             Some((gen, json)) => (gen, Some(json)),
             None => (0, None),
         };
-        let runtime_config = WorkerRuntimeConfigSync {
+        let mut instance_params = std::collections::BTreeMap::new();
+        for inst in engine.rule_engine.list_instances() {
+            if inst.enabled && !inst.params.is_null() {
+                instance_params.insert(inst.instance_id, inst.params);
+            }
+        }
+        let sub_snap = engine.sub_governor.snapshot();
+        let subscription_governor = Some(
+            self.subscription_governor_sync().unwrap_or_else(|| {
+                arb_types::SubscriptionGovernorSync {
+                    default_depth_tier: serde_json::to_value(sub_snap.config.default_depth_tier)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "bbo".to_string()),
+                    default_push_speed: serde_json::to_value(sub_snap.config.default_push_speed)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "realtime".to_string()),
+                    max_streams_per_ws_shard: sub_snap.config.max_streams_per_ws_shard,
+                    subscribe_batch_size: sub_snap.config.subscribe_batch_size,
+                    subscribe_batch_interval_ms: sub_snap.config.subscribe_batch_interval_ms,
+                    auto_prune_unused_topics: sub_snap.config.auto_prune_unused_topics,
+                }
+            }),
+        );
+        let mut runtime_config = WorkerRuntimeConfigSync {
             verified_perps: perp_bundle.verified_perps,
             verified_perp_accounts: perp_bundle.verified_perp_accounts,
             account_credentials: perp_bundle.account_credentials,
@@ -1163,7 +1259,18 @@ impl ClusterFleetCoordinator {
             validation_store: engine.rule_engine.validation_store_snapshot(),
             promoted_gbdt_generation,
             promoted_gbdt_model_json,
+            instance_params,
+            subscription_governor,
+            catalog_spec_overrides: self.catalog_spec_overrides(),
+            target_worker_shards: self.target_worker_shards(),
         };
+        if let Err(err) = runtime_config.enforce_worker_trading_only_keys() {
+            tracing::warn!(
+                node_id = %node.node_id,
+                error = %err,
+                "Enforced worker KeyPrivilegeScope::TradingOnlyAgent gate on WorkerRuntimeConfigSync"
+            );
+        }
 
         let lease_ttl_remaining_ms = (node.lease_expires_at_ms - now_ms).max(0) as u64;
         Ok(WorkerCommandSyncResponse {
@@ -1191,12 +1298,8 @@ impl ClusterFleetCoordinator {
         leased_feed: &HashSet<ExchangeId>,
         leased_live: &HashSet<ExchangeId>,
         exec_mode: ExecutionMode,
-        now_ms: i64,
-    ) -> (
-        Vec<HydratedAccountBalance>,
-        BTreeMap<ExchangeId, BTreeMap<String, Decimal>>,
-        Vec<AccountFeeOverride>,
-    ) {
+        _now_ms: i64,
+    ) -> WorkerHydrationBundle {
         let wallets = engine.portfolio.snapshot_wallets(&engine.store);
         let ledger_snap = engine.exchange_ledger.position_evidence();
         let mut tracked_assets: HashSet<String> = HashSet::from([
@@ -1251,11 +1354,37 @@ impl ClusterFleetCoordinator {
 
         let mut hydrated_accounts = Vec::new();
         let mut account_fee_overrides = Vec::new();
+        let mut pos_margin_by_acc: HashMap<(ExchangeId, String), Decimal> = HashMap::new();
+        for p in &ledger_snap.positions {
+            let m = p.margin_used_usd.max(Decimal::ZERO);
+            if m > Decimal::ZERO {
+                *pos_margin_by_acc
+                    .entry((p.exchange, p.account_id.clone()))
+                    .or_insert(Decimal::ZERO) += m;
+            }
+        }
+        for st in &ledger_snap.account_statuses {
+            if let Some(im) = st.perp_initial_margin_usd.filter(|&v| v > Decimal::ZERO) {
+                let entry = pos_margin_by_acc
+                    .entry((st.exchange, st.account_id.clone()))
+                    .or_insert(Decimal::ZERO);
+                *entry = (*entry).max(im);
+            }
+        }
+        let mut ex_margin_by_venue: HashMap<ExchangeId, Decimal> = HashMap::new();
+        for ((ex, _), eff_m) in pos_margin_by_acc {
+            if eff_m > Decimal::ZERO {
+                *ex_margin_by_venue.entry(ex).or_insert(Decimal::ZERO) += eff_m;
+            }
+        }
         for acc in engine.account_registry.list() {
             if !acc.enabled {
                 continue;
             }
-            if exec_mode == ExecutionMode::Live && acc.withdraw_permission_warning {
+            if (exec_mode == ExecutionMode::Live
+                || acc.environment == crate::accounts::AccountEnvironment::Mainnet)
+                && !acc.is_zero_withdrawal_admitted_for_execution()
+            {
                 continue;
             }
             let relevant = leased_acc_ids.contains(&acc.account_id)
@@ -1272,6 +1401,7 @@ impl ClusterFleetCoordinator {
                 perp_maker_bps: Some(acc.perp_maker_bps),
                 perp_taker_bps: Some(acc.perp_taker_bps),
                 symbol_overrides: acc.symbol_fee_overrides.clone(),
+                platform_token_fee_discount: acc.platform_token_fee_discount,
             });
 
             let mut spot_map = BTreeMap::new();
@@ -1300,6 +1430,8 @@ impl ClusterFleetCoordinator {
             }
 
             let mut perp_map = BTreeMap::new();
+            let mut perp_entry_prices = BTreeMap::new();
+            let mut perp_used_margins_usd = BTreeMap::new();
             let mut margin_sum = Decimal::ZERO;
             for p in &ledger_snap.positions {
                 if p.account_id == acc.account_id {
@@ -1308,36 +1440,123 @@ impl ClusterFleetCoordinator {
                     } else {
                         p.quantity.abs()
                     };
+                    let pos_margin = p.margin_used_usd.max(Decimal::ZERO);
                     if !signed.is_zero() {
-                        *perp_map
-                            .entry(p.symbol.to_uppercase())
-                            .or_insert(Decimal::ZERO) += signed;
+                        let sym_up = p.symbol.to_uppercase();
+                        *perp_map.entry(sym_up.clone()).or_insert(Decimal::ZERO) += signed;
+                        if p.entry_price > Decimal::ZERO {
+                            perp_entry_prices.insert(sym_up.clone(), p.entry_price);
+                        }
+                        if pos_margin > Decimal::ZERO {
+                            *perp_used_margins_usd
+                                .entry(sym_up)
+                                .or_insert(Decimal::ZERO) += pos_margin;
+                        }
                     }
-                    margin_sum += p.margin_used_usd.max(Decimal::ZERO);
+                    margin_sum += pos_margin;
                 }
             }
-            let quote_spot = spot_map.get("USDT").copied().unwrap_or(Decimal::ZERO)
-                + spot_map.get("USDC").copied().unwrap_or(Decimal::ZERO);
-            let perp_collateral_usd = engine
-                .portfolio
-                .perp_collateral_for_account(&acc.account_id, acc.exchange)
-                .unwrap_or_else(|| (margin_sum + quote_spot).max(Decimal::ZERO));
-            let synced_at_ms = ledger_snap
+            for sym_up in perp_map.keys() {
+                if !perp_entry_prices.contains_key(sym_up) {
+                    if let Some(ep) = engine.portfolio.perp_position_entry_price_for_account(
+                        &acc.account_id,
+                        acc.exchange,
+                        sym_up,
+                    ) {
+                        perp_entry_prices.insert(sym_up.clone(), ep);
+                    }
+                }
+            }
+            let status_opt = ledger_snap
                 .account_statuses
                 .iter()
-                .find(|s| s.account_id == acc.account_id && s.last_synced_at_ms > 0)
-                .map(|s| s.last_synced_at_ms)
-                .unwrap_or_else(|| {
-                    if ledger_snap.last_synced_at_ms > 0 {
-                        ledger_snap.last_synced_at_ms
-                    } else {
-                        now_ms
+                .find(|s| s.account_id == acc.account_id);
+            let effective_margin_sum = margin_sum.max(
+                status_opt
+                    .and_then(|s| s.perp_initial_margin_usd)
+                    .unwrap_or(Decimal::ZERO),
+            );
+            if effective_margin_sum > margin_sum && !perp_map.is_empty() {
+                // Bybit UTA 组合保证金（Portfolio Margin）下逐仓 `positionIM` 可能为 0 而账户级 `totalPositionIM > 0`，
+                // 按持仓名义权重将剩余账户级占用保证金补齐至各活跃币对，确保工作节点按对应结算币种（USDC/USDT）精确扣减！
+                let residual = effective_margin_sum - margin_sum;
+                let weights: Vec<(String, Decimal)> = perp_map
+                    .iter()
+                    .map(|(sym, qty)| {
+                        let px = perp_entry_prices
+                            .get(sym)
+                            .copied()
+                            .filter(|&p| p > Decimal::ZERO)
+                            .unwrap_or(Decimal::ONE);
+                        (sym.clone(), (qty.abs() * px).max(Decimal::new(1, 4)))
+                    })
+                    .collect();
+                let total_weight: Decimal = weights.iter().map(|(_, w)| *w).sum();
+                if total_weight > Decimal::ZERO {
+                    let mut allocated = Decimal::ZERO;
+                    let last_idx = weights.len() - 1;
+                    for (idx, (sym, w)) in weights.into_iter().enumerate() {
+                        let add = if idx == last_idx {
+                            (residual - allocated).max(Decimal::ZERO)
+                        } else {
+                            ((residual * w) / total_weight).round_dp(4)
+                        };
+                        allocated += add;
+                        if add > Decimal::ZERO {
+                            *perp_used_margins_usd.entry(sym).or_insert(Decimal::ZERO) += add;
+                        }
                     }
+                }
+            }
+            let perp_wallet_balance_usd = status_opt
+                .and_then(|s| s.perp_wallet_balance_usd)
+                .or_else(|| {
+                    engine
+                        .treasury
+                        .expected_perp_wallet_balance_usd(&acc.account_id, acc.exchange)
                 });
+            let perp_equity_usd = status_opt.and_then(|s| s.perp_equity_usd);
+            let quote_spot = spot_map.get("USDT").copied().unwrap_or(Decimal::ZERO)
+                + spot_map.get("USDC").copied().unwrap_or(Decimal::ZERO);
+            // 严格区分物理隔离合约钱包（Binance / Hyperliquid / AstralX / Hotcoin）与统一保证金现金池（OKX / Bybit UTA）：
+            // 物理隔离合约钱包绝不允许向现货 USDT/USDC 借用充当合约保证金，缺失合约钱包余额时一律 Fail-Closed 为 `Decimal::ZERO`！
+            let perp_collateral_usd = if acc.exchange.is_unified_cash_pool() {
+                let total_cash_quote = if quote_spot > Decimal::ZERO {
+                    quote_spot
+                } else {
+                    perp_wallet_balance_usd.unwrap_or(Decimal::ZERO)
+                };
+                (total_cash_quote - effective_margin_sum).max(Decimal::ZERO)
+            } else {
+                debug_assert!(acc.exchange.has_physically_isolated_perp_wallet());
+                engine
+                    .portfolio
+                    .perp_collateral_for_account(&acc.account_id, acc.exchange)
+                    .or_else(|| {
+                        perp_wallet_balance_usd
+                            .map(|wb| (wb - effective_margin_sum).max(Decimal::ZERO))
+                    })
+                    .unwrap_or(Decimal::ZERO)
+            };
+            // 仅当当前账户自身的同步状态满足 `sync_ok && last_synced_at_ms > 0` 时采信同步水位与同拍订单级成交量，
+            // 严禁借用全局快照中其他账户的时间戳或 `now_ms`（防启动期 Crash-WAL 误判未同步账户为已入快照）。
+            let synced_at_ms = status_opt
+                .filter(|s| s.sync_ok && s.last_synced_at_ms > 0)
+                .map(|s| s.last_synced_at_ms)
+                .unwrap_or(0);
+            let synced_order_filled_qty = if synced_at_ms > 0 {
+                engine
+                    .exchange_ledger
+                    .account_synced_order_filled_qty(&acc.account_id)
+            } else {
+                BTreeMap::new()
+            };
 
             if !spot_map.is_empty()
                 || !perp_map.is_empty()
                 || perp_collateral_usd > Decimal::ZERO
+                || perp_wallet_balance_usd.is_some()
+                || !synced_order_filled_qty.is_empty()
                 || engine
                     .portfolio
                     .is_subaccount_hydrated(&acc.account_id, acc.exchange)
@@ -1347,10 +1566,40 @@ impl ClusterFleetCoordinator {
                     exchange: acc.exchange,
                     spot_balances: spot_map,
                     perp_collateral_usd,
+                    perp_wallet_balance_usd,
+                    perp_equity_usd,
                     perp_positions: perp_map,
+                    perp_entry_prices,
+                    perp_used_margins_usd,
+                    synced_order_filled_qty,
                     synced_at_ms,
                 });
             }
+        }
+
+        // 对统一保证金现金池交易所（OKX / Bybit UTA），交易所级默认现货池同步扣除存量永续占用保证金，保障共享单池自由现金 1:1 一致。
+        for (&ex, ex_spot_map) in &mut exchange_spot_balances {
+            if !ex.is_unified_cash_pool() {
+                continue;
+            }
+            let mut rem_margin = ex_margin_by_venue
+                .get(&ex)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if rem_margin <= Decimal::ZERO {
+                continue;
+            }
+            for quote_key in ["USDT", "USDC"] {
+                if rem_margin <= Decimal::ZERO {
+                    break;
+                }
+                if let Some(bal) = ex_spot_map.get_mut(quote_key) {
+                    let deduct = (*bal).min(rem_margin);
+                    *bal -= deduct;
+                    rem_margin -= deduct;
+                }
+            }
+            ex_spot_map.retain(|_, &mut v| v > Decimal::ZERO);
         }
 
         (
@@ -1379,7 +1628,13 @@ impl ClusterFleetCoordinator {
         for lease in leases.iter().filter(|l| l.enabled) {
             let is_live_lease = exec_mode == ExecutionMode::Live
                 && matches!(lease.stage_key.as_str(), "canary_live" | "production_live");
-            let uses_shared_default_pool = lease.account_ids.is_empty();
+            // 经过 verified_perp_bundle 独占账户池裁决后：
+            // 1. 凡是未抢到任何账户且无存量敞口（symbols 与 claimed_accounts 均为空）的实盘租约，严禁将其场所计入 live_set 或 shared_pool_live_set！
+            // 2. 已通过 claimed_accounts 精确下发子账户凭据的实盘租约走 account_credentials 最小权限通道，绝不通过顶层主账户密钥池泄漏！
+            let has_live_grant =
+                !lease.symbols.is_empty() || !lease.claimed_accounts.is_empty();
+            let uses_shared_default_pool =
+                has_live_grant && lease.claimed_accounts.is_empty() && lease.account_ids.is_empty();
             for ex in lease
                 .allowed_exchanges
                 .iter()
@@ -1387,7 +1642,7 @@ impl ClusterFleetCoordinator {
                 .chain(lease.primary_exchange.iter())
             {
                 feed_set.insert(*ex);
-                if is_live_lease {
+                if is_live_lease && has_live_grant {
                     live_set.insert(*ex);
                     if uses_shared_default_pool {
                         shared_pool_live_set.insert(*ex);
@@ -1605,6 +1860,8 @@ mod stateful_directional_stickiness_tests {
             realized_pnl_usd: Decimal::ZERO,
             current_exposure_usd: Decimal::ZERO,
             outbox_buffered: 0,
+            in_flight_legs: 0,
+            active_exposure_instance_ids: vec![],
             binary_version: "1.0.0".to_string(),
         }
     }
@@ -1650,7 +1907,7 @@ mod stateful_directional_stickiness_tests {
         };
         let risk_cfg = crate::config::SystemConfig::default().risk;
         // 首次分配后固定到 worker-tyo
-        fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        fleet.reconcile_assignments(std::slice::from_ref(&inst), &risk_cfg, false, None, None);
         fleet
             .assignments
             .write()
@@ -1659,7 +1916,8 @@ mod stateful_directional_stickiness_tests {
             .assigned_node_id = Some("worker-tyo".to_string());
 
         // 1. RTT 波动（tyo 15ms vs sg 4ms）绝不触发有状态单腿策略漂移
-        let ev1 = fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        let ev1 =
+            fleet.reconcile_assignments(std::slice::from_ref(&inst), &risk_cfg, false, None, None);
         assert!(ev1.is_empty());
         assert_eq!(
             fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
@@ -1672,7 +1930,8 @@ mod stateful_directional_stickiness_tests {
             n.status = WorkerNodeStatus::Offline;
             n.last_heartbeat_ms = now_ms - 12_000;
         }
-        let ev2 = fleet.reconcile_assignments(&[inst.clone()], &risk_cfg, false, None, None);
+        let ev2 =
+            fleet.reconcile_assignments(std::slice::from_ref(&inst), &risk_cfg, false, None, None);
         assert!(ev2.is_empty());
         assert_eq!(
             fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
@@ -1684,7 +1943,8 @@ mod stateful_directional_stickiness_tests {
             let mut n = fleet.nodes.get_mut("worker-tyo").unwrap();
             n.last_heartbeat_ms = now_ms - STATEFUL_DIRECTIONAL_FAILOVER_GRACE_MS - 1_000;
         }
-        let ev3 = fleet.reconcile_assignments(&[inst], &risk_cfg, false, None, None);
+        let ev3 =
+            fleet.reconcile_assignments(std::slice::from_ref(&inst), &risk_cfg, false, None, None);
         assert_eq!(ev3.len(), 1);
         assert_eq!(
             fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),

@@ -1,14 +1,17 @@
 //! 对冲与方向型量化持仓生命周期管理内核（`PositionManager`）：负责开仓建档、三屏障到期结算与持久化钩子编排。
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
+use dashmap::DashSet;
 use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::execution::live::CredentialVault;
@@ -22,12 +25,23 @@ use crate::types::{
     ExecutionStatus, ExitPlan, InstrumentType, LegExecutionResult, OrderDeliveryCertainty,
     OrderRequest, OrderType, PositionLifecycle, Side, StrategyKind,
 };
-use crate::wal::{ExecutionCrashWal, InFlightDualLegWalRecord, OrphanRecoveryReport, WalIntentPhase};
+use crate::wal::{
+    ExecutionCrashWal, ExitWalRecoveryOutcome, InFlightDualLegWalRecord, OrphanRecoveryReport,
+    WalIntentPhase,
+};
 
 /// 对冲与单腿方向型持仓持久化钩子接口，将内存持仓生命周期引擎与具体存储驱动（PostgreSQL / `redb`）解耦。
 pub trait PositionPersistHook: Send + Sync {
     /// 加载历史对冲持仓列表。
     fn load_positions(&self, limit: usize) -> anyhow::Result<Vec<HedgedPosition>>;
+    /// 无截断加载全部非 `Closed` 活跃对冲持仓（工作节点启动恢复专用，杜绝按随机 UUID 字典序截断丢仓）。
+    fn load_all_active_positions(&self) -> anyhow::Result<Vec<HedgedPosition>> {
+        Ok(self
+            .load_positions(usize::MAX)?
+            .into_iter()
+            .filter(|pos| pos.status.is_active_exposure())
+            .collect())
+    }
     /// 新增或更新单条对冲持仓记录。
     fn upsert_position(&self, pos: &HedgedPosition) -> anyhow::Result<()>;
     /// 加载全部未平仓单腿方向型量化持仓（默认返回空列表以兼容仅存储对冲组合的关系库）。
@@ -83,6 +97,8 @@ pub(super) const EXIT_SPREAD_BOOK_MAX_AGE_MS: i64 = 3_000;
 const MIN_POSITION_LEVERAGE: Decimal = Decimal::ONE;
 /// 持仓允许的最高有效杠杆倍数。
 const MAX_POSITION_LEVERAGE: Decimal = dec!(20.0);
+/// 内存常驻 `Closed` 历史对冲仓位上限（超出部分按最老闭合时间自动裁剪，活跃非 `Closed` 仓位永不裁剪）。
+pub const MAX_RESIDENT_CLOSED_HEDGED_POSITIONS: usize = 4_096;
 
 pub(super) struct HedgedEntryParams<'a> {
     report: &'a ExecutionReport,
@@ -134,22 +150,24 @@ pub struct AsymmetricLegAlert {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionStatus {
-    /// 正常双腿对冲在途持仓。
+    /// 正常双腿对冲或方向在途持仓。
     Open,
-    /// 已原子加锁进入双腿退场执行流程（禁止定时器与并发请求重复发平仓单）。
+    /// 已原子加锁进入退场执行流程（禁止定时器与并发请求重复发平仓单）。
     Closing,
-    /// 双腿平仓出现单边成交另一边失败或不确定态，已熔断自动重试等待人工或对账介入。
+    /// 薄盘口部分成交或紧急回滚耗尽有界阶梯重试后残留未对冲净敞口的退化孤腿持仓（已激活局部只减仓风控冻结并持续纳管）。
+    Degraded,
+    /// 双腿平仓出现单边不确定态或对账不可达，已熔断自动重试等待人工或对账介入。
     ManualInterventionRequired,
-    /// 双腿均已确认安全平仓归档。
+    /// 双腿或单腿均已确认安全平仓归档。
     Closed,
 }
 
 impl PositionStatus {
-    /// 判断持仓是否仍占用活跃敞口槽位（防止单边平仓失败后同币对重复建新仓）。
+    /// 判断持仓是否仍占用活跃敞口槽位（防止未闭合或降级孤腿仓位同币对重复建新仓）。
     pub fn is_active_exposure(self) -> bool {
         matches!(
             self,
-            Self::Open | Self::Closing | Self::ManualInterventionRequired
+            Self::Open | Self::Closing | Self::Degraded | Self::ManualInterventionRequired
         )
     }
 
@@ -158,10 +176,30 @@ impl PositionStatus {
         match self {
             Self::Open => "open",
             Self::Closing => "closing",
+            Self::Degraded => "degraded",
             Self::ManualInterventionRequired => "manual_intervention_required",
             Self::Closed => "closed",
         }
     }
+}
+
+/// 紧急回滚耗尽有界阶梯 IOC 重试后仍残留未对冲净敞口的孤腿纳管参数。
+#[derive(Debug, Clone)]
+pub struct DegradedOrphanLegRegistration {
+    pub position_id: Uuid,
+    pub opening_strategy_id: Option<String>,
+    pub scoped_accounts: BTreeMap<ExchangeId, String>,
+    pub strategy: StrategyKind,
+    pub algorithm: AlgorithmId,
+    pub route_key: String,
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub side: Side,
+    pub remaining_base_qty: Decimal,
+    pub entry_price: Decimal,
+    pub notional_usd: Decimal,
+    pub opened_at_ms: i64,
 }
 
 fn default_leverage() -> Decimal {
@@ -335,6 +373,53 @@ pub struct DirectionalLivePosition {
     pub pending_exit_sent_at_ms: Option<i64>,
 }
 
+/// 正在当前进程协程中活跃外发退场单的仓位互斥守卫（防止并发心跳对刚发出尚在飞行的退场单误触发 `Ambiguous` 反查解锁）。
+struct ActiveExitDispatchGuard {
+    pos_id: Uuid,
+    set: Arc<DashSet<Uuid>>,
+}
+
+impl Drop for ActiveExitDispatchGuard {
+    fn drop(&mut self) {
+        self.set.remove(&self.pos_id);
+    }
+}
+
+/// 供 `ExecutionCrashWal` 无引用环回调 `PositionManager` 退场恢复状态机的弱引用句柄（确保 `Drop` 时立即释放 `redb` 文件锁）。
+#[derive(Clone)]
+pub(crate) struct PositionManagerWeak {
+    positions: Weak<RwLock<Vec<HedgedPosition>>>,
+    directional_positions: Weak<RwLock<Vec<DirectionalLivePosition>>>,
+    asymmetric_alerts: Weak<RwLock<Vec<AsymmetricLegAlert>>>,
+    persist_hook: Weak<RwLock<Option<Arc<dyn PositionPersistHook>>>>,
+    exit_policy: PositionExitPolicy,
+    portfolio: Weak<RwLock<Option<AccountPortfolio>>>,
+    catalog: Weak<RwLock<Option<crate::catalog::InstrumentCatalog>>>,
+    risk_engine: Weak<RwLock<Option<RiskEngine>>>,
+    order_fsm: Weak<RwLock<Option<OrderFsmRegistry>>>,
+    active_exit_dispatches: Weak<DashSet<Uuid>>,
+    persist_error_count: Weak<AtomicU64>,
+}
+
+impl PositionManagerWeak {
+    pub(crate) fn upgrade(&self) -> Option<PositionManager> {
+        Some(PositionManager {
+            positions: self.positions.upgrade()?,
+            directional_positions: self.directional_positions.upgrade()?,
+            asymmetric_alerts: self.asymmetric_alerts.upgrade()?,
+            persist_hook: self.persist_hook.upgrade()?,
+            exit_policy: self.exit_policy,
+            portfolio: self.portfolio.upgrade()?,
+            catalog: self.catalog.upgrade()?,
+            crash_wal: Arc::new(RwLock::new(None)),
+            risk_engine: self.risk_engine.upgrade()?,
+            order_fsm: self.order_fsm.upgrade()?,
+            active_exit_dispatches: self.active_exit_dispatches.upgrade()?,
+            persist_error_count: self.persist_error_count.upgrade()?,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct PositionManager {
     positions: Arc<RwLock<Vec<HedgedPosition>>>,
@@ -347,6 +432,8 @@ pub struct PositionManager {
     crash_wal: Arc<RwLock<Option<ExecutionCrashWal>>>,
     risk_engine: Arc<RwLock<Option<RiskEngine>>>,
     order_fsm: Arc<RwLock<Option<OrderFsmRegistry>>>,
+    active_exit_dispatches: Arc<DashSet<Uuid>>,
+    persist_error_count: Arc<AtomicU64>,
 }
 
 impl PositionManager {
@@ -362,6 +449,8 @@ impl PositionManager {
             crash_wal: Arc::new(RwLock::new(None)),
             risk_engine: Arc::new(RwLock::new(None)),
             order_fsm: Arc::new(RwLock::new(None)),
+            active_exit_dispatches: Arc::new(DashSet::new()),
+            persist_error_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -370,10 +459,26 @@ impl PositionManager {
         Self::new_with_hook(Arc::new(hook))
     }
 
-    /// 以持久化钩子初始化管控面持仓管理器，启动时自动恢复历史对冲与方向型持仓快照。
+    /// 以持久化钩子初始化管控面持仓管理器，启动时全量恢复历史活跃对冲与方向型持仓快照。
     pub fn new_with_hook(hook: Arc<dyn PositionPersistHook>) -> Self {
-        let loaded = hook.load_positions(100).unwrap_or_default();
-        let loaded_dir = hook.load_directional_positions().unwrap_or_default();
+        let persist_error_count = Arc::new(AtomicU64::new(0));
+        let mut loaded = match hook.load_positions(usize::MAX) {
+            Ok(rows) => rows,
+            Err(err) => {
+                persist_error_count.fetch_add(1, Ordering::Relaxed);
+                error!(error = %err, "Failed to load hedged positions during PositionManager::new_with_hook");
+                Vec::new()
+            }
+        };
+        Self::prune_closed_hedged_positions_locked(&mut loaded);
+        let loaded_dir = match hook.load_directional_positions() {
+            Ok(rows) => rows,
+            Err(err) => {
+                persist_error_count.fetch_add(1, Ordering::Relaxed);
+                error!(error = %err, "Failed to load directional positions during PositionManager::new_with_hook");
+                Vec::new()
+            }
+        };
         Self {
             positions: Arc::new(RwLock::new(loaded)),
             directional_positions: Arc::new(RwLock::new(loaded_dir)),
@@ -385,17 +490,43 @@ impl PositionManager {
             crash_wal: Arc::new(RwLock::new(None)),
             risk_engine: Arc::new(RwLock::new(None)),
             order_fsm: Arc::new(RwLock::new(None)),
+            active_exit_dispatches: Arc::new(DashSet::new()),
+            persist_error_count,
         }
     }
 
-    /// 绑定本地 `ExecutionCrashWal`，使所有退场单在发包前强制持久化 `is_exit_intent` 预写日志。
+    pub(crate) fn downgrade_weak(&self) -> PositionManagerWeak {
+        PositionManagerWeak {
+            positions: Arc::downgrade(&self.positions),
+            directional_positions: Arc::downgrade(&self.directional_positions),
+            asymmetric_alerts: Arc::downgrade(&self.asymmetric_alerts),
+            persist_hook: Arc::downgrade(&self.persist_hook),
+            exit_policy: self.exit_policy,
+            portfolio: Arc::downgrade(&self.portfolio),
+            catalog: Arc::downgrade(&self.catalog),
+            risk_engine: Arc::downgrade(&self.risk_engine),
+            order_fsm: Arc::downgrade(&self.order_fsm),
+            active_exit_dispatches: Arc::downgrade(&self.active_exit_dispatches),
+            persist_error_count: Arc::downgrade(&self.persist_error_count),
+        }
+    }
+
+    /// 返回累计持仓持久化或退场 WAL 归档失败计数。
+    #[inline]
+    pub fn persist_error_count(&self) -> u64 {
+        self.persist_error_count.load(Ordering::Relaxed)
+    }
+
+    /// 绑定本地 `ExecutionCrashWal`（同时反向注册弱引用句柄，使启动期 `Exit` WAL 恢复直接闭环更新在途 `Closing` 持仓）。
     pub fn attach_crash_wal(&self, wal: ExecutionCrashWal) {
+        wal.attach_position_manager(self);
         *self.crash_wal.write() = Some(wal);
     }
 
-    /// 绑定事前风控与逃生限频引擎，使所有退场委托严格经过独立逃生配额门禁。
+    /// 绑定事前风控与逃生限频引擎，使所有退场委托严格经过独立逃生配额门禁，并立即将存量 `Degraded` 孤腿的局部 `Reduce-Only` 冻结重放至 `RiskEngine`。
     pub fn attach_risk_engine(&self, risk: RiskEngine) {
         *self.risk_engine.write() = Some(risk);
+        self.sync_degraded_scope_freezes_to_risk();
     }
 
     /// 绑定单调订单状态机注册表，统一追踪退场单从 `PendingNew` 到终态/未知态的全生命周期。
@@ -403,28 +534,103 @@ impl PositionManager {
         *self.order_fsm.write() = Some(fsm);
     }
 
-    /// 为工作节点动态挂载 `redb` 本地持仓持久化钩子，并立即装载重启前遗留的对冲与单腿方向型持仓。
-    pub fn attach_persist_hook(&self, hook: Arc<dyn PositionPersistHook>) {
-        if let Ok(loaded) = hook.load_positions(200) {
-            let mut guard = self.positions.write();
-            for pos in loaded {
-                if !guard.iter().any(|existing| existing.id == pos.id) {
-                    guard.push(pos);
-                }
+    /// 遍历全部非 `Closed` 且处于 `PositionStatus::Degraded` 的方向型孤腿与对冲持仓，向已挂载的 `RiskEngine` 幂等重放局部 `freeze_scope_reduce_only` 冻结（保障 Worker 重启恢复后零裸敞口开新仓）。
+    pub fn sync_degraded_scope_freezes_to_risk(&self) {
+        let Some(ref risk) = *self.risk_engine.read() else {
+            return;
+        };
+        for d in self.directional_positions.read().iter() {
+            if d.status != PositionStatus::Degraded || d.base_qty <= EXIT_FILL_EPSILON {
+                continue;
+            }
+            let acc = d
+                .scoped_accounts
+                .get(&d.exchange)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            risk.freeze_scope_reduce_only(
+                acc,
+                d.exchange,
+                &d.symbol,
+                format!(
+                    "Restored Degraded orphan directional position {} ({} {} {:?}) awaiting reduce-only flatten",
+                    d.id, d.base_qty, d.symbol, d.side
+                ),
+            );
+        }
+        for p in self.positions.read().iter() {
+            if p.status != PositionStatus::Degraded || p.base_qty <= EXIT_FILL_EPSILON {
+                continue;
+            }
+            let long_acc = p
+                .scoped_accounts
+                .get(&p.exchange)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            risk.freeze_scope_reduce_only(
+                long_acc,
+                p.exchange,
+                &p.symbol,
+                format!(
+                    "Restored Degraded hedged position {} ({} {}) awaiting reduce-only flatten",
+                    p.id, p.base_qty, p.symbol
+                ),
+            );
+            let short_ex = p.short_venue();
+            if short_ex != p.exchange {
+                let short_acc = p
+                    .scoped_accounts
+                    .get(&short_ex)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                risk.freeze_scope_reduce_only(
+                    short_acc,
+                    short_ex,
+                    &p.symbol,
+                    format!(
+                        "Restored Degraded hedged position {} short leg ({} {}) awaiting reduce-only flatten",
+                        p.id, p.base_qty, p.symbol
+                    ),
+                );
             }
         }
-        if let Ok(loaded_dir) = hook.load_directional_positions() {
-            let mut guard = self.directional_positions.write();
-            for pos in loaded_dir {
-                if !guard.iter().any(|existing| existing.id == pos.id) {
-                    guard.push(pos);
+    }
+
+    /// 为工作节点动态挂载 `redb` 本地持仓持久化钩子，100% 无截断装载重启前遗留的全部非 `Closed` 活跃对冲与方向型持仓，并重放 `Degraded` 局部只减仓冻结。
+    pub fn attach_persist_hook(&self, hook: Arc<dyn PositionPersistHook>) {
+        match hook.load_all_active_positions() {
+            Ok(loaded) => {
+                let mut guard = self.positions.write();
+                for pos in loaded {
+                    if !guard.iter().any(|existing| existing.id == pos.id) {
+                        guard.push(pos);
+                    }
                 }
+            }
+            Err(err) => {
+                self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+                error!(error = %err, "Failed to load active hedged positions in attach_persist_hook");
+            }
+        }
+        match hook.load_directional_positions() {
+            Ok(loaded_dir) => {
+                let mut guard = self.directional_positions.write();
+                for pos in loaded_dir {
+                    if !guard.iter().any(|existing| existing.id == pos.id) {
+                        guard.push(pos);
+                    }
+                }
+            }
+            Err(err) => {
+                self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+                error!(error = %err, "Failed to load directional positions in attach_persist_hook");
             }
         }
         *self.persist_hook.write() = Some(hook);
+        self.sync_degraded_scope_freezes_to_risk();
     }
 
-    /// 挂载账户资产账本句柄，使现货腿平仓自动按扣费后真实可用余额截断，消除 `Insufficient balance` 单边裸露。
+    /// 挂载账户资产账本句柄，使现货腿平仓自动按子账户扣费后真实可用余额截断，消除 `Insufficient balance` 单边裸露。
     pub fn attach_portfolio(&self, portfolio: AccountPortfolio) {
         *self.portfolio.write() = Some(portfolio);
     }
@@ -434,17 +640,26 @@ impl PositionManager {
         *self.catalog.write() = Some(catalog);
     }
 
-    /// 从持久化钩子热重载历史对冲与方向型持仓快照。
+    /// 从持久化钩子无截断热重载全部活跃对冲与方向型持仓快照。
     pub fn reload_from_db(&self) {
         let hook_opt = self.persist_hook.read().clone();
         if let Some(ref hook) = hook_opt {
-            if let Ok(loaded) = hook.load_positions(200) {
-                *self.positions.write() = loaded;
+            match hook.load_all_active_positions() {
+                Ok(loaded) => *self.positions.write() = loaded,
+                Err(err) => {
+                    self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+                    error!(error = %err, "Failed to reload active hedged positions from persist hook");
+                }
             }
-            if let Ok(loaded_dir) = hook.load_directional_positions() {
-                *self.directional_positions.write() = loaded_dir;
+            match hook.load_directional_positions() {
+                Ok(loaded_dir) => *self.directional_positions.write() = loaded_dir,
+                Err(err) => {
+                    self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+                    error!(error = %err, "Failed to reload directional positions from persist hook");
+                }
             }
         }
+        self.sync_degraded_scope_freezes_to_risk();
     }
 
     pub(crate) fn persist_position(&self, pos: &HedgedPosition) -> anyhow::Result<()> {
@@ -453,6 +668,20 @@ impl PositionManager {
             hook.upsert_position(pos)?;
         }
         Ok(())
+    }
+
+    pub(super) fn persist_position_logged(&self, pos: &HedgedPosition, stage: &'static str) {
+        if let Err(err) = self.persist_position(pos) {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            error!(
+                position_id = %pos.id,
+                symbol = %pos.symbol,
+                status = pos.status.as_str(),
+                stage,
+                error = %err,
+                "Failed to persist HedgedPosition snapshot"
+            );
+        }
     }
 
     pub(crate) fn persist_directional_position(
@@ -466,12 +695,291 @@ impl PositionManager {
         Ok(())
     }
 
+    pub(super) fn persist_directional_logged(
+        &self,
+        pos: &DirectionalLivePosition,
+        stage: &'static str,
+    ) {
+        if let Err(err) = self.persist_directional_position(pos) {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            error!(
+                position_id = %pos.id,
+                symbol = %pos.symbol,
+                status = pos.status.as_str(),
+                stage,
+                error = %err,
+                "Failed to persist DirectionalLivePosition snapshot"
+            );
+        }
+    }
+
     pub(crate) fn delete_directional_position(&self, id: Uuid) -> anyhow::Result<()> {
         let hook_opt = self.persist_hook.read().clone();
         if let Some(ref hook) = hook_opt {
             hook.remove_directional_position(id)?;
         }
         Ok(())
+    }
+
+    pub(super) fn delete_directional_logged(&self, id: Uuid, stage: &'static str) {
+        if let Err(err) = self.delete_directional_position(id) {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            error!(
+                position_id = %id,
+                stage,
+                error = %err,
+                "Failed to delete closed DirectionalLivePosition from persist hook"
+            );
+        }
+    }
+
+    /// 运行期按最老闭合时间裁剪内存中超出 `4,096` 上限的 `Closed` 历史对冲仓位（绝不触碰任何活跃或待处置仓位）。
+    pub(super) fn prune_closed_hedged_positions_locked(list: &mut Vec<HedgedPosition>) {
+        let closed_total = list
+            .iter()
+            .filter(|p| p.status == PositionStatus::Closed)
+            .count();
+        if closed_total <= MAX_RESIDENT_CLOSED_HEDGED_POSITIONS {
+            return;
+        }
+        let excess = closed_total - MAX_RESIDENT_CLOSED_HEDGED_POSITIONS;
+        let mut closed_candidates: Vec<(i64, Uuid)> = list
+            .iter()
+            .filter(|p| p.status == PositionStatus::Closed)
+            .map(|p| (p.closed_at_ms.unwrap_or(p.opened_at_ms), p.id))
+            .collect();
+        closed_candidates.sort_unstable();
+        let evict_ids: std::collections::HashSet<Uuid> = closed_candidates
+            .into_iter()
+            .take(excess)
+            .map(|(_, id)| id)
+            .collect();
+        list.retain(|p| p.status != PositionStatus::Closed || !evict_ids.contains(&p.id));
+    }
+
+    /// 在确认指定 `(account, exchange, symbol)` 作用域下已不存在任何活跃 `Degraded` 孤腿时，统一解除 `RiskEngine` 局部只减仓冻结。
+    pub(super) fn clear_reduce_only_freeze_if_no_degraded(
+        &self,
+        scoped_accounts: &BTreeMap<ExchangeId, String>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) {
+        let target_acc = scoped_accounts
+            .get(&exchange)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let still_has_degraded = {
+            let dir_guard = self.directional_positions.read();
+            let dir_hit = dir_guard.iter().any(|d| {
+                if d.status != PositionStatus::Degraded
+                    || d.exchange != exchange
+                    || !d.symbol.eq_ignore_ascii_case(symbol)
+                {
+                    return false;
+                }
+                let d_acc = d
+                    .scoped_accounts
+                    .get(&exchange)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                d_acc == target_acc
+            });
+            let hedged_hit = self.positions.read().iter().any(|p| {
+                p.status == PositionStatus::Degraded
+                    && p.symbol.eq_ignore_ascii_case(symbol)
+                    && (p.exchange == exchange || p.short_venue() == exchange)
+            });
+            dir_hit || hedged_hit
+        };
+        if !still_has_degraded {
+            if let Some(ref risk) = *self.risk_engine.read() {
+                risk.clear_scope_reduce_only_freeze(target_acc, exchange, symbol);
+            }
+        }
+    }
+
+    /// 统一解除已闭合对冲仓位多空双腿作用域上的只减仓冻结（仅在同作用域无其他活跃 `Degraded` 仓位时解除）。
+    pub(super) fn clear_hedged_reduce_only_freezes_if_no_degraded(&self, pos: &HedgedPosition) {
+        self.clear_reduce_only_freeze_if_no_degraded(
+            &pos.scoped_accounts,
+            pos.exchange,
+            &pos.symbol,
+        );
+        let short_venue = pos.short_venue();
+        if short_venue != pos.exchange
+            || pos.scoped_accounts.get(&short_venue) != pos.scoped_accounts.get(&pos.exchange)
+        {
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &pos.scoped_accounts,
+                short_venue,
+                &pos.symbol,
+            );
+        }
+    }
+
+    /// 将崩溃恢复或部分平仓产生的单边/不对称残余对冲腿转换为 `DirectionalLivePosition(Degraded)` 交由后台逃生通道持续减仓，并将原 `HedgedPosition` 闭合归档。
+    pub(super) fn convert_hedged_residual_legs_to_degraded_directional(
+        &self,
+        mut pos: HedgedPosition,
+        unclosed_long: Decimal,
+        unclosed_short: Decimal,
+        reason: String,
+    ) -> HedgedPosition {
+        let now_ms = Utc::now().timestamp_millis();
+        let short_venue = pos.short_venue();
+        let has_long = unclosed_long > EXIT_FILL_EPSILON;
+        let has_short = unclosed_short > EXIT_FILL_EPSILON;
+        let strategy = if pos.is_basis_reversion() {
+            StrategyKind::Spatial
+        } else {
+            StrategyKind::FundingRate
+        };
+        let opening_inst = pos.opening_strategy_ids.first().cloned();
+
+        pos.status = PositionStatus::Closed;
+        pos.closed_at_ms = Some(now_ms);
+        pos.pending_exit_legs.clear();
+        pos.pending_exit_sent_at_ms = None;
+        pos.close_reason = Some(reason);
+
+        {
+            let mut guard = self.positions.write();
+            if let Some(slot) = guard.iter_mut().find(|p| p.id == pos.id) {
+                *slot = pos.clone();
+            }
+            Self::prune_closed_hedged_positions_locked(&mut guard);
+        }
+        self.persist_position_logged(&pos, "convert_hedged_residual_to_degraded_directional");
+
+        if has_long {
+            let long_px = Self::latest_long_price(&pos).max(pos.entry_spot_price);
+            self.register_degraded_orphan_leg(DegradedOrphanLegRegistration {
+                position_id: pos.id,
+                opening_strategy_id: opening_inst.clone(),
+                scoped_accounts: pos.scoped_accounts.clone(),
+                strategy,
+                algorithm: pos.algorithm,
+                route_key: format!("degraded_hedged_long:{}:{}", pos.exchange, pos.symbol),
+                exchange: pos.exchange,
+                symbol: pos.symbol.clone(),
+                instrument: pos.long_instrument,
+                side: Side::Buy,
+                remaining_base_qty: unclosed_long.normalize(),
+                entry_price: long_px,
+                notional_usd: (unclosed_long * long_px).round_dp(2),
+                opened_at_ms: pos.opened_at_ms,
+            });
+        } else {
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &pos.scoped_accounts,
+                pos.exchange,
+                &pos.symbol,
+            );
+        }
+
+        if has_short {
+            let short_id = if has_long { Uuid::new_v4() } else { pos.id };
+            let short_px = Self::latest_short_price(&pos).max(pos.entry_perp_price);
+            self.register_degraded_orphan_leg(DegradedOrphanLegRegistration {
+                position_id: short_id,
+                opening_strategy_id: opening_inst,
+                scoped_accounts: pos.scoped_accounts.clone(),
+                strategy,
+                algorithm: pos.algorithm,
+                route_key: format!("degraded_hedged_short:{}:{}", short_venue, pos.symbol),
+                exchange: short_venue,
+                symbol: pos.symbol.clone(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                remaining_base_qty: unclosed_short.normalize(),
+                entry_price: short_px,
+                notional_usd: (unclosed_short * short_px).round_dp(2),
+                opened_at_ms: pos.opened_at_ms,
+            });
+        } else {
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &pos.scoped_accounts,
+                short_venue,
+                &pos.symbol,
+            );
+        }
+
+        pos
+    }
+
+    /// 显式登记薄盘口紧急回滚耗尽有界阶梯 IOC 重试后仍残留的未对冲净敞口为 `PositionStatus::Degraded` 孤腿持仓，
+    /// 持久化至本地 `redb` 并在绑定 `RiskEngine` 上激活局部只减仓风控冻结，杜绝残余裸敞口被静默丢弃！
+    pub fn register_degraded_orphan_leg(&self, spec: DegradedOrphanLegRegistration) {
+        if spec.remaining_base_qty <= EXIT_FILL_EPSILON {
+            return;
+        }
+        let acc_scope = spec
+            .scoped_accounts
+            .get(&spec.exchange)
+            .map(String::as_str);
+        if let Some(ref risk) = *self.risk_engine.read() {
+            risk.freeze_scope_reduce_only(
+                acc_scope,
+                spec.exchange,
+                &spec.symbol,
+                format!(
+                    "Degraded orphan leg {} ({} {} {:?}) awaiting reduce-only flatten",
+                    spec.position_id, spec.remaining_base_qty, spec.symbol, spec.side
+                ),
+            );
+        }
+        let degraded_pos = DirectionalLivePosition {
+            id: spec.position_id,
+            pair_group_id: None,
+            opening_strategy_id: spec.opening_strategy_id,
+            scoped_accounts: spec.scoped_accounts,
+            strategy: spec.strategy,
+            algorithm: spec.algorithm,
+            exit_plan: None,
+            route_key: spec.route_key,
+            exchange: spec.exchange,
+            symbol: spec.symbol,
+            instrument: spec.instrument,
+            side: spec.side,
+            base_qty: spec.remaining_base_qty.normalize(),
+            entry_price: spec.entry_price,
+            notional_usd: spec.notional_usd.round_dp(2),
+            take_profit_bps: Decimal::ZERO,
+            stop_loss_bps: Decimal::ZERO,
+            max_hold_ms: 0,
+            trailing_activation_bps: None,
+            trailing_retrace_bps: None,
+            peak_favorable_bps: Decimal::ZERO,
+            opened_at_ms: spec.opened_at_ms,
+            exchange_sighted: true,
+            status: PositionStatus::Degraded,
+            pending_exit_req: None,
+            pending_exit_sent_at_ms: None,
+        };
+        self.persist_directional_logged(&degraded_pos, "register_degraded_orphan_leg");
+        let mut guard = self.directional_positions.write();
+        if let Some(slot) = guard.iter_mut().find(|d| d.id == degraded_pos.id) {
+            *slot = degraded_pos;
+        } else {
+            guard.push(degraded_pos);
+        }
+    }
+
+    /// 返回当前处于 `PositionStatus::Degraded` 退化纳管态的对冲与方向型孤腿持仓总数。
+    pub fn degraded_positions_count(&self) -> usize {
+        let hedged_deg = self
+            .positions
+            .read()
+            .iter()
+            .filter(|p| p.status == PositionStatus::Degraded)
+            .count();
+        let dir_deg = self
+            .directional_positions
+            .read()
+            .iter()
+            .filter(|d| d.status == PositionStatus::Degraded)
+            .count();
+        hedged_deg + dir_deg
     }
 
     /// 返回当前全部在途单腿方向型量化持仓快照。
@@ -626,8 +1134,13 @@ impl PositionManager {
         } else {
             short_hrs
         };
-        let long_fx = store.venue_quote_to_usdt_rate(long_leg.exchange, &long_leg.symbol);
-        let short_fx = store.venue_quote_to_usdt_rate(short_leg.exchange, &short_leg.symbol);
+        let long_fx =
+            store.venue_quote_to_usdt_rate(long_leg.exchange, &long_leg.symbol, long_leg.instrument);
+        let short_fx = store.venue_quote_to_usdt_rate(
+            short_leg.exchange,
+            &short_leg.symbol,
+            short_leg.instrument,
+        );
         let long_px_usdt = long_leg.avg_fill_price * long_fx;
         let short_px_usdt = short_leg.avg_fill_price * short_fx;
         let entry_basis = if long_px_usdt > Decimal::ZERO {
@@ -753,13 +1266,23 @@ impl PositionManager {
         let eff_leverage = Self::normalize_position_leverage(target_leverage);
         let long_fx = match store {
             Some(s) => s
-                .try_venue_quote_to_usdt_rate_at(long_leg.exchange, &long_leg.symbol, report.timestamp_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    long_leg.exchange,
+                    &long_leg.symbol,
+                    long_leg.instrument,
+                    report.timestamp_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO)?,
             None => Decimal::ONE,
         };
         let short_fx = match store {
             Some(s) => s
-                .try_venue_quote_to_usdt_rate_at(short_leg.exchange, &short_leg.symbol, report.timestamp_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    short_leg.exchange,
+                    &short_leg.symbol,
+                    short_leg.instrument,
+                    report.timestamp_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO)?,
             None => Decimal::ONE,
         };
@@ -870,10 +1393,12 @@ impl PositionManager {
                 existing.scoped_accounts.entry(ex).or_insert(acct);
             }
             Self::refresh_position_risk_and_pnl(existing, None);
-            let _ = self.persist_position(existing);
+            let updated = existing.clone();
+            drop(guard);
+            self.persist_position_logged(&updated, "upsert_hedged_entry_merge");
             return;
         }
-        let _ = self.persist_position(&pos);
+        self.persist_position_logged(&pos, "upsert_hedged_entry_insert");
         guard.insert(0, pos);
     }
 
@@ -955,7 +1480,7 @@ impl PositionManager {
             pending_exit_req: None,
             pending_exit_sent_at_ms: None,
         };
-        let _ = self.persist_directional_position(&pos);
+        self.persist_directional_logged(&pos, "record_directional_quant_entry");
         let mut guard = self.directional_positions.write();
         if let Some(slot) = guard.iter_mut().find(|d| d.id == pos.id) {
             *slot = pos;
@@ -1006,7 +1531,12 @@ impl PositionManager {
         let group_id = report.execution_id;
         for (idx, leg) in valid_legs.into_iter().enumerate() {
             let Some(fx) = store
-                .try_venue_quote_to_usdt_rate_at(leg.exchange, &leg.symbol, report.timestamp_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    leg.exchange,
+                    &leg.symbol,
+                    leg.instrument,
+                    report.timestamp_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO)
             else {
                 return;
@@ -1041,7 +1571,7 @@ impl PositionManager {
                 pending_exit_req: None,
                 pending_exit_sent_at_ms: None,
             };
-            let _ = self.persist_directional_position(&pos);
+            self.persist_directional_logged(&pos, "record_paired_quant_entry");
             let mut guard = self.directional_positions.write();
             if let Some(slot) = guard.iter_mut().find(|d| d.id == pos.id) {
                 *slot = pos;
@@ -1089,18 +1619,257 @@ impl PositionManager {
             }
         }
         for updated in to_persist {
-            let _ = self.persist_directional_position(&updated);
+            self.persist_directional_logged(&updated, "ratchet_trailing_watermarks");
         }
     }
 
-    /// 将崩溃恢复（`ExecutionCrashWal`）对账确认已在交易所完整建仓但尚未登记的意图按 `PositionLifecycle` 原样重建（保留 WAL 中的 `ExitPlan` 与原始 `dispatched_at_ms` 建仓时间，严禁硬编码 18 bps 或重置计时器！）。
+    /// 幂等应用 `Exit` 退场 WAL 崩溃恢复结果至在途对冲或方向型持仓（闭合 `Closed` 并从活跃表物理移除、回退 `Closing -> Open` 或更新残余量至 `Degraded/Open`）。
+    pub fn apply_recovered_exit_wal_report(&self, rep: &OrphanRecoveryReport) {
+        if !rep.is_exit_intent {
+            return;
+        }
+        let target_id = rep.target_position_id.unwrap_or(rep.intent_id);
+        let now_ms = Utc::now().timestamp_millis();
+        let effective_outcome = rep.exit_outcome.clone().unwrap_or(match rep.final_phase {
+            WalIntentPhase::CompletedClean => ExitWalRecoveryOutcome::AllLegsClosed,
+            WalIntentPhase::OrphanFlattenedOnRecovery => {
+                ExitWalRecoveryOutcome::ResidualExitCompletedOnRecovery
+            }
+            WalIntentPhase::DispatchedInFlight | WalIntentPhase::ManualInterventionRequired => {
+                ExitWalRecoveryOutcome::ReconciliationUnreachable
+            }
+        });
+
+        match effective_outcome {
+            ExitWalRecoveryOutcome::AllLegsClosed
+            | ExitWalRecoveryOutcome::ResidualExitCompletedOnRecovery => {
+                self.close_position_from_exit_wal_recovery(target_id, &rep.summary, now_ms);
+            }
+            ExitWalRecoveryOutcome::ZeroFillRevertedToOpen => {
+                self.revert_closing_position_to_open_from_wal(target_id);
+            }
+            ExitWalRecoveryOutcome::PartiallyExitedResidualManaged { remaining_leg_qtys } => {
+                self.apply_partial_exit_residual_from_wal(
+                    target_id,
+                    &remaining_leg_qtys,
+                    &rep.summary,
+                );
+            }
+            ExitWalRecoveryOutcome::ReconciliationUnreachable => {
+                self.lock_position_manual_intervention_from_wal(target_id, &rep.summary);
+            }
+        }
+    }
+
+    fn close_position_from_exit_wal_recovery(
+        &self,
+        target_id: Uuid,
+        summary: &str,
+        now_ms: i64,
+    ) {
+        let hedged_closed = {
+            let mut guard = self.positions.write();
+            let found = guard.iter_mut().find(|p| p.id == target_id).and_then(|slot| {
+                if slot.status == PositionStatus::Closed {
+                    return None;
+                }
+                slot.status = PositionStatus::Closed;
+                slot.closed_at_ms = Some(now_ms);
+                slot.pending_exit_legs.clear();
+                slot.pending_exit_sent_at_ms = None;
+                slot.close_reason = Some(summary.to_string());
+                Some(slot.clone())
+            });
+            if found.is_some() {
+                Self::prune_closed_hedged_positions_locked(&mut guard);
+            }
+            found
+        };
+        if let Some(closed_pos) = hedged_closed {
+            self.persist_position_logged(&closed_pos, "exit_wal_recovery_closed");
+            self.clear_hedged_reduce_only_freezes_if_no_degraded(&closed_pos);
+            return;
+        }
+        let closed_dir = {
+            let mut dir_guard = self.directional_positions.write();
+            let pos_opt = dir_guard.iter().find(|d| d.id == target_id).cloned();
+            dir_guard.retain(|d| d.id != target_id);
+            pos_opt
+        };
+        if let Some(dir_pos) = closed_dir {
+            self.delete_directional_logged(target_id, "exit_wal_recovery_closed");
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &dir_pos.scoped_accounts,
+                dir_pos.exchange,
+                &dir_pos.symbol,
+            );
+        }
+    }
+
+    fn revert_closing_position_to_open_from_wal(&self, target_id: Uuid) {
+        let hedged_reverted = {
+            let mut guard = self.positions.write();
+            guard.iter_mut().find(|p| p.id == target_id).and_then(|slot| {
+                if slot.status != PositionStatus::Closing {
+                    return None;
+                }
+                slot.status = PositionStatus::Open;
+                slot.pending_exit_legs.clear();
+                slot.pending_exit_sent_at_ms = None;
+                Some(slot.clone())
+            })
+        };
+        if let Some(reverted) = hedged_reverted {
+            self.persist_position_logged(&reverted, "exit_wal_recovery_reverted_open");
+            return;
+        }
+        self.unlock_directional_closing_to_status(target_id, PositionStatus::Open);
+    }
+
+    fn apply_partial_exit_residual_from_wal(
+        &self,
+        target_id: Uuid,
+        remaining_leg_qtys: &[Decimal],
+        summary: &str,
+    ) {
+        enum HedgedPartialWalAction {
+            Closed(HedgedPosition),
+            BalancedOpen(HedgedPosition),
+            ConvertResidual {
+                pos: HedgedPosition,
+                rem0: Decimal,
+                rem1: Decimal,
+            },
+        }
+
+        let hedged_action = {
+            let mut guard = self.positions.write();
+            let act = guard.iter_mut().find(|p| p.id == target_id).and_then(|slot| {
+                if slot.status == PositionStatus::Closed {
+                    return None;
+                }
+                let rem0 = remaining_leg_qtys.first().copied().unwrap_or(Decimal::ZERO);
+                let rem1 = remaining_leg_qtys.get(1).copied().unwrap_or(Decimal::ZERO);
+                let max_rem = rem0.max(rem1).normalize();
+                slot.pending_exit_legs.clear();
+                slot.pending_exit_sent_at_ms = None;
+                if max_rem <= EXIT_FILL_EPSILON {
+                    slot.status = PositionStatus::Closed;
+                    slot.closed_at_ms = Some(Utc::now().timestamp_millis());
+                    slot.close_reason = Some(summary.to_string());
+                    Some(HedgedPartialWalAction::Closed(slot.clone()))
+                } else if (rem0 - rem1).abs() <= EXIT_FILL_EPSILON {
+                    slot.base_qty = max_rem;
+                    slot.status = PositionStatus::Open;
+                    Some(HedgedPartialWalAction::BalancedOpen(slot.clone()))
+                } else {
+                    Some(HedgedPartialWalAction::ConvertResidual {
+                        pos: slot.clone(),
+                        rem0,
+                        rem1,
+                    })
+                }
+            });
+            if matches!(act, Some(HedgedPartialWalAction::Closed(_))) {
+                Self::prune_closed_hedged_positions_locked(&mut guard);
+            }
+            act
+        };
+        if let Some(action) = hedged_action {
+            match action {
+                HedgedPartialWalAction::Closed(closed_pos) => {
+                    self.persist_position_logged(&closed_pos, "exit_wal_recovery_partial_closed");
+                    self.clear_hedged_reduce_only_freezes_if_no_degraded(&closed_pos);
+                }
+                HedgedPartialWalAction::BalancedOpen(open_pos) => {
+                    self.persist_position_logged(&open_pos, "exit_wal_recovery_partial_open");
+                }
+                HedgedPartialWalAction::ConvertResidual { pos, rem0, rem1 } => {
+                    let _ = self.convert_hedged_residual_legs_to_degraded_directional(
+                        pos,
+                        rem0,
+                        rem1,
+                        format!("CONVERTED_TO_DEGRADED_DIRECTIONAL_ESCAPE: {summary}"),
+                    );
+                }
+            }
+            return;
+        }
+
+        let rem_dir = remaining_leg_qtys
+            .first()
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            .normalize();
+        if rem_dir <= EXIT_FILL_EPSILON {
+            let removed = {
+                let mut dir_guard = self.directional_positions.write();
+                let found = dir_guard.iter().find(|d| d.id == target_id).cloned();
+                dir_guard.retain(|d| d.id != target_id);
+                found
+            };
+            if let Some(dir_pos) = removed {
+                self.delete_directional_logged(target_id, "exit_wal_recovery_partial_zero");
+                self.clear_reduce_only_freeze_if_no_degraded(
+                    &dir_pos.scoped_accounts,
+                    dir_pos.exchange,
+                    &dir_pos.symbol,
+                );
+            }
+            return;
+        }
+        let dir_updated = {
+            let mut guard = self.directional_positions.write();
+            guard.iter_mut().find(|d| d.id == target_id).map(|slot| {
+                slot.base_qty = rem_dir;
+                slot.status = PositionStatus::Degraded;
+                slot.pending_exit_req = None;
+                slot.pending_exit_sent_at_ms = None;
+                slot.clone()
+            })
+        };
+        if let Some(updated) = dir_updated {
+            if let Some(ref risk) = *self.risk_engine.read() {
+                let acc = updated.scoped_accounts.get(&updated.exchange).map(String::as_str);
+                risk.freeze_scope_reduce_only(acc, updated.exchange, &updated.symbol, summary);
+            }
+            self.persist_directional_logged(&updated, "exit_wal_recovery_partial_directional");
+        }
+    }
+
+    fn lock_position_manual_intervention_from_wal(&self, target_id: Uuid, summary: &str) {
+        let hedged_locked = {
+            let mut guard = self.positions.write();
+            guard.iter_mut().find(|p| p.id == target_id).and_then(|slot| {
+                if slot.status == PositionStatus::Closed {
+                    return None;
+                }
+                slot.status = PositionStatus::ManualInterventionRequired;
+                slot.close_reason = Some(summary.to_string());
+                Some(slot.clone())
+            })
+        };
+        if let Some(locked) = hedged_locked {
+            self.persist_position_logged(&locked, "exit_wal_recovery_manual_lock");
+            return;
+        }
+        self.mark_directional_manual_intervention(target_id);
+    }
+
+    /// 将崩溃恢复（`ExecutionCrashWal`）对账确认的意图同步至持仓生命周期：
+    /// - 若 `rep.is_exit_intent == true`：幂等驱动退场恢复状态机（闭合 `Closed`、回退 `Closing -> Open` 或更新残量至 `Degraded/Open`）；
+    /// - 若 `rep.is_exit_intent == false`：按 `PositionLifecycle` 原样重建在途开仓头寸（保留 WAL 中的 `ExitPlan` 与原始 `dispatched_at_ms`）。
     pub fn rehydrate_recovered_wal_intent(
         &self,
         rep: &OrphanRecoveryReport,
         store: &MarketStore,
         target_leverage: Decimal,
     ) {
-        if rep.is_exit_intent || rep.recovered_open_legs.is_empty() {
+        if rep.is_exit_intent {
+            self.apply_recovered_exit_wal_report(rep);
+            return;
+        }
+        if rep.recovered_open_legs.is_empty() {
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -1144,7 +1913,12 @@ impl PositionManager {
                 plan.trailing_retrace_bps,
             );
             let Some(fx) = store
-                .try_venue_quote_to_usdt_rate_at(leg.request.exchange, &leg.request.symbol, now_ms)
+                .try_venue_quote_to_usdt_rate_at(
+                    leg.request.exchange,
+                    &leg.request.symbol,
+                    leg.request.instrument,
+                    now_ms,
+                )
                 .filter(|r| *r > Decimal::ZERO)
             else {
                 return;
@@ -1177,7 +1951,7 @@ impl PositionManager {
                 pending_exit_req: None,
                 pending_exit_sent_at_ms: None,
             };
-            let _ = self.persist_directional_position(&pos);
+            self.persist_directional_logged(&pos, "rehydrate_recovered_directional");
             self.directional_positions.write().push(pos);
             return;
         }
@@ -1209,6 +1983,7 @@ impl PositionManager {
                     .try_venue_quote_to_usdt_rate_at(
                         leg.request.exchange,
                         &leg.request.symbol,
+                        leg.request.instrument,
                         now_ms,
                     )
                     .filter(|r| *r > Decimal::ZERO)
@@ -1247,7 +2022,7 @@ impl PositionManager {
                     pending_exit_req: None,
                     pending_exit_sent_at_ms: None,
                 };
-                let _ = self.persist_directional_position(&pos);
+                self.persist_directional_logged(&pos, "rehydrate_recovered_pair");
                 self.directional_positions.write().push(pos);
             }
             return;
@@ -1296,6 +2071,7 @@ impl PositionManager {
             .try_venue_quote_to_usdt_rate_at(
                 long_rec.request.exchange,
                 &long_rec.request.symbol,
+                long_rec.request.instrument,
                 now_ms,
             )
             .filter(|r| *r > Decimal::ZERO)
@@ -1306,6 +2082,7 @@ impl PositionManager {
             .try_venue_quote_to_usdt_rate_at(
                 short_rec.request.exchange,
                 &short_rec.request.symbol,
+                short_rec.request.instrument,
                 now_ms,
             )
             .filter(|r| *r > Decimal::ZERO)
@@ -1367,7 +2144,7 @@ impl PositionManager {
             close_reason: None,
         };
         Self::refresh_position_risk_and_pnl(&mut pos, Some(store));
-        let _ = self.persist_position(&pos);
+        self.persist_position_logged(&pos, "rehydrate_recovered_hedged");
         self.positions.write().insert(0, pos);
     }
 
@@ -1418,7 +2195,7 @@ impl PositionManager {
         reports
     }
 
-    /// 优先反查处于 `Closing` 未知对账态的单腿/配对持仓（仅凭持久化原 `client_order_id` 查单，绝不重发新单）。
+    /// 优先反查处于 `Closing` 未知对账态（且当前无活跃飞行发单协程）的单腿/配对持仓，仅凭持久化原 `client_order_id` 查单，绝不重发新单。
     async fn reconcile_closing_directional_positions_with_vault(
         &self,
         store: &MarketStore,
@@ -1431,7 +2208,11 @@ impl PositionManager {
             .directional_positions
             .read()
             .iter()
-            .filter(|p| p.status == PositionStatus::Closing && p.pending_exit_req.is_some())
+            .filter(|p| {
+                p.status == PositionStatus::Closing
+                    && p.pending_exit_req.is_some()
+                    && !self.active_exit_dispatches.contains(&p.id)
+            })
             .cloned()
             .collect();
         let mut reports = Vec::new();
@@ -1456,11 +2237,12 @@ impl PositionManager {
                     req.limit_price.unwrap_or(pos.entry_price)
                 };
                 let filled = prog.filled_qty.min(pos.base_qty);
-                let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
+                let remaining = Self::compute_remaining_directional_qty(&pos, req.quantity, filled);
                 let closed_slice = self.apply_directional_exit_fill(&pos, filled, remaining);
-                self.complete_exit_wal_clean(pos.id);
+                self.complete_exit_wal_clean_async(pos.id).await;
                 let res = LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: pos.exchange,
                     account_id: pos
                         .scoped_accounts
@@ -1480,7 +2262,12 @@ impl PositionManager {
                     authoritative_fee_usd: None,
                     fee_in_base_qty: Decimal::ZERO,
                     quote_to_usd_fx: store
-                        .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms)
+                        .try_venue_quote_to_usdt_rate_at(
+                            pos.exchange,
+                            &pos.symbol,
+                            pos.instrument,
+                            now_ms,
+                        )
                         .filter(|r| *r > Decimal::ZERO),
                     success: true,
                     is_rollback: false,
@@ -1497,8 +2284,8 @@ impl PositionManager {
                     "AMBIGUOUS_EXIT_RECONCILED",
                 ));
             } else if prog.is_terminal {
-                self.unlock_directional_closing_to_open(pos.id);
-                self.complete_exit_wal_clean(pos.id);
+                self.unlock_directional_closing_to_status(pos.id, PositionStatus::Open);
+                self.complete_exit_wal_clean_async(pos.id).await;
             } else if now_ms.saturating_sub(sent_ms) >= MAX_AMBIGUOUS_EXIT_WAIT_MS {
                 self.mark_directional_manual_intervention(pos.id);
             }
@@ -1506,35 +2293,58 @@ impl PositionManager {
         reports
     }
 
+    /// 统一的方向型/孤腿持仓退场执行管道（被后台三屏障到期与前台强平 `force_close` 共享）：
+    /// 1. 原子抢占 `Open / Degraded -> Closing` 状态锁与在途派发互斥守卫（并发重复请求立即跳过，绝不双倍平仓）；
+    /// 2. 校验独立逃生配额与子账户现货扣费可用量；
+    /// 3. 发包前异步组提交落盘 `is_exit_intent = true` 的 `ExecutionCrashWal` 记录并登记 `OrderFsmRegistry`；
+    /// 4. 收敛后更新残余头寸、归档 WAL 并在完全平净 `Degraded` 孤腿时自动解除局部只减仓风控冻结。
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_tracked_directional_exit(
         &self,
         pos: &DirectionalLivePosition,
         ref_px: Decimal,
-        barrier_tag: &'static str,
+        barrier_tag: &str,
         store: &MarketStore,
         executor: &Arc<dyn ExchangeExecutor>,
         vault: Option<&CredentialVault>,
         now_ms: i64,
     ) -> Option<ExecutionReport> {
-        let acc_scope = pos
-            .scoped_accounts
-            .get(&pos.exchange)
-            .map(String::as_str);
-        if let Some(ref risk) = *self.risk_engine.read() {
-            if risk
-                .check_and_consume_escape_quota(acc_scope, pos.exchange, &pos.symbol, now_ms)
-                .is_err()
-            {
-                return None;
-            }
-        }
+        self.execute_locked_directional_exit(
+            pos,
+            ref_px,
+            barrier_tag,
+            false,
+            &pos.scoped_accounts,
+            store,
+            executor,
+            vault,
+            now_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_locked_directional_exit(
+        &self,
+        pos: &DirectionalLivePosition,
+        ref_px: Decimal,
+        reason_tag: &str,
+        is_force_close: bool,
+        chosen_accounts: &BTreeMap<ExchangeId, String>,
+        store: &MarketStore,
+        executor: &Arc<dyn ExchangeExecutor>,
+        vault: Option<&CredentialVault>,
+        now_ms: i64,
+    ) -> Option<ExecutionReport> {
         let exit_side = pos.side.opposite();
-        let collar_bps = pos
-            .exit_plan
-            .as_ref()
-            .map(|p| p.normal_exit_collar_bps)
-            .unwrap_or(EXIT_COLLAR_BPS);
+        let collar_bps = if is_force_close || pos.status == PositionStatus::Degraded {
+            EXIT_COLLAR_BPS
+        } else {
+            pos.exit_plan
+                .as_ref()
+                .map(|p| p.normal_exit_collar_bps)
+                .unwrap_or(EXIT_COLLAR_BPS)
+        };
         let collar_px = self.compute_bounded_exit_limit_price_with_bps(
             pos.exchange,
             &pos.symbol,
@@ -1543,36 +2353,68 @@ impl PositionManager {
             ref_px,
             collar_bps,
         );
+        let attached_pf = self.portfolio.read().clone();
+        let unwind_qty = self.resolve_directional_unwind_qty(pos, chosen_accounts, attached_pf.as_ref());
+        if unwind_qty <= EXIT_FILL_EPSILON {
+            return None;
+        }
+        let coid_prefix = if is_force_close { 'u' } else { 'q' };
         let close_req = OrderRequest {
-            client_order_id: crate::execution::next_neutral_client_order_id('q'),
+            client_order_id: crate::execution::next_neutral_client_order_id(coid_prefix),
             exchange: pos.exchange,
             symbol: pos.symbol.clone(),
             instrument: pos.instrument,
             side: exit_side,
             order_type: OrderType::IocLimit,
-            quantity: pos.base_qty,
+            quantity: unwind_qty,
             limit_price: Some(collar_px),
             decision_expected_price: None,
             is_rollback: false,
             reduce_only: pos.instrument == InstrumentType::Perp,
+            effective_leverage: Decimal::ONE,
         };
-        if !self.lock_directional_for_exit(pos.id, &close_req, now_ms) {
+
+        // 1. 先原子抢占 `Open | Degraded -> Closing` 状态互斥锁（并发线程晚到 1 纳秒亦立即返回 None，彻底根除双倍平仓！）
+        let (prev_status, _in_flight_guard) =
+            self.lock_directional_for_exit(pos.id, &close_req, now_ms)?;
+
+        let acc_scope = chosen_accounts
+            .get(&pos.exchange)
+            .map(String::as_str);
+        if let Some(ref risk) = *self.risk_engine.read() {
+            if let Err(err) =
+                risk.check_and_consume_escape_quota(acc_scope, pos.exchange, &pos.symbol, now_ms)
+            {
+                warn!(
+                    position_id = %pos.id,
+                    reason = %err,
+                    "方向仓平仓逃生配额暂满，回退 Closing 锁等待下一轮"
+                );
+                self.unlock_directional_closing_to_status(pos.id, prev_status);
+                return None;
+            }
+        }
+
+        // 2. 发单前异步组提交落盘 `is_exit_intent = true` 的 Crash-WAL 意图（零阻塞 Tokio 线程）
+        if let Err(err) = self
+            .persist_exit_wal_record_async(
+                pos.id,
+                pos.opening_strategy_id.clone(),
+                pos.strategy,
+                pos.algorithm,
+                &pos.route_key,
+                chosen_accounts.clone(),
+                vec![close_req.clone()],
+                now_ms,
+            )
+            .await
+        {
+            error!(position_id = %pos.id, error = %err, "退场 WAL 落盘失败，Fail-Closed 阻断平仓发单");
+            self.unlock_directional_closing_to_status(pos.id, prev_status);
             return None;
         }
-        if let Err(err) = self.persist_exit_wal_record(
-            pos.id,
-            pos.opening_strategy_id.clone(),
-            pos.strategy,
-            pos.algorithm,
-            &pos.route_key,
-            pos.scoped_accounts.clone(),
-            vec![close_req.clone()],
-            now_ms,
-        ) {
-            tracing::error!(position_id = %pos.id, error = %err, "退场 WAL 落盘失败，Fail-Closed 阻断平仓发单");
-            self.unlock_directional_closing_to_open(pos.id);
-            return None;
-        }
+
+        // 3. 纳入 OrderFsm 生命周期追踪
         self.register_exit_in_fsm(
             acc_scope.unwrap_or("venue-default"),
             pos.opening_strategy_id.as_deref(),
@@ -1584,7 +2426,7 @@ impl PositionManager {
             executor,
             Some(store),
             vault,
-            &pos.scoped_accounts,
+            chosen_accounts,
             0,
             close_req.clone(),
         )
@@ -1592,28 +2434,76 @@ impl PositionManager {
         self.update_exit_in_fsm(&close_req, &exit_res);
 
         if exit_res.is_ambiguous() {
-            tracing::warn!(
+            warn!(
                 position_id = %pos.id,
                 coid = %close_req.client_order_id,
-                "方向仓退场单仍处于 Ambiguous 状态，已锁定 Closing 禁止下一轮心跳重复发单"
+                "方向仓退场单仍处于 Ambiguous 状态，已锁定 Closing 禁止重复发单"
             );
             return None;
         }
         if !exit_res.success || exit_res.filled_qty <= Decimal::ZERO {
-            self.unlock_directional_closing_to_open(pos.id);
-            self.complete_exit_wal_clean(pos.id);
+            self.unlock_directional_closing_to_status(pos.id, prev_status);
+            self.complete_exit_wal_clean_async(pos.id).await;
             return None;
         }
         let filled = exit_res.filled_qty.min(pos.base_qty);
-        let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
+        let remaining = Self::compute_remaining_directional_qty(pos, unwind_qty, filled);
         let closed_slice = self.apply_directional_exit_fill(pos, filled, remaining);
-        self.complete_exit_wal_clean(pos.id);
+        self.complete_exit_wal_clean_async(pos.id).await;
+        if remaining <= EXIT_FILL_EPSILON && prev_status == PositionStatus::Degraded {
+            self.clear_reduce_only_freeze_if_no_degraded(
+                chosen_accounts,
+                pos.exchange,
+                &pos.symbol,
+            );
+        }
         Some(Self::build_directional_close_report(
             &closed_slice,
             exit_res,
             store,
-            barrier_tag,
+            reason_tag,
         ))
+    }
+
+    fn resolve_directional_unwind_qty(
+        &self,
+        pos: &DirectionalLivePosition,
+        chosen_accounts: &BTreeMap<ExchangeId, String>,
+        portfolio_opt: Option<&AccountPortfolio>,
+    ) -> Decimal {
+        if pos.instrument == InstrumentType::Spot && pos.side == Side::Buy {
+            return self.resolve_spot_sell_unwind_qty(
+                pos.exchange,
+                &pos.symbol,
+                chosen_accounts,
+                pos.base_qty,
+                portfolio_opt,
+            );
+        }
+        if let Some(ref cat) = *self.catalog.read() {
+            if let Some(spec) = cat.get(pos.exchange, &pos.symbol, pos.instrument) {
+                let floored = spec.floor_base_qty(pos.base_qty);
+                if floored > Decimal::ZERO {
+                    return floored;
+                }
+            }
+        }
+        pos.base_qty.normalize()
+    }
+
+    fn compute_remaining_directional_qty(
+        pos: &DirectionalLivePosition,
+        dispatched_unwind_qty: Decimal,
+        filled_qty: Decimal,
+    ) -> Decimal {
+        if pos.instrument == InstrumentType::Spot
+            && pos.side == Side::Buy
+            && filled_qty + EXIT_FILL_EPSILON >= dispatched_unwind_qty
+            && dispatched_unwind_qty >= pos.base_qty * SPOT_FEE_CLAMP_FLOOR_RATIO
+        {
+            return Decimal::ZERO;
+        }
+        (pos.base_qty - filled_qty).max(Decimal::ZERO).normalize()
     }
 
     fn lock_directional_for_exit(
@@ -1621,41 +2511,41 @@ impl PositionManager {
         pos_id: Uuid,
         req: &OrderRequest,
         now_ms: i64,
-    ) -> bool {
-        let updated_opt = {
+    ) -> Option<(PositionStatus, ActiveExitDispatchGuard)> {
+        let locked_pair = {
             let mut guard = self.directional_positions.write();
-            let Some(slot) = guard.iter_mut().find(|d| d.id == pos_id) else {
-                return false;
-            };
-            if slot.status != PositionStatus::Open {
-                return false;
+            let slot = guard.iter_mut().find(|d| d.id == pos_id)?;
+            if !matches!(slot.status, PositionStatus::Open | PositionStatus::Degraded) {
+                return None;
             }
+            let prev = slot.status;
             slot.status = PositionStatus::Closing;
             slot.pending_exit_req = Some(req.clone());
             slot.pending_exit_sent_at_ms = Some(now_ms);
-            Some(slot.clone())
+            self.active_exit_dispatches.insert(pos_id);
+            let dispatch_guard = ActiveExitDispatchGuard {
+                pos_id,
+                set: Arc::clone(&self.active_exit_dispatches),
+            };
+            (prev, slot.clone(), dispatch_guard)
         };
-        if let Some(updated) = updated_opt {
-            let _ = self.persist_directional_position(&updated);
-            true
-        } else {
-            false
-        }
+        self.persist_directional_logged(&locked_pair.1, "lock_directional_for_exit");
+        Some((locked_pair.0, locked_pair.2))
     }
 
-    fn unlock_directional_closing_to_open(&self, pos_id: Uuid) {
+    fn unlock_directional_closing_to_status(&self, pos_id: Uuid, restore_status: PositionStatus) {
         let updated_opt = {
             let mut guard = self.directional_positions.write();
             let Some(slot) = guard.iter_mut().find(|d| d.id == pos_id) else {
                 return;
             };
-            slot.status = PositionStatus::Open;
+            slot.status = restore_status;
             slot.pending_exit_req = None;
             slot.pending_exit_sent_at_ms = None;
             Some(slot.clone())
         };
         if let Some(updated) = updated_opt {
-            let _ = self.persist_directional_position(&updated);
+            self.persist_directional_logged(&updated, "unlock_directional_closing");
         }
     }
 
@@ -1669,12 +2559,12 @@ impl PositionManager {
             Some(slot.clone())
         };
         if let Some(updated) = updated_opt {
-            let _ = self.persist_directional_position(&updated);
+            self.persist_directional_logged(&updated, "mark_directional_manual_intervention");
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn persist_exit_wal_record(
+    pub(super) async fn persist_exit_wal_record_async(
         &self,
         pos_id: Uuid,
         instance_id: Option<String>,
@@ -1685,7 +2575,8 @@ impl PositionManager {
         legs: Vec<OrderRequest>,
         now_ms: i64,
     ) -> anyhow::Result<()> {
-        let Some(ref wal) = *self.crash_wal.read() else {
+        let wal_opt = self.crash_wal.read().clone();
+        let Some(wal) = wal_opt else {
             return Ok(());
         };
         let rec = InFlightDualLegWalRecord {
@@ -1706,12 +2597,44 @@ impl PositionManager {
             phase: WalIntentPhase::DispatchedInFlight,
             recovery_note: None,
         };
-        wal.record_intent_before_dispatch(&rec)
+        if let Err(err) = wal.record_intent_before_dispatch_async(&rec).await {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
     }
 
-    pub(super) fn complete_exit_wal_clean(&self, pos_id: Uuid) {
-        if let Some(ref wal) = *self.crash_wal.read() {
-            let _ = wal.mark_intent_completed_clean(pos_id);
+    pub(super) async fn persist_exit_wal_rollback_async(
+        &self,
+        pos_id: Uuid,
+        rb_req: &OrderRequest,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        let wal_opt = self.crash_wal.read().clone();
+        let Some(wal) = wal_opt else {
+            return Ok(());
+        };
+        if let Err(err) = wal
+            .record_rollback_before_dispatch_async(pos_id, rb_req, now_ms)
+            .await
+        {
+            self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn complete_exit_wal_clean_async(&self, pos_id: Uuid) {
+        let wal_opt = self.crash_wal.read().clone();
+        if let Some(wal) = wal_opt {
+            if let Err(err) = wal.mark_intent_completed_clean_async(pos_id).await {
+                self.persist_error_count.fetch_add(1, Ordering::Relaxed);
+                error!(
+                    position_id = %pos_id,
+                    error = %err,
+                    "Failed to archive completed exit WAL intent cleanly"
+                );
+            }
         }
     }
 
@@ -1794,7 +2717,7 @@ impl PositionManager {
         inst_ok && ex_ok && sym_ok && kind_ok
     }
 
-    /// 无视止盈/止损/时间屏障，立即以有界滑点 `IocLimit` 强制平掉匹配范围内的全部单腿及配对方向型持仓，返回 `(已成交平仓回报列表, 仍残留未平仓数量)`。
+    /// 无视止盈/止损/时间屏障，通过统一原子 `Closing` 锁 + `ExecutionCrashWal` + `OrderFsm` 强制平掉匹配范围内的全部单腿及配对方向型持仓（并发安全，绝不双倍平仓），返回 `(已成交平仓回报列表, 仍残留未平仓数量)`。
     #[allow(clippy::too_many_arguments)]
     pub async fn force_close_directional_positions_with_vault(
         &self,
@@ -1813,6 +2736,9 @@ impl PositionManager {
             let mut matched_groups: Vec<Uuid> = Vec::new();
             let mut out: Vec<DirectionalLivePosition> = Vec::new();
             for pos in guard.iter() {
+                if !matches!(pos.status, PositionStatus::Open | PositionStatus::Degraded) {
+                    continue;
+                }
                 if Self::matches_directional_unwind_scope(
                     pos,
                     instance_id,
@@ -1832,9 +2758,10 @@ impl PositionManager {
             }
             if !matched_groups.is_empty() {
                 for pos in guard.iter() {
-                    if pos
-                        .pair_group_id
-                        .is_some_and(|gid| matched_groups.contains(&gid))
+                    if matches!(pos.status, PositionStatus::Open | PositionStatus::Degraded)
+                        && pos
+                            .pair_group_id
+                            .is_some_and(|gid| matched_groups.contains(&gid))
                         && !out.iter().any(|existing| existing.id == pos.id)
                     {
                         out.push(pos.clone());
@@ -1846,7 +2773,7 @@ impl PositionManager {
 
         let mut reports = Vec::new();
         for pos in targets {
-            let exit_side = pos.side.opposite();
+            let now_ms = Utc::now().timestamp_millis();
             let ref_px = store
                 .get_book(pos.exchange, &pos.symbol, pos.instrument)
                 .and_then(|b| match pos.side {
@@ -1855,53 +2782,27 @@ impl PositionManager {
                 })
                 .filter(|px| *px > Decimal::ZERO)
                 .unwrap_or(pos.entry_price);
-            let collar_px = self.compute_bounded_exit_limit_price(
-                pos.exchange,
-                &pos.symbol,
-                pos.instrument,
-                exit_side,
-                ref_px,
-            );
-            let close_req = OrderRequest {
-                client_order_id: crate::execution::next_neutral_client_order_id('u'),
-                exchange: pos.exchange,
-                symbol: pos.symbol.clone(),
-                instrument: pos.instrument,
-                side: exit_side,
-                order_type: OrderType::IocLimit,
-                quantity: pos.base_qty,
-                limit_price: Some(collar_px),
-                decision_expected_price: None,
-                is_rollback: false,
-                reduce_only: pos.instrument == InstrumentType::Perp,
-            };
             let chosen_accounts = if pos.scoped_accounts.is_empty() {
                 fallback_scoped_accounts
             } else {
                 &pos.scoped_accounts
             };
-            let exit_res = Self::execute_scoped_exit_leg(
-                &executor,
-                Some(store),
-                vault,
-                chosen_accounts,
-                0,
-                close_req,
-            )
-            .await;
-            if !exit_res.success || exit_res.is_ambiguous() || exit_res.filled_qty <= Decimal::ZERO
+            if let Some(rep) = self
+                .execute_locked_directional_exit(
+                    &pos,
+                    ref_px,
+                    reason_tag,
+                    true,
+                    chosen_accounts,
+                    store,
+                    &executor,
+                    vault,
+                    now_ms,
+                )
+                .await
             {
-                continue;
+                reports.push(rep);
             }
-            let filled = exit_res.filled_qty.min(pos.base_qty);
-            let remaining = (pos.base_qty - filled).max(Decimal::ZERO).normalize();
-            let closed_slice = self.apply_directional_exit_fill(&pos, filled, remaining);
-            reports.push(Self::build_directional_close_report(
-                &closed_slice,
-                exit_res,
-                store,
-                reason_tag,
-            ));
         }
 
         let remaining_count = self
@@ -1937,8 +2838,18 @@ impl PositionManager {
             self.directional_positions
                 .write()
                 .retain(|d| d.id != pos.id);
-            let _ = self.delete_directional_position(pos.id);
+            self.delete_directional_logged(pos.id, "apply_directional_exit_fill_complete");
+            self.clear_reduce_only_freeze_if_no_degraded(
+                &pos.scoped_accounts,
+                pos.exchange,
+                &pos.symbol,
+            );
         } else {
+            let restore_status = if pos.status == PositionStatus::Degraded {
+                PositionStatus::Degraded
+            } else {
+                PositionStatus::Open
+            };
             let mut updated_opt = None;
             {
                 let mut guard = self.directional_positions.write();
@@ -1946,14 +2857,14 @@ impl PositionManager {
                     let ratio = (remaining_qty / slot.base_qty).max(Decimal::ZERO);
                     slot.base_qty = remaining_qty;
                     slot.notional_usd = (slot.notional_usd * ratio).round_dp(2);
-                    slot.status = PositionStatus::Open;
+                    slot.status = restore_status;
                     slot.pending_exit_req = None;
                     slot.pending_exit_sent_at_ms = None;
                     updated_opt = Some(slot.clone());
                 }
             }
             if let Some(ref updated) = updated_opt {
-                let _ = self.persist_directional_position(updated);
+                self.persist_directional_logged(updated, "apply_directional_exit_fill_partial");
             }
         }
         closed_slice
@@ -1996,6 +2907,9 @@ impl PositionManager {
         } else {
             fut.await
         };
+        if res.client_order_id.is_empty() {
+            res.client_order_id = req_for_final.client_order_id.clone();
+        }
         if res.execution_microstructure.is_none() {
             res.execution_microstructure = store.and_then(|s| {
                 crate::coordinator::finalize_leg_microstructure_from_store(
@@ -2110,7 +3024,19 @@ impl PositionManager {
         let mut due = Vec::new();
         let mut visited_groups: Vec<Uuid> = Vec::new();
         for pos in positions {
-            if pos.status != PositionStatus::Open {
+            if !matches!(pos.status, PositionStatus::Open | PositionStatus::Degraded) {
+                continue;
+            }
+            if pos.status == PositionStatus::Degraded && pos.pair_group_id.is_none() {
+                let mark_px = store
+                    .get_book(pos.exchange, &pos.symbol, pos.instrument)
+                    .and_then(|b| match pos.side {
+                        Side::Buy => b.best_bid().map(|l| l.price),
+                        Side::Sell => b.best_ask().map(|l| l.price),
+                    })
+                    .filter(|p| *p > Decimal::ZERO)
+                    .unwrap_or(pos.entry_price);
+                due.push((pos.clone(), mark_px, "DEGRADED_ORPHAN_REDUCE_ONLY"));
                 continue;
             }
             let Some(gid) = pos.pair_group_id else {
@@ -2277,8 +3203,10 @@ impl PositionManager {
     ) -> ExecutionReport {
         let now_ms = Utc::now().timestamp_millis();
         let fx_to_usd = store
-            .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms)
-            .unwrap_or_else(|| store.venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, now_ms));
+            .try_venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, pos.instrument, now_ms)
+            .unwrap_or_else(|| {
+                store.venue_quote_to_usdt_rate_at(pos.exchange, &pos.symbol, pos.instrument, now_ms)
+            });
         let gross_pnl_usd = match pos.side {
             Side::Buy => (exit_res.avg_fill_price - pos.entry_price) * pos.base_qty * fx_to_usd,
             Side::Sell => (pos.entry_price - exit_res.avg_fill_price) * pos.base_qty * fx_to_usd,
@@ -2444,6 +3372,7 @@ mod tests {
             let ok = !(self.fail_spot_leg && req.instrument == InstrumentType::Spot);
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id.clone(),
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -2490,6 +3419,7 @@ mod tests {
             leg_results: vec![
                 LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-leg-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ETH/USDT".into(),
                     instrument: InstrumentType::Spot,
@@ -2512,6 +3442,7 @@ mod tests {
                 },
                 LegExecutionResult {
                     leg_index: 1,
+                    client_order_id: "cid-leg-1".into(),
                     exchange: ExchangeId::Okx,
                     symbol: "ETH/USDT".into(),
                     instrument: InstrumentType::Perp,
@@ -2705,6 +3636,7 @@ mod tests {
                 };
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -2784,6 +3716,7 @@ mod tests {
                 total_fees_usd: dec!(0.8),
                 leg_results: vec![LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-leg-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ETH/USDT".into(),
                     instrument: InstrumentType::Perp,
@@ -2906,6 +3839,7 @@ mod tests {
                 {
                     return LegExecutionResult {
                         leg_index,
+                        client_order_id: req.client_order_id.clone(),
                         exchange: req.exchange,
                         symbol: req.symbol,
                         instrument: req.instrument,
@@ -2936,6 +3870,7 @@ mod tests {
                 };
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -2970,6 +3905,8 @@ mod tests {
                     is_terminal: true,
                     reported_fee: None,
                     reported_fee_asset: None,
+                    trade_ids: Vec::new(),
+                    venue_updated_at_ms: None,
                 })
             }
         }
@@ -3105,6 +4042,7 @@ mod tests {
             total_latency_us: 15_000,
             leg_results: vec![LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-leg-0".into(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "AAVE/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -3172,6 +4110,7 @@ mod tests {
                 };
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -3276,6 +4215,7 @@ mod tests {
             leg_results: vec![
                 LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: "cid-leg-0".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "OP/USDT".to_string(),
                     instrument: InstrumentType::Perp,
@@ -3298,6 +4238,7 @@ mod tests {
                 },
                 LegExecutionResult {
                     leg_index: 1,
+                    client_order_id: "cid-leg-1".into(),
                     exchange: ExchangeId::Binance,
                     symbol: "ARB/USDT".to_string(),
                     instrument: InstrumentType::Perp,
@@ -3379,6 +4320,7 @@ mod tests {
             async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -3460,6 +4402,7 @@ mod tests {
             total_latency_us: 10_000,
             leg_results: vec![LegExecutionResult {
                 leg_index: 0,
+                client_order_id: "cid-leg-0".into(),
                 exchange: ExchangeId::Hyperliquid,
                 symbol: "SOL/USDT".to_string(),
                 instrument: InstrumentType::Perp,
@@ -3538,6 +4481,7 @@ mod tests {
             async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -3840,6 +4784,7 @@ mod tests {
                 *self.execute_calls.lock() += 1;
                 LegExecutionResult {
                     leg_index,
+                    client_order_id: req.client_order_id.clone(),
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -3876,6 +4821,8 @@ mod tests {
                         is_terminal: true,
                         reported_fee: None,
                         reported_fee_asset: None,
+                        trade_ids: Vec::new(),
+                        venue_updated_at_ms: None,
                     })
                 } else {
                     None
@@ -3961,5 +4908,707 @@ mod tests {
         assert_eq!(r3.len(), 1);
         assert_eq!(*exec.execute_calls.lock(), 1);
         assert!(mgr.all_directional_positions().is_empty());
+    }
+
+    /// 验证并发同时调用 `force_close_directional_positions_with_vault` 与后台三屏障到期平仓：
+    /// 同一仓位严格仅发出 1 次平仓单（零双倍平仓翻仓），且发单前必写入 `is_exit_intent = true` 的 Crash-WAL 并登记 `OrderFsm`！
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_force_close_and_background_barrier_exit_dispatches_strictly_once_with_wal_and_fsm() {
+        struct SlowExitVerifyExecutor {
+            wal: ExecutionCrashWal,
+            observed_inflight_exit_wal: parking_lot::Mutex<bool>,
+            dispatched: parking_lot::Mutex<Vec<OrderRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeExecutor for SlowExitVerifyExecutor {
+            async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+                self.dispatched.lock().push(req.clone());
+                let inflight = self.wal.list_inflight_intents();
+                if inflight
+                    .iter()
+                    .any(|r| r.is_exit_intent && r.legs.iter().any(|l| l.client_order_id == req.client_order_id))
+                {
+                    *self.observed_inflight_exit_wal.lock() = true;
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id.clone(),
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: req.quantity,
+                    avg_fill_price: dec!(105.0),
+                    fee_usd: dec!(0.05),
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: true,
+                    is_rollback: false,
+                    certainty: OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some("single-close-oid".into()),
+                    error: None,
+                    latency_us: 35_000,
+                    execution_microstructure: None,
+                }
+            }
+        }
+
+        let store = MarketStore::new();
+        let now_ms = Utc::now().timestamp_millis();
+        store.update_book(sample_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            dec!(105.0),
+            dec!(105.05),
+            now_ms,
+        ));
+        let wal = ExecutionCrashWal::new_in_memory();
+        let fsm = OrderFsmRegistry::new();
+        let mgr = PositionManager::new_in_memory();
+        mgr.attach_crash_wal(wal.clone());
+        mgr.attach_order_fsm(fsm.clone());
+
+        let pos_id = Uuid::new_v4();
+        mgr.directional_positions.write().push(DirectionalLivePosition {
+            id: pos_id,
+            pair_group_id: None,
+            opening_strategy_id: Some("inst-race-exit".into()),
+            scoped_accounts: BTreeMap::from([(ExchangeId::Binance, "bn-sub-race".into())]),
+            strategy: StrategyKind::Dislocation,
+            algorithm: AlgorithmId::QuantObiReversal,
+            exit_plan: ExitPlan::derive_for_opportunity(
+                AlgorithmId::QuantObiReversal,
+                dec!(10.0),
+                None,
+                dec!(8.0),
+            ),
+            route_key: "quant_obi:SOL/USDT:binance:long".into(),
+            exchange: ExchangeId::Binance,
+            symbol: "SOL/USDT".into(),
+            instrument: InstrumentType::Perp,
+            side: Side::Buy,
+            base_qty: dec!(2.0),
+            entry_price: dec!(100.0), // 105 vs 100 = +500 bps >= TP，因此后台屏障同时满足触发条件！
+            notional_usd: dec!(200.0),
+            take_profit_bps: dec!(10.0),
+            stop_loss_bps: dec!(-15.0),
+            max_hold_ms: 300_000,
+            trailing_activation_bps: None,
+            trailing_retrace_bps: None,
+            peak_favorable_bps: Decimal::ZERO,
+            opened_at_ms: now_ms - 5_000,
+            exchange_sighted: true,
+            status: PositionStatus::Open,
+            pending_exit_req: None,
+            pending_exit_sent_at_ms: None,
+        });
+
+        let exec_concrete = Arc::new(SlowExitVerifyExecutor {
+            wal: wal.clone(),
+            observed_inflight_exit_wal: parking_lot::Mutex::new(false),
+            dispatched: parking_lot::Mutex::new(Vec::new()),
+        });
+        let exec_dyn: Arc<dyn ExchangeExecutor> = exec_concrete.clone();
+        let empty_accounts = BTreeMap::new();
+
+        let ((force_reps_a, _), settle_reps, (force_reps_b, _)) = tokio::join!(
+            mgr.force_close_directional_positions_with_vault(
+                Some("inst-race-exit"),
+                None,
+                None,
+                (true, false),
+                &store,
+                Arc::clone(&exec_dyn),
+                None,
+                &empty_accounts,
+                "FORCE_A",
+            ),
+            mgr.settle_due_directional_positions_with_vault(&store, Arc::clone(&exec_dyn), None),
+            mgr.force_close_directional_positions_with_vault(
+                Some("inst-race-exit"),
+                None,
+                None,
+                (true, false),
+                &store,
+                Arc::clone(&exec_dyn),
+                None,
+                &empty_accounts,
+                "FORCE_B",
+            ),
+        );
+
+        let total_reports = force_reps_a.len() + settle_reps.len() + force_reps_b.len();
+        assert_eq!(total_reports, 1, "Strictly 1 close report must succeed across concurrent callers");
+        let sent = exec_concrete.dispatched.lock().clone();
+        assert_eq!(
+            sent.len(),
+            1,
+            "Concurrent force_close + background exit MUST emit strictly 1 exit order!"
+        );
+        assert!(
+            *exec_concrete.observed_inflight_exit_wal.lock(),
+            "Exit order MUST be persisted with is_exit_intent=true in ExecutionCrashWal before network dispatch"
+        );
+        assert!(wal.list_inflight_intents().is_empty());
+        assert!(mgr.all_directional_positions().is_empty());
+        let fsm_rec = fsm.get(&sent[0].client_order_id).expect("exit tracked in OrderFsm");
+        assert_eq!(fsm_rec.state, OrderLifecycleState::Filled);
+        assert_eq!(fsm_rec.account_id, "bn-sub-race");
+    }
+
+    /// 验证现货多头退场子账户精确余额（审计项 2.3.1）：
+    /// 子账户 `"bn-sub-alpha"` 扣费后实持 `0.999 ETH`，兄弟子账户 `"bn-sub-beta"` 持有 `50.0 ETH`（全所汇总 `50.999 ETH >= 1.0 ETH`）；
+    /// `resolve_long_unwind_qty` 必须严格按 `"bn-sub-alpha"` 子账户真实可用余额并向下对齐步长（`0.01 -> 0.99 ETH`）发单，彻底杜绝误读全所汇总触发 `-2010` 拒单！
+    #[tokio::test]
+    async fn spot_long_exit_uses_bound_subaccount_balance_ignoring_exchange_aggregate_and_floors_to_step() {
+        let pf = AccountPortfolio::new_live();
+        pf.replace_account_spot_balances(
+            "bn-sub-alpha",
+            ExchangeId::Binance,
+            HashMap::from([("ETH".to_string(), dec!(0.999))]),
+        );
+        pf.replace_account_spot_balances(
+            "bn-sub-beta",
+            ExchangeId::Binance,
+            HashMap::from([("ETH".to_string(), dec!(50.0))]),
+        );
+        // 全所汇总余额为 50.999 ETH，若误读全所汇总则会发 1.0 ETH 触发子账户 alpha -2010 余额不足！
+        assert_eq!(pf.spot_balance(ExchangeId::Binance, "ETH"), dec!(50.999));
+
+        let cat = crate::catalog::InstrumentCatalog::new();
+        cat.upsert_spec(crate::catalog::InstrumentSpec {
+            exchange: ExchangeId::Binance,
+            symbol: "ETH/USDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            instrument: InstrumentType::Spot,
+            price_tick: dec!(0.01),
+            qty_step: dec!(0.01),
+            min_qty: dec!(0.01),
+            min_notional_usd: dec!(5.0),
+            contract_multiplier: Decimal::ONE,
+            funding_interval_hours: 8,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+
+        let mgr = PositionManager::new_in_memory();
+        mgr.attach_portfolio(pf);
+        mgr.attach_catalog(cat);
+        mgr.record_funding_entry(&seed_spot_perp_funding_report(dec!(1.0)), dec!(20.0));
+        let pos_id = {
+            let mut guard = mgr.positions.write();
+            guard[0]
+                .scoped_accounts
+                .insert(ExchangeId::Binance, "bn-sub-alpha".to_string());
+            guard[0].id
+        };
+
+        let exec = Arc::new(UnwindTestExecutor {
+            mgr: mgr.clone(),
+            pos_id,
+            fail_spot_leg: false,
+            observed_closing_status: parking_lot::Mutex::new(false),
+            dispatched: parking_lot::Mutex::new(Vec::new()),
+        });
+        let (closed, _) = mgr
+            .close_position_with_report(pos_id, exec.clone(), None, "subaccount_spot_unwind")
+            .await
+            .expect("subaccount spot unwind must succeed");
+        assert_eq!(closed.status, PositionStatus::Closed);
+        let sent = exec.dispatched.lock().clone();
+        let spot_sell = sent
+            .iter()
+            .find(|r| r.instrument == InstrumentType::Spot)
+            .unwrap();
+        assert_eq!(
+            spot_sell.quantity,
+            dec!(0.99),
+            "Spot exit MUST clamp to bn-sub-alpha's 0.999 ETH and floor to 0.01 step = 0.99 ETH"
+        );
+    }
+
+    /// 验证 R2 对冲平仓单腿失败重对冲 Crash-WAL 闭环与单边残余腿逃生纳管：
+    /// 1) 现货腿平仓失败、永续腿平仓成交后，运行期重对冲发单前必先落盘 `rollback_legs`，且完成后清理 Exit WAL，重启绝不误卖现货；
+    /// 2) 模拟重对冲成交瞬间进程崩溃（尚未执行 `complete_exit_wal_clean_async`）：重启恢复扣减已成交 `rollback_legs`，安全回退 `Closing -> Open`，零发单绝不误卖现货留裸空头；
+    /// 3) 若薄盘口导致重对冲亦失败残留单边敞口，原 `HedgedPosition` 立即闭合归档并将残余单腿转为 `DirectionalLivePosition(Degraded)`，交由后台逃生通道平净后自动解除只减仓冻结！
+    #[tokio::test]
+    async fn r2_hedged_exit_single_leg_failure_runtime_rehedge_persists_wal_and_restart_never_resells_spot() {
+        struct RehedgeCrashWalVerifyExecutor {
+            wal: ExecutionCrashWal,
+            fail_spot_exit: bool,
+            fail_rehedge: bool,
+            observed_rollback_in_wal_before_dispatch: parking_lot::Mutex<bool>,
+            dispatched: parking_lot::Mutex<Vec<OrderRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeExecutor for RehedgeCrashWalVerifyExecutor {
+            async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+                self.dispatched.lock().push(req.clone());
+                if req.is_rollback {
+                    let has_rb_in_wal = self.wal.list_inflight_intents().into_iter().any(|rec| {
+                        rec.is_exit_intent
+                            && rec
+                                .rollback_legs
+                                .iter()
+                                .any(|rb| rb.client_order_id == req.client_order_id)
+                    });
+                    if has_rb_in_wal {
+                        *self.observed_rollback_in_wal_before_dispatch.lock() = true;
+                    }
+                    let ok = !self.fail_rehedge;
+                    return LegExecutionResult {
+                        leg_index,
+                        client_order_id: req.client_order_id,
+                        exchange: req.exchange,
+                        symbol: req.symbol,
+                        instrument: req.instrument,
+                        side: req.side,
+                        requested_qty: req.quantity,
+                        filled_qty: if ok { req.quantity } else { Decimal::ZERO },
+                        avg_fill_price: dec!(2001),
+                        fee_usd: if ok { dec!(0.3) } else { Decimal::ZERO },
+                        authoritative_fee_usd: None,
+                        fee_in_base_qty: Decimal::ZERO,
+                        account_id: None,
+                        quote_to_usd_fx: Some(Decimal::ONE),
+                        success: ok,
+                        is_rollback: true,
+                        certainty: if ok {
+                            OrderDeliveryCertainty::Confirmed
+                        } else {
+                            OrderDeliveryCertainty::RejectedZeroExposure
+                        },
+                        exchange_order_id: ok.then(|| "rehedge-oid-1".into()),
+                        error: (!ok).then(|| "thin book rehedge miss".into()),
+                        latency_us: 70,
+                        execution_microstructure: None,
+                    };
+                }
+                let ok = !(self.fail_spot_exit && req.instrument == InstrumentType::Spot);
+                LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: if ok { req.quantity } else { Decimal::ZERO },
+                    avg_fill_price: dec!(2002),
+                    fee_usd: if ok { dec!(0.4) } else { Decimal::ZERO },
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: ok,
+                    is_rollback: false,
+                    certainty: if ok {
+                        OrderDeliveryCertainty::Confirmed
+                    } else {
+                        OrderDeliveryCertainty::RejectedZeroExposure
+                    },
+                    exchange_order_id: ok.then(|| format!("exit-oid-{leg_index}")),
+                    error: (!ok).then(|| "spot temporary reject".into()),
+                    latency_us: 60,
+                    execution_microstructure: None,
+                }
+            }
+        }
+
+        struct MidRehedgeRebootExecutor {
+            fills_by_cid: HashMap<String, Decimal>,
+            recovery_orders: parking_lot::Mutex<Vec<OrderRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeExecutor for MidRehedgeRebootExecutor {
+            async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+                self.recovery_orders.lock().push(req.clone());
+                LegExecutionResult {
+                    leg_index,
+                    client_order_id: req.client_order_id,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: req.quantity,
+                    avg_fill_price: dec!(2000),
+                    fee_usd: dec!(0.2),
+                    authoritative_fee_usd: None,
+                    fee_in_base_qty: Decimal::ZERO,
+                    account_id: None,
+                    quote_to_usd_fx: Some(Decimal::ONE),
+                    success: true,
+                    is_rollback: req.is_rollback,
+                    certainty: OrderDeliveryCertainty::Confirmed,
+                    exchange_order_id: Some("unexpected".into()),
+                    error: None,
+                    latency_us: 50,
+                    execution_microstructure: None,
+                }
+            }
+
+            async fn reconcile_ambiguous_order(
+                &self,
+                req: &OrderRequest,
+                _sent_at_ms: i64,
+            ) -> Option<crate::types::MakerOrderProgress> {
+                let qty = self
+                    .fills_by_cid
+                    .get(&req.client_order_id)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                Some(crate::types::MakerOrderProgress {
+                    exchange_order_id: format!("rec-{}", req.client_order_id),
+                    filled_qty: qty,
+                    avg_fill_price: dec!(2000),
+                    is_terminal: true,
+                    reported_fee: None,
+                    reported_fee_asset: None,
+                    trade_ids: Vec::new(),
+                    venue_updated_at_ms: None,
+                })
+            }
+        }
+
+        // (A) 运行期单腿失败 + 重对冲成功：发包前 WAL 必含 rollback_legs，返回前清理 Exit WAL
+        let wal1 = ExecutionCrashWal::new_in_memory();
+        let mgr1 = PositionManager::new_in_memory();
+        mgr1.attach_crash_wal(wal1.clone());
+        mgr1.record_funding_entry(&seed_spot_perp_funding_report(dec!(1.0)), dec!(25.0));
+        let pos1_id = mgr1.all_positions()[0].id;
+        let exec1 = Arc::new(RehedgeCrashWalVerifyExecutor {
+            wal: wal1.clone(),
+            fail_spot_exit: true,
+            fail_rehedge: false,
+            observed_rollback_in_wal_before_dispatch: parking_lot::Mutex::new(false),
+            dispatched: parking_lot::Mutex::new(Vec::new()),
+        });
+        assert!(mgr1
+            .close_position_with_vault(pos1_id, exec1.clone(), None, None, None, "r2_rehedge_test")
+            .await
+            .is_err());
+        assert!(
+            *exec1.observed_rollback_in_wal_before_dispatch.lock(),
+            "Rehedge order MUST be persisted in Exit WAL rollback_legs BEFORE network dispatch!"
+        );
+        assert!(
+            wal1.list_inflight_intents().is_empty(),
+            "Completed runtime rehedge MUST clean up Exit WAL so restart never replays stale exit!"
+        );
+
+        // (B) 模拟重对冲刚在交易所成交、进程瞬间断电崩溃（Exit WAL 仍处于 DispatchedInFlight 且含 rollback_legs）：
+        // 重启恢复绝不允许误卖现货留下裸空头！
+        let wal2 = ExecutionCrashWal::new_in_memory();
+        let mgr2 = PositionManager::new_in_memory();
+        mgr2.attach_crash_wal(wal2.clone());
+        mgr2.record_funding_entry(&seed_spot_perp_funding_report(dec!(1.0)), dec!(25.0));
+        let pos2_id = {
+            let mut g = mgr2.positions.write();
+            g[0].status = PositionStatus::Closing;
+            g[0].id
+        };
+        let sent_reqs = exec1.dispatched.lock().clone();
+        assert_eq!(sent_reqs.len(), 3);
+        let spot_sell_cid = sent_reqs[0].client_order_id.clone();
+        let perp_buy_cid = sent_reqs[1].client_order_id.clone();
+        let perp_rehedge_sell_req = sent_reqs[2].clone();
+        wal2.record_intent_before_dispatch_async(&InFlightDualLegWalRecord {
+            intent_id: pos2_id,
+            instance_id: Some("inst-fund-eth".into()),
+            strategy: StrategyKind::FundingRate,
+            algorithm: AlgorithmId::DerivativesFundingLifecycle,
+            exit_plan: None,
+            is_exit_intent: true,
+            target_position_id: Some(pos2_id),
+            route_key: "exit:spot_perp_funding".into(),
+            expected_legs_count: 2,
+            scoped_accounts: BTreeMap::new(),
+            legs: vec![sent_reqs[0].clone(), sent_reqs[1].clone()],
+            rollback_legs: vec![perp_rehedge_sell_req.clone()],
+            dispatched_at_ms: Utc::now().timestamp_millis(),
+            updated_at_ms: Utc::now().timestamp_millis(),
+            phase: WalIntentPhase::DispatchedInFlight,
+            recovery_note: None,
+        })
+        .await
+        .unwrap();
+
+        let reboot_exec = MidRehedgeRebootExecutor {
+            fills_by_cid: HashMap::from([
+                (spot_sell_cid, Decimal::ZERO),
+                (perp_buy_cid, dec!(1.0)),
+                (perp_rehedge_sell_req.client_order_id.clone(), dec!(1.0)),
+            ]),
+            recovery_orders: parking_lot::Mutex::new(Vec::new()),
+        };
+        let reps = wal2.recover_orphaned_intents_on_boot(&reboot_exec).await;
+        assert_eq!(reps.len(), 1);
+        assert!(
+            reboot_exec.recovery_orders.lock().is_empty(),
+            "Restart after completed runtime rehedge MUST NEVER sell spot leaving a naked short!"
+        );
+        assert_eq!(
+            mgr2.all_positions()[0].status,
+            PositionStatus::Open,
+            "Rehedged symmetric position must safely revert Closing -> Open on boot"
+        );
+
+        // (C) 若重对冲亦在薄盘口失败（残留单边现货多头 1.0 ETH）：原 HedgedPosition 闭合归档，残腿转为 DirectionalLivePosition(Degraded) 并经逃生通道平净解锁
+        let store = MarketStore::new();
+        let now_ms = Utc::now().timestamp_millis();
+        store.update_book(OrderBookSnapshot {
+            exchange: ExchangeId::Binance,
+            symbol: "ETH/USDT".into(),
+            instrument: InstrumentType::Spot,
+            bids: vec![PriceLevel::new(dec!(2000), dec!(50))],
+            asks: vec![PriceLevel::new(dec!(2001), dec!(50))],
+            sequence: 1,
+            timestamp_ms: now_ms,
+            source: FeedSource::LiveWs,
+        });
+        let risk = RiskEngine::new(
+            crate::config::SystemConfig::default().risk,
+            crate::config::ExecutionMode::Paper,
+        );
+        let wal3 = ExecutionCrashWal::new_in_memory();
+        let mgr3 = PositionManager::new_in_memory();
+        mgr3.attach_risk_engine(risk.clone());
+        mgr3.attach_crash_wal(wal3.clone());
+        mgr3.record_funding_entry(&seed_spot_perp_funding_report(dec!(1.0)), dec!(25.0));
+        let pos3_id = mgr3.all_positions()[0].id;
+        let exec_rehedge_fail = Arc::new(RehedgeCrashWalVerifyExecutor {
+            wal: wal3.clone(),
+            fail_spot_exit: true,
+            fail_rehedge: true,
+            observed_rollback_in_wal_before_dispatch: parking_lot::Mutex::new(false),
+            dispatched: parking_lot::Mutex::new(Vec::new()),
+        });
+        assert!(mgr3
+            .close_position_with_vault(
+                pos3_id,
+                exec_rehedge_fail,
+                Some(&store),
+                None,
+                None,
+                "r2_degrade_to_escape"
+            )
+            .await
+            .is_err());
+        assert_eq!(mgr3.all_positions()[0].status, PositionStatus::Closed);
+        assert_eq!(mgr3.all_directional_positions().len(), 1);
+        assert_eq!(
+            mgr3.all_directional_positions()[0].status,
+            PositionStatus::Degraded
+        );
+        assert_eq!(mgr3.all_directional_positions()[0].exchange, ExchangeId::Binance);
+        assert_eq!(mgr3.all_directional_positions()[0].instrument, InstrumentType::Spot);
+        assert!(risk.is_scope_frozen_reduce_only(None, ExchangeId::Binance, "ETH/USDT"));
+
+        // 后台逃生通道随后在流动性恢复后自动平掉该 Degraded 单腿并解除只减仓冻结！
+        let exec_escape_ok = Arc::new(RehedgeCrashWalVerifyExecutor {
+            wal: wal3,
+            fail_spot_exit: false,
+            fail_rehedge: false,
+            observed_rollback_in_wal_before_dispatch: parking_lot::Mutex::new(false),
+            dispatched: parking_lot::Mutex::new(Vec::new()),
+        });
+        let escape_reps = mgr3
+            .settle_due_directional_positions_with_vault(&store, exec_escape_ok, None)
+            .await;
+        assert_eq!(escape_reps.len(), 1);
+        assert!(mgr3.all_directional_positions().is_empty());
+        assert!(
+            !risk.is_scope_frozen_reduce_only(None, ExchangeId::Binance, "ETH/USDT"),
+            "Closing Degraded escape leg MUST automatically clear reduce-only freeze!"
+        );
+    }
+
+    #[test]
+    fn r2_closed_hedged_positions_pruned_at_4096_cap_and_spot_buy_bnb_fee_zero_base_deduction() {
+        let mgr = PositionManager::new_in_memory();
+        {
+            let mut guard = mgr.positions.write();
+            for i in 0..4_150u32 {
+                let mut rep = seed_spot_perp_funding_report(dec!(0.1));
+                rep.timestamp_ms = 1_780_000_000_000 + i as i64;
+                let mut pos = PositionManager::build_entry(HedgedEntryParams {
+                    report: &rep,
+                    long_leg: &rep.leg_results[0],
+                    short_leg: &rep.leg_results[1],
+                    store: None,
+                    apr_pct: dec!(20),
+                    funding_interval_hours: 8,
+                    position_archetype: "spot_perp_funding".into(),
+                    algorithm: AlgorithmId::DerivativesFundingLifecycle,
+                    exit_plan: None,
+                    target_exit_basis_bps: None,
+                    target_leverage: Decimal::ONE,
+                    scoped_accounts: BTreeMap::new(),
+                })
+                .unwrap();
+                pos.id = Uuid::new_v4();
+                pos.status = PositionStatus::Closed;
+                pos.closed_at_ms = Some(1_780_000_100_000 + i as i64);
+                guard.push(pos);
+            }
+            for k in 0..3u32 {
+                let mut rep = seed_spot_perp_funding_report(dec!(0.5));
+                rep.timestamp_ms = 1_780_000_500_000 + k as i64;
+                let mut pos = PositionManager::build_entry(HedgedEntryParams {
+                    report: &rep,
+                    long_leg: &rep.leg_results[0],
+                    short_leg: &rep.leg_results[1],
+                    store: None,
+                    apr_pct: dec!(25),
+                    funding_interval_hours: 8,
+                    position_archetype: "spot_perp_funding".into(),
+                    algorithm: AlgorithmId::DerivativesFundingLifecycle,
+                    exit_plan: None,
+                    target_exit_basis_bps: None,
+                    target_leverage: Decimal::ONE,
+                    scoped_accounts: BTreeMap::new(),
+                })
+                .unwrap();
+                pos.id = Uuid::new_v4();
+                pos.symbol = format!("OPEN{k}/USDT");
+                guard.push(pos);
+            }
+            PositionManager::prune_closed_hedged_positions_locked(&mut guard);
+        }
+        let all = mgr.all_positions();
+        let closed_cnt = all
+            .iter()
+            .filter(|p| p.status == PositionStatus::Closed)
+            .count();
+        let open_cnt = all
+            .iter()
+            .filter(|p| p.status == PositionStatus::Open)
+            .count();
+        assert_eq!(closed_cnt, MAX_RESIDENT_CLOSED_HEDGED_POSITIONS);
+        assert_eq!(open_cnt, 3);
+
+        // 验证 Maker / Ambiguous 现货买单手续费币种为 BNB / USDT 时 fee_in_base_qty 严格为 0
+        let spot_buy_req = OrderRequest {
+            client_order_id: "cid-bnb-maker".into(),
+            exchange: ExchangeId::Binance,
+            symbol: "ETH/USDT".into(),
+            instrument: InstrumentType::Spot,
+            side: Side::Buy,
+            order_type: OrderType::PostOnly,
+            quantity: dec!(2.0),
+            limit_price: Some(dec!(2000)),
+            decision_expected_price: None,
+            is_rollback: false,
+            reduce_only: false,
+            effective_leverage: Decimal::ONE,
+        };
+        let bnb_prog = crate::types::MakerOrderProgress {
+            exchange_order_id: "9001".into(),
+            filled_qty: dec!(2.0),
+            avg_fill_price: dec!(2000),
+            is_terminal: true,
+            reported_fee: Some(dec!(0.005)),
+            reported_fee_asset: Some("BNB".into()),
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
+        };
+        assert_eq!(
+            crate::coordinator::ExecutionCoordinator::compute_reconciled_spot_buy_fee_in_base(
+                &spot_buy_req,
+                dec!(2.0),
+                dec!(0.001),
+                &bnb_prog,
+            ),
+            Decimal::ZERO
+        );
+        let eth_prog = crate::types::MakerOrderProgress {
+            exchange_order_id: "9002".into(),
+            filled_qty: dec!(2.0),
+            avg_fill_price: dec!(2000),
+            is_terminal: true,
+            reported_fee: Some(dec!(0.0016)),
+            reported_fee_asset: Some("ETH".into()),
+            trade_ids: Vec::new(),
+            venue_updated_at_ms: None,
+        };
+        assert_eq!(
+            crate::coordinator::ExecutionCoordinator::compute_reconciled_spot_buy_fee_in_base(
+                &spot_buy_req,
+                dec!(2.0),
+                dec!(0.001),
+                &eth_prog,
+            ),
+            dec!(0.0016)
+        );
+    }
+
+    #[test]
+    fn r3_restart_rehydrates_degraded_scope_reduce_only_freezes_from_redb_persist_hook() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("arb_r3_degraded_freeze_{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let wal_path = tmp_dir.join("worker_degraded.redb");
+
+        {
+            let wal1 = ExecutionCrashWal::open(Some(&wal_path)).unwrap();
+            let mgr1 = PositionManager::new_in_memory();
+            mgr1.attach_persist_hook(wal1.position_persist_hook().unwrap());
+            mgr1.register_degraded_orphan_leg(DegradedOrphanLegRegistration {
+                position_id: Uuid::new_v4(),
+                opening_strategy_id: Some("inst-deg-1".into()),
+                scoped_accounts: BTreeMap::from([(ExchangeId::Bybit, "bb-sub-alpha".into())]),
+                strategy: StrategyKind::Spatial,
+                algorithm: AlgorithmId::SpatialTakerTaker,
+                route_key: "degraded_orphan:spatial:SOL/USDT".into(),
+                exchange: ExchangeId::Bybit,
+                symbol: "SOL/USDT".into(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                remaining_base_qty: dec!(12.5),
+                entry_price: dec!(180),
+                notional_usd: dec!(2250),
+                opened_at_ms: 1_765_000_000_000,
+            });
+        }
+
+        // 模拟 Worker 进程冷重启：无论先 attach_risk_engine 后 attach_persist_hook，还是 reload_from_db，
+        // 必须自动重放局部 `freeze_scope_reduce_only(Some("bb-sub-alpha"), Bybit, "SOL/USDT")`！
+        let wal2 = ExecutionCrashWal::open(Some(&wal_path)).unwrap();
+        let risk2 = RiskEngine::new(
+            crate::config::SystemConfig::default().risk,
+            crate::config::ExecutionMode::Live,
+        );
+        let mgr2 = PositionManager::new_in_memory();
+        mgr2.attach_risk_engine(risk2.clone());
+        assert!(
+            !risk2.is_scope_frozen_reduce_only(
+                Some("bb-sub-alpha"),
+                ExchangeId::Bybit,
+                "SOL/USDT"
+            )
+        );
+        mgr2.attach_persist_hook(wal2.position_persist_hook().unwrap());
+        assert_eq!(mgr2.degraded_positions_count(), 1);
+        assert!(
+            risk2.is_scope_frozen_reduce_only(
+                Some("bb-sub-alpha"),
+                ExchangeId::Bybit,
+                "SOL/USDT"
+            ),
+            "Restarting Worker MUST replay Reduce-Only scope freeze for persisted Degraded orphan leg"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -110,6 +110,7 @@ impl PublicHistoryHarvester {
     /// 构造公开历史行情拉取器（配置 25s 超时与 polite User-Agent）。
     pub fn new(oss: OssClient, cfg: HistoryHarvestConfig) -> Result<Self> {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(25))
             .user_agent("ArbitrageOS-DataLake-Harvester/1.0")
             .build()?;

@@ -918,6 +918,9 @@ pub struct TrialVirtualPosition {
     /// 待成交的阶梯补仓挂单队列 `(trigger_price, quantity)`，与回测 `SimBook` 同源。
     #[serde(default)]
     pub ladder_pending: Vec<(Decimal, Decimal)>,
+    /// 该笔持仓在开仓及阶梯补仓阶段累计已支付的开仓手续费（USD），平仓结转 `TrialTradeRecord` 时与平仓手续费合并计入单笔完整 `fee_usd` 与 `net_pnl_usd`。
+    #[serde(default)]
+    pub entry_fee_usd: Decimal,
     pub unrealized_pnl_usd: Decimal,
 }
 

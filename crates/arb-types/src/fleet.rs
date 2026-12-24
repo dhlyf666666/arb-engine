@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 
+use hmac::{Hmac, Mac};
+use k256::ecdsa::SigningKey;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest as Sha2Digest, Sha256};
+use sha3::Keccak256;
 use uuid::Uuid;
 
 use crate::cluster::ClusterRuntimeSnapshot;
@@ -198,6 +202,9 @@ pub struct AccountFeeOverride {
     pub perp_maker_bps: Option<Decimal>,
     #[serde(default)]
     pub perp_taker_bps: Option<Decimal>,
+    /// 该子账户是否开启平台币（如 BNB）手续费抵扣。
+    #[serde(default)]
+    pub platform_token_fee_discount: bool,
     /// 该子账户专属的币对级精准或成交校准费率覆盖项。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_overrides: Vec<SymbolFeeOverride>,
@@ -212,8 +219,23 @@ pub struct HydratedAccountBalance {
     pub spot_balances: BTreeMap<String, Decimal>,
     #[serde(default)]
     pub perp_collateral_usd: Decimal,
+    /// 不含未实现浮盈亏（`uPnL`）的合约已实现钱包纯现金余额（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_wallet_balance_usd: Option<Decimal>,
+    /// 含未实现浮盈亏（`uPnL`）的合约账户总权益（USD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_equity_usd: Option<Decimal>,
     #[serde(default)]
     pub perp_positions: BTreeMap<String, Decimal>,
+    /// 各在途永续合约币对的交易所权威开仓均价映射（`symbol -> entry_price`，供水合保留均价与保证金）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub perp_entry_prices: BTreeMap<String, Decimal>,
+    /// 各在途永续合约币对的交易所权威已占用初始保证金映射（`symbol -> margin_used_usd`，确保重启平仓/补平 1:1 释放真实占用保证金）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub perp_used_margins_usd: BTreeMap<String, Decimal>,
+    /// 当前对账快照同拍已观测到的订单级累计成交量索引（`cid:<client_order_id>` 与 `oid:<exchange_order_id>` -> `filled_qty`，供启动期 Crash-WAL 执行订单级幂等差额补记）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synced_order_filled_qty: BTreeMap<String, Decimal>,
     #[serde(default)]
     pub synced_at_ms: i64,
 }
@@ -247,6 +269,12 @@ pub enum WorkerControlCommand {
         close_perp: bool,
         liquidate_spot: bool,
         max_slippage_bps: Decimal,
+        reason: String,
+    },
+    /// 远程解封工作节点上因尾延迟异常隔离的 P99 策略/分片沙箱。
+    ResetP99Sandbox {
+        command_id: Uuid,
+        sandbox_id: String,
         reason: String,
     },
 }
@@ -301,26 +329,138 @@ pub struct KlineLiveAdmissionSeal {
 }
 
 impl KlineLiveAdmissionSeal {
-    /// 生成供服务端 HMAC-SHA256 签章与验签的规范化载荷（全部 `Decimal` 归一化）。
+    /// 从集群共享主密钥派生域隔离的 256 位 K 线实盘封条签章子密钥（空密钥返回 `None` 触发 Fail-Closed）。
+    fn derive_seal_hmac_subkey(cluster_secret: &str) -> Option<[u8; 32]> {
+        type HmacSha256 = Hmac<Sha256>;
+        let trimmed = cluster_secret.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(b"arb_kline_live_seal_kdf_v2")
+            .expect("valid HMAC domain salt");
+        mac.update(trimmed.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Some(out)
+    }
+
+    /// 生成供服务端与工作节点统一 HMAC-SHA256 签章与验签的规范化全字段载荷（单一纯净版本 `arb_kline_live_seal_v2`，覆盖 `sealed_at_ms`、`valid_until_ms`、`candidate_json` 摘要等全部安全绑定字段）。
     pub fn seal_signing_payload(&self, instance_id: &str) -> String {
+        let mut cand_hasher = Sha256::new();
+        Sha2Digest::update(&mut cand_hasher, self.candidate_json.as_bytes());
+        let cand_sha256 = hex::encode(Sha2Digest::finalize(cand_hasher));
         format!(
-            "arb_kline_live_seal_v1:{instance_id}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-            self.source_strategy_id,
-            self.family_key,
-            self.timeframe,
+            "arb_kline_live_seal_v2:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            instance_id.trim(),
+            self.source_strategy_id.trim(),
+            self.family_key.trim(),
+            self.timeframe.trim(),
             self.venue.as_str(),
             self.symbol.trim().to_ascii_uppercase(),
-            self.kline_code_sha256,
-            self.kline_params_sha256,
-            self.screening_run_id,
+            cand_sha256,
+            self.kline_code_sha256.trim(),
+            self.kline_params_sha256.trim(),
+            self.screening_run_id.trim(),
             self.gates_passed,
             self.passed_all_six,
             self.oos_net_return_pct.normalize(),
             self.oos_max_drawdown_pct.normalize(),
             self.oos_sharpe.normalize(),
+            self.oos_trades,
             self.max_notional_usd.normalize(),
             self.anchor_bar_close_ms,
+            self.sealed_at_ms,
+            self.valid_until_ms,
         )
+    }
+
+    /// 使用集群密钥派生的域隔离子密钥对全字段载荷执行权威 HMAC-SHA256 签章（`hmac-sha256:<hex>`）；输入缺失时清空签名触发下游 Fail-Closed。
+    pub fn sign_hmac_sha256(&mut self, instance_id: &str, cluster_secret: &str) {
+        type HmacSha256 = Hmac<Sha256>;
+        if instance_id.trim().is_empty() {
+            self.server_seal_hmac.clear();
+            return;
+        }
+        let Some(subkey) = Self::derive_seal_hmac_subkey(cluster_secret) else {
+            self.server_seal_hmac.clear();
+            return;
+        };
+        let payload = self.seal_signing_payload(instance_id);
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&subkey).expect("32-byte HMAC key");
+        mac.update(payload.as_bytes());
+        self.server_seal_hmac = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
+    }
+
+    /// 唯一权威 K 线实盘封条验签门禁：常量时间校验 `server_seal_hmac`、有效期、全 6 关准入、目标交易所/币对归一化及单笔名义金额上限。
+    pub fn verify_hmac_sha256(
+        &self,
+        instance_id: &str,
+        cluster_secret: &str,
+        expected_venue: ExchangeId,
+        expected_symbol: &str,
+        order_notional_usd: Decimal,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        type HmacSha256 = Hmac<Sha256>;
+        if instance_id.trim().is_empty() {
+            return Err("KlineLiveAdmissionSeal instance_id is empty".to_string());
+        }
+        let subkey = Self::derive_seal_hmac_subkey(cluster_secret).ok_or_else(|| {
+            "KlineLiveAdmissionSeal cluster_secret is empty (fail-closed)".to_string()
+        })?;
+        let hex_sig = self
+            .server_seal_hmac
+            .strip_prefix("hmac-sha256:")
+            .ok_or_else(|| "KlineLiveAdmissionSeal missing hmac-sha256: prefix".to_string())?;
+        let sig_bytes = hex::decode(hex_sig)
+            .map_err(|_| "KlineLiveAdmissionSeal contains malformed hex signature".to_string())?;
+        let payload = self.seal_signing_payload(instance_id);
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&subkey).expect("32-byte HMAC key");
+        mac.update(payload.as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            "KlineLiveAdmissionSeal HMAC-SHA256 constant-time verification failed".to_string()
+        })?;
+
+        if self.sealed_at_ms <= 0 || self.valid_until_ms <= self.sealed_at_ms {
+            return Err("KlineLiveAdmissionSeal has invalid seal time window".to_string());
+        }
+        if self.valid_until_ms <= now_ms {
+            return Err(format!(
+                "KlineLiveAdmissionSeal expired (valid_until_ms={} <= now_ms={})",
+                self.valid_until_ms, now_ms
+            ));
+        }
+        if !self.passed_all_six || self.gates_passed < 6 {
+            return Err(format!(
+                "KlineLiveAdmissionSeal requires passed_all_six (gates_passed={})",
+                self.gates_passed
+            ));
+        }
+        if self.venue != expected_venue {
+            return Err(format!(
+                "KlineLiveAdmissionSeal venue mismatch: seal={} vs expected={}",
+                self.venue, expected_venue
+            ));
+        }
+        let norm_seal_sym = self.symbol.trim().to_ascii_uppercase();
+        let norm_exp_sym = expected_symbol.trim().to_ascii_uppercase();
+        if norm_seal_sym.is_empty() || norm_seal_sym != norm_exp_sym {
+            return Err(format!(
+                "KlineLiveAdmissionSeal symbol mismatch: seal='{}' vs expected='{}'",
+                self.symbol, expected_symbol
+            ));
+        }
+        if self.max_notional_usd <= Decimal::ZERO {
+            return Err("KlineLiveAdmissionSeal max_notional_usd must be > 0".to_string());
+        }
+        if order_notional_usd <= Decimal::ZERO || order_notional_usd > self.max_notional_usd {
+            return Err(format!(
+                "KlineLiveAdmissionSeal order_notional_usd ({}) out of seal bound (0, {}]",
+                order_notional_usd, self.max_notional_usd
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -382,19 +522,204 @@ pub struct StrategyAssignmentLease {
     pub kline_live_seal: Option<KlineLiveAdmissionSeal>,
 }
 
-/// 控制面向执行节点下发的单个实盘子账户执行凭据包（按 `account_id` 独立路由签名）。
+/// 交易所密钥权限域编译期分级：
+/// - `TradingOnlyAgent`：零提币权限的纯交易子密钥 / Hyperliquid API Wallet Agent 子密钥（唯一允许同步下发至 `arb-worker` 的权限域）；
+/// - `ReadOnlyObserver`：纯只读对账密钥（禁止下发执行节点签名交易）；
+/// - `TreasuryVaultMaster`：具备提币或链上金库申赎权限的主钥（如 Hyperliquid L1 主钱包私钥，仅允许驻留控制面 HLP 专用独立结构，物理禁止进入 Worker 凭据同步契约）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPrivilegeScope {
+    #[default]
+    TradingOnlyAgent,
+    ReadOnlyObserver,
+    TreasuryVaultMaster,
+}
+
+/// 规范化 20 字节以太坊地址为小写 `0x` + 40 位十六进制字符串。
+pub fn normalize_evm_address_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex_body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_body.len() != 40 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("0x{}", hex_body.to_ascii_lowercase()))
+}
+
+/// 从 32 字节 secp256k1 私钥十六进制串派生小写 `0x` 以太坊地址（用于编译期与传输边界拦截 Hyperliquid L1 主钱包私钥）。
+pub fn derive_evm_address_from_private_key_hex(raw_secret_hex: &str) -> Option<String> {
+    let trimmed = raw_secret_hex.trim();
+    if trimmed.is_empty() || trimmed.starts_with("cseal:v2:") {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let key_bytes = hex::decode(clean).ok()?;
+    if key_bytes.len() != 32 {
+        return None;
+    }
+    let signing_key = SigningKey::from_slice(&key_bytes).ok()?;
+    let uncompressed = signing_key.verifying_key().to_encoded_point(false);
+    let pub_bytes = &uncompressed.as_bytes()[1..];
+    let mut hasher = Keccak256::new();
+    Sha2Digest::update(&mut hasher, pub_bytes);
+    let hash = Sha2Digest::finalize(hasher);
+    Some(format!("0x{}", hex::encode(&hash[12..32])))
+}
+
+/// 检测 Hyperliquid 凭据对中的私钥是否为拥有完整链上提币与金库划转权限的 L1 主钱包私钥（或 `api_key` 缺失合法 40 位 EVM 主钱包地址，严格 Fail-Closed）。
+pub fn is_hyperliquid_l1_master_private_key(api_key: &str, api_secret: &str) -> bool {
+    let Some(derived_addr) = derive_evm_address_from_private_key_hex(api_secret) else {
+        return false;
+    };
+    let Some(master_addr) = normalize_evm_address_hex(api_key) else {
+        // api_key 非合法 40 位十六进制主钱包地址（如空串、"hl-vault" 或错填格式）时一律按违规主钥风险 Fail-Closed 阻断！
+        return true;
+    };
+    derived_addr.eq_ignore_ascii_case(&master_addr)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawLeasedAccountCredentials {
+    account_id: String,
+    exchange: ExchangeId,
+    #[serde(default)]
+    is_testnet: bool,
+    api_key: String,
+    api_secret: String,
+    #[serde(default)]
+    passphrase: String,
+    #[serde(default)]
+    clock_offset_ms: i64,
+    #[serde(default)]
+    privilege_scope: KeyPrivilegeScope,
+}
+
+/// 控制面向执行节点下发的单个实盘子账户纯交易执行凭据包（按 `account_id` 独立路由签名，强制限定 `TradingOnlyAgent` 权限域，序列化/反序列化双向拒绝任何 `TreasuryVaultMaster` 或 Hyperliquid L1 主钱包私钥）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeasedAccountCredentials {
     pub account_id: String,
     pub exchange: ExchangeId,
-    #[serde(default)]
     pub is_testnet: bool,
     pub api_key: String,
     pub api_secret: String,
-    #[serde(default)]
     pub passphrase: String,
-    #[serde(default)]
     pub clock_offset_ms: i64,
+    pub privilege_scope: KeyPrivilegeScope,
+}
+
+/// 集群向工作节点同步的账户交易凭据契约别名。
+pub type FleetAccountCredentialsSync = LeasedAccountCredentials;
+
+impl LeasedAccountCredentials {
+    /// 构造经权限域校验的纯交易子账户凭据包；若为 `TreasuryVaultMaster` / `ReadOnlyObserver` 或 Hyperliquid L1 主钱包私钥则直接报错拒绝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_trading_only(
+        account_id: String,
+        exchange: ExchangeId,
+        is_testnet: bool,
+        api_key: String,
+        api_secret: String,
+        passphrase: String,
+        clock_offset_ms: i64,
+    ) -> Result<Self, String> {
+        let candidate = Self {
+            account_id,
+            exchange,
+            is_testnet,
+            api_key,
+            api_secret,
+            passphrase,
+            clock_offset_ms,
+            privilege_scope: KeyPrivilegeScope::TradingOnlyAgent,
+        };
+        candidate.validate_worker_trading_scope()?;
+        Ok(candidate)
+    }
+
+    /// 强制校验该凭据包严守 `TradingOnlyAgent` 最小权限边界，绝不夹带提币主钥、非法主钱包地址或 Hyperliquid L1 主钱包私钥（Fail-Closed）。
+    pub fn validate_worker_trading_scope(&self) -> Result<(), String> {
+        if self.privilege_scope != KeyPrivilegeScope::TradingOnlyAgent {
+            return Err(format!(
+                "Security Gate: LeasedAccountCredentials for '{}' rejected non-trading privilege scope {:?}",
+                self.account_id, self.privilege_scope
+            ));
+        }
+        if self.exchange == ExchangeId::Hyperliquid {
+            let Some(master_addr) = normalize_evm_address_hex(&self.api_key) else {
+                return Err(format!(
+                    "Security Gate: Hyperliquid account '{}' requires a valid 40-hex master wallet address in api_key (fail-closed)",
+                    self.account_id
+                ));
+            };
+            let trimmed_secret = self.api_secret.trim();
+            if trimmed_secret.is_empty() {
+                return Err(format!(
+                    "Security Gate: Hyperliquid account '{}' has empty api_secret in Worker credential sync (fail-closed)",
+                    self.account_id
+                ));
+            }
+            if !trimmed_secret.starts_with("cseal:v2:") {
+                let Some(agent_addr) = derive_evm_address_from_private_key_hex(trimmed_secret)
+                else {
+                    return Err(format!(
+                        "Security Gate: Hyperliquid account '{}' api_secret is not a valid 32-byte secp256k1 agent private key (fail-closed)",
+                        self.account_id
+                    ));
+                };
+                if agent_addr.eq_ignore_ascii_case(&master_addr)
+                    || is_hyperliquid_l1_master_private_key(&self.api_key, trimmed_secret)
+                {
+                    return Err(format!(
+                        "Security Gate: Hyperliquid L1 master wallet private key on account '{}' is strictly forbidden in Worker credential sync (TreasuryVaultMaster domain violation)",
+                        self.account_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for LeasedAccountCredentials {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_worker_trading_scope()
+            .map_err(serde::ser::Error::custom)?;
+        let raw = RawLeasedAccountCredentials {
+            account_id: self.account_id.clone(),
+            exchange: self.exchange,
+            is_testnet: self.is_testnet,
+            api_key: self.api_key.clone(),
+            api_secret: self.api_secret.clone(),
+            passphrase: self.passphrase.clone(),
+            clock_offset_ms: self.clock_offset_ms,
+            privilege_scope: self.privilege_scope,
+        };
+        raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LeasedAccountCredentials {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawLeasedAccountCredentials::deserialize(deserializer)?;
+        let cred = Self {
+            account_id: raw.account_id,
+            exchange: raw.exchange,
+            is_testnet: raw.is_testnet,
+            api_key: raw.api_key,
+            api_secret: raw.api_secret,
+            passphrase: raw.passphrase,
+            clock_offset_ms: raw.clock_offset_ms,
+            privilege_scope: raw.privilege_scope,
+        };
+        cred.validate_worker_trading_scope()
+            .map_err(serde::de::Error::custom)?;
+        Ok(cred)
+    }
 }
 
 /// 校验跨所策略的双腿执行路径是否严格符合「主交易所（基准/对冲） + 套利交易所（目标从盘）」角色分工。
@@ -495,10 +820,11 @@ fn leg_violates_blocked_direction(rule: &SymbolRoutingRuleSync, leg: &PlannedLeg
 
 impl StrategyAssignmentLease {
     /// 基于强类型 `AlgorithmId` 执行六维租约匹配校验（启停门禁 × 子算法 × 全腿交易对范围 × 单币对路由与方向封禁 × 主从交易所角色 × 最低净利门槛）。
+    /// 当 `opp.is_reduce_only_exit()` 为 `true` 时，即使 `enabled == false` 或 `pause_new_orders == true` 也允许匹配该租约以安全平掉存量敞口。
     pub fn matches_opportunity(&self, opp: &ArbitrageOpportunity) -> bool {
         use crate::strategy::{AlgorithmId, StrategyKind};
 
-        if !self.enabled || (self.pause_new_orders && !opp.is_reduce_only_exit()) {
+        if !opp.is_reduce_only_exit() && (!self.enabled || self.pause_new_orders) {
             return false;
         }
         // K 线闭环实盘机会与常规微观量化机会物理正交隔离，严禁跨类型误配。
@@ -569,7 +895,7 @@ impl StrategyAssignmentLease {
                     .iter()
                     .find(|r| r.symbol.eq_ignore_ascii_case(&leg.symbol))
                 {
-                    if !rule.enabled {
+                    if !opp.is_reduce_only_exit() && !rule.enabled {
                         return false;
                     }
                     if !rule.allowed_exchanges.is_empty()
@@ -583,7 +909,7 @@ impl StrategyAssignmentLease {
                     if leg.instrument == InstrumentType::Perp && !rule.allow_perp {
                         return false;
                     }
-                    if leg_violates_blocked_direction(rule, leg) {
+                    if !opp.is_reduce_only_exit() && leg_violates_blocked_direction(rule, leg) {
                         return false;
                     }
                 }
@@ -623,6 +949,10 @@ pub struct WorkerNodeInfo {
     pub realized_pnl_usd: Decimal,
     pub current_exposure_usd: Decimal,
     pub outbox_buffered: usize,
+    #[serde(default)]
+    pub in_flight_legs: usize,
+    #[serde(default)]
+    pub active_exposure_instance_ids: Vec<String>,
     pub binary_version: String,
 }
 
@@ -662,6 +992,33 @@ pub struct AssetWalletStatus {
     pub withdraw_enabled: bool,
     #[serde(default)]
     pub open_chains: Vec<String>,
+}
+
+/// 控制面向执行节点实时下发的行情订阅治理配置快照（确保 `PUT /api/admin/subscriptions/config` 在全部 Worker 节点真实生效）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionGovernorSync {
+    pub default_depth_tier: String,
+    pub default_push_speed: String,
+    pub max_streams_per_ws_shard: usize,
+    pub subscribe_batch_size: usize,
+    pub subscribe_batch_interval_ms: u64,
+    pub auto_prune_unused_topics: bool,
+}
+
+/// 控制面向执行节点实时下发的交易对合约乘数/步长/精度覆盖项（确保 `PUT /api/admin/catalog/spec` 在全部 Worker 节点真实生效）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSpecOverrideSync {
+    pub exchange: ExchangeId,
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub price_tick: Decimal,
+    pub qty_step: Decimal,
+    pub min_qty: Decimal,
+    pub min_notional_usd: Decimal,
+    pub contract_multiplier: Decimal,
+    pub funding_interval_hours: u32,
 }
 
 /// Hot-synced runtime parameters & internal execution credentials pushed from `arb-admin-api`
@@ -748,6 +1105,57 @@ pub struct WorkerRuntimeConfigSync {
     /// 由专职 `arb-data-node` 广播的全局最新 GBDT 模型序列化 JSON（工作节点纯内存无锁热切换，零本地落盘）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_gbdt_model_json: Option<String>,
+    /// 各策略实例自定义参数字典（`instance_id -> params JSON`，供执行节点注入 `StrategyPluginEvalContext`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_params: BTreeMap<String, serde_json::Value>,
+    /// 控制面统一下发的订阅治理配置（非空时动态更新执行节点 `SubscriptionGovernor`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_governor: Option<SubscriptionGovernorSync>,
+    /// 控制面手工覆盖的合约规格与乘数列表（非空时同步覆盖执行节点本地 `InstrumentCatalog`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_spec_overrides: Vec<CatalogSpecOverrideSync>,
+    /// 控制面下发的目标活跃执行分片数治理上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_shards: Option<usize>,
+}
+
+impl WorkerRuntimeConfigSync {
+    /// 校验并物理剥离任何违规混入执行节点配置同步包的 Hyperliquid L1 主钱包私钥、非法主钱包地址与非 `TradingOnlyAgent` 凭据。
+    pub fn enforce_worker_trading_only_keys(&mut self) -> Result<(), String> {
+        if let Some(ref hl_sec) = self.hyperliquid_secret {
+            let trimmed_sec = hl_sec.trim();
+            if !trimmed_sec.is_empty() {
+                let hl_key = self.hyperliquid_key.as_deref().unwrap_or("");
+                let invalid = match normalize_evm_address_hex(hl_key) {
+                    None => true,
+                    Some(master_addr) => {
+                        if trimmed_sec.starts_with("cseal:v2:") {
+                            false
+                        } else {
+                            match derive_evm_address_from_private_key_hex(trimmed_sec) {
+                                None => true,
+                                Some(agent_addr) => {
+                                    agent_addr.eq_ignore_ascii_case(&master_addr)
+                                        || is_hyperliquid_l1_master_private_key(hl_key, trimmed_sec)
+                                }
+                            }
+                        }
+                    }
+                };
+                if invalid {
+                    self.hyperliquid_secret = None;
+                    return Err(
+                        "Security Gate: stripped invalid or Hyperliquid L1 master wallet private key from WorkerRuntimeConfigSync (fail-closed)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        for cred in self.account_credentials.values() {
+            cred.validate_worker_trading_scope()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -765,6 +1173,8 @@ pub struct WorkerHeartbeatRequest {
     pub current_exposure_usd: Decimal,
     pub outbox_buffered: usize,
     pub in_flight_legs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_exposure_instance_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_runtime: Option<ClusterRuntimeSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -851,4 +1261,323 @@ pub struct FleetClusterSnapshot {
     pub nodes: Vec<WorkerNodeInfo>,
     pub assignments: Vec<StrategyAssignmentLease>,
     pub recent_failovers: Vec<FailoverAuditEvent>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_kline_seal() -> KlineLiveAdmissionSeal {
+        KlineLiveAdmissionSeal {
+            source_strategy_id: "BTC_4h_sig1_138".to_string(),
+            family_key: "signal1_oscillation_ladder".to_string(),
+            timeframe: "4h".to_string(),
+            venue: ExchangeId::Binance,
+            symbol: "BTC/USDT".to_string(),
+            candidate_json: r#"{"strategy_id":"BTC_4h_sig1_138"}"#.to_string(),
+            kline_code_sha256: "sha256:code123".to_string(),
+            kline_params_sha256: "sha256:params456".to_string(),
+            screening_run_id: "run-001".to_string(),
+            gates_passed: 6,
+            passed_all_six: true,
+            oos_net_return_pct: dec!(18.25),
+            oos_max_drawdown_pct: dec!(4.10),
+            oos_sharpe: dec!(2.35),
+            oos_trades: 42,
+            max_notional_usd: dec!(250),
+            anchor_bar_close_ms: 1_780_000_000_000,
+            sealed_at_ms: 1_780_000_010_000,
+            valid_until_ms: 1_780_086_410_000,
+            server_seal_hmac: String::new(),
+        }
+    }
+
+    #[test]
+    fn kline_live_seal_v2_signs_and_verifies_all_fields_including_timestamps() {
+        let secret = "cluster-strong-hmac-secret-2026";
+        let inst_id = "oms-kline-BTC_4h_sig1_138";
+        let mut seal = sample_kline_seal();
+        assert!(seal
+            .seal_signing_payload(inst_id)
+            .starts_with("arb_kline_live_seal_v2:"));
+
+        seal.sign_hmac_sha256(inst_id, secret);
+        assert!(seal.server_seal_hmac.starts_with("hmac-sha256:"));
+        seal.verify_hmac_sha256(
+            inst_id,
+            secret,
+            ExchangeId::Binance,
+            "btc/usdt",
+            dec!(200),
+            1_780_000_500_000,
+        )
+        .expect("valid v2 seal passes verification");
+
+        // 篡改 valid_until_ms（即使延长到未来）必须立即触发 HMAC 验签失败！
+        let mut extended_ttl = seal.clone();
+        extended_ttl.valid_until_ms += 60_000;
+        assert!(extended_ttl
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(200),
+                1_780_000_500_000,
+            )
+            .is_err());
+
+        // 篡改 sealed_at_ms 或 candidate_json 必须立即触发 HMAC 验签失败！
+        let mut tampered_sealed_at = seal.clone();
+        tampered_sealed_at.sealed_at_ms -= 1;
+        assert!(tampered_sealed_at
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(200),
+                1_780_000_500_000,
+            )
+            .is_err());
+
+        let mut tampered_cand = seal.clone();
+        tampered_cand.candidate_json = r#"{"strategy_id":"TAMPERED"}"#.to_string();
+        assert!(tampered_cand
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(200),
+                1_780_000_500_000,
+            )
+            .is_err());
+
+        // 过期、超额、非 6 关全过、跨实例重放或交易所/币对不匹配均必须拒绝
+        assert!(seal
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(251),
+                1_780_000_500_000,
+            )
+            .is_err());
+        assert!(seal
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(100),
+                seal.valid_until_ms,
+            )
+            .is_err());
+        assert!(seal
+            .verify_hmac_sha256(
+                "oms-kline-OTHER",
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(100),
+                1_780_000_500_000,
+            )
+            .is_err());
+
+        let mut five_gates = sample_kline_seal();
+        five_gates.gates_passed = 5;
+        five_gates.passed_all_six = false;
+        five_gates.sign_hmac_sha256(inst_id, secret);
+        assert!(five_gates
+            .verify_hmac_sha256(
+                inst_id,
+                secret,
+                ExchangeId::Binance,
+                "BTC/USDT",
+                dec!(100),
+                1_780_000_500_000,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn hyperliquid_key_privilege_scope_rejects_l1_master_wallet_in_worker_sync() {
+        let master_priv = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let master_addr = derive_evm_address_from_private_key_hex(master_priv).unwrap();
+        let agent_priv = "0x2222222222222222222222222222222222222222222222222222222222222222";
+
+        // 1. 合法 API Wallet Agent 子密钥（地址与主钱包不同）允许构造与序列化下发
+        let agent_cred = LeasedAccountCredentials::try_new_trading_only(
+            "hl-agent-01".to_string(),
+            ExchangeId::Hyperliquid,
+            false,
+            master_addr.clone(),
+            agent_priv.to_string(),
+            String::new(),
+            0,
+        )
+        .expect("API Wallet Agent subkey is permitted");
+        let agent_json = serde_json::to_string(&agent_cred).expect("agent cred serializes");
+        let decoded: LeasedAccountCredentials =
+            serde_json::from_str(&agent_json).expect("agent cred deserializes");
+        assert_eq!(decoded.privilege_scope, KeyPrivilegeScope::TradingOnlyAgent);
+
+        // 2. 尝试将 L1 主钱包私钥塞入 Worker 租约凭据：构造、序列化、反序列化全部被硬门禁阻断！
+        assert!(LeasedAccountCredentials::try_new_trading_only(
+            "hl-master-leak".to_string(),
+            ExchangeId::Hyperliquid,
+            false,
+            master_addr.clone(),
+            master_priv.to_string(),
+            String::new(),
+            0,
+        )
+        .is_err());
+
+        let forged_l1_master = LeasedAccountCredentials {
+            account_id: "hl-master-forged".to_string(),
+            exchange: ExchangeId::Hyperliquid,
+            is_testnet: false,
+            api_key: master_addr.clone(),
+            api_secret: master_priv.to_string(),
+            passphrase: String::new(),
+            clock_offset_ms: 0,
+            privilege_scope: KeyPrivilegeScope::TradingOnlyAgent,
+        };
+        assert!(serde_json::to_string(&forged_l1_master).is_err());
+
+        // 3. 尝试反序列化携带 `treasury_vault_master` 作用域或 L1 主钥的外部 JSON 同样拒绝！
+        let bad_scope_json = serde_json::json!({
+            "account_id": "bn-treasury",
+            "exchange": "binance",
+            "is_testnet": false,
+            "api_key": "k",
+            "api_secret": "s",
+            "passphrase": "",
+            "clock_offset_ms": 0,
+            "privilege_scope": "treasury_vault_master"
+        })
+        .to_string();
+        assert!(serde_json::from_str::<LeasedAccountCredentials>(&bad_scope_json).is_err());
+
+        // 4. R2-4 #4.1: api_key 为非标准 40 位 hex 地址（如 "hl-vault"）时必须 Fail-Closed 阻断，严禁 .unwrap_or(false) 放行主钱包私钥！
+        assert!(is_hyperliquid_l1_master_private_key("hl-vault", master_priv));
+        assert!(is_hyperliquid_l1_master_private_key("hl-vault", agent_priv));
+        assert!(LeasedAccountCredentials::try_new_trading_only(
+            "hl-nonhex-key-bypass".to_string(),
+            ExchangeId::Hyperliquid,
+            false,
+            "hl-vault".to_string(),
+            master_priv.to_string(),
+            String::new(),
+            0,
+        )
+        .is_err());
+        assert!(LeasedAccountCredentials::try_new_trading_only(
+            "hl-sealed-bad-key".to_string(),
+            ExchangeId::Hyperliquid,
+            false,
+            "hl-vault".to_string(),
+            "cseal:v2:opaque".to_string(),
+            String::new(),
+            0,
+        )
+        .is_err());
+        assert!(LeasedAccountCredentials::try_new_trading_only(
+            "hl-malformed-secret".to_string(),
+            ExchangeId::Hyperliquid,
+            false,
+            master_addr,
+            "not-a-32-byte-hex-key".to_string(),
+            String::new(),
+            0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn disabled_or_paused_lease_still_matches_reduce_only_exit_escape_intent() {
+        use crate::lifecycle::OpportunityIntentKind;
+        use crate::order::CURRENT_SCHEMA_VERSION;
+        use crate::strategy::{AlgorithmId, StrategyKind};
+
+        let lease = StrategyAssignmentLease {
+            instance_id: "live-carry-disabled".to_string(),
+            strategy_name: "Carry".to_string(),
+            archetype_key: "derivatives_funding_lifecycle".to_string(),
+            stage_key: "canary_live".to_string(),
+            assigned_node_id: Some("worker-1".to_string()),
+            pinned_node_id: None,
+            placement_policy: PlacementPolicy::LatencyAffinity,
+            primary_venue_affinity: ExchangeId::Binance,
+            lease_epoch: 2,
+            lease_expires_at_ms: 2_000_000,
+            lease_ttl_remaining_ms: 30_000,
+            symbols: vec!["BTC/USDT".to_string()],
+            account_ids: Vec::new(),
+            primary_exchange: None,
+            target_exchanges: Vec::new(),
+            allowed_exchanges: vec![ExchangeId::Binance],
+            symbol_routing_rules: vec![SymbolRoutingRuleSync {
+                symbol: "BTC/USDT".to_string(),
+                enabled: false,
+                allowed_exchanges: vec![ExchangeId::Binance],
+                blocked_directions: vec!["all".to_string()],
+                allow_spot: true,
+                allow_perp: true,
+            }],
+            depth_tier_key: "l2_top5".to_string(),
+            min_net_spread_bps: dec!(10.0),
+            order_notional_usd: dec!(100),
+            allocated_capital_usd: dec!(500),
+            enabled: false,
+            max_loss_usd: dec!(25),
+            remaining_loss_budget_usd: Some(dec!(25)),
+            target_leverage: dec!(2),
+            pause_new_orders: true,
+            claimed_accounts: BTreeMap::new(),
+            approved_model_hash: None,
+            approved_cost_model_version: None,
+            kline_live_seal: None,
+        };
+
+        let mut opp = ArbitrageOpportunity {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::FundingRate,
+            algorithm: AlgorithmId::DerivativesFundingLifecycle,
+            route_key: "funding_exit:BTC/USDT".to_string(),
+            summary: "Unwind".to_string(),
+            raw_spread_bps: dec!(-5.0),
+            estimated_cost_bps: dec!(10.0),
+            factor_score_bps: dec!(-15.0),
+            notional_usd: dec!(100),
+            edge_estimate: None,
+            annualized_yield_pct: None,
+            legs: vec![PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(95000),
+                quantity: dec!(0.001),
+                client_order_id: None,
+                reduce_only: true,
+            }],
+            detected_at_ms: 1_780_000_000_000,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
+            cost_estimate: None,
+        };
+        assert!(!lease.matches_opportunity(&opp), "Entry must be blocked when lease is disabled/paused");
+        opp.intent_kind = OpportunityIntentKind::ReduceOnlyExit;
+        assert!(
+            lease.matches_opportunity(&opp),
+            "ReduceOnlyExit escape intent must match disabled/paused lease to unwind open positions"
+        );
+    }
 }

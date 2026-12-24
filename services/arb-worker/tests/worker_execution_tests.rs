@@ -312,6 +312,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
                 perp_maker_bps: Some(dec!(-0.8)),
                 perp_taker_bps: Some(dec!(3.5)),
                 symbol_overrides: Vec::new(),
+                platform_token_fee_discount: false,
             }],
             isolated_venues: vec![ExchangeId::Okx, ExchangeId::Astralx],
             wallet_overrides: vec![arb_worker::types::AssetWalletStatus {
@@ -699,6 +700,7 @@ fn test_non_vip_ws_trade_frames_and_http_prewarm_targets() {
         decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
+        effective_leverage: Decimal::ONE,
     };
 
     let bn_frame =
@@ -905,7 +907,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
         .expect("Cross-Perp Funding must detect Bybit (-2.16bps) vs Hotcoin (+1.71bps) spread");
     assert!(cross_f.annualized_yield_pct.unwrap() > dec!(40.0));
 
-    // 3. Zero/Low-Fee Stablecoin Bridge Implied FX: USDT -> USDC -> SOL -> USDT on Binance
+    // 3. Zero/Low-Fee Cross-Venue Stablecoin Bridge FX: Buy USDC/USDT on Binance -> Sell USDC/USDT on OKX
     let syms = vec![
         "USDC/USDT".to_string(),
         "SOL/USDC".to_string(),
@@ -913,37 +915,66 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     ];
     let cycles = discover_cycles_from_symbols(&syms, &["USDT"]);
     assert_eq!(cycles.len(), 1);
-    store.update_book(mk_book(
+    store.update_book(make_book(
         ExchangeId::Binance,
         "USDC/USDT",
         InstrumentType::Spot,
-        dec!(0.9999),
-        dec!(1.0000),
+        vec![
+            (dec!(0.9984), dec!(50_000)),
+            (dec!(0.9983), dec!(50_000)),
+            (dec!(0.9982), dec!(50_000)),
+        ],
+        vec![
+            (dec!(0.9985), dec!(50_000)),
+            (dec!(0.9986), dec!(50_000)),
+            (dec!(0.9987), dec!(50_000)),
+        ],
+        now,
     ));
-    store.update_book(mk_book(
-        ExchangeId::Binance,
-        "SOL/USDC",
+    store.update_book(make_book(
+        ExchangeId::Okx,
+        "USDC/USDT",
         InstrumentType::Spot,
-        dec!(149.40),
-        dec!(149.50),
-    ));
-    store.update_book(mk_book(
-        ExchangeId::Binance,
-        "SOL/USDT",
-        InstrumentType::Spot,
-        dec!(150.00),
-        dec!(150.10),
+        vec![
+            (dec!(1.0015), dec!(50_000)),
+            (dec!(1.0014), dec!(50_000)),
+            (dec!(1.0013), dec!(50_000)),
+        ],
+        vec![
+            (dec!(1.0016), dec!(50_000)),
+            (dec!(1.0017), dec!(50_000)),
+            (dec!(1.0018), dec!(50_000)),
+        ],
+        now,
     ));
     let mut tri_cfg = cfg.strategies.triangular.clone();
     tri_cfg.cycles = cycles;
-    tri_cfg.min_net_profit_bps = dec!(2.0);
-    let tri_opps =
-        TriangularArbitrageStrategy::evaluate_with_config(&tri_cfg, &store, &cfg.exchanges, now);
+    tri_cfg.min_net_profit_bps = dec!(1.0);
+    let mut stable_specs = std::collections::HashMap::new();
+    for ex in [ExchangeId::Binance, ExchangeId::Okx] {
+        stable_specs.insert(
+            (ex, "USDC/USDT".to_string(), InstrumentType::Spot),
+            arb_strategy::StrategyMarketSpec::new(
+                dec!(0.0001),
+                dec!(1),
+                dec!(1),
+                dec!(10),
+                Decimal::ONE,
+            ),
+        );
+    }
+    let tri_opps = TriangularArbitrageStrategy::evaluate_with_specs(
+        &tri_cfg,
+        &store,
+        &cfg.exchanges,
+        Some(&stable_specs),
+        now,
+    );
     assert!(
         tri_opps
             .iter()
-            .any(|o| o.route_key.starts_with("stable_bridge:binance:")),
-        "Stablecoin Bridge FX must detect SOL/USDC vs SOL/USDT lag using 1 bps USDC/USDT leg fee"
+            .any(|o| o.route_key.starts_with("stable_bridge:fx:USDC/USDT:binance:okx")),
+        "Stablecoin Bridge FX must detect cross-venue USDC/USDT peg dislocation with strict MarketSpecProvider"
     );
     spatial_detector.clear_spread_history();
 }
@@ -1294,6 +1325,7 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
         decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
+        effective_leverage: Decimal::ONE,
     };
     let bn_gtx = build_binance_ws_order_frame("r1", &po_perp, "k", "s", 1760000000000);
     assert_eq!(bn_gtx["params"]["type"], "LIMIT");
@@ -1361,6 +1393,7 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
                 assert_eq!(req.order_type, OrderType::PostOnly);
                 return LegExecutionResult {
                     leg_index: 0,
+                    client_order_id: req.client_order_id,
                     exchange: req.exchange,
                     symbol: req.symbol,
                     instrument: req.instrument,
@@ -1386,6 +1419,7 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
             *self.last_hedge_qty.lock() = req.quantity;
             LegExecutionResult {
                 leg_index: 1,
+                client_order_id: req.client_order_id,
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -1421,6 +1455,8 @@ async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge
                 is_terminal: true,
                 reported_fee: None,
                 reported_fee_asset: None,
+                trade_ids: Vec::new(),
+                venue_updated_at_ms: None,
             })
         }
     }
@@ -1965,6 +2001,7 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
         decision_expected_price: None,
         is_rollback: false,
         reduce_only: false,
+        effective_leverage: Decimal::ONE,
     };
     let unknown_prog = parse_hyperliquid_order_status_progress(
         &serde_json::json!({ "status": "unknownOid" }),
@@ -2003,7 +2040,25 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
         true,
     );
     assert_eq!(partial_prog.filled_qty, dec!(3.41));
-    assert!(partial_prog.is_terminal);
+    assert!(
+        !partial_prog.is_terminal,
+        "Hyperliquid orderStatus lacks real avg_fill_price; filled_qty > 0 must remain non-terminal until userFills enrichment"
+    );
+
+    let zero_canceled_prog = parse_hyperliquid_order_status_progress(
+        &serde_json::json!({
+            "status": "order",
+            "order": {
+                "status": "canceled",
+                "order": { "origSz": "5.41", "sz": "5.41", "limitPx": "4.6132" }
+            }
+        }),
+        &hl_req,
+        "633054989185",
+        true,
+    );
+    assert_eq!(zero_canceled_prog.filled_qty, Decimal::ZERO);
+    assert!(zero_canceled_prog.is_terminal);
 
     // 2. Binance Perp rollback WS frame carries reduceOnly=true
     let rb_req = OrderRequest {
@@ -2018,6 +2073,7 @@ fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_a
         decision_expected_price: None,
         is_rollback: true,
         reduce_only: false,
+        effective_leverage: Decimal::ONE,
     };
     let rb_frame = build_binance_ws_order_frame("req-rb", &rb_req, "k", "s", 1752974767000);
     assert_eq!(rb_frame["params"]["reduceOnly"], serde_json::json!(true));
@@ -2618,7 +2674,7 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
     let mut sys = SystemConfig::paper_sandbox_default();
     sys.execution_mode = ExecutionMode::Live;
     let store = MarketStore::new();
-    let now = Utc::now().timestamp_millis();
+    let now = Utc::now().timestamp_millis() - 10_000;
 
     store.set_funding_interval_hours(ExchangeId::Hyperliquid, "ATOM/USDT", 1);
     store.set_funding_interval_hours(ExchangeId::Binance, "ATOM/USDT", 8);
@@ -2667,29 +2723,65 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
     );
 
     // 2. 进入整点结算前 10 分钟窗口 -> 触发建仓，且实盘协调器自动将 Binance 腿置为 Post-Only Maker 被动挂单！
+    for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
+        store.update_book(make_book(
+            ex,
+            "ATOM/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(5.000), dec!(5_000))],
+            vec![(dec!(5.001), dec!(5_000))],
+            now + 6_000,
+        ));
+    }
     store.update_book(make_book(
         ExchangeId::Binance,
         "USDC/USDT",
         InstrumentType::Spot,
         vec![(dec!(0.9999), dec!(500_000))],
         vec![(dec!(1.0001), dec!(500_000))],
-        now,
+        now + 6_000,
     ));
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hyperliquid,
         symbol: "ATOM/USDT".to_string(),
-        funding_rate: dec!(-0.00045),
+        funding_rate: dec!(-0.00160),
         mark_price: dec!(5.0005),
         index_price: dec!(5.0005),
         next_funding_time_ms: now + 10 * 60_000,
         timestamp_ms: now + 6_000,
         source: FeedSource::LiveWs,
     });
-    let ready_opps = FundingRateStrategy::evaluate_for_symbols(
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Binance,
+        symbol: "ATOM/USDT".to_string(),
+        funding_rate: dec!(0.00060),
+        mark_price: dec!(5.0005),
+        index_price: dec!(5.0005),
+        next_funding_time_ms: now + 15 * 60_000,
+        timestamp_ms: now + 6_000,
+        source: FeedSource::LiveWs,
+    });
+    let mut atom_specs = std::collections::HashMap::new();
+    for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
+        atom_specs.insert(
+            (ex, "ATOM/USDT".to_string(), InstrumentType::Perp),
+            arb_strategy::StrategyMarketSpec::new(
+                dec!(0.001),
+                dec!(0.1),
+                dec!(0.1),
+                dec!(10),
+                Decimal::ONE,
+            ),
+        );
+    }
+    let ready_opps = FundingRateStrategy::evaluate_for_algorithm_with_specs(
+        arb_worker::types::AlgorithmId::CrossPerpFundingArb,
         &sys.strategies.funding,
         &["ATOM/USDT".to_string()],
         &store,
         &sys.exchanges,
+        None,
+        Some(&atom_specs),
         now + 6_000,
     );
     let hl_long_bn_short = ready_opps
@@ -2717,6 +2809,7 @@ async fn test_low_turnover_funding_pre_settlement_window_wide_exit_and_live_make
             }
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id,
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -3167,31 +3260,44 @@ async fn test_lead_maker_basis_reversion_triple_barrier_and_50col_parquet() {
         ExchangeId::Hyperliquid,
         "ETC/USDT",
         InstrumentType::Perp,
-        vec![(dec!(20.0000), dec!(200))],
-        vec![(dec!(20.0040), dec!(200))],
+        vec![(dec!(20.0000), dec!(2000))],
+        vec![(dec!(20.0020), dec!(2000))],
         now,
     ));
     node.store.update_book(make_book(
         ExchangeId::Binance,
         "ETC/USDT",
         InstrumentType::Perp,
-        vec![(dec!(20.0640), dec!(200))],
-        vec![(dec!(20.0660), dec!(200))],
+        vec![(dec!(20.0980), dec!(2000))],
+        vec![(dec!(20.1000), dec!(2000))],
         now,
     ));
+    let mut etc_specs = std::collections::HashMap::new();
+    for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
+        etc_specs.insert(
+            (ex, "ETC/USDT".to_string(), InstrumentType::Perp),
+            arb_strategy::StrategyMarketSpec::new(
+                dec!(0.001),
+                dec!(0.01),
+                dec!(0.01),
+                dec!(10),
+                Decimal::ONE,
+            ),
+        );
+    }
     let cfg = node.config_mgr.get();
     let opps = spatial_detector.evaluate_config_with_specs(
         &cfg.strategies.spatial,
         &node.store,
         &cfg.exchanges,
         Some(&node.portfolio),
-        None,
+        Some(&etc_specs),
         now,
     );
     let lead_opp = opps
         .iter()
         .find(|o| o.route_key.starts_with("lead_basis_mr:ETC/USDT:hyperliquid:binance:buy"))
-        .expect("lead_basis_mr must trigger when HL Perp dislocates -28 bps below BN Perp");
+        .expect("lead_basis_mr must trigger when HL Perp dislocates below BN Perp clearing full Wave-2A maker friction");
     assert!(lead_opp.effective_ranking_bps() >= dec!(1.8));
 
     // Resting PostOnly Maker Buy @ 20.0000 requires a strict crossing tick (< 20.0000) in PaperExecutor!
@@ -3491,6 +3597,7 @@ async fn test_high_latency_execution_lead_stagger_and_nonblocking_shard_isolatio
                     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                     return LegExecutionResult {
                         leg_index,
+                        client_order_id: req.client_order_id,
                         exchange: req.exchange,
                         symbol: req.symbol,
                         instrument: req.instrument,
@@ -3519,6 +3626,7 @@ async fn test_high_latency_execution_lead_stagger_and_nonblocking_shard_isolatio
             }
             LegExecutionResult {
                 leg_index,
+                client_order_id: req.client_order_id,
                 exchange: req.exchange,
                 symbol: req.symbol,
                 instrument: req.instrument,
@@ -3692,8 +3800,10 @@ fn test_worker_audit_remediations_lease_fencing_breaker_vwap_and_outbox() {
     };
     use uuid::Uuid;
 
-    let mut cfg = SystemConfig::default();
-    cfg.execution_mode = ExecutionMode::Live;
+    let cfg = SystemConfig {
+        execution_mode: ExecutionMode::Live,
+        ..Default::default()
+    };
     let node = WorkerExecutionNode::from_system_config(cfg);
     let now = Utc::now().timestamp_millis();
 
@@ -4076,7 +4186,12 @@ fn test_phase0_3_live_strict_zero_paper_balance_hydration_and_perp_exclusivity()
                     exchange: ExchangeId::Binance,
                     spot_balances: BTreeMap::from([("USDT".into(), dec!(3200))]),
                     perp_collateral_usd: dec!(4500),
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
                     perp_positions: BTreeMap::new(),
+                    perp_entry_prices: BTreeMap::new(),
+                    perp_used_margins_usd: BTreeMap::new(),
+                    synced_order_filled_qty: BTreeMap::new(),
                     synced_at_ms: now,
                 },
                 HydratedAccountBalance {
@@ -4084,7 +4199,12 @@ fn test_phase0_3_live_strict_zero_paper_balance_hydration_and_perp_exclusivity()
                     exchange: ExchangeId::Okx,
                     spot_balances: BTreeMap::from([("ETH".into(), dec!(1.25))]),
                     perp_collateral_usd: dec!(4500),
+                    perp_wallet_balance_usd: None,
+                    perp_equity_usd: None,
                     perp_positions: BTreeMap::new(),
+                    perp_entry_prices: BTreeMap::new(),
+                    perp_used_margins_usd: BTreeMap::new(),
+                    synced_order_filled_qty: BTreeMap::new(),
                     synced_at_ms: now,
                 },
             ],
@@ -4651,14 +4771,15 @@ async fn test_worker_audit_p0_1_p0_7_p0_9_lifecycle_flip_exit_and_post_risk_dedu
         fills_after_first,
         "Duplicate PerpSpatialTaker stacking on same symbol must be blocked while position is open"
     );
-    // 价差完全收敛并跨过退出点差（Okx bid 150.04 > Binance ask 150.00 -> current_exec_basis <= 0 bps）-> 自动平仓闭环
+    // 价差完全收敛并跨过退出点差（使用因果当前时刻 Utc::now().timestamp_millis()，避免未来盘口被因果律拦截）
+    let exit_ts = Utc::now().timestamp_millis();
     node.store.update_book(make_book(
         ExchangeId::Okx,
         "SOL/USDT",
         InstrumentType::Perp,
         vec![(dec!(150.04), dec!(500))],
         vec![(dec!(150.06), dec!(500))],
-        now + 5_000,
+        exit_ts,
     ));
     node.store.update_book(make_book(
         ExchangeId::Binance,
@@ -4666,7 +4787,7 @@ async fn test_worker_audit_p0_1_p0_7_p0_9_lifecycle_flip_exit_and_post_risk_dedu
         InstrumentType::Perp,
         vec![(dec!(149.98), dec!(500))],
         vec![(dec!(150.00), dec!(500))],
-        now + 5_000,
+        exit_ts,
     ));
     node.evaluate_and_execute_lifecycle_exits().await;
     assert_eq!(

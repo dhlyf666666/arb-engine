@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +20,9 @@ use crate::catalog::{resolve_contract_multiplier, InstrumentCatalog};
 use crate::config::FeedMode;
 use crate::execution::live::{sign_binance_query, sign_okx_request, CredentialVault};
 use crate::execution::venues::{
-    base_qty_to_contracts, normalize_compact_quote_symbol, quantize_base_order_with_catalog,
-    quantize_perp_limit_price, sanitize_okx_cl_ord_id, VenuePlaceError,
+    base_qty_to_contracts, normalize_compact_quote_symbol, parse_json_decimal,
+    quantize_base_order_with_catalog, quantize_perp_limit_price, resolve_fee_asset_or_default,
+    sanitize_okx_cl_ord_id, VenuePlaceError,
 };
 use crate::market::connect_low_latency_ws;
 use crate::persistence::ConfigManager;
@@ -46,21 +47,25 @@ const WS_PING_INTERVAL_SECS: u64 = 15;
 const WS_CREDENTIAL_POLL_SECS: u64 = 3;
 const WS_RECV_WINDOW_MS: u64 = 5_000;
 const BYBIT_AUTH_EXPIRY_OFFSET_MS: i64 = 10_000;
-/// 私有 WebSocket 订单进度缓存触发过期清理的容量水位。
-const ORDER_PROGRESS_PRUNE_WATERMARK: usize = 1_024;
+/// 私有 WebSocket 订单进度缓存惰性清理节流周期（毫秒，每 30s 最多触发一次）。
+const ORDER_PROGRESS_PRUNE_INTERVAL_MS: i64 = 30_000;
 /// 私有 WebSocket 订单进度缓存最大保留时长（5 分钟），彻底杜绝长稳运行内存泄漏。
 const ORDER_PROGRESS_TTL_MS: i64 = 300_000;
 
-/// 常驻 WebSocket 交易通道发单五态分类结果：严格区分「未发往线路可回退 REST」「同步撮合确认」「异步入队待查单」「零敞口明确拒单」与「在途未知超时」。
+/// 常驻 WebSocket 交易通道发单五态分类结果：严格区分「未发往线路可回退 REST」「同步撮合确认（含权威手续费与 trade_id）」「异步入队待查单」「零敞口明确拒单」与「在途未知超时」。
 #[derive(Debug)]
 pub enum WsPlaceOutcome {
     /// WS 未就绪或当前任务绑定了子账户覆盖，零副作用安全回退 REST。
     Unavailable,
-    /// 交易所已在 WS 响应帧内返回最终撮合成交数量与均价（如 Binance `RESULT` 模式）。
+    /// 交易所已在 WS 响应帧内返回最终撮合成交数量、均价及可选权威手续费、成交 ID 与原生更新时间（如 Binance `RESULT` 模式）。
     ConfirmedFill {
         order_id: String,
         filled_qty: Decimal,
         avg_price: Decimal,
+        reported_fee: Option<Decimal>,
+        reported_fee_asset: Option<String>,
+        trade_ids: Vec<String>,
+        venue_updated_at_ms: Option<i64>,
     },
     /// 交易所仅返回异步入队 `ordId` / `orderId`（如 OKX `code == "0"`、Bybit `retCode == 0`），吃单需继续轮询确认实际成交量。
     AsyncQueued {
@@ -99,15 +104,25 @@ type TimedOrderProgressMap = Arc<DashMap<String, (MakerOrderProgress, i64)>>;
 
 pub type WsTradeGateway = WsTradeMultiplexer;
 
+/// 单条常驻 WebSocket 交易专线的物理双通道发送句柄：
+/// - `escape_tx` 专供撤单（`Cancel`）、只减仓（`reduce_only`）与回滚平仓（`is_rollback`），独立配额缓冲并享有写循环 `biased` 抢占权；
+/// - `normal_tx` 承载常规新开仓订单，彻底消除队头阻塞与逃生通道饥饿。
+#[derive(Clone)]
+struct WsChannelSenders {
+    escape_tx: mpsc::Sender<String>,
+    normal_tx: mpsc::Sender<String>,
+}
+
 /// 维护 Binance、OKX、Bybit 免 VIP 常驻鉴权 WebSocket 交易长连接，提供按请求 ID 并发复用的毫秒级发单通道。
 #[derive(Clone)]
 pub struct WsTradeMultiplexer {
     config_mgr: ConfigManager,
     vault: CredentialVault,
     catalog: Arc<RwLock<Option<InstrumentCatalog>>>,
-    senders: Arc<RwLock<BTreeMap<usize, mpsc::Sender<String>>>>,
+    senders: Arc<RwLock<BTreeMap<usize, WsChannelSenders>>>,
     pending: PendingOrderMap,
     order_progress: TimedOrderProgressMap,
+    last_progress_prune_ms: Arc<AtomicI64>,
     fill_notify: Arc<Notify>,
     req_seq: Arc<AtomicU64>,
 }
@@ -121,6 +136,7 @@ impl WsTradeMultiplexer {
             senders: Arc::new(RwLock::new(BTreeMap::new())),
             pending: Arc::new(DashMap::new()),
             order_progress: Arc::new(DashMap::new()),
+            last_progress_prune_ms: Arc::new(AtomicI64::new(0)),
             fill_notify: Arc::new(Notify::new()),
             req_seq: Arc::new(AtomicU64::new(1)),
         }
@@ -208,7 +224,7 @@ impl WsTradeMultiplexer {
         }
     }
 
-    fn set_sender(&self, ch: WsTradeChannel, tx: Option<mpsc::Sender<String>>) {
+    fn set_sender(&self, ch: WsTradeChannel, tx: Option<WsChannelSenders>) {
         let slot = Self::channel_slot(ch);
         let mut guard = self.senders.write();
         match tx {
@@ -221,7 +237,7 @@ impl WsTradeMultiplexer {
         }
     }
 
-    fn get_sender(&self, ch: WsTradeChannel) -> Option<mpsc::Sender<String>> {
+    fn get_sender(&self, ch: WsTradeChannel) -> Option<WsChannelSenders> {
         self.senders.read().get(&Self::channel_slot(ch)).cloned()
     }
 
@@ -250,11 +266,11 @@ impl WsTradeMultiplexer {
             return None;
         }
         let ch = Self::resolve_channel(req.exchange, req.instrument)?;
-        let sender = self.get_sender(ch)?;
+        let senders = self.get_sender(ch)?;
         let (req_id, frame_str) = self.build_outbound_cancel_frame(ch, req, exchange_order_id)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         self.pending.insert(req_id.clone(), (ch, ack_tx));
-        if sender.try_send(frame_str).is_err() {
+        if senders.escape_tx.try_send(frame_str).is_err() {
             self.pending.remove(&req_id);
             return None;
         }
@@ -279,7 +295,7 @@ impl WsTradeMultiplexer {
         let Some(ch) = Self::resolve_channel(req.exchange, req.instrument) else {
             return WsPlaceOutcome::Unavailable;
         };
-        let Some(sender) = self.get_sender(ch) else {
+        let Some(senders) = self.get_sender(ch) else {
             return WsPlaceOutcome::Unavailable;
         };
         let (req_id, frame_str) = match self.build_outbound_order_frame(ch, req) {
@@ -295,8 +311,15 @@ impl WsTradeMultiplexer {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.pending.insert(req_id.clone(), (ch, ack_tx));
 
+        // 逃生减仓（reduce_only）与回滚平仓（is_rollback）走高优先级独立 escape_tx，永不被新开仓队列队头阻塞
+        let target_tx = if req.reduce_only || req.is_rollback {
+            &senders.escape_tx
+        } else {
+            &senders.normal_tx
+        };
+
         // 在报文真正进入发送通道前若连接已关闭，立即清理挂起项并返回 Unavailable 走 REST，绝不产生重复发单
-        if sender.try_send(frame_str).is_err() {
+        if target_tx.try_send(frame_str).is_err() {
             self.pending.remove(&req_id);
             return WsPlaceOutcome::Unavailable;
         }
@@ -332,6 +355,7 @@ impl WsTradeMultiplexer {
                 order_id,
                 filled_qty,
                 avg_price,
+                ..
             } => Some(Ok((order_id, filled_qty, avg_price))),
             WsPlaceOutcome::AsyncQueued { order_id } => {
                 Some(Ok((order_id, Decimal::ZERO, req.limit_price.unwrap_or(Decimal::ZERO))))
@@ -559,9 +583,16 @@ impl WsTradeMultiplexer {
         let (mut ws, _) = connect_low_latency_ws(url).await?;
         self.authenticate_session_if_needed(ch, &mut ws).await?;
 
-        let (tx, mut rx) = mpsc::channel::<String>(256);
-        self.set_sender(ch, Some(tx));
-        info!(channel = ?ch, "Authenticated low-latency WebSocket Trade session active (TCP_NODELAY)");
+        let (escape_tx, mut escape_rx) = mpsc::channel::<String>(256);
+        let (normal_tx, mut normal_rx) = mpsc::channel::<String>(256);
+        self.set_sender(
+            ch,
+            Some(WsChannelSenders {
+                escape_tx,
+                normal_tx,
+            }),
+        );
+        info!(channel = ?ch, "Authenticated low-latency WebSocket Trade session active (TCP_NODELAY, dual escape/normal lanes)");
 
         let mut ping_ticker = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
         ping_ticker.tick().await;
@@ -569,33 +600,15 @@ impl WsTradeMultiplexer {
 
         loop {
             tokio::select! {
+                biased;
+
                 _ = shutdown.changed() => {
                     self.set_sender(ch, None);
                     let _ = ws.close(None).await;
                     return Ok(());
                 }
-                Some(outbound) = rx.recv() => {
-                    ws.send(Message::Text(outbound)).await?;
-                }
-                _ = ping_ticker.tick() => {
-                    if awaiting_inbound_since_ping {
-                        self.set_sender(ch, None);
-                        let _ = ws.close(None).await;
-                        anyhow::bail!(
-                            "WS trade read watchdog timeout (no inbound frame within {}s on {:?})",
-                            WS_PING_INTERVAL_SECS,
-                            ch
-                        );
-                    }
-                    if self.channel_credential_fingerprint(ch) != init_cred_fp
-                        || !self.is_channel_ready_to_connect(ch)
-                    {
-                        self.set_sender(ch, None);
-                        let _ = ws.close(None).await;
-                        anyhow::bail!("credentials rotated or venue disabled; recycling WS trade session");
-                    }
-                    awaiting_inbound_since_ping = true;
-                    send_channel_keepalive_ping(ch, &mut ws).await?;
+                Some(escape_outbound) = escape_rx.recv() => {
+                    ws.send(Message::Text(escape_outbound)).await?;
                 }
                 incoming = ws.next() => {
                     let Some(msg) = incoming else {
@@ -611,6 +624,7 @@ impl WsTradeMultiplexer {
                                 cat_snap.as_ref(),
                                 &self.pending,
                                 &self.order_progress,
+                                &self.last_progress_prune_ms,
                                 &self.fill_notify,
                             );
                         }
@@ -624,6 +638,31 @@ impl WsTradeMultiplexer {
                         Message::Close(_) => anyhow::bail!("WS trade server closed session"),
                         _ => {}
                     }
+                }
+                _ = ping_ticker.tick() => {
+                    if awaiting_inbound_since_ping {
+                        self.set_sender(ch, None);
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(50), ws.close(None)).await;
+                        anyhow::bail!(
+                            "WS trade read watchdog timeout (no inbound frame within {}s on {:?})",
+                            WS_PING_INTERVAL_SECS,
+                            ch
+                        );
+                    }
+                    if self.channel_credential_fingerprint(ch) != init_cred_fp
+                        || !self.is_channel_ready_to_connect(ch)
+                    {
+                        self.set_sender(ch, None);
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(50), ws.close(None)).await;
+                        anyhow::bail!("credentials rotated or venue disabled; recycling WS trade session");
+                    }
+                    awaiting_inbound_since_ping = true;
+                    send_channel_keepalive_ping(ch, &mut ws).await?;
+                }
+                Some(normal_outbound) = normal_rx.recv() => {
+                    ws.send(Message::Text(normal_outbound)).await?;
                 }
             }
         }
@@ -765,6 +804,7 @@ fn dispatch_ws_trade_response(
     catalog: Option<&InstrumentCatalog>,
     pending: &PendingOrderMap,
     order_progress: &DashMap<String, (MakerOrderProgress, i64)>,
+    last_prune_ms: &AtomicI64,
     fill_notify: &Notify,
 ) {
     if text == "pong" {
@@ -777,7 +817,13 @@ fn dispatch_ws_trade_response(
         && val["arg"]["channel"].as_str() == Some("orders")
         && val["data"].is_array()
     {
-        ingest_okx_private_order_push(&val["data"], catalog, order_progress, fill_notify);
+        ingest_okx_private_order_push(
+            &val["data"],
+            catalog,
+            order_progress,
+            last_prune_ms,
+            fill_notify,
+        );
         return;
     }
     let req_id_opt = match ch {
@@ -799,13 +845,19 @@ fn ingest_okx_private_order_push(
     data: &Value,
     catalog: Option<&InstrumentCatalog>,
     order_progress: &DashMap<String, (MakerOrderProgress, i64)>,
+    last_prune_ms: &AtomicI64,
     fill_notify: &Notify,
 ) {
     let Some(arr) = data.as_array() else {
         return;
     };
     let now_ms = Utc::now().timestamp_millis();
-    if order_progress.len() >= ORDER_PROGRESS_PRUNE_WATERMARK {
+    let prev_prune = last_prune_ms.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_prune) >= ORDER_PROGRESS_PRUNE_INTERVAL_MS
+        && last_prune_ms
+            .compare_exchange(prev_prune, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         order_progress.retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= ORDER_PROGRESS_TTL_MS);
     }
     for item in arr {
@@ -813,14 +865,26 @@ fn ingest_okx_private_order_push(
             continue;
         };
         let inst_id = item["instId"].as_str().unwrap_or_default();
+        let inst_type = item["instType"].as_str().unwrap_or("");
+        let is_perp = inst_type.eq_ignore_ascii_case("SWAP")
+            || inst_id.to_ascii_uppercase().ends_with("-SWAP");
+        let instrument = if is_perp {
+            InstrumentType::Perp
+        } else {
+            InstrumentType::Spot
+        };
+        let norm_sym = normalize_compact_quote_symbol(inst_id, "USDT");
         let raw_fill = item["accFillSz"]
             .as_str()
             .and_then(|s| Decimal::from_str(s).ok())
             .unwrap_or(Decimal::ZERO);
-        let filled_qty = if inst_id.ends_with("-SWAP") {
-            let norm_sym = normalize_compact_quote_symbol(inst_id, "USDT");
-            let mult =
-                resolve_contract_multiplier(catalog, ExchangeId::Okx, &norm_sym, InstrumentType::Perp);
+        let filled_qty = if is_perp {
+            let mult = resolve_contract_multiplier(
+                catalog,
+                ExchangeId::Okx,
+                &norm_sym,
+                InstrumentType::Perp,
+            );
             (raw_fill * mult).normalize()
         } else {
             raw_fill
@@ -831,6 +895,57 @@ fn ingest_okx_private_order_push(
             .unwrap_or(Decimal::ZERO);
         let state = item["state"].as_str().unwrap_or_default();
         let is_terminal = matches!(state, "filled" | "canceled" | "mmp_canceled");
+        // 完整提取 OKX 私有 WS 订单回报中的累计权威手续费（accFillFee / fee）与扣费币种（feeCcy / fillFeeCcy）
+        let fee_field = item.get("accFillFee").or_else(|| item.get("fee"));
+        let parsed_fee = fee_field.map(|v| parse_json_decimal(Some(v)).abs());
+        let reported_fee = parsed_fee.filter(|f| {
+            *f > Decimal::ZERO
+                || (filled_qty > Decimal::ZERO
+                    && fee_field.is_some_and(|v| !v.is_null() && v.as_str() != Some("")))
+        });
+        let side_opt = item.get("side").and_then(Value::as_str).and_then(|s| {
+            if s.eq_ignore_ascii_case("buy") {
+                Some(Side::Buy)
+            } else if s.eq_ignore_ascii_case("sell") {
+                Some(Side::Sell)
+            } else {
+                None
+            }
+        });
+        let explicit_ccy = item
+            .get("feeCcy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("fillFeeCcy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let reported_fee_asset = reported_fee.and_then(|_| {
+            if let Some(c) = explicit_ccy {
+                Some(c.to_ascii_uppercase())
+            } else {
+                side_opt.and_then(|sd| {
+                    resolve_fee_asset_or_default(None, ExchangeId::Okx, instrument, sd, &norm_sym)
+                })
+            }
+        });
+        let trade_ids: Vec<String> = item
+            .get("tradeId")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "0" && *s != "-1")
+                    .map(String::from)
+                    .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+                    .or_else(|| v.as_u64().filter(|&n| n > 0).map(|n| n.to_string()))
+            })
+            .into_iter()
+            .collect();
+        let venue_updated_at_ms =
+            crate::execution::venues::extract_venue_order_updated_at_ms(item).or(Some(now_ms));
         order_progress.insert(
             ord_id.to_string(),
             (
@@ -839,8 +954,10 @@ fn ingest_okx_private_order_push(
                     filled_qty,
                     avg_fill_price: avg_px,
                     is_terminal,
-                    reported_fee: None,
-                    reported_fee_asset: None,
+                    reported_fee,
+                    reported_fee_asset,
+                    trade_ids,
+                    venue_updated_at_ms,
                 },
                 now_ms,
             ),
@@ -934,6 +1051,12 @@ fn classify_ws_order_ack_payload(req: &OrderRequest, val: &Value) -> WsPlaceOutc
                 crate::execution::venues::binance::extract_binance_authoritative_fill_price(
                     res, exec_qty,
                 );
+            let (reported_fee, reported_fee_asset, trade_ids) =
+                crate::execution::venues::binance::extract_binance_fills_reported_fee_and_trades(
+                    res,
+                );
+            let venue_updated_at_ms =
+                crate::execution::venues::extract_venue_order_updated_at_ms(res);
             if req.order_type == OrderType::PostOnly {
                 let maker_px = if auth_avg_px > Decimal::ZERO {
                     auth_avg_px
@@ -944,6 +1067,10 @@ fn classify_ws_order_ack_payload(req: &OrderRequest, val: &Value) -> WsPlaceOutc
                     order_id: ord_id,
                     filled_qty: exec_qty,
                     avg_price: maker_px,
+                    reported_fee,
+                    reported_fee_asset,
+                    trade_ids,
+                    venue_updated_at_ms,
                 };
             }
             let status = res.get("status").and_then(Value::as_str).unwrap_or_default();
@@ -954,6 +1081,10 @@ fn classify_ws_order_ack_payload(req: &OrderRequest, val: &Value) -> WsPlaceOutc
                     order_id: ord_id,
                     filled_qty: exec_qty,
                     avg_price: auth_avg_px,
+                    reported_fee,
+                    reported_fee_asset,
+                    trade_ids,
+                    venue_updated_at_ms,
                 };
             }
             WsPlaceOutcome::AsyncQueued { order_id: ord_id }
@@ -1311,4 +1442,195 @@ pub fn build_bybit_ws_order_frame(req_id: &str, req: &OrderRequest, timestamp_ms
         "op": "order.create",
         "args": [arg]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SystemConfig;
+    use crate::execution::venues::vault::ExchangeCredentials;
+    use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn r2_escape_lane_routes_cancels_and_reduce_only_independently_when_normal_lane_full() {
+        let mut cfg = SystemConfig::default();
+        cfg.exchanges.binance.enabled = true;
+        let cfg_mgr = ConfigManager::new(cfg, None);
+        let vault = CredentialVault::from_credentials(ExchangeCredentials {
+            binance_key: Some("bn-k".into()),
+            binance_secret: Some("bn-s".into()),
+            ..Default::default()
+        });
+        let mux = WsTradeMultiplexer::new(cfg_mgr, vault);
+
+        // 模拟 normal_tx 仅剩 1 个槽位且已被普通开仓单塞满，escape_tx 独立容量 8 依然畅通无阻！
+        let (escape_tx, mut escape_rx) = mpsc::channel::<String>(8);
+        let (normal_tx, mut normal_rx) = mpsc::channel::<String>(1);
+        mux.set_sender(
+            WsTradeChannel::BinancePerp,
+            Some(WsChannelSenders {
+                escape_tx,
+                normal_tx,
+            }),
+        );
+
+        let mk_req = |cid: &str, reduce_only: bool, is_rollback: bool| OrderRequest {
+            client_order_id: cid.to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "BTC/USDT".to_string(),
+            instrument: InstrumentType::Perp,
+            side: Side::Sell,
+            order_type: OrderType::IocLimit,
+            quantity: dec!(0.05),
+            limit_price: Some(dec!(95_000)),
+            decision_expected_price: None,
+            is_rollback,
+            reduce_only,
+            effective_leverage: Decimal::ONE,
+        };
+
+        // 预先塞满 normal_tx
+        mux.get_sender(WsTradeChannel::BinancePerp)
+            .unwrap()
+            .normal_tx
+            .try_send("NORMAL_HEAD_BLOCKER".to_string())
+            .unwrap();
+
+        // 此时再发普通开仓单应因 normal_tx 满而回退 Unavailable（绝不挤占逃生通道）
+        let blocked_normal = mux
+            .try_place_order_classified(&mk_req("normal-2", false, false))
+            .await;
+        assert!(matches!(blocked_normal, WsPlaceOutcome::Unavailable));
+
+        // 等待两个逃生请求同时入队 `escape_tx` 后再启动 `biased;` 排空器，精确检验队头积压下的抢占优先级
+        let start_drain = Arc::new(Notify::new());
+        let start_drain_wait = Arc::clone(&start_drain);
+        let pending = Arc::clone(&mux.pending);
+        let drainer = tokio::spawn(async move {
+            start_drain_wait.notified().await;
+            let mut wire_order = Vec::new();
+            for _ in 0..3 {
+                tokio::select! {
+                    biased;
+                    Some(esc) = escape_rx.recv() => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&esc) {
+                            if let Some(id) = v.get("id").and_then(Value::as_str) {
+                                if let Some((_, (_, tx))) = pending.remove(id) {
+                                    let _ = tx.send(Ok(json!({
+                                        "id": id,
+                                        "status": 200,
+                                        "result": {
+                                            "orderId": 91001,
+                                            "status": "FILLED",
+                                            "executedQty": "0.05",
+                                            "avgPrice": "95000.0"
+                                        }
+                                    })));
+                                }
+                            }
+                        }
+                        wire_order.push(format!("ESCAPE:{}", esc));
+                    }
+                    Some(norm) = normal_rx.recv() => {
+                        wire_order.push(format!("NORMAL:{}", norm));
+                    }
+                }
+            }
+            wire_order
+        });
+
+        let pending_watch = Arc::clone(&mux.pending);
+        let unlocker = tokio::spawn(async move {
+            while pending_watch.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            start_drain.notify_one();
+        });
+
+        let cancel_req = mk_req("cancel-1", false, false);
+        let reduce_req = mk_req("reduce-exit-1", true, false);
+        let (cancel_res, reduce_res, _) = tokio::join!(
+            mux.try_cancel_order(&cancel_req, "91000"),
+            mux.try_place_order_classified(&reduce_req),
+            unlocker,
+        );
+        assert!(cancel_res.is_some_and(|r| r.is_ok()));
+        assert!(matches!(reduce_res, WsPlaceOutcome::ConfirmedFill { .. }));
+
+        let wire_order = drainer.await.unwrap();
+        assert_eq!(wire_order.len(), 3);
+        assert!(
+            wire_order[0].starts_with("ESCAPE:") && wire_order[1].starts_with("ESCAPE:"),
+            "Escape frames (cancel & reduce_only) MUST preempt queued normal frames via biased select!: {:?}",
+            wire_order
+        );
+        assert_eq!(wire_order[2], "NORMAL:NORMAL_HEAD_BLOCKER");
+    }
+
+    #[test]
+    fn r5_okx_ws_order_push_extracts_utime_and_trade_id_and_binance_ws_confirmed_fill_carries_venue_ts() {
+        let order_progress = DashMap::new();
+        let last_prune = AtomicI64::new(0);
+        let notify = Notify::new();
+        let okx_push = json!([{
+            "instType": "SWAP",
+            "instId": "BTC-USDT-SWAP",
+            "ordId": "okx-ord-5501",
+            "tradeId": "77889900",
+            "accFillSz": "100",
+            "avgPx": "95120.5",
+            "state": "filled",
+            "side": "buy",
+            "fee": "-4.756",
+            "feeCcy": "USDT",
+            "uTime": "1780000123456"
+        }]);
+        ingest_okx_private_order_push(&okx_push, None, &order_progress, &last_prune, &notify);
+        let (prog, _) = order_progress.get("okx-ord-5501").unwrap().value().clone();
+        assert_eq!(prog.trade_ids, vec!["77889900".to_string()]);
+        assert_eq!(prog.venue_updated_at_ms, Some(1_780_000_123_456));
+        assert!(prog.is_terminal);
+
+        let bn_req = OrderRequest {
+            client_order_id: "bn-ws-r5-1".to_string(),
+            exchange: ExchangeId::Binance,
+            symbol: "BTC/USDT".to_string(),
+            instrument: InstrumentType::Spot,
+            side: Side::Buy,
+            order_type: OrderType::IocLimit,
+            quantity: dec!(0.1),
+            limit_price: Some(dec!(95_500)),
+            decision_expected_price: None,
+            is_rollback: false,
+            reduce_only: false,
+            effective_leverage: Decimal::ONE,
+        };
+        let bn_ack = json!({
+            "id": "bn-1",
+            "status": 200,
+            "result": {
+                "orderId": 445566,
+                "status": "FILLED",
+                "executedQty": "0.10",
+                "cummulativeQuoteQty": "9510.00",
+                "transactTime": 1_780_000_222_333i64,
+                "fills": [
+                    { "tradeId": 1099, "price": "95100.00", "qty": "0.10", "commission": "0.0001", "commissionAsset": "BTC" }
+                ]
+            }
+        });
+        match classify_ws_order_ack_payload(&bn_req, &bn_ack) {
+            WsPlaceOutcome::ConfirmedFill {
+                venue_updated_at_ms,
+                trade_ids,
+                avg_price,
+                ..
+            } => {
+                assert_eq!(venue_updated_at_ms, Some(1_780_000_222_333));
+                assert_eq!(trade_ids, vec!["1099".to_string()]);
+                assert_eq!(avg_price, dec!(95_100));
+            }
+            other => panic!("expected ConfirmedFill, got {other:?}"),
+        }
+    }
 }

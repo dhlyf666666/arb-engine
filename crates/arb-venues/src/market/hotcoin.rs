@@ -82,12 +82,16 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Hotcoin WebSocket 单帧解析结果（涵盖心跳应答、现货/永续深度与永续资金费率）。
+/// Hotcoin WebSocket 单帧解析结果（涵盖心跳应答、现货/永续深度、空边或倒挂异常盘口作废与永续资金费率）。
 #[derive(Debug, Clone)]
 pub enum ParsedHotcoinWsFrame {
     Ping(String),
     Pong,
     OrderBook(OrderBookSnapshot),
+    InvalidOrderBook {
+        symbol: String,
+        reason: &'static str,
+    },
     Funding(Vec<HotcoinFundingItem>),
 }
 
@@ -455,7 +459,7 @@ fn build_normalized_book(
     ctx: &HotcoinParseContext<'_>,
     body: &Value,
     ts_ms: i64,
-) -> Option<OrderBookSnapshot> {
+) -> Option<ParsedHotcoinWsFrame> {
     let symbol = ctx.normalizer.resolve(raw_sym)?.to_string();
     let bids_arr = body
         .get("bids")
@@ -471,19 +475,25 @@ fn build_normalized_book(
     let mut bids = parse_price_levels(bids_arr);
     let mut asks = parse_price_levels(asks_arr);
     if bids.is_empty() || asks.is_empty() {
-        return None;
+        return Some(ParsedHotcoinWsFrame::InvalidOrderBook {
+            symbol,
+            reason: "hotcoin_depth_empty_side",
+        });
     }
 
     bids.sort_by_key(|x| std::cmp::Reverse(x.price));
     asks.sort_by_key(|x| x.price);
-    // 撮合瞬态出现买一 >= 卖一交叉帧时直接丢弃该帧，严禁翻转买卖盘导致深档挂单污染盘口顶层
+    // 撮合瞬态出现买一 >= 卖一交叉帧时显式作废旧盘口并丢弃该帧，严禁残留陈旧快照或翻转买卖盘污染顶层
     if bids[0].price >= asks[0].price {
-        return None;
+        return Some(ParsedHotcoinWsFrame::InvalidOrderBook {
+            symbol,
+            reason: "hotcoin_depth_crossed",
+        });
     }
     bids.truncate(50);
     asks.truncate(50);
 
-    Some(OrderBookSnapshot {
+    Some(ParsedHotcoinWsFrame::OrderBook(OrderBookSnapshot {
         exchange: ExchangeId::Hotcoin,
         symbol,
         instrument: ctx.instrument,
@@ -492,7 +502,7 @@ fn build_normalized_book(
         timestamp_ms: ts_ms,
         sequence: ctx.seq_counter.fetch_add(1, Ordering::Relaxed),
         source: FeedSource::LiveWs,
-    })
+    }))
 }
 
 /// 解析单帧解压后的 Hotcoin WebSocket JSON（兼容现货 `market.<sym>.trade.depth`、永续 `biz=perpetual` 与心跳）。
@@ -543,8 +553,7 @@ fn parse_hotcoin_ws_frame_fast(
             let body = root.get("tick").or_else(|| root.get("data"))?;
             let raw_sym = extract_channel_symbol(ch)
                 .or_else(|| body.get("symbol").and_then(Value::as_str))?;
-            let book = build_normalized_book(raw_sym, ctx, body, now_ms)?;
-            return Some(ParsedHotcoinWsFrame::OrderBook(book));
+            return build_normalized_book(raw_sym, ctx, body, now_ms);
         }
     }
 
@@ -574,8 +583,7 @@ fn parse_hotcoin_ws_frame_fast(
             .and_then(Value::as_str)
             .or_else(|| body.get("contractCode").and_then(Value::as_str))
             .or_else(|| body.get("symbol").and_then(Value::as_str))?;
-        let book = build_normalized_book(raw_sym, ctx, body, now_ms)?;
-        return Some(ParsedHotcoinWsFrame::OrderBook(book));
+        return build_normalized_book(raw_sym, ctx, body, now_ms);
     }
 
     None
@@ -854,6 +862,10 @@ fn ingest_hotcoin_decoded_frame(
         Some(ParsedHotcoinWsFrame::Ping(pong_json)) => Some(pong_json),
         Some(ParsedHotcoinWsFrame::OrderBook(book)) => {
             store.update_book(book);
+            None
+        }
+        Some(ParsedHotcoinWsFrame::InvalidOrderBook { symbol, reason }) => {
+            store.invalidate_book(ExchangeId::Hotcoin, &symbol, parse_ctx.instrument, reason);
             None
         }
         Some(ParsedHotcoinWsFrame::Funding(items)) => {

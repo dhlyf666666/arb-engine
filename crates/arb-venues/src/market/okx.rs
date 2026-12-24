@@ -440,6 +440,12 @@ fn apply_okx_bbo(
         return false;
     };
     let (Some(b0), Some(a0)) = (book.bids.first(), book.asks.first()) else {
+        store.invalidate_book(
+            ExchangeId::Okx,
+            &meta.symbol,
+            meta.instrument,
+            "okx_bbo_empty_side",
+        );
         return false;
     };
     let (Ok(bid_p), Ok(bid_q), Ok(ask_p), Ok(ask_q)) = (
@@ -450,6 +456,20 @@ fn apply_okx_bbo(
     ) else {
         return false;
     };
+    if bid_p <= Decimal::ZERO
+        || bid_q <= Decimal::ZERO
+        || ask_p <= Decimal::ZERO
+        || ask_q <= Decimal::ZERO
+        || bid_p >= ask_p
+    {
+        store.invalidate_book(
+            ExchangeId::Okx,
+            &meta.symbol,
+            meta.instrument,
+            "okx_bbo_empty_or_crossed",
+        );
+        return false;
+    }
     let ts_ms = resolve_venue_event_timestamp_ms(book.ts.parse::<i64>().ok(), now_ms);
     store.update_bbo(BboUpdate {
         exchange: ExchangeId::Okx,
@@ -474,11 +494,17 @@ fn apply_okx_books5(
     };
     let mut bids = parse_okx_borrowed_levels(&book.bids, meta.qty_multiplier);
     let mut asks = parse_okx_borrowed_levels(&book.asks, meta.qty_multiplier);
-    if bids.is_empty() || asks.is_empty() {
-        return false;
-    }
     bids.sort_by_key(|a| std::cmp::Reverse(a.price));
     asks.sort_by_key(|a| a.price);
+    if bids.is_empty() || asks.is_empty() || bids[0].price >= asks[0].price {
+        store.invalidate_book(
+            ExchangeId::Okx,
+            &meta.symbol,
+            meta.instrument,
+            "okx_books5_empty_or_crossed",
+        );
+        return false;
+    }
     let ts_ms = resolve_venue_event_timestamp_ms(book.ts.parse::<i64>().ok(), now_ms);
     store.update_book(OrderBookSnapshot {
         exchange: ExchangeId::Okx,

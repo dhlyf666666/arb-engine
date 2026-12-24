@@ -4,6 +4,27 @@ use super::{
 use crate::types::{ExchangeLedgerSnapshot, InstrumentType};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// 热路径内存归因成交滑窗硬上限（未平仓闭环关联成交 100% 保留 + 最近 4,096 笔历史成交热缓存）。
+pub const HOT_ATTRIBUTION_EXECUTIONS_CAP: usize = 4_096;
+
+/// 预构建的订单策略归属映射与市场成交归因索引二元组。
+pub(super) type AttributedOwnersAndFills = (
+    HashMap<OrderKey, Option<String>>,
+    HashMap<MarketAccountKey, Vec<(i64, String)>>,
+);
+
+/// 按账本同步时间戳、成交修订号与未平仓数量缓存的实仓市场成交归因槽位，避免单轮 RCU 快照对多套策略重复构建归因索引。
+#[derive(Clone)]
+pub(super) struct AttributedMarketCacheSlot {
+    pub(super) ledger_synced_at_ms: i64,
+    pub(super) ledger_trades_count: usize,
+    pub(super) telemetry_rev: u64,
+    pub(super) open_positions_count: usize,
+    pub(super) instances_count: usize,
+    pub(super) market_fills: Arc<HashMap<MarketAccountKey, Vec<(i64, String)>>>,
+}
 
 /// 单策略监控范围，仅用于按市场筛选。
 pub(super) struct StrategyScope {
@@ -305,7 +326,52 @@ pub const MAX_STRATEGY_RECORDS_LIMIT: usize = 200;
 const STRATEGY_RECORDS_CACHE_TTL_MS: i64 = 1_500;
 
 impl ArbitrageEngine {
-    /// 合并运行态视图、全局遥测环形缓冲与规范闭环账本中的全部成交回报，按执行编号去重并按时间倒序排列。
+    /// 读取或增量刷新单次共享的市场成交归因索引（单轮 RCU 快照内全部实盘策略 `O(1)` 共享同一 `Arc`）。
+    pub(super) fn cached_attributed_market_fills(
+        &self,
+    ) -> Arc<HashMap<MarketAccountKey, Vec<(i64, String)>>> {
+        let pos_ev = self.exchange_ledger.position_evidence();
+        let telemetry_rev = {
+            let tel = self.telemetry.read();
+            tel.trades_filled.wrapping_add(tel.trades_rolled_back)
+        };
+        let open_positions_count = self.position_mgr.open_count();
+        let instances_count = self.rule_engine.list_instances().len();
+
+        if let Some(slot) = self.attributed_market_cache.read().as_ref() {
+            if slot.ledger_synced_at_ms == pos_ev.last_synced_at_ms
+                && slot.ledger_trades_count == pos_ev.total_trades_count
+                && slot.telemetry_rev == telemetry_rev
+                && slot.open_positions_count == open_positions_count
+                && slot.instances_count == instances_count
+            {
+                return Arc::clone(&slot.market_fills);
+            }
+        }
+
+        let ledger = self.exchange_ledger.snapshot(
+            crate::execution::exchange_ledger::REST_LEDGER_ORDERS_CAP,
+            crate::execution::exchange_ledger::REST_LEDGER_TRADES_CAP,
+        );
+        let views = self.rule_engine.build_live_monitor_views(
+            &self.account_registry,
+            &self.fleet.snapshot(self),
+            false,
+        );
+        let (_, fills) = self.build_attributed_owners_and_fills(&ledger, &views);
+        let arc_fills = Arc::new(fills);
+        *self.attributed_market_cache.write() = Some(AttributedMarketCacheSlot {
+            ledger_synced_at_ms: ledger.last_synced_at_ms,
+            ledger_trades_count: ledger.total_trades_count,
+            telemetry_rev,
+            open_positions_count,
+            instances_count,
+            market_fills: Arc::clone(&arc_fills),
+        });
+        arc_fills
+    }
+
+    /// 合并运行态视图、全局遥测环形缓冲与规范闭环账本中的有界热窗口成交回报（活跃未闭合闭环 100% 驻留 + 最近 4,096 条历史），按执行编号去重并按时间倒序排列。
     pub(super) fn collect_all_known_executions(
         &self,
         views: &[InstanceLiveMonitorView],
@@ -316,13 +382,46 @@ impl ArbitrageEngine {
                 reports.insert(report.execution_id, report.clone());
             }
         }
-        // 补入全局近期回报与规范闭环账本全量持久化回报，防止启动截断或旧策略回报丢失导致归因失真。
         for report in self.telemetry.read().recent_executions.iter() {
             reports.insert(report.execution_id, report.clone());
         }
-        for report in self.rule_engine.round_trip_ledger().list_executions() {
-            reports.insert(report.execution_id, report);
+
+        let rt_ledger = self.rule_engine.round_trip_ledger();
+        let active_rt_ids: HashSet<uuid::Uuid> = rt_ledger
+            .list_round_trips()
+            .into_iter()
+            .filter(|rt| rt.status != arb_ledger::RoundTripStatus::Closed)
+            .map(|rt| rt.round_trip_id)
+            .collect();
+        let mut pinned_exec_ids: HashSet<uuid::Uuid> = HashSet::new();
+        if !active_rt_ids.is_empty() {
+            for link in rt_ledger.list_execution_links() {
+                if active_rt_ids.contains(&link.round_trip_id) {
+                    pinned_exec_ids.insert(link.execution_id);
+                }
+            }
         }
+
+        let mut ledger_execs = rt_ledger.list_executions();
+        if ledger_execs.len() > HOT_ATTRIBUTION_EXECUTIONS_CAP {
+            ledger_execs.sort_by(|a, b| {
+                b.timestamp_ms
+                    .cmp(&a.timestamp_ms)
+                    .then_with(|| a.execution_id.cmp(&b.execution_id))
+            });
+            for (idx, report) in ledger_execs.into_iter().enumerate() {
+                if idx < HOT_ATTRIBUTION_EXECUTIONS_CAP
+                    || pinned_exec_ids.contains(&report.execution_id)
+                {
+                    reports.insert(report.execution_id, report);
+                }
+            }
+        } else {
+            for report in ledger_execs {
+                reports.insert(report.execution_id, report);
+            }
+        }
+
         let mut list: Vec<ExecutionReport> = reports.into_values().collect();
         list.sort_by(|a, b| {
             b.timestamp_ms
@@ -348,10 +447,7 @@ impl ArbitrageEngine {
         &self,
         ledger: &ExchangeLedgerSnapshot,
         views: &[InstanceLiveMonitorView],
-    ) -> (
-        HashMap<OrderKey, Option<String>>,
-        HashMap<MarketAccountKey, Vec<(i64, String)>>,
-    ) {
+    ) -> AttributedOwnersAndFills {
         let all_reports = self.collect_all_known_executions(views);
         let raw_owners = execution_owners(all_reports.iter());
         let disambiguated_owners = disambiguate_order_owners(ledger, raw_owners);
@@ -606,6 +702,99 @@ impl ArbitrageEngine {
     /// 按默认有界上限（200 条）与 1.5s 缓存返回全部策略及账本归因明细。
     pub fn strategy_records(&self) -> Value {
         (*self.strategy_records_bounded(Some(MAX_STRATEGY_RECORDS_LIMIT))).clone()
+    }
+
+    /// 面向只读观测台（`arb-desk-api`）返回彻底剥离 `account_id`、`scoped_accounts`、链上 `0x...` 地址、自定义子账户名及内部 `instance_id` 线索的脱敏策略记录明细。
+    pub fn desk_strategy_records_bounded(&self, requested_limit: Option<usize>) -> Value {
+        let known_account_ids = crate::web::desk_read_model::collect_engine_known_account_ids(self);
+        let mut root = (*self.strategy_records_bounded(requested_limit)).clone();
+        sanitize_strategy_records_value_for_desk(&mut root, &known_account_ids);
+        root
+    }
+}
+
+/// 递归清洗策略归因明细 JSON，物理删除一切子账户标识、平仓委托原件与钱包地址，并对实例 ID、自定义子账户名、外部订单号及链上地址执行单向 HMAC 脱敏。
+fn sanitize_strategy_records_value_for_desk(val: &mut Value, known_account_ids: &[String]) {
+    match val {
+        Value::Object(map) => {
+            for forbidden_key in [
+                "account_id",
+                "account_ids",
+                "primary_account_id",
+                "target_account_ids",
+                "claimed_accounts",
+                "scoped_accounts",
+                "pending_exit_legs",
+                "user_wallet_address",
+                "account_label",
+                "candidate",
+                "kline_live_seal",
+                "shared_account_id",
+            ] {
+                map.remove(forbidden_key);
+            }
+            for (k, v) in map.iter_mut() {
+                match k.as_str() {
+                    "instance_id"
+                    | "execution_instance_id"
+                    | "owner_instance_id"
+                    | "source_paper_strategy_id"
+                    | "promoted_live_instance_id" => {
+                        if let Some(s) = v.as_str() {
+                            *v = Value::String(
+                                crate::web::desk_read_model::scrub_desk_instance_id_with_accounts(
+                                    s,
+                                    known_account_ids,
+                                ),
+                            );
+                        }
+                    }
+                    "strategy_ids" | "opening_strategy_ids" => {
+                        if let Some(arr) = v.as_array_mut() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    *item = Value::String(
+                                        crate::web::desk_read_model::scrub_desk_instance_id_with_accounts(
+                                            s,
+                                            known_account_ids,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "order_id" | "exchange_order_id" => {
+                        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                            *v = Value::String(arb_types::anonymize_desk_uid("oid", s));
+                        }
+                    }
+                    "trade_id" => {
+                        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                            *v = Value::String(arb_types::anonymize_desk_uid("tid", s));
+                        }
+                    }
+                    "client_order_id" => {
+                        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                            *v = Value::String(arb_types::anonymize_desk_uid("cid", s));
+                        }
+                    }
+                    _ => sanitize_strategy_records_value_for_desk(v, known_account_ids),
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_strategy_records_value_for_desk(item, known_account_ids);
+            }
+        }
+        Value::String(s) => {
+            let scrubbed =
+                crate::web::desk_read_model::scrub_text_with_account_ids(s, known_account_ids);
+            if scrubbed != *s {
+                *s = scrubbed;
+            }
+        }
+        _ => {}
     }
 }
 

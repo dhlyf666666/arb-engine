@@ -178,6 +178,10 @@ struct PersistedExchangeAccount {
     last_health_status: String,
     #[serde(default)]
     withdraw_permission_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_access: Option<CredentialAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_verify_outcome: Option<crate::execution::live::CredentialVerifyOutcome>,
     #[serde(default)]
     recommended_region: String,
     #[serde(default)]
@@ -227,6 +231,8 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status.clone(),
             withdraw_permission_warning: a.withdraw_permission_warning,
+            credential_access: a.credential_access,
+            last_verify_outcome: a.last_verify_outcome,
             recommended_region: a.recommended_region.clone(),
             server_timezone: a.server_timezone.clone(),
             server_utc_offset: a.server_utc_offset.clone(),
@@ -244,6 +250,11 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
 
 impl From<PersistedExchangeAccount> for ExchangeAccount {
     fn from(a: PersistedExchangeAccount) -> Self {
+        // 六所 Mainnet 零提币准入 Default-Closed：未明确完成 Verified 零提币核验的正式网账户一律恢复为闭合阻断态
+        let default_closed_warn = a.withdraw_permission_warning
+            || (a.environment == AccountEnvironment::Mainnet
+                && a.last_verify_outcome
+                    != Some(crate::execution::live::CredentialVerifyOutcome::Verified));
         let mut acc = Self {
             account_id: a.account_id,
             label: a.label,
@@ -264,8 +275,8 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             has_api_secret: !a.encrypted_api_secret.is_empty(),
             has_passphrase: !a.encrypted_passphrase.is_empty(),
             credentials_decryptable: true,
-            credential_access: None,
-            last_verify_outcome: None,
+            credential_access: a.credential_access,
+            last_verify_outcome: a.last_verify_outcome,
             last_verify_error: None,
             fee_source: if !a.fee_source.is_empty() {
                 a.fee_source.clone()
@@ -298,7 +309,7 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             clock_offset_ms: a.clock_offset_ms,
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status,
-            withdraw_permission_warning: a.withdraw_permission_warning,
+            withdraw_permission_warning: default_closed_warn,
             recommended_region: a.recommended_region,
             server_timezone: a.server_timezone,
             server_utc_offset: a.server_utc_offset,
@@ -400,6 +411,27 @@ impl ExchangeAccount {
         let same_key_pair = self.encrypted_api_key == tested.encrypted_api_key
             && self.encrypted_api_secret == tested.encrypted_api_secret;
         same_venue && same_key_pair && self.encrypted_passphrase == tested.encrypted_passphrase
+    }
+
+    /// 判断正式网（`Mainnet`）账户是否已明确通过在线零提币权限核验（Default-Closed）：
+    /// 唯有 `last_verify_outcome == Some(Verified) && !withdraw_permission_warning` 才放行装入金库或下发 `arb-worker`。
+    pub fn is_mainnet_zero_withdrawal_verified(&self) -> bool {
+        self.environment == AccountEnvironment::Mainnet
+            && self.last_verify_outcome
+                == Some(crate::execution::live::CredentialVerifyOutcome::Verified)
+            && !self.withdraw_permission_warning
+    }
+
+    /// 判断账户是否通过实盘金库装载与执行节点密钥下发的零提币闭合门禁：
+    /// - `Mainnet` 严格要求 `is_mainnet_zero_withdrawal_verified()`（`AuthRejected` / `TransportUnreachable` / 未探测一律闭合阻断）；
+    /// - `ExchangeTestnet` / `LocalPaper` 要求 `!withdraw_permission_warning`。
+    pub fn is_zero_withdrawal_admitted_for_execution(&self) -> bool {
+        match self.environment {
+            AccountEnvironment::Mainnet => self.is_mainnet_zero_withdrawal_verified(),
+            AccountEnvironment::ExchangeTestnet | AccountEnvironment::LocalPaper => {
+                !self.withdraw_permission_warning
+            }
+        }
     }
 
     /// 判断该账户是否已具备对应交易所所需的 API 凭证（AstralX 支持单 API Key 模式，OKX 需同时具备口令）。
@@ -620,6 +652,24 @@ impl AccountRegistry {
                             if let Ok(raw_k) = self.cipher.decrypt(&acc.encrypted_api_key) {
                                 acc.credential_fingerprint =
                                     compute_credential_fingerprint(acc.exchange, &raw_k);
+                                if acc.exchange == ExchangeId::Hyperliquid
+                                    && !acc.encrypted_api_secret.is_empty()
+                                {
+                                    if let Ok(raw_s) =
+                                        self.cipher.decrypt(&acc.encrypted_api_secret)
+                                    {
+                                        if arb_types::is_hyperliquid_l1_master_private_key(
+                                            &raw_k, &raw_s,
+                                        ) {
+                                            tracing::error!(
+                                                account_id = %acc.account_id,
+                                                "Quarantined persisted Hyperliquid account holding L1 master private key (TreasuryVaultMaster domain isolation)"
+                                            );
+                                            acc.enabled = false;
+                                            acc.withdraw_permission_warning = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         lim_guard.insert(
@@ -650,10 +700,11 @@ impl AccountRegistry {
             default_hl.account_id.clone(),
             AccountRateLimiter::new(default_hl.max_orders_per_sec),
         );
-        self.accounts
-            .write()
-            .insert(default_hl.account_id.clone(), default_hl.clone());
-        self.persist_account(&default_hl);
+        if self.persist_account(&default_hl).is_ok() {
+            self.accounts
+                .write()
+                .insert(default_hl.account_id.clone(), default_hl);
+        }
     }
 
     pub(super) fn default_hyperliquid_account() -> ExchangeAccount {
@@ -717,10 +768,11 @@ impl AccountRegistry {
             default_hotcoin.account_id.clone(),
             AccountRateLimiter::new(default_hotcoin.max_orders_per_sec),
         );
-        self.accounts
-            .write()
-            .insert(default_hotcoin.account_id.clone(), default_hotcoin.clone());
-        self.persist_account(&default_hotcoin);
+        if self.persist_account(&default_hotcoin).is_ok() {
+            self.accounts
+                .write()
+                .insert(default_hotcoin.account_id.clone(), default_hotcoin);
+        }
     }
 
     pub(super) fn default_hotcoin_account() -> ExchangeAccount {
@@ -769,24 +821,63 @@ impl AccountRegistry {
         }
     }
 
-    pub(super) fn persist_account(&self, acc: &ExchangeAccount) {
+    /// Write-Through 持久化单个账户；若检测到数据库 CAS 版本冲突，立即从权威持久层重读对齐本地内存账户缓存并返回错误。
+    pub(super) fn persist_account(&self, acc: &ExchangeAccount) -> Result<()> {
         if let Some(ref store) = self.db {
             let dto = PersistedExchangeAccount::from(acc);
-            if let Ok(json_str) = serde_json::to_string(&dto) {
-                let _ = store.upsert_account_json(
-                    &acc.account_id,
-                    acc.exchange.as_str(),
-                    Utc::now().timestamp_millis(),
-                    &json_str,
-                );
+            let json_str = serde_json::to_string(&dto)?;
+            if let Err(err) = store.upsert_account_json(
+                &acc.account_id,
+                acc.exchange.as_str(),
+                Utc::now().timestamp_millis(),
+                &json_str,
+            ) {
+                if err
+                    .downcast_ref::<crate::persistence::CasVersionConflictError>()
+                    .is_some()
+                {
+                    self.resync_single_account_from_db(&acc.account_id);
+                }
+                return Err(err);
             }
         }
+        Ok(())
+    }
+
+    fn resync_single_account_from_db(&self, account_id: &str) {
+        let Some(ref store) = self.db else {
+            return;
+        };
+        let Ok(rows) = store.load_accounts_json() else {
+            return;
+        };
+        for raw in rows {
+            if let Ok(persisted) = serde_json::from_str::<PersistedExchangeAccount>(&raw) {
+                if persisted.account_id == account_id {
+                    let mut acc = ExchangeAccount::from(persisted);
+                    acc.credentials_decryptable = self.compute_decryptable(
+                        &acc.encrypted_api_key,
+                        &acc.encrypted_api_secret,
+                        &acc.encrypted_passphrase,
+                    );
+                    if !acc.encrypted_api_key.is_empty() && acc.credentials_decryptable {
+                        if let Ok(raw_k) = self.cipher.decrypt(&acc.encrypted_api_key) {
+                            acc.credential_fingerprint =
+                                compute_credential_fingerprint(acc.exchange, &raw_k);
+                        }
+                    }
+                    self.accounts.write().insert(account_id.to_string(), acc);
+                    return;
+                }
+            }
+        }
+        self.accounts.write().remove(account_id);
     }
 
     pub fn flush_all_to_db(&self) {
         let snapshot: Vec<ExchangeAccount> = self.accounts.read().values().cloned().collect();
         for acc in &snapshot {
-            self.persist_account(acc);
+            let _ = self.persist_account(acc);
         }
     }
 
@@ -1004,7 +1095,8 @@ impl AccountRegistry {
         self.cipher.is_custom_master_key()
     }
 
-    /// 返回指定交易所的主可用账户（优先选取已配置完整 API 凭证且启用的账户，其次为任意已启用账户）。
+    /// 返回指定交易所的主可用账户：
+    /// 严格遵守 `Mainnet` 零提币 Default-Closed 门禁（含 `.or_else` 回退分支！未通过 `Verified && !withdraw_permission_warning` 的 `Mainnet` 账户绝不可回退混入）。
     pub fn primary_for_exchange(&self, ex: ExchangeId) -> Option<ExchangeAccount> {
         self.mainnet_pool_for_exchange(ex)
             .into_iter()
@@ -1014,21 +1106,31 @@ impl AccountRegistry {
                     .accounts
                     .read()
                     .values()
-                    .filter(|a| a.exchange == ex && a.enabled)
+                    .filter(|a| {
+                        a.exchange == ex
+                            && a.enabled
+                            && a.is_zero_withdrawal_admitted_for_execution()
+                    })
                     .cloned()
                     .collect();
                 all.sort_by(Self::compare_pool_order);
-                all.into_iter().find(|a| a.has_api_credentials()).or_else(|| {
-                    let mut fallback: Vec<ExchangeAccount> = self
-                        .accounts
-                        .read()
-                        .values()
-                        .filter(|a| a.exchange == ex && a.enabled)
-                        .cloned()
-                        .collect();
-                    fallback.sort_by(Self::compare_pool_order);
-                    fallback.into_iter().next()
-                })
+                all.into_iter()
+                    .find(|a| a.has_api_credentials() && a.credentials_decryptable)
+                    .or_else(|| {
+                        let mut fallback: Vec<ExchangeAccount> = self
+                            .accounts
+                            .read()
+                            .values()
+                            .filter(|a| {
+                                a.exchange == ex
+                                    && a.enabled
+                                    && a.is_zero_withdrawal_admitted_for_execution()
+                            })
+                            .cloned()
+                            .collect();
+                        fallback.sort_by(Self::compare_pool_order);
+                        fallback.into_iter().next()
+                    })
             })
     }
 
@@ -1045,7 +1147,7 @@ impl AccountRegistry {
             .then_with(|| a.account_id.cmp(&b.account_id))
     }
 
-    /// 返回指定交易所下可用于实盘抢占的全部启用正式网（Mainnet）、凭证齐全且未触发提币权限警告（零提币密钥红线）的账户池。
+    /// 返回指定交易所下可用于实盘抢占的全部启用正式网（Mainnet）、凭证齐全且已通过在线零提币核验（`Verified && !withdraw_permission_warning`）的账户池。
     pub fn mainnet_pool_for_exchange(&self, ex: ExchangeId) -> Vec<ExchangeAccount> {
         let mut pool: Vec<ExchangeAccount> = self
             .accounts
@@ -1054,9 +1156,8 @@ impl AccountRegistry {
             .filter(|a| {
                 a.exchange == ex
                     && a.enabled
-                    && !a.withdraw_permission_warning
+                    && a.is_mainnet_zero_withdrawal_verified()
                     && a.credentials_decryptable
-                    && a.environment == AccountEnvironment::Mainnet
                     && a.has_api_credentials()
             })
             .cloned()
@@ -1151,7 +1252,7 @@ impl AccountRegistry {
         }
         let creds_ok = match payload.exchange {
             ExchangeId::Astralx => !enc_key.is_empty(),
-            ExchangeId::Hyperliquid => !enc_key.is_empty(),
+            ExchangeId::Hyperliquid => !enc_key.is_empty() && !enc_sec.is_empty(),
             ExchangeId::Okx => !enc_key.is_empty() && !enc_sec.is_empty() && !enc_pass.is_empty(),
             _ => !enc_key.is_empty() && !enc_sec.is_empty(),
         };
@@ -1160,7 +1261,7 @@ impl AccountRegistry {
                 ExchangeId::Astralx => "API Key",
                 ExchangeId::Okx => "API Key、API Secret 与 Passphrase 口令",
                 ExchangeId::Hyperliquid => {
-                    "主钱包地址 0x... (填入 API Key) 与 Agent/主钱包私钥 0x... (填入 API Secret)"
+                    "主钱包地址 0x... (填入 API Key) 与零提币 API Wallet Agent 私钥 0x... (填入 API Secret)"
                 }
                 _ => "API Key 与 API Secret",
             };
@@ -1188,8 +1289,14 @@ impl AccountRegistry {
         if id.is_empty() {
             anyhow::bail!("account_id cannot be empty");
         }
+        if id.len() < 3 {
+            anyhow::bail!(
+                "account_id must be at least 3 characters for Desk scrubbing safety (got '{}')",
+                id
+            );
+        }
 
-        let mut guard = self.accounts.write();
+        let guard = self.accounts.write();
         let existing = guard.get(&id).cloned();
         let next_version = match existing.as_ref() {
             Some(prev) => crate::persistence::verify_cas_version(
@@ -1249,11 +1356,37 @@ impl AccountRegistry {
             self.cipher.decrypt(&enc_sec).unwrap_or_default()
         };
         let hl_master_key_detected = payload.exchange == ExchangeId::Hyperliquid
-            && is_hyperliquid_l1_master_private_key(&raw_k_plain, &raw_s_plain);
-        if hl_master_key_detected && crate::config::is_live_execution_env() {
+            && arb_types::is_hyperliquid_l1_master_private_key(&raw_k_plain, &raw_s_plain);
+        if hl_master_key_detected {
             anyhow::bail!(
-                "零提币密钥红线：实盘模式严禁存入具备链上提币权的 Hyperliquid L1 主钱包私钥！请改用仅具挂撤单权限的 API Wallet (Agent) 子密钥，或仅填写公开主钱包地址只读监控"
+                "零提币密钥域隔离红线（Zero-Withdrawal-Key / TreasuryVaultMaster）：交易账户注册表 AccountRegistry 严禁存入或激活具备链上提币权的 Hyperliquid L1 主钱包私钥！交易执行账户只允许使用零提币 API Wallet (Agent) 子密钥；HLP 金库申赎仅限独立隔离的 TreasuryVaultMaster 槽位"
             );
+        }
+        if payload.exchange == ExchangeId::Hyperliquid
+            && matches!(
+                payload.environment,
+                AccountEnvironment::Mainnet | AccountEnvironment::ExchangeTestnet
+            )
+        {
+            let Some(master_addr) = arb_types::normalize_evm_address_hex(&raw_k_plain) else {
+                anyhow::bail!(
+                    "Fail-Closed: Hyperliquid 交易账户 '{}' 的 API Key 必须填写合法的 20 字节 0x 主钱包地址",
+                    id
+                );
+            };
+            let Some(agent_addr) = arb_types::derive_evm_address_from_private_key_hex(&raw_s_plain)
+            else {
+                anyhow::bail!(
+                    "Fail-Closed: Hyperliquid 交易账户 '{}' 的 API Secret 必须填写合法的 32 字节（64 位十六进制）零提币 Agent 私钥",
+                    id
+                );
+            };
+            if agent_addr == master_addr {
+                anyhow::bail!(
+                    "Fail-Closed: Hyperliquid 交易账户 '{}' 严禁使用与主钱包地址相同的 L1 主私钥",
+                    id
+                );
+            }
         }
 
         let fingerprint = if raw_k_plain.is_empty() {
@@ -1298,11 +1431,24 @@ impl AccountRegistry {
         } else {
             None
         };
+        // 六所 Mainnet 零提币准入 Default-Closed：新录入或轮换密钥的正式网账户默认置于未核验闭合态（withdraw_permission_warning = true, last_verify_outcome = None）
         let preserved_withdraw_warn = hl_master_key_detected
-            || (credentials_unchanged
-                && existing
-                    .as_ref()
-                    .is_some_and(|e| e.withdraw_permission_warning));
+            || if payload.environment == AccountEnvironment::Mainnet {
+                if credentials_unchanged {
+                    existing.as_ref().is_none_or(|e| {
+                        e.withdraw_permission_warning
+                            || e.last_verify_outcome
+                                != Some(crate::execution::live::CredentialVerifyOutcome::Verified)
+                    })
+                } else {
+                    true
+                }
+            } else {
+                credentials_unchanged
+                    && existing
+                        .as_ref()
+                        .is_some_and(|e| e.withdraw_permission_warning)
+            };
 
         let preserve_synced_fees = payload.environment != AccountEnvironment::LocalPaper
             && credentials_unchanged
@@ -1429,15 +1575,15 @@ impl AccountRegistry {
             version: next_version,
         };
         updated.normalize_non_api_vip0_baselines();
+        drop(guard);
 
+        // Write-Through 强一致落库：唯有持久层 CAS 校验与事务提交成功后，才更新进程内存账户表与限流器
+        self.persist_account(&updated)?;
         self.limiters.lock().insert(
             id.clone(),
             AccountRateLimiter::new(updated.max_orders_per_sec),
         );
-        guard.insert(id, updated.clone());
-        drop(guard);
-
-        self.persist_account(&updated);
+        self.accounts.write().insert(id, updated.clone());
         Ok(updated)
     }
 
@@ -1461,14 +1607,15 @@ impl AccountRegistry {
         use arb_types::FeeRateOrigin;
         use crate::types::InstrumentType;
 
-        let updated = {
-            let mut guard = self.accounts.write();
-            let Some(acc) = guard.get_mut(account_id) else {
+        let candidate = {
+            let guard = self.accounts.read();
+            let Some(prev) = guard.get(account_id) else {
                 return false;
             };
-            if acc.environment == AccountEnvironment::LocalPaper {
+            if prev.environment == AccountEnvironment::LocalPaper {
                 return false;
             }
+            let mut acc = prev.clone();
             acc.fee_synced_at_ms = Some(synced_at_ms);
             let mut changed = false;
             let defaults = crate::execution::live::default_venue_fee_profile(acc.exchange);
@@ -1500,7 +1647,10 @@ impl AccountRegistry {
                     }
                 }
             } else if acc.spot_fee_origin != FeeRateOrigin::FillHarvested {
-                acc.spot_fee_origin = FeeRateOrigin::Vip0Baseline;
+                if acc.spot_fee_origin != FeeRateOrigin::Vip0Baseline {
+                    acc.spot_fee_origin = FeeRateOrigin::Vip0Baseline;
+                    changed = true;
+                }
                 if let Some(v) = defaults.spot_maker_bps {
                     if acc.spot_maker_bps != v {
                         acc.spot_maker_bps = v;
@@ -1533,7 +1683,10 @@ impl AccountRegistry {
                     }
                 }
             } else if acc.perp_fee_origin != FeeRateOrigin::FillHarvested {
-                acc.perp_fee_origin = FeeRateOrigin::Vip0Baseline;
+                if acc.perp_fee_origin != FeeRateOrigin::Vip0Baseline {
+                    acc.perp_fee_origin = FeeRateOrigin::Vip0Baseline;
+                    changed = true;
+                }
                 if let Some(v) = defaults.perp_maker_bps {
                     if acc.perp_maker_bps != v {
                         acc.perp_maker_bps = v;
@@ -1611,22 +1764,35 @@ impl AccountRegistry {
             }
 
             if changed {
-                acc.version = acc.version.max(1).saturating_add(1);
-                Some(acc.clone())
+                acc.version = prev.version.max(1).saturating_add(1);
+                Some(acc)
             } else {
                 None
             }
         };
-        if let Some(acc) = updated {
-            self.persist_account(&acc);
+        if let Some(acc) = candidate {
+            if let Err(err) = self.persist_account(&acc) {
+                tracing::error!(
+                    account_id = %acc.account_id,
+                    error = %err,
+                    "Write-Through persist_account failed in apply_detected_fees_at; keeping memory untouched"
+                );
+                return false;
+            }
+            self.accounts
+                .write()
+                .insert(acc.account_id.clone(), acc);
             true
         } else {
+            if let Some(slot) = self.accounts.write().get_mut(account_id) {
+                slot.fee_synced_at_ms = Some(synced_at_ms);
+            }
             false
         }
     }
 
     /// 根据真实成交回执反推的实际手续费率（bps）校准对应账户的 `(symbol, instrument, maker/taker)`；
-    /// 无事前费率接口的市场直接升级为 `FillHarvested`，有接口市场仅在成交时间晚于上次同步且偏差 >= 0.05 bps 时临时覆盖。
+    /// 严格遵循「构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」。
     pub fn harvest_symbol_fee_observation(
         &self,
         account_id: &str,
@@ -1647,14 +1813,15 @@ impl AccountRegistry {
             return false;
         }
         let rounded_bps = realized_fee_bps.round_dp(2).normalize();
-        let updated = {
-            let mut guard = self.accounts.write();
-            let Some(acc) = guard.get_mut(account_id) else {
+        let candidate = {
+            let guard = self.accounts.read();
+            let Some(prev) = guard.get(account_id) else {
                 return false;
             };
-            if acc.environment == AccountEnvironment::LocalPaper {
+            if prev.environment == AccountEnvironment::LocalPaper {
                 return false;
             }
+            let mut acc = prev.clone();
             let (base_maker, base_taker, market_origin) = match instrument {
                 InstrumentType::Spot => (acc.spot_maker_bps, acc.spot_taker_bps, acc.spot_fee_origin),
                 InstrumentType::Perp => (acc.perp_maker_bps, acc.perp_taker_bps, acc.perp_fee_origin),
@@ -1713,54 +1880,77 @@ impl AccountRegistry {
                         InstrumentType::Perp => acc.perp_fee_origin = FeeRateOrigin::FillHarvested,
                     }
                 }
-                acc.version = acc.version.max(1).saturating_add(1);
-                Some(acc.clone())
+                acc.version = prev.version.max(1).saturating_add(1);
+                Some(acc)
             } else {
                 None
             }
         };
-        if let Some(acc) = updated {
-            self.persist_account(&acc);
+        if let Some(acc) = candidate {
+            if let Err(err) = self.persist_account(&acc) {
+                tracing::error!(
+                    account_id = %acc.account_id,
+                    error = %err,
+                    "Write-Through persist_account failed in harvest_symbol_fee_observation; keeping memory untouched"
+                );
+                return false;
+            }
+            self.accounts
+                .write()
+                .insert(acc.account_id.clone(), acc);
             true
         } else {
             false
         }
     }
 
-    /// 将已保存完整凭证但仍标记为 `LocalPaper` 的历史账户批量归正为 `Mainnet` 并持久化，返回变更的账户 ID 列表。
+    /// 将已保存完整凭证但仍标记为 `LocalPaper` 的历史账户批量归正为 `Mainnet`（默认置于零提币未核验闭合态）并 Write-Through 持久化。
     pub fn promote_credentialed_paper_accounts(&self) -> Vec<String> {
-        let updated_accounts: Vec<ExchangeAccount> = {
-            let mut guard = self.accounts.write();
+        let candidates: Vec<ExchangeAccount> = {
+            let guard = self.accounts.read();
             let mut promoted = Vec::new();
-            for acc in guard.values_mut() {
-                if acc.environment == AccountEnvironment::LocalPaper && acc.has_api_credentials() {
+            for prev in guard.values() {
+                if prev.environment == AccountEnvironment::LocalPaper && prev.has_api_credentials() {
+                    let mut acc = prev.clone();
                     acc.environment = AccountEnvironment::Mainnet;
                     acc.last_health_status = "READY (Mainnet)".to_string();
                     acc.credential_access = None;
-                    acc.version = acc.version.max(1).saturating_add(1);
-                    promoted.push(acc.clone());
+                    acc.last_verify_outcome = None;
+                    acc.withdraw_permission_warning = true;
+                    acc.version = prev.version.max(1).saturating_add(1);
+                    promoted.push(acc);
                 }
             }
             promoted
         };
-        let mut promoted_ids = Vec::with_capacity(updated_accounts.len());
-        for acc in &updated_accounts {
-            self.persist_account(acc);
-            promoted_ids.push(acc.account_id.clone());
+        let mut promoted_ids = Vec::with_capacity(candidates.len());
+        for acc in candidates {
+            match self.persist_account(&acc) {
+                Ok(()) => {
+                    promoted_ids.push(acc.account_id.clone());
+                    self.accounts.write().insert(acc.account_id.clone(), acc);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        account_id = %acc.account_id,
+                        error = %err,
+                        "Write-Through persist_account failed in promote_credentialed_paper_accounts; keeping memory untouched"
+                    );
+                }
+            }
         }
         promoted_ids.sort();
         promoted_ids
     }
 
     pub fn delete(&self, account_id: &str) -> bool {
-        self.limiters.lock().remove(account_id);
-        let removed = self.accounts.write().remove(account_id).is_some();
-        if removed {
-            if let Some(ref store) = self.db {
-                let _ = store.delete_account(account_id);
+        if let Some(ref store) = self.db {
+            if store.delete_account(account_id).is_err() {
+                return false;
             }
         }
-        removed
+        self.limiters.lock().remove(account_id);
+        self.accounts.write().remove(account_id).is_some()
     }
 
     pub fn acquire_order_quota(&self, account_id: &str, is_emergency_unwind: bool) -> bool {

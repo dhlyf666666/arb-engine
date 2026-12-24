@@ -260,26 +260,44 @@ impl ConfigManager {
         Ok(())
     }
 
-    fn record_snapshot(&self, ver: u64, actor: &str, note: &str, cfg: &SystemConfig) {
-        let snap = sanitized_toml_snapshot(cfg);
+    /// 先执行持久化钩子与可选磁盘落盘（任一失败直接返回 `Err` 且不触碰内存状态），成功后原子推进内存 `ArcSwap`、版本号与回滚历史。
+    fn commit_candidate_config(
+        &self,
+        cur_ver: u64,
+        candidate: SystemConfig,
+        persist: bool,
+        actor: &str,
+        note: &str,
+    ) -> Result<(u64, SystemConfig)> {
+        let next_ver = cur_ver + 1;
         let rec = ConfigVersionRecord {
-            version: ver,
+            version: next_ver,
             timestamp_ms: Utc::now().timestamp_millis(),
             actor: actor.to_string(),
             note: note.to_string(),
-            toml_snapshot: snap,
+            toml_snapshot: sanitized_toml_snapshot(&candidate),
         };
-        {
+        let hook_opt = self.persist_hook.read().clone();
+        let has_hook = hook_opt.is_some();
+        if let Some(hook) = hook_opt {
+            hook.insert_config_version(&rec)
+                .context("failed to persist configuration version snapshot before memory commit")?;
+        }
+        if persist {
+            self.persist_to_disk(&candidate)?;
+        }
+
+        if persist || has_hook {
             let mut h = self.history.write();
             if h.len() >= 64 {
                 h.pop_back();
             }
-            h.push_front(rec.clone());
+            h.push_front(rec);
         }
-        let hook_opt = self.persist_hook.read().clone();
-        if let Some(hook) = hook_opt {
-            let _ = hook.insert_config_version(&rec);
-        }
+        self.current.store(Arc::new(candidate.clone()));
+        self.version.store(next_ver, Ordering::SeqCst);
+
+        Ok((next_ver, sanitize_system_config(candidate)))
     }
 
     /// 执行带操作人、备注说明、校验器与可选乐观锁 `expected_version` 的串行化原子配置热更新。
@@ -312,19 +330,7 @@ impl ConfigManager {
         if persist || self.validator.read().is_some() {
             self.validate(&candidate)?;
         }
-
-        if persist {
-            self.persist_to_disk(&candidate)?;
-        }
-        let next_ver = cur_ver + 1;
-        self.current.store(Arc::new(candidate.clone()));
-        self.version.store(next_ver, Ordering::SeqCst);
-
-        if persist || self.persist_hook.read().is_some() {
-            self.record_snapshot(next_ver, actor, note, &candidate);
-        }
-
-        Ok((next_ver, sanitize_system_config(candidate)))
+        self.commit_candidate_config(cur_ver, candidate, persist, actor, note)
     }
 
     /// 执行带操作人、备注说明与校验器的原子配置热更新。
@@ -350,16 +356,35 @@ impl ConfigManager {
 
     pub fn reset_to_factory_default(&self, persist: bool) -> Result<(u64, SystemConfig)> {
         let _writer_guard = self.update_lock.lock();
+        let cur_ver = self.version.load(Ordering::SeqCst);
         let factory = SystemConfig {
             database: self.current.load().database.clone(),
             ..SystemConfig::default()
         };
+        let next_ver = cur_ver + 1;
+        let rec = ConfigVersionRecord {
+            version: next_ver,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            actor: "operator".to_string(),
+            note: "Restored factory defaults".to_string(),
+            toml_snapshot: sanitized_toml_snapshot(&factory),
+        };
+        if let Some(hook) = self.persist_hook.read().clone() {
+            hook.insert_config_version(&rec)
+                .context("failed to persist factory default version snapshot")?;
+        }
         if persist {
             self.persist_to_disk(&factory)?;
         }
-        let next_ver = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut h = self.history.write();
+            if h.len() >= 64 {
+                h.pop_back();
+            }
+            h.push_front(rec);
+        }
         self.current.store(Arc::new(factory.clone()));
-        self.record_snapshot(next_ver, "operator", "Restored factory defaults", &factory);
+        self.version.store(next_ver, Ordering::SeqCst);
         Ok((next_ver, sanitize_system_config(factory)))
     }
 
@@ -370,6 +395,7 @@ impl ConfigManager {
         persist: bool,
     ) -> Result<(u64, SystemConfig)> {
         let _writer_guard = self.update_lock.lock();
+        let cur_ver = self.version.load(Ordering::SeqCst);
         let target_toml = self
             .history
             .read()
@@ -388,13 +414,31 @@ impl ConfigManager {
             preserve_masked_alert_secrets(&mut parsed, &cur);
         }
         self.validate(&parsed)?;
+        let next_ver = cur_ver + 1;
+        let note = format!("Rolled back configuration to v{}", target_version);
+        let rec = ConfigVersionRecord {
+            version: next_ver,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            actor: actor.to_string(),
+            note,
+            toml_snapshot: sanitized_toml_snapshot(&parsed),
+        };
+        if let Some(hook) = self.persist_hook.read().clone() {
+            hook.insert_config_version(&rec)
+                .context("failed to persist rollback configuration snapshot")?;
+        }
         if persist {
             self.persist_to_disk(&parsed)?;
         }
-        let next_ver = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut h = self.history.write();
+            if h.len() >= 64 {
+                h.pop_back();
+            }
+            h.push_front(rec);
+        }
         self.current.store(Arc::new(parsed.clone()));
-        let note = format!("Rolled back configuration to v{}", target_version);
-        self.record_snapshot(next_ver, actor, &note, &parsed);
+        self.version.store(next_ver, Ordering::SeqCst);
         Ok((next_ver, sanitize_system_config(parsed)))
     }
 
@@ -405,6 +449,7 @@ impl ConfigManager {
 
     pub fn import_toml(&self, raw_toml: &str, persist: bool) -> Result<(u64, SystemConfig)> {
         let _writer_guard = self.update_lock.lock();
+        let cur_ver = self.version.load(Ordering::SeqCst);
         let mut parsed: SystemConfig =
             toml::from_str(raw_toml).context("invalid TOML configuration syntax")?;
         {
@@ -413,12 +458,30 @@ impl ConfigManager {
             preserve_masked_alert_secrets(&mut parsed, &cur);
         }
         self.validate(&parsed)?;
+        let next_ver = cur_ver + 1;
+        let rec = ConfigVersionRecord {
+            version: next_ver,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            actor: "operator".to_string(),
+            note: "Imported full TOML snapshot".to_string(),
+            toml_snapshot: sanitized_toml_snapshot(&parsed),
+        };
+        if let Some(hook) = self.persist_hook.read().clone() {
+            hook.insert_config_version(&rec)
+                .context("failed to persist imported configuration snapshot")?;
+        }
         if persist {
             self.persist_to_disk(&parsed)?;
         }
-        let next_ver = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut h = self.history.write();
+            if h.len() >= 64 {
+                h.pop_back();
+            }
+            h.push_front(rec);
+        }
         self.current.store(Arc::new(parsed.clone()));
-        self.record_snapshot(next_ver, "operator", "Imported full TOML snapshot", &parsed);
+        self.version.store(next_ver, Ordering::SeqCst);
         Ok((next_ver, sanitize_system_config(parsed)))
     }
 
@@ -479,5 +542,37 @@ mod tests {
             Some(dir.join("runtime_config.toml").to_string_lossy().as_ref())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_persist_hook_failure_aborts_before_memory_commit() {
+        struct FailingHook;
+        impl ConfigVersionPersistHook for FailingHook {
+            fn load_config_versions(&self, _limit: usize) -> Result<Vec<ConfigVersionRecord>> {
+                Ok(Vec::new())
+            }
+            fn insert_config_version(&self, _record: &ConfigVersionRecord) -> Result<()> {
+                anyhow::bail!("simulated DB outage")
+            }
+        }
+
+        let mgr = ConfigManager::from_default_in_memory();
+        mgr.attach_store(FailingHook);
+        let orig_ver = mgr.version();
+        let orig_max_order = mgr.get().risk.max_order_notional_usd;
+
+        let res = mgr.update_with_note_cas(
+            false,
+            "admin",
+            "attempt update during DB outage",
+            Some(orig_ver),
+            |cfg| {
+                cfg.risk.max_order_notional_usd = orig_max_order + Decimal::from(100);
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(mgr.version(), orig_ver);
+        assert_eq!(mgr.get().risk.max_order_notional_usd, orig_max_order);
     }
 }

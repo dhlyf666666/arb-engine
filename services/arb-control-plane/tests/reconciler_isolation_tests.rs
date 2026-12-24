@@ -15,8 +15,8 @@ use arb_control_plane::execution::exchange_ledger::{
     ReconcilerReportRequest, ReconcilerTargetsResponse, Scope,
 };
 use arb_control_plane::types::{
-    sign_cluster_request_v2, ClusterPrincipalRole, ExchangeId, ExchangeSyncedPosition,
-    InstrumentType,
+    decode_wire_v3_typed, encode_wire_v3_typed, sign_cluster_request_v2, ClusterPrincipalRole,
+    ExchangeId, ExchangeSyncedPosition, InstrumentType, WIRE_V3_MAGIC,
 };
 use arb_control_plane::web::build_router;
 
@@ -42,7 +42,8 @@ fn build_signed_req(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("content-type", "application/json");
+        .header("content-type", "application/x-arbitrageos-wire-v3")
+        .header("accept", "application/x-arbitrageos-wire-v3");
     for (k, v) in signed.as_header_pairs() {
         builder = builder.header(k, v);
     }
@@ -52,7 +53,7 @@ fn build_signed_req(
 #[tokio::test]
 async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
     let engine = ArbitrageEngine::new(SystemConfig::default());
-    engine
+    let bn_acc = engine
         .account_registry
         .upsert(arb_control_plane::accounts::UpsertAccountPayload {
             account_id: "bn-live-01".to_string(),
@@ -75,6 +76,25 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
             clear_credentials: false,
         })
         .expect("register bn-live-01");
+    engine.account_registry.record_credential_verify_report(
+        &bn_acc,
+        Utc::now().timestamp_millis(),
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Binance,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
     let secret = engine.fleet.cluster_secret().to_string();
     let app = build_router(engine.clone());
 
@@ -136,8 +156,11 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
     let targets_bytes = axum::body::to_bytes(targets_resp.into_body(), 1024 * 1024)
         .await
         .unwrap();
+    assert_eq!(&targets_bytes[..4], &WIRE_V3_MAGIC);
     let decoded_targets: ReconcilerTargetsResponse =
-        serde_json::from_slice(&targets_bytes).unwrap();
+        decode_wire_v3_typed::<ReconcilerTargetsResponse>(&targets_bytes)
+            .expect("decode wire v3 targets")
+            .payload;
     assert!(decoded_targets.ok);
     assert!(decoded_targets.targets.iter().all(|t| t.fee_sync_due));
 
@@ -158,6 +181,9 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
                 synced_at_ms: now_ms,
                 sync_ok: true,
                 error_message: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 positions: vec![ExchangeSyncedPosition {
                     uid: "bn-live-01:BTC/USDT:SHORT".to_string(),
                     account_id: "bn-live-01".to_string(),
@@ -182,6 +208,9 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
             },
             settlement: None,
             spot_balances: Some(spot_balances),
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             detected_fees: Some(arb_control_plane::types::DetectedAccountFeeProfile {
                 vip_tier: Some("VIP2".to_string()),
                 spot_maker_bps: Some(dec!(6.0)),
@@ -200,7 +229,8 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
         trigger_catalog_sync: false,
     };
 
-    let valid_report_req = build_signed_req(
+    // Plaintext JSON downgrade on POST /report MUST be rejected (400 BAD_REQUEST)
+    let plaintext_downgrade_req = build_signed_req(
         &secret,
         ClusterPrincipalRole::Reconciler,
         "reconciler-sg-01",
@@ -208,12 +238,28 @@ async fn test_reconciler_role_isolation_and_end_to_end_snapshot_ingestion() {
         report_path,
         serde_json::to_vec(&report_payload).unwrap(),
     );
+    let downgrade_resp = app.clone().oneshot(plaintext_downgrade_req).await.unwrap();
+    assert_eq!(downgrade_resp.status(), StatusCode::BAD_REQUEST);
+
+    let wire_report_bytes =
+        encode_wire_v3_typed(&report_payload, 1, 0, now_ms).expect("encode wire v3 report");
+    let valid_report_req = build_signed_req(
+        &secret,
+        ClusterPrincipalRole::Reconciler,
+        "reconciler-sg-01",
+        "POST",
+        report_path,
+        wire_report_bytes,
+    );
     let report_resp = app.oneshot(valid_report_req).await.unwrap();
     assert_eq!(report_resp.status(), StatusCode::OK);
     let ack_bytes = axum::body::to_bytes(report_resp.into_body(), 1024 * 1024)
         .await
         .unwrap();
-    let ack: ReconcilerReportAck = serde_json::from_slice(&ack_bytes).unwrap();
+    assert_eq!(&ack_bytes[..4], &WIRE_V3_MAGIC);
+    let ack: ReconcilerReportAck = decode_wire_v3_typed::<ReconcilerReportAck>(&ack_bytes)
+        .expect("decode wire v3 ack")
+        .payload;
     assert!(ack.ok);
     assert_eq!(ack.ingested_accounts, 1);
     assert_eq!(ack.open_positions_count, 1);
@@ -252,7 +298,7 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
     let engine = ArbitrageEngine::new(cfg);
 
     // 1. 注册一个携带陈旧低估默认值 (10/20/1.5/6) 的 Hotcoin 主网账户，必须自动归正为 VIP0 保守基线 (20/20/2/6)
-    engine
+    let hc_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "hotcoin-live-01".to_string(),
@@ -275,6 +321,25 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
             clear_credentials: false,
         })
         .expect("register hotcoin account");
+    engine.account_registry.record_credential_verify_report(
+        &hc_acc,
+        Utc::now().timestamp_millis(),
+        &arb_control_plane::execution::live::CredentialVerifyReport {
+            exchange: ExchangeId::Hotcoin,
+            environment: "mainnet".to_string(),
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
+            authenticated: true,
+            spot_ready: true,
+            perp_ready: true,
+            withdraw_enabled_warning: false,
+            latency_ms: 1,
+            balance_summary: String::new(),
+            balances: HashMap::new(),
+            summary: "ok".to_string(),
+            detail: String::new(),
+            detected_fees: None,
+        },
+    );
 
     let initial_hc = engine
         .account_registry
@@ -305,6 +370,9 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
                 synced_at_ms: now_ms,
                 sync_ok: true,
                 error_message: None,
+                perp_wallet_balance_usd: None,
+                perp_equity_usd: None,
+                perp_initial_margin_usd: None,
                 positions: Vec::new(),
                 orders: Vec::new(),
                 trades: vec![
@@ -366,6 +434,9 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
             },
             settlement: None,
             spot_balances: None,
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             detected_fees: None,
         }],
     };
@@ -421,6 +492,7 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
         .store
         .resolve_reported_fee_usd(arb_control_plane::market::store::ReportedFillFeeInput {
             exchange: ExchangeId::Hotcoin,
+            instrument: InstrumentType::Perp,
             symbol: "BTC/USDT",
             filled_qty: dec!(0.02),
             avg_fill_price: dec!(50000),
@@ -449,6 +521,7 @@ async fn hotcoin_vip0_baseline_and_fill_receipt_harvesting_calibrates_symbols_an
         total_fees_usd: auth_maker_fee,
         leg_results: vec![arb_types::LegExecutionResult {
             leg_index: 0,
+            client_order_id: "cid-hc-0".to_string(),
             exchange: ExchangeId::Hotcoin,
             account_id: Some("hotcoin-live-01".to_string()),
             symbol: "BTC/USDT".to_string(),

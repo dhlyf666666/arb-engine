@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -17,7 +18,9 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use arb_config::{ConfigManager, SystemConfig};
-use arb_data_node::{build_data_node_router, DataNodeConfig, DataNodeDaemon};
+use arb_data_node::{
+    build_bounded_http_client, build_data_node_router, DataNodeConfig, DataNodeDaemon,
+};
 use arb_lake::{
     HistoryHarvestConfig, OssClient, OssConfig, PublicHistoryHarvester, DEFAULT_HARVEST_COINS,
 };
@@ -123,9 +126,13 @@ async fn main() -> Result<()> {
     let has_astralx_key = env::var("ASTRALX_API_KEY")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    if !has_astralx_key {
-        base_cfg.exchanges.astralx.enabled = false;
-    }
+    // 启动初期强制关闭全部 6 所公共行情开关，严格等待控制面签发有效 IngestionShardLease 后按需启用！
+    base_cfg.exchanges.binance.enabled = false;
+    base_cfg.exchanges.okx.enabled = false;
+    base_cfg.exchanges.bybit.enabled = false;
+    base_cfg.exchanges.astralx.enabled = false;
+    base_cfg.exchanges.hotcoin.enabled = false;
+    base_cfg.exchanges.hyperliquid.enabled = false;
     let config_mgr = ConfigManager::new_in_memory(base_cfg);
     let catalog = InstrumentCatalog::new();
     if let Ok(n) = catalog.sync_live_exchange_specs().await {
@@ -144,6 +151,7 @@ async fn main() -> Result<()> {
             cluster_secret,
             spool_dir: args.spool_dir,
             bbo_min_interval_ms: args.bbo_min_interval_ms,
+            has_astralx_key,
         },
         config_mgr.clone(),
         catalog.clone(),
@@ -159,7 +167,7 @@ async fn main() -> Result<()> {
             vault: None,
             catalog: Some(catalog.clone()),
             extra_symbols_provider: None,
-            skip_exchange_ws_predicate: None,
+            skip_exchange_ws_predicate: Some(daemon.skip_exchange_ws_predicate()),
         },
         Some(data_gov),
         &shutdown_rx,
@@ -318,7 +326,8 @@ async fn run_subcommand(cmd: DataNodeSubcommand) -> Result<()> {
                         )
                         .map_err(|e| anyhow::anyhow!(e))?;
                         let url = format!("{}{}", control_url.trim_end_matches('/'), path);
-                        let mut req = reqwest::Client::new()
+                        let client = build_bounded_http_client(Duration::from_secs(15))?;
+                        let mut req = client
                             .post(&url)
                             .header("content-type", "application/json");
                         for (k, v) in signed.as_header_pairs() {

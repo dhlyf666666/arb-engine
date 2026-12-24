@@ -164,11 +164,13 @@ pub async fn connect_low_latency_ws<R>(
 where
     R: IntoClientRequest + Unpin,
 {
-    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    cfg.write_buffer_size = 64 * 1024;
-    cfg.max_write_buffer_size = 512 * 1024;
-    cfg.max_message_size = Some(16 * 1024 * 1024);
-    cfg.max_frame_size = Some(4 * 1024 * 1024);
+    let cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        write_buffer_size: 64 * 1024,
+        max_write_buffer_size: 512 * 1024,
+        max_message_size: Some(16 * 1024 * 1024),
+        max_frame_size: Some(16 * 1024 * 1024),
+        ..Default::default()
+    };
     connect_async_with_config(request, Some(cfg), true).await
 }
 

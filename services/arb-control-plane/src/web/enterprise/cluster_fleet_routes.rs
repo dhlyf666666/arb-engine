@@ -157,15 +157,17 @@ pub async fn reset_strategy_sandbox(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let restored = engine.cluster.sandbox.reset_sandbox(&strategy_id);
+    let restored_local = engine.cluster.sandbox.reset_sandbox(&strategy_id);
+    let dispatched_workers = engine.fleet.enqueue_reset_p99_sandbox_all(&strategy_id);
+    let restored = restored_local || dispatched_workers > 0;
     if restored {
         engine.audit_store.record(
             sess.username,
             "cluster",
             "reset_strategy_sandbox",
             format!(
-                "Cleared quarantine and restored strategy sandbox '{}'",
-                strategy_id
+                "Cleared quarantine and restored strategy sandbox '{}' (local={}, dispatched_workers={})",
+                strategy_id, restored_local, dispatched_workers
             ),
             engine.config_mgr.version(),
         );
@@ -173,6 +175,8 @@ pub async fn reset_strategy_sandbox(
     }
     Json(json!({
         "ok": restored,
+        "restored_local": restored_local,
+        "dispatched_workers": dispatched_workers,
         "strategy_id": strategy_id,
         "cluster": engine.cluster.snapshot()
     }))
@@ -279,12 +283,25 @@ pub async fn run_cluster_stress_benchmark(
         Err(err) => return err.into_response(),
     };
 
-    let report = engine.cluster.run_high_scale_stress_benchmark(
-        req.num_pairs.clamp(1, BENCHMARK_MAX_PAIRS),
-        req.num_strategies.clamp(1, BENCHMARK_MAX_STRATEGIES),
-        req.num_shards.clamp(1, BENCHMARK_MAX_SHARDS),
-        req.burst_ticks.clamp(100, BENCHMARK_MAX_BURST_TICKS),
-    );
+    let pairs = req.num_pairs.clamp(1, BENCHMARK_MAX_PAIRS);
+    let strategies = req.num_strategies.clamp(1, BENCHMARK_MAX_STRATEGIES);
+    let shards = req.num_shards.clamp(1, BENCHMARK_MAX_SHARDS);
+    let ticks = req.burst_ticks.clamp(100, BENCHMARK_MAX_BURST_TICKS);
+    let cluster = engine.cluster.clone();
+    let report = match tokio::task::spawn_blocking(move || {
+        cluster.run_high_scale_stress_benchmark(pairs, strategies, shards, ticks)
+    })
+    .await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("stress benchmark worker failed: {err}") })),
+            )
+                .into_response();
+        }
+    };
     engine.cluster.set_last_benchmark(report.clone());
     engine.audit_store.record(
         sess.username,
@@ -1149,7 +1166,10 @@ fn execute_internal_canary_calibration(
         .validation_store_snapshot()
         .cost_version_valid_until(&cost_ver)
         .ok_or_else(|| anyhow::anyhow!("missing cost table expiry for '{cost_ver}'"))?;
-    let model_hash = format!("sha256:{}", &report.report_sha256.trim_start_matches("sha256:"));
+    let model_hash = format!(
+        "sha256:{}",
+        report.report_sha256.trim_start_matches("sha256:")
+    );
     let model_id = format!("canary-{}-{}", req.algorithm.archetype_key(), now_ms);
     let rec = arb_types::ApprovedModelRecord {
         model_id: model_id.clone(),
@@ -1187,7 +1207,7 @@ fn execute_internal_canary_calibration(
     let mut bound_instance = None;
     if let Some(inst) = prospective_inst {
         let inst_id = inst.instance_id.clone();
-        rule_engine.upsert_instance(inst);
+        rule_engine.upsert_instance_cas(inst, None)?;
         let bound =
             rule_engine.bind_instance_calibration(&inst_id, &model_hash, &cost_ver, now_ms)?;
         if let Some(pin_node) = req.pinned_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1483,7 +1503,7 @@ pub async fn internal_desk_strategy_records(
     ) {
         return resp;
     }
-    Json(engine.strategy_records_bounded(q.limit)).into_response()
+    Json(engine.desk_strategy_records_bounded(q.limit)).into_response()
 }
 
 pub async fn internal_desk_snapshot(
@@ -1527,7 +1547,7 @@ pub async fn internal_desk_executions_csv(
     }
     (
         [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
-        engine.export_executions_csv(),
+        engine.export_desk_executions_csv(),
     )
         .into_response()
 }

@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::config::ExchangesConfig;
 use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
-use crate::plugin::{quantize_leg_price, quantize_leg_qty_floor, MarketSpecProvider};
+use crate::plugin::{
+    quantize_leg_price, quantize_leg_qty_floor, validate_strict_market_spec, MarketSpecProvider,
+};
 use crate::quant::strategy::{
     build_quant_leg, compute_risk_budget_notional_usd, f64_to_dec, quote_venue_perp_leg_strict,
     venue_settles_in_usdc, BPS_SCALE_F64, CROSS_STABLE_QUANT_FX_CUSHION_BPS,
@@ -33,8 +35,8 @@ const GRID_MIN_DEPTH5_LOG: f32 = 8.8;
 const GRID_MIN_OBI5_INFLECTION: f32 = 0.16;
 const GRID_MIN_OBI10_INFLECTION: f32 = 0.14;
 const GRID_MAX_ADVERSE_OFI: f32 = 0.15;
-const GRID_ADVERSE_SELECTION_BPS: f32 = 3.2;
-const GRID_MIN_NET_BPS: f32 = 5.5;
+const GRID_ADVERSE_SELECTION_BPS_DEC: Decimal = dec!(3.20);
+const GRID_MIN_NET_BPS_DEC: Decimal = dec!(5.50);
 
 const PAIR_MR_MIN_ZSCORE: f32 = 2.40;
 const PAIR_MR_MIN_SPREAD_DEV_BPS: f32 = 36.0;
@@ -50,12 +52,12 @@ const BB_FADE_MIN_DEPTH5_LOG: f32 = 9.2;
 const BB_FADE_MIN_OBI10_WALL: f32 = 0.22;
 const BB_FADE_MAX_ADVERSE_OFI: f32 = 0.38;
 const BB_FADE_MAX_BTC_1M_SHOCK_BPS: f32 = 11.5;
-const BB_FADE_ADVERSE_SELECTION_BPS: f32 = 3.8;
-const BB_FADE_MIN_NET_BPS: f32 = 7.5;
+const BB_FADE_ADVERSE_SELECTION_BPS_DEC: Decimal = dec!(3.80);
+const BB_FADE_MIN_NET_BPS_DEC: Decimal = dec!(7.50);
 const BB_FADE_MAX_TREND_ER_30M: f32 = 0.38;
 const BB_FADE_MAX_30M_TREND_MOVE_BPS: f32 = 75.0;
 /// 被动挂单允许的最大单跳粒度（bps）：超过 2.5 bps/tick 的粗粒度低价币直接跳过，避免单跳磨损吞噬 Maker 边际。
-const MAX_PASSIVE_SINGLE_TICK_BPS: f32 = 2.5;
+const MAX_PASSIVE_SINGLE_TICK_BPS: Decimal = dec!(2.50);
 
 const AS_MM_MIN_WARM_BARS: usize = 6;
 const AS_MM_MAX_SPREAD_BPS: f32 = 4.2;
@@ -70,8 +72,10 @@ const AS_MM_MIN_VOL_5M_BPS: f32 = 8.0;
 const AS_MM_MAX_VOL_5M_BPS: f32 = 135.0;
 const AS_MM_RISK_AVERSION_GAMMA: f32 = 0.52;
 const AS_MM_INVENTORY_NORM_USD: f64 = 500.0;
-const AS_MM_ADVERSE_SELECTION_BPS: f32 = 3.6;
-const AS_MM_MIN_NET_BPS: f32 = 4.5;
+/// Avellaneda-Stoikov 订单到达强度衰减系数 $\kappa$（$\text{bps}^{-1}$），用于折算被动挂单成交概率 $\exp(-\kappa \delta)$。
+pub const AS_MM_FILL_INTENSITY_KAPPA_PER_BPS: f64 = 0.025;
+const AS_MM_ADVERSE_SELECTION_BPS_DEC: Decimal = dec!(3.60);
+const AS_MM_MIN_NET_BPS_DEC: Decimal = dec!(4.50);
 
 /// 同板块高经济相关性候选配对池（按基础币符号匹配 `/USDT` 或 `/USDC` 永续合约）。
 const CURATED_SECTOR_PAIRS: [(&str, &str); 12] = [
@@ -99,25 +103,48 @@ const PASSIVE_MAKER_VENUES: [ExchangeId; 6] = [
     ExchangeId::Astralx,
 ];
 
-/// 震荡市策略评估只读上下文（强制注入实时 `AccountPortfolio` 投影，杜绝生产路径 `portfolio: None` 导致库存偏斜与饱和门失效）。
+/// 震荡市与波段策略评估只读上下文（强制注入实时 `AccountPortfolio` 投影，并支持实例级名义本金与最低净边际覆盖）。
 pub(crate) struct RangingEvalContext<'a> {
     pub store: &'a MarketStore,
     pub exchanges: &'a ExchangesConfig,
     pub portfolio: &'a AccountPortfolio,
     pub spec_provider: Option<&'a dyn MarketSpecProvider>,
+    pub instance_order_notional_usd: Option<Decimal>,
+    pub instance_min_net_spread_bps: Option<Decimal>,
     pub now_ms: i64,
 }
 
-/// 经严格盘口非交叉、五档深度与 `price_tick` 被动方向截断校验后的 `Post-Only` 合约挂单报价。
+impl<'a> RangingEvalContext<'a> {
+    /// 优先采用实例级 `order_notional_usd` 覆盖单笔名义本金，未指定时回退策略风险预算默认值。
+    #[inline]
+    pub(crate) fn resolve_notional_usd(&self, default_usd: f64) -> f64 {
+        self.instance_order_notional_usd
+            .filter(|v| *v > Decimal::ZERO)
+            .and_then(|v| v.to_f64())
+            .unwrap_or(default_usd)
+    }
+
+    /// 优先采用实例级 `min_net_spread_bps` 覆盖准入门槛，未指定时回退策略默认 `Decimal` 门槛。
+    #[inline]
+    pub(crate) fn resolve_min_net_bps(&self, default_bps: Decimal) -> Decimal {
+        self.instance_min_net_spread_bps.unwrap_or(default_bps)
+    }
+}
+
+/// 经严格盘口非交叉、五档深度、对侧平仓 VWAP 冲击与 `price_tick` 被动方向截断校验后的 `Post-Only` 合约挂单定点报价。
 pub(crate) struct PassiveMakerPerpQuote {
     pub(crate) exchange: ExchangeId,
     pub(crate) limit_px_dec: Decimal,
     pub(crate) qty_dec: Decimal,
     pub(crate) quote_fx_dec: Decimal,
-    pub(crate) maker_fee_bps: f32,
-    pub(crate) taker_fee_bps: f32,
-    pub(crate) spread_bps: f32,
-    pub(crate) tick_drag_bps: f32,
+    pub(crate) maker_fee_bps: Decimal,
+    pub(crate) taker_fee_bps: Decimal,
+    pub(crate) spread_bps: Decimal,
+    pub(crate) tick_drag_bps: Decimal,
+    /// 平仓端通过 Taker `IocLimit` 穿透对手盘 L2 深度的真实 VWAP 冲击滑点（bps）。
+    pub(crate) exit_vwap_impact_bps: Decimal,
+    /// 实际挂单限价相对盘口中间价的距离 $\delta$（bps），供 A-S 成交概率指数衰减 $\exp(-\kappa \delta)$ 核算。
+    pub(crate) quote_distance_from_mid_bps: Decimal,
 }
 
 /// 震荡策略 1 (`quant_grid:`): 带趋势破位硬熔断的真正多层动态波动率 ATR 被动网格阶梯（`L1` / `L2` 双档 `Post-Only` Maker）。
@@ -147,10 +174,11 @@ pub(crate) fn evaluate_adaptive_atr_grid_ladder(
         return Vec::new();
     }
 
-    let total_notional = compute_risk_budget_notional_usd(28.0);
-    let rung_notional = (total_notional * 0.5).max(100.0);
+    let total_notional = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(28.0));
+    let rung_notional = (total_notional * 0.5).max(50.0);
     let rung_step_bps = (grid_half_band_bps * 0.35).clamp(3.0, 18.0);
     let rung_offsets = [(1u8, 0.0_f32), (2u8, rung_step_bps)];
+    let min_net_bps = ctx.resolve_min_net_bps(GRID_MIN_NET_BPS_DEC);
     let mut out = Vec::with_capacity(rung_offsets.len());
 
     for (level, offset_bps) in rung_offsets {
@@ -165,26 +193,28 @@ pub(crate) fn evaluate_adaptive_atr_grid_ladder(
             continue;
         };
         let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-        let expected_exit_fee = 0.60 * quote.maker_fee_bps + 0.40 * quote.taker_fee_bps;
+        // 实盘 ExitPlan 统一通过 Taker IocLimit 出场：严格采用 Maker 开仓费 + 100% Taker 平仓费 + 半点差 + 平仓端 L2 VWAP 冲击滑点
         let cost = RoundTripCost {
-            entry_fee_bps: f64_to_dec(quote.maker_fee_bps as f64, 2),
-            exit_fee_bps: f64_to_dec(expected_exit_fee as f64, 2),
+            entry_fee_bps: quote.maker_fee_bps,
+            exit_fee_bps: quote.taker_fee_bps,
             entry_vwap_impact_bps: Decimal::ZERO,
-            exit_vwap_impact_bps: Decimal::ZERO,
-            spread_crossing_bps: f64_to_dec((quote.spread_bps * 0.5) as f64, 2),
+            exit_vwap_impact_bps: quote.exit_vwap_impact_bps,
+            spread_crossing_bps: (quote.spread_bps * dec!(0.5)).round_dp(4),
             funding_or_carry_drag_bps: Decimal::ZERO,
-            fx_cushion_bps: f64_to_dec(fx_cushion as f64, 2),
-            tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps as f64, 2),
-            adverse_selection_bps: f64_to_dec(GRID_ADVERSE_SELECTION_BPS as f64, 2),
+            fx_cushion_bps: fx_cushion,
+            tick_lot_drag_bps: quote.tick_drag_bps,
+            adverse_selection_bps: GRID_ADVERSE_SELECTION_BPS_DEC,
         };
-        let cost_bps = cost.total_bps().to_f32().unwrap_or(10.0);
-        let gross_bps = (grid_half_band_bps * 0.80
-            + offset_bps
-            + quote.spread_bps * 0.50
-            + s.zscore_5m.abs() * 3.5)
-            .clamp(0.0, 75.0);
-        let net_bps = gross_bps - cost_bps;
-        if net_bps < GRID_MIN_NET_BPS {
+        let base_gross_dec = f64_to_dec(
+            ((grid_half_band_bps * 0.80 + offset_bps + s.zscore_5m.abs() * 3.5) as f64)
+                .clamp(0.0, 75.0),
+            4,
+        );
+        let gross_dec = (base_gross_dec + quote.spread_bps * dec!(0.5))
+            .min(dec!(75.0))
+            .round_dp(4);
+        let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+        if net_dec < min_net_bps {
             continue;
         }
         out.push(build_single_leg_passive_opportunity(
@@ -198,7 +228,7 @@ pub(crate) fn evaluate_adaptive_atr_grid_ladder(
                     quote.exchange.as_str()
                 ),
                 summary: format!(
-                    "[ATR动态网格L{}] {} {:?} {} ({} | Z={:+.2}, step={:.1}bps, off={:.1}bps, net={:.1}bps)",
+                    "[ATR动态网格L{}] {} {:?} {} ({} | Z={:+.2}, step={:.1}bps, off={:.1}bps, net={:.2}bps)",
                     level,
                     s.symbol,
                     side,
@@ -207,13 +237,13 @@ pub(crate) fn evaluate_adaptive_atr_grid_ladder(
                     s.zscore_5m,
                     grid_half_band_bps,
                     offset_bps,
-                    net_bps
+                    net_dec
                 ),
                 symbol: &s.symbol,
                 side,
-                gross_bps,
+                gross_bps: gross_dec,
                 cost,
-                net_bps,
+                net_bps: net_dec,
                 now_ms: ctx.now_ms,
             },
             &quote,
@@ -341,14 +371,14 @@ fn collect_candidate_cointegrated_pairs<'a>(
     out
 }
 
-fn build_pair_mr_opportunity(
+pub(crate) fn build_pair_mr_opportunity(
     snap_a: &SymbolFeatureSnapshot,
     snap_b: &SymbolFeatureSnapshot,
     stats: PairCointegrationStats,
     ctx: &RangingEvalContext<'_>,
 ) -> Option<ArbitrageOpportunity> {
     let stop_bps_dec = f64_to_dec((stats.spread_std_bps as f64 * 2.0).clamp(40.0, 220.0), 2);
-    let base_leg_usd = crate::types::compute_risk_budget_notional(
+    let default_base_leg_usd = crate::types::compute_risk_budget_notional(
         crate::types::RiskBudgetSizingInput {
             equity_usd: dec!(20000),
             risk_fraction: crate::types::DEFAULT_PER_TRADE_RISK_FRACTION,
@@ -359,70 +389,99 @@ fn build_pair_mr_opportunity(
     )?
     .to_f64()?
     .max(100.0);
-
-    let (long_snap, short_snap, short_notional_usd) = if stats.zscore <= -PAIR_MR_MIN_ZSCORE {
-        let hedge_usd = (base_leg_usd * stats.beta).clamp(100.0, 1200.0);
-        (snap_a, snap_b, hedge_usd)
+    let eff_beta = stats.beta.abs().clamp(0.20, 4.00);
+    let base_leg_usd = if let Some(inst_total) = ctx
+        .instance_order_notional_usd
+        .filter(|v| *v > Decimal::ZERO)
+        .and_then(|v| v.to_f64())
+    {
+        (inst_total / (1.0 + eff_beta)).max(50.0)
     } else {
-        let inv_beta = (1.0 / stats.beta.max(0.35)).clamp(0.45, 2.20);
-        let hedge_usd = (base_leg_usd * inv_beta).clamp(100.0, 1200.0);
-        (snap_b, snap_a, hedge_usd)
+        default_base_leg_usd
     };
+    let hedge_leg_b_usd = (base_leg_usd * eff_beta).clamp(50.0, 4_000.0);
+
+    // 协整残差 S = ln(A) - beta * ln(B)：无论做多 S（Long A / Short B）或做空 S（Short A / Long B），
+    // A 腿名义本金均为 N_A，B 腿对冲名义本金均为 beta * N_A，对应预期毛美元收敛额 = N_A * |ΔS|。
+    let (long_snap, short_snap, long_target_usd, short_target_usd, a_is_long) =
+        if stats.zscore <= -PAIR_MR_MIN_ZSCORE {
+            (snap_a, snap_b, base_leg_usd, hedge_leg_b_usd, true)
+        } else {
+            (snap_b, snap_a, hedge_leg_b_usd, base_leg_usd, false)
+        };
 
     let (venue, long_q, short_q) = select_shared_pair_perp_venue(
         &long_snap.symbol,
         &short_snap.symbol,
-        base_leg_usd,
-        short_notional_usd,
+        long_target_usd,
+        short_target_usd,
         ctx,
     )?;
     let long_usd = long_q.qty_dec * long_q.avg_px_dec * long_q.quote_fx_dec;
     let short_usd = short_q.qty_dec * short_q.avg_px_dec * short_q.quote_fx_dec;
-    let total_usd = (long_usd + short_usd).round_dp(2);
+    let total_usd = long_usd + short_usd;
     if total_usd <= Decimal::ZERO {
         return None;
     }
 
+    // 统一以双腿总部署毛名义本金 `total_usd = long_usd + short_usd` 作为唯一分母（SSOT）：
+    // 确保 `notional_usd * net_bps / 10_000 == 真实双腿预期美元净利`，彻底消除 `1 + beta` 倍收益虚增与止损迟钝。
+    let w_long = long_usd / total_usd;
+    let w_short = short_usd / total_usd;
     let hold_hrs = (stats.ou_half_life_hours * 2.0).clamp(4.0, 120.0);
+    let hold_periods_8h = f64_to_dec(hold_hrs / 8.0, 6);
     let long_fund_8h = if long_snap.funding_rate_bps.is_finite() {
-        long_snap.funding_rate_bps as f64
+        f64_to_dec(long_snap.funding_rate_bps as f64, 4)
     } else {
-        0.0
+        Decimal::ZERO
     };
     let short_fund_8h = if short_snap.funding_rate_bps.is_finite() {
-        short_snap.funding_rate_bps as f64
+        f64_to_dec(short_snap.funding_rate_bps as f64, 4)
     } else {
-        0.0
+        Decimal::ZERO
     };
-    let funding_drag_bps = ((long_fund_8h - short_fund_8h) * (hold_hrs / 8.0)).max(0.0);
-    let capital_drag_bps = (800.0 * hold_hrs) / 8760.0;
+    let funding_drag_bps =
+        ((w_long * long_fund_8h - w_short * short_fund_8h) * hold_periods_8h).max(Decimal::ZERO);
+    let capital_drag_bps = f64_to_dec((800.0 * hold_hrs) / 8760.0, 4);
 
-    let entry_fee_bps = long_q.fee_bps + short_q.fee_bps;
-    let spread_cross = long_q.spread_bps + short_q.spread_bps;
-    let entry_impact = long_q.entry_vwap_impact_bps + short_q.entry_vwap_impact_bps;
-    let exit_impact = long_q.exit_vwap_impact_bps + short_q.exit_vwap_impact_bps;
-    let tick_drag = long_q.tick_drag_bps + short_q.tick_drag_bps;
-    let fx_cushion =
-        fx_cushion_for(venue, &long_snap.symbol).max(fx_cushion_for(venue, &short_snap.symbol));
+    let entry_fee_bps = (w_long * long_q.fee_bps + w_short * short_q.fee_bps).round_dp(4);
+    let spread_cross = (w_long * long_q.spread_bps + w_short * short_q.spread_bps).round_dp(4);
+    let entry_impact =
+        (w_long * long_q.entry_vwap_impact_bps + w_short * short_q.entry_vwap_impact_bps).round_dp(4);
+    let exit_impact =
+        (w_long * long_q.exit_vwap_impact_bps + w_short * short_q.exit_vwap_impact_bps).round_dp(4);
+    let tick_drag = (w_long * long_q.tick_drag_bps + w_short * short_q.tick_drag_bps).round_dp(4);
+    let fx_cushion = (w_long * fx_cushion_for(venue, &long_snap.symbol)
+        + w_short * fx_cushion_for(venue, &short_snap.symbol))
+    .round_dp(4);
     let cost = RoundTripCost {
-        entry_fee_bps: f64_to_dec(entry_fee_bps as f64, 2),
-        exit_fee_bps: f64_to_dec(entry_fee_bps as f64, 2),
-        entry_vwap_impact_bps: f64_to_dec(entry_impact as f64, 2),
-        exit_vwap_impact_bps: f64_to_dec(exit_impact as f64, 2),
-        spread_crossing_bps: f64_to_dec(spread_cross as f64, 2),
-        funding_or_carry_drag_bps: f64_to_dec(funding_drag_bps + capital_drag_bps, 2),
-        fx_cushion_bps: f64_to_dec(fx_cushion as f64, 2),
-        tick_lot_drag_bps: f64_to_dec(tick_drag as f64, 2),
+        entry_fee_bps,
+        exit_fee_bps: entry_fee_bps,
+        entry_vwap_impact_bps: entry_impact,
+        exit_vwap_impact_bps: exit_impact,
+        spread_crossing_bps: spread_cross,
+        funding_or_carry_drag_bps: (funding_drag_bps + capital_drag_bps).round_dp(4),
+        fx_cushion_bps: fx_cushion,
+        tick_lot_drag_bps: tick_drag,
         adverse_selection_bps: Decimal::ZERO,
     };
-    let gross_bps = (stats.spread_dev_bps.abs() * 0.65).clamp(0.0, 400.0);
-    let gross_dec = f64_to_dec(gross_bps as f64, 2);
-    let net_dec = (gross_dec - cost.total_bps()).round_dp(2);
+    let raw_spread_reversion_bps =
+        f64_to_dec(((stats.spread_dev_bps.abs() * 0.65) as f64).clamp(0.0, 400.0), 4);
+    let leg_a_usd = if a_is_long { long_usd } else { short_usd };
+    let expected_gross_usd = leg_a_usd * raw_spread_reversion_bps / dec!(10000);
+    let gross_dec = ((expected_gross_usd / total_usd) * dec!(10000)).round_dp(4);
+    let cost_total_dec = cost.total_bps();
+    let net_dec = (gross_dec - cost_total_dec).round_dp(4);
     if !cost.passes_conservative_net_edge_gate(net_dec) {
         return None;
     }
+    if let Some(min_override) = ctx.instance_min_net_spread_bps {
+        if net_dec < min_override {
+            return None;
+        }
+    }
 
-    let net_bps = net_dec.to_f32()?;
+    let notional_out = total_usd.round_dp(4);
     let ou_hl_ms = Some((stats.ou_half_life_hours * 3_600_000.0) as i64);
     let exit_plan = Some(ExitPlan::derive_slow_pair_with_half_life(
         net_dec,
@@ -441,7 +500,7 @@ fn build_pair_mr_opportunity(
             venue.as_str()
         ),
         summary: format!(
-            "[慢频协整配对回归] Long {} / Short {} @ {} (Z={:+.2}, corr={:.2}, beta={:.2}, HL={:.1}h, net={:.1}bps)",
+            "[慢频协整配对回归] Long {} / Short {} @ {} (Z={:+.2}, corr={:.2}, beta={:.2}, HL={:.1}h, net={:.2}bps)",
             long_snap.symbol,
             short_snap.symbol,
             venue,
@@ -449,13 +508,13 @@ fn build_pair_mr_opportunity(
             stats.return_corr,
             stats.beta,
             stats.ou_half_life_hours,
-            net_bps
+            net_dec
         ),
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
-        notional_usd: total_usd,
+        notional_usd: notional_out,
         annualized_yield_pct: None,
         legs: vec![
             build_quant_leg(0, venue, &long_snap.symbol, Side::Buy, long_q.limit_px_dec, long_q.qty_dec),
@@ -491,8 +550,9 @@ pub(crate) fn evaluate_bollinger_limit_fade(
     }
     let cur_mid = 0.5 * (s.best_bid + s.best_ask) * s.quote_to_usdt_fx;
     if let Some(sw) = tracker.and_then(|tr| tr.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)) {
-        if sw.efficiency_ratio_30m > BB_FADE_MAX_TREND_ER_30M
-            || sw.ret_30m_bps.abs() > BB_FADE_MAX_30M_TREND_MOVE_BPS
+        if sw.has_30m_span()
+            && (sw.efficiency_ratio_30m > BB_FADE_MAX_TREND_ER_30M
+                || sw.ret_30m_bps.abs() > BB_FADE_MAX_30M_TREND_MOVE_BPS)
         {
             return None;
         }
@@ -506,26 +566,28 @@ pub(crate) fn evaluate_bollinger_limit_fade(
         return None;
     }
 
-    let notional_usd = compute_risk_budget_notional_usd(24.0);
+    let notional_usd = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(24.0));
     let quote = quote_passive_maker_perp_leg(s.primary_exchange, &s.symbol, side, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
     let cost = RoundTripCost {
-        entry_fee_bps: f64_to_dec(quote.maker_fee_bps as f64, 2),
-        exit_fee_bps: f64_to_dec(quote.taker_fee_bps as f64, 2),
+        entry_fee_bps: quote.maker_fee_bps,
+        exit_fee_bps: quote.taker_fee_bps,
         entry_vwap_impact_bps: Decimal::ZERO,
-        exit_vwap_impact_bps: Decimal::ZERO,
-        spread_crossing_bps: f64_to_dec((quote.spread_bps * 0.5) as f64, 2),
+        exit_vwap_impact_bps: quote.exit_vwap_impact_bps,
+        spread_crossing_bps: (quote.spread_bps * dec!(0.5)).round_dp(4),
         funding_or_carry_drag_bps: Decimal::ZERO,
-        fx_cushion_bps: f64_to_dec(fx_cushion as f64, 2),
-        tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps as f64, 2),
-        adverse_selection_bps: f64_to_dec(BB_FADE_ADVERSE_SELECTION_BPS as f64, 2),
+        fx_cushion_bps: fx_cushion,
+        tick_lot_drag_bps: quote.tick_drag_bps,
+        adverse_selection_bps: BB_FADE_ADVERSE_SELECTION_BPS_DEC,
     };
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(12.0);
     let swing_bps = s.ret_5m_bps.abs().max(s.ret_1m_bps.abs());
-    let gross_bps = (swing_bps * 0.58 + s.obi_top10.abs() * 10.0 + quote.spread_bps * 0.50)
-        .clamp(0.0, 75.0);
-    let net_bps = gross_bps - cost_bps;
-    if net_bps < BB_FADE_MIN_NET_BPS {
+    let base_gross_dec =
+        f64_to_dec(((swing_bps * 0.58 + s.obi_top10.abs() * 10.0) as f64).clamp(0.0, 75.0), 4);
+    let gross_dec = (base_gross_dec + quote.spread_bps * dec!(0.5))
+        .min(dec!(75.0))
+        .round_dp(4);
+    let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(BB_FADE_MIN_NET_BPS_DEC) {
         return None;
     }
 
@@ -534,14 +596,14 @@ pub(crate) fn evaluate_bollinger_limit_fade(
             algo: AlgorithmId::QuantBollingerLimitFade,
             route_key: format!("quant_bb_fade:{}:{}:{}", s.symbol, dir_key, quote.exchange.as_str()),
             summary: format!(
-                "[通道极值接针] {} {:?} {} ({} | Z={:+.2}, OBI10={:+.2}, net={:.1}bps)",
-                s.symbol, side, quote.exchange, reason_zh, s.zscore_5m, s.obi_top10, net_bps
+                "[通道极值接针] {} {:?} {} ({} | Z={:+.2}, OBI10={:+.2}, net={:.2}bps)",
+                s.symbol, side, quote.exchange, reason_zh, s.zscore_5m, s.obi_top10, net_dec
             ),
             symbol: &s.symbol,
             side,
-            gross_bps,
+            gross_bps: gross_dec,
             cost,
-            net_bps,
+            net_bps: net_dec,
             now_ms: ctx.now_ms,
         },
         &quote,
@@ -573,9 +635,28 @@ fn detect_bollinger_wall_fade_side(
     }
 }
 
+/// 计算 Avellaneda-Stoikov 被动挂单在距中间价深度 $\delta$（bps）下的成交概率指数衰减折算预期毛边际（bps）：
+/// $$E[\text{Gross}(\delta)] = (R_{\text{rev}} + \delta) \cdot \exp(-\kappa \delta)$$
+/// 严禁把 `AS_MM_ADVERSE_SELECTION_BPS` 线性混入毛边际与成本项代数抵消；该函数在唯一有限最优深度 $\delta^* = \max(0, 1/\kappa - R_{\text{rev}})$ 后呈指数衰减趋零。
+pub fn compute_as_expected_gross_bps(
+    reversion_amplitude_bps: Decimal,
+    quote_depth_from_mid_bps: Decimal,
+    kappa_per_bps: f64,
+) -> Decimal {
+    if kappa_per_bps <= 0.0 || !kappa_per_bps.is_finite() {
+        return Decimal::ZERO;
+    }
+    let rev = reversion_amplitude_bps.max(Decimal::ZERO).to_f64().unwrap_or(0.0);
+    let delta = quote_depth_from_mid_bps.max(Decimal::ZERO).to_f64().unwrap_or(0.0);
+    let fill_prob = (-kappa_per_bps * delta).exp();
+    let expected = (rev + delta) * fill_prob;
+    f64_to_dec(expected.max(0.0), 4)
+}
+
 /// 震荡策略 4 (`quant_as_mm:`): 真正 Avellaneda-Stoikov 保留价双边被动做市（Bid + Ask 同步报价 + 跨所净库存偏斜）。
-/// 保留价 `r = mid * (1 - q * gamma * sigma_bps / 10_000)`，最优半价差 `delta_bps = clamp(0.5 * gamma * sigma_bps + fee + adverse, 4.0, 28.0)`；
-/// 严格在 `s.primary_exchange` 挂单（杜绝信号所与成交所错配），多头重仓时自动压制 Bid，空头重仓时自动压制 Ask。
+/// 1. 保留价偏斜由库存与风险厌恶 $\gamma$ 驱动，最优半点差由 $\frac{1}{2}\gamma\sigma + \frac{1}{\gamma}\ln(1+\gamma/\kappa)$ 导出，**绝不混入逆向选择常数**；
+/// 2. 预期毛边际乘以成交概率指数衰减因子 $\exp(-\kappa \delta)$，存在唯一有限最优挂单深度，越远挂单期望净利单调衰减为负；
+/// 3. 往返成本严格扣除 `Maker 开仓费 + 100% Taker 平仓费 + 半点差 + 平仓端 L2 VWAP 冲击滑点 + 逆向选择惩罚`。
 pub(crate) fn evaluate_avellaneda_stoikov_quotes(
     s: &SymbolFeatureSnapshot,
     ctx: &RangingEvalContext<'_>,
@@ -588,16 +669,15 @@ pub(crate) fn evaluate_avellaneda_stoikov_quotes(
     let eff_vol_bps = s.realized_vol_5m_bps.clamp(8.0, 38.0);
     let inv_skew_bps = (-inv_ratio as f32) * AS_MM_RISK_AVERSION_GAMMA * eff_vol_bps;
     let reservation_shift_bps = (inv_skew_bps - 1.8 * s.zscore_5m).clamp(-22.0, 22.0);
-    let maker_fee_bps = ctx
-        .exchanges
-        .fee_bps_for(venue, &s.symbol, InstrumentType::Perp, true)
-        .to_f32()
-        .unwrap_or(2.0);
+    let gamma = AS_MM_RISK_AVERSION_GAMMA as f64;
+    let as_liquidity_term_bps =
+        ((1.0 / gamma) * (1.0 + gamma / AS_MM_FILL_INTENSITY_KAPPA_PER_BPS).ln()) as f32;
     let half_spread_bps =
-        (0.5 * AS_MM_RISK_AVERSION_GAMMA * eff_vol_bps + maker_fee_bps + AS_MM_ADVERSE_SELECTION_BPS)
-            .clamp(4.0, 28.0);
+        (0.5 * AS_MM_RISK_AVERSION_GAMMA * eff_vol_bps + as_liquidity_term_bps).clamp(4.0, 28.0);
 
-    let side_notional = (compute_risk_budget_notional_usd(20.0) * 0.5).max(100.0);
+    let total_notional = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(20.0));
+    let side_notional = (total_notional * 0.5).max(50.0);
+    let min_net_bps = ctx.resolve_min_net_bps(AS_MM_MIN_NET_BPS_DEC);
     let mut out = Vec::with_capacity(2);
 
     // 双边报价：计算相对盘口买一/卖一的保守偏移（保留价向下偏时买单更深、卖单更靠近盘口加速去多头库存）
@@ -634,23 +714,26 @@ pub(crate) fn evaluate_avellaneda_stoikov_quotes(
             Side::Buy => reservation_shift_bps.max(0.0),
             Side::Sell => (-reservation_shift_bps).max(0.0),
         };
-        let gross_bps = (half_spread_bps + 0.5 * quote.spread_bps + directional_skew * 0.65)
-            .clamp(0.0, 36.0);
-        let tail_stop_reserve = 0.25 * (quote.taker_fee_bps - quote.maker_fee_bps).max(0.0);
+        let reversion_amp_dec =
+            f64_to_dec((0.85 * eff_vol_bps + directional_skew * 0.65) as f64, 4);
+        let gross_dec = compute_as_expected_gross_bps(
+            reversion_amp_dec,
+            quote.quote_distance_from_mid_bps,
+            AS_MM_FILL_INTENSITY_KAPPA_PER_BPS,
+        );
         let cost = RoundTripCost {
-            entry_fee_bps: f64_to_dec(quote.maker_fee_bps as f64, 2),
-            exit_fee_bps: f64_to_dec((quote.maker_fee_bps + tail_stop_reserve) as f64, 2),
+            entry_fee_bps: quote.maker_fee_bps,
+            exit_fee_bps: quote.taker_fee_bps,
             entry_vwap_impact_bps: Decimal::ZERO,
-            exit_vwap_impact_bps: Decimal::ZERO,
-            spread_crossing_bps: Decimal::ZERO,
+            exit_vwap_impact_bps: quote.exit_vwap_impact_bps,
+            spread_crossing_bps: (quote.spread_bps * dec!(0.5)).round_dp(4),
             funding_or_carry_drag_bps: Decimal::ZERO,
-            fx_cushion_bps: f64_to_dec(fx_cushion_for(quote.exchange, &s.symbol) as f64, 2),
-            tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps as f64, 2),
-            adverse_selection_bps: f64_to_dec(AS_MM_ADVERSE_SELECTION_BPS as f64, 2),
+            fx_cushion_bps: fx_cushion_for(quote.exchange, &s.symbol),
+            tick_lot_drag_bps: quote.tick_drag_bps,
+            adverse_selection_bps: AS_MM_ADVERSE_SELECTION_BPS_DEC,
         };
-        let cost_bps = cost.total_bps().to_f32().unwrap_or(10.0);
-        let net_bps = gross_bps - cost_bps;
-        if net_bps < AS_MM_MIN_NET_BPS {
+        let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+        if net_dec < min_net_bps {
             continue;
         }
         out.push(build_single_leg_passive_opportunity(
@@ -658,14 +741,20 @@ pub(crate) fn evaluate_avellaneda_stoikov_quotes(
                 algo: AlgorithmId::QuantAsMarketMaker,
                 route_key: format!("quant_as_mm:{}:{}:{}", s.symbol, dir_key, quote.exchange.as_str()),
                 summary: format!(
-                    "[A-S双边做市] {} {:?} {} (inv={:+.2}, r_shift={:+.1}bps, delta={:.1}bps, net={:.1}bps)",
-                    s.symbol, side, quote.exchange, inv_ratio, reservation_shift_bps, half_spread_bps, net_bps
+                    "[A-S双边做市] {} {:?} {} (inv={:+.2}, r_shift={:+.1}bps, delta={:.2}bps, net={:.2}bps)",
+                    s.symbol,
+                    side,
+                    quote.exchange,
+                    inv_ratio,
+                    reservation_shift_bps,
+                    quote.quote_distance_from_mid_bps,
+                    net_dec
                 ),
                 symbol: &s.symbol,
                 side,
-                gross_bps,
+                gross_bps: gross_dec,
                 cost,
-                net_bps,
+                net_bps: net_dec,
                 now_ms: ctx.now_ms,
             },
             &quote,
@@ -745,7 +834,7 @@ pub(crate) fn quote_passive_maker_perp_leg(
     quote_passive_maker_perp_leg_at_offset(exchange, symbol, side, notional_usd, 0.0, ctx)
 }
 
-fn quote_passive_maker_perp_leg_at_offset(
+pub(crate) fn quote_passive_maker_perp_leg_at_offset(
     exchange: ExchangeId,
     symbol: &str,
     side: Side,
@@ -760,23 +849,31 @@ fn quote_passive_maker_perp_leg_at_offset(
     let book = ctx
         .store
         .get_fresh_strategy_book(exchange, symbol, InstrumentType::Perp, ctx.now_ms, false)?;
+    if !book.has_multi_level_l2() {
+        return None;
+    }
     let fx_dec = ctx
         .store
-        .try_venue_quote_to_usdt_rate_at(exchange, symbol, ctx.now_ms)
+        .try_venue_quote_to_usdt_rate_at(exchange, symbol, InstrumentType::Perp, ctx.now_ms)
         .filter(|v| *v > Decimal::ZERO)?;
     let (best_bid, best_ask) = (book.best_bid()?.price, book.best_ask()?.price);
     if best_bid <= Decimal::ZERO || best_ask <= best_bid {
         return None;
     }
+    let mid_px = (best_bid + best_ask) * dec!(0.5);
     let notional_dec = Decimal::from_f64(notional_usd).filter(|v| *v > Decimal::ZERO)?;
     let native_notional = notional_dec / fx_dec;
     // 校验双边 L2 具备至少目标名义金额的真实挂单厚度，防止在 $1 空壳薄盘口挂被动单。
-    let _ = book.vwap_buy_by_quote(native_notional)?;
+    book.vwap_buy_by_quote(native_notional)?;
     let est_sell_qty = native_notional / best_bid;
-    let _ = book.vwap_sell_base(est_sell_qty)?;
+    book.vwap_sell_base(est_sell_qty)?;
 
     let spec = match ctx.spec_provider {
-        Some(p) => Some(p.market_spec(exchange, symbol, InstrumentType::Perp)?),
+        Some(p) => Some(validate_strict_market_spec(p.market_spec(
+            exchange,
+            symbol,
+            InstrumentType::Perp,
+        )?)?),
         None => None,
     };
     let base_passive_px = compute_penny_or_top_passive_price(best_bid, best_ask, side, spec);
@@ -797,9 +894,7 @@ fn quote_passive_maker_perp_leg_at_offset(
         }
     }
     if let Some(sp) = spec.filter(|s| s.price_tick > Decimal::ZERO) {
-        let single_tick_bps = ((sp.price_tick / limit_px) * dec!(10000))
-            .to_f32()
-            .unwrap_or(0.0);
+        let single_tick_bps = (sp.price_tick / limit_px) * dec!(10000);
         if single_tick_bps > MAX_PASSIVE_SINGLE_TICK_BPS {
             return None;
         }
@@ -813,24 +908,35 @@ fn quote_passive_maker_perp_leg_at_offset(
     if spec.is_some_and(|s| !s.meets_min_notional(actual_usd)) {
         return None;
     }
+    let (_, exit_impact_dec) = book.quote_executable_base(
+        side.opposite(),
+        qty,
+        crate::types::DEFAULT_MAX_BBO_TOP1_PARTICIPATION,
+    )?;
     let maker_bps_dec = ctx
         .exchanges
-        .fee_bps_for(exchange, symbol, InstrumentType::Perp, true);
+        .fee_bps_for(exchange, symbol, InstrumentType::Perp, true)
+        .round_dp(4);
     let taker_bps_dec = ctx
         .exchanges
-        .fee_bps_for(exchange, symbol, InstrumentType::Perp, false);
-    let tick_drag_bps = ((drag_px / limit_px) * dec!(10000)).to_f32().unwrap_or(0.0);
-    let spread_bps = book.spread_bps().and_then(|d| d.to_f32()).unwrap_or(0.0).max(0.0);
+        .fee_bps_for(exchange, symbol, InstrumentType::Perp, false)
+        .round_dp(4);
+    let tick_drag_bps = ((drag_px / limit_px) * dec!(10000)).max(Decimal::ZERO).round_dp(4);
+    let spread_bps = book.spread_bps().unwrap_or(Decimal::ZERO).max(Decimal::ZERO).round_dp(4);
+    let quote_distance_from_mid_bps =
+        (((mid_px - limit_px).abs() / mid_px) * dec!(10000)).round_dp(4);
 
     Some(PassiveMakerPerpQuote {
         exchange,
         limit_px_dec: limit_px,
         qty_dec: qty,
         quote_fx_dec: fx_dec,
-        maker_fee_bps: maker_bps_dec.to_f32().unwrap_or(2.0),
-        taker_fee_bps: taker_bps_dec.to_f32().unwrap_or(5.0),
+        maker_fee_bps: maker_bps_dec,
+        taker_fee_bps: taker_bps_dec,
         spread_bps,
         tick_drag_bps,
+        exit_vwap_impact_bps: exit_impact_dec.max(Decimal::ZERO).round_dp(4),
+        quote_distance_from_mid_bps,
     })
 }
 
@@ -856,6 +962,7 @@ fn compute_penny_or_top_passive_price(
     }
 }
 
+/// 综合双腿 `手续费 + 实际盘口点差 + 多档 L2 开平仓 VWAP 冲击 + Tick 损耗 + 稳定币汇率缓冲` 挑选加权总摩擦最低的同所合约配对交易所。
 fn select_shared_pair_perp_venue(
     long_symbol: &str,
     short_symbol: &str,
@@ -868,7 +975,7 @@ fn select_shared_pair_perp_venue(
     crate::quant::strategy::QuantExecVenueQuote,
 )> {
     let mut best = None;
-    let mut best_fee = f32::MAX;
+    let mut best_weighted_friction = Decimal::MAX;
     for ex in PASSIVE_MAKER_VENUES {
         let ex_cfg = ctx.exchanges.get(ex);
         if !ex_cfg.enabled {
@@ -876,14 +983,10 @@ fn select_shared_pair_perp_venue(
         }
         let long_fee_bps = ctx
             .exchanges
-            .fee_bps_for(ex, long_symbol, InstrumentType::Perp, false)
-            .to_f32()
-            .unwrap_or(5.0);
+            .fee_bps_for(ex, long_symbol, InstrumentType::Perp, false);
         let short_fee_bps = ctx
             .exchanges
-            .fee_bps_for(ex, short_symbol, InstrumentType::Perp, false)
-            .to_f32()
-            .unwrap_or(5.0);
+            .fee_bps_for(ex, short_symbol, InstrumentType::Perp, false);
         let Some(lq) = quote_venue_perp_leg_strict(
             ex,
             long_symbol,
@@ -908,20 +1011,28 @@ fn select_shared_pair_perp_venue(
         ) else {
             continue;
         };
-        let pair_fee = long_fee_bps + short_fee_bps;
-        if pair_fee < best_fee {
-            best_fee = pair_fee;
+        let l_usd = lq.qty_dec * lq.avg_px_dec * lq.quote_fx_dec;
+        let s_usd = sq.qty_dec * sq.avg_px_dec * sq.quote_fx_dec;
+        let tot_usd = l_usd + s_usd;
+        if tot_usd <= Decimal::ZERO {
+            continue;
+        }
+        let l_friction = lq.round_trip_friction_bps(fx_cushion_for(ex, long_symbol));
+        let s_friction = sq.round_trip_friction_bps(fx_cushion_for(ex, short_symbol));
+        let weighted_friction = (l_usd * l_friction + s_usd * s_friction) / tot_usd;
+        if weighted_friction < best_weighted_friction {
+            best_weighted_friction = weighted_friction;
             best = Some((ex, lq, sq));
         }
     }
     best
 }
 
-pub(crate) fn fx_cushion_for(exchange: ExchangeId, symbol: &str) -> f32 {
+pub(crate) fn fx_cushion_for(exchange: ExchangeId, symbol: &str) -> Decimal {
     if venue_settles_in_usdc(exchange, symbol) {
         CROSS_STABLE_QUANT_FX_CUSHION_BPS
     } else {
-        0.0
+        Decimal::ZERO
     }
 }
 
@@ -931,9 +1042,9 @@ pub(crate) struct PassiveSignalSpec<'a> {
     pub(crate) summary: String,
     pub(crate) symbol: &'a str,
     pub(crate) side: Side,
-    pub(crate) gross_bps: f32,
+    pub(crate) gross_bps: Decimal,
     pub(crate) cost: RoundTripCost,
-    pub(crate) net_bps: f32,
+    pub(crate) net_bps: Decimal,
     pub(crate) now_ms: i64,
 }
 
@@ -942,8 +1053,9 @@ pub(crate) fn build_single_leg_passive_opportunity(
     quote: &PassiveMakerPerpQuote,
 ) -> ArbitrageOpportunity {
     let notional_usd = (quote.qty_dec * quote.limit_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(spec.gross_bps as f64, 2);
-    let net_dec = f64_to_dec(spec.net_bps as f64, 2);
+    let gross_dec = spec.gross_bps.round_dp(4);
+    let cost_total_dec = spec.cost.total_bps();
+    let net_dec = spec.net_bps.round_dp(4);
     let exit_plan = ExitPlan::derive_for_opportunity(
         spec.algo,
         net_dec,
@@ -958,7 +1070,7 @@ pub(crate) fn build_single_leg_passive_opportunity(
         route_key: spec.route_key,
         summary: spec.summary,
         raw_spread_bps: gross_dec,
-        estimated_cost_bps: spec.cost.total_bps().round_dp(2),
+        estimated_cost_bps: cost_total_dec,
         factor_score_bps: net_dec,
         edge_estimate: None,
         notional_usd,
@@ -1108,6 +1220,8 @@ mod tests {
             exchanges: &sys.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms,
         };
 
@@ -1243,6 +1357,8 @@ mod tests {
             exchanges: &sys.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms: crash_ts,
         };
         assert!(
@@ -1279,6 +1395,8 @@ mod tests {
             exchanges: &sys.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms: div_ts,
         };
         let pair_opp = evaluate_cointegrated_pair_mr(&div_snaps, &tracker2, &div_ctx)
@@ -1318,6 +1436,8 @@ mod tests {
             exchanges: &sys.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms,
         };
         assert!(evaluate_bollinger_limit_fade(&bb_snap, None, &ctx_flat).is_none());
@@ -1353,6 +1473,8 @@ mod tests {
             exchanges: &sys.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms,
         };
         let long_inv_quotes = evaluate_avellaneda_stoikov_quotes(&as_snap, &ctx_inv);

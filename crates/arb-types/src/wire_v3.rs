@@ -2,6 +2,8 @@
 //! 基于 `bincode` 强类型信封 + `CRC-32C (Castagnoli)` 完整性校验 + `Snappy` 帧压缩 + 单调递增 `seq_id` 序列号，
 //! 穿透现有 `:8080` WebSocket 反向代理，零运维改动替代纯文本 JSON 轮询与无校验裸字节帧。
 
+use std::fmt;
+
 use bincode::Options;
 use crc::{Crc, CRC_32_ISCSI};
 use rust_decimal::Decimal;
@@ -12,12 +14,51 @@ use serde::{Deserialize, Serialize};
 pub const WIRE_V3_MAGIC: [u8; 4] = *b"AW3\x01";
 /// 触发 Snappy 压缩的最小未压缩字节阈值。
 pub const WIRE_V3_SNAPPY_THRESHOLD_BYTES: usize = 160;
-/// 单帧最大允许解压后字节上限（4 MiB，防御畸形压缩炸弹耗尽网关内存）。
-pub const MAX_WIRE_V3_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
-/// 单帧最大允许线缆包字节上限（防御 `bincode` 长度前缀预分配 OOM 炸弹）。
+/// 单帧最大允许解压后字节上限（8 MiB，承载全量 `FullSync` 模型/成本表快照同时防御畸形压缩炸弹耗尽网关内存）。
+pub const MAX_WIRE_V3_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// 单帧最大允许线缆包字节上限（必须与 Axum WS `.max_message_size(...)` 及客户端 WS 帧上限严格对齐）。
 pub const MAX_WIRE_V3_ENVELOPE_BYTES: usize = MAX_WIRE_V3_PAYLOAD_BYTES + 4_096;
 /// 集群 WebSocket 有界发送通道默认背压深度（防止慢消费者拖垮管控面内存）。
 pub const WIRE_V3_BOUNDED_CHANNEL_CAPACITY: usize = 64;
+
+/// Wire v3 强类型二进制帧编码显式错误（禁止超限或序列化异常时零日志静默吞没）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireV3EncodeError {
+    /// 未压缩有效载荷超出 `MAX_WIRE_V3_PAYLOAD_BYTES` 上限。
+    PayloadTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
+    /// 封装后的 `WireEnvelopeV3` 超出 `MAX_WIRE_V3_ENVELOPE_BYTES` 线缆包上限。
+    EnvelopeTooLarge {
+        max_bytes: usize,
+    },
+    /// 结构体序列化失败。
+    SerializationFailed(String),
+}
+
+impl fmt::Display for WireV3EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge {
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "Wire v3 payload size {actual_bytes} bytes exceeds MAX_WIRE_V3_PAYLOAD_BYTES ({max_bytes} bytes)"
+            ),
+            Self::EnvelopeTooLarge { max_bytes } => write!(
+                f,
+                "Wire v3 envelope exceeds MAX_WIRE_V3_ENVELOPE_BYTES ({max_bytes} bytes)"
+            ),
+            Self::SerializationFailed(detail) => {
+                write!(f, "Wire v3 payload serialization failed: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WireV3EncodeError {}
 
 const CRC32C_ALGO: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 const MAX_RUST_DECIMAL_SCALE: u8 = 28;
@@ -118,10 +159,20 @@ pub fn encode_wire_v3_bincode<T: Serialize>(
     seq_id: u64,
     ack_seq_id: u64,
     sent_at_ms: i64,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, WireV3EncodeError> {
     let raw_bytes = bounded_bincode_options(MAX_WIRE_V3_PAYLOAD_BYTES)
         .serialize(payload)
-        .ok()?;
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("size limit") {
+                WireV3EncodeError::PayloadTooLarge {
+                    actual_bytes: MAX_WIRE_V3_PAYLOAD_BYTES + 1,
+                    max_bytes: MAX_WIRE_V3_PAYLOAD_BYTES,
+                }
+            } else {
+                WireV3EncodeError::SerializationFailed(msg)
+            }
+        })?;
     pack_wire_v3_envelope_bytes(&raw_bytes, seq_id, ack_seq_id, sent_at_ms)
 }
 
@@ -140,18 +191,20 @@ pub fn decode_wire_v3_bincode<T: DeserializeOwned>(frame_bytes: &[u8]) -> Option
     })
 }
 
-/// 将包含 `Decimal` / 标签枚举的领域消息封装进 `AW3\x01` 帧头（附带 `seq_id`、`CRC-32C` 完整性校验与 Snappy 压缩）。
+/// 将包含 `Decimal` / 标签枚举的领域消息封装进 `AW3\x01` 帧头（附带 `seq_id`、`CRC-32C` 完整性校验与 Snappy 压缩）；
+/// 超出 `MAX_WIRE_V3_PAYLOAD_BYTES` 或序列化失败时返回显式错误，严禁静默丢帧。
 pub fn encode_wire_v3_typed<T: Serialize>(
     payload: &T,
     seq_id: u64,
     ack_seq_id: u64,
     sent_at_ms: i64,
-) -> Option<Vec<u8>> {
-    let raw_bytes = serde_json::to_vec(payload).ok()?;
+) -> Result<Vec<u8>, WireV3EncodeError> {
+    let raw_bytes = serde_json::to_vec(payload)
+        .map_err(|err| WireV3EncodeError::SerializationFailed(err.to_string()))?;
     pack_wire_v3_envelope_bytes(&raw_bytes, seq_id, ack_seq_id, sent_at_ms)
 }
 
-/// 解码 `AW3\x01` 强类型总线帧（强制核验魔数头、4 MiB 预分配上限与 CRC-32C 校验和，零旧格式无校验降级分支）。
+/// 解码 `AW3\x01` 强类型总线帧（强制核验魔数头、预分配上限与 CRC-32C 校验和，零旧格式无校验降级分支）。
 pub fn decode_wire_v3_typed<T: DeserializeOwned>(frame_bytes: &[u8]) -> Option<DecodedWireFrameV3<T>> {
     let (env, raw_bytes) = unpack_wire_v3_envelope_bytes(frame_bytes)?;
     let payload = serde_json::from_slice::<T>(&raw_bytes).ok()?;
@@ -164,15 +217,18 @@ pub fn decode_wire_v3_typed<T: DeserializeOwned>(frame_bytes: &[u8]) -> Option<D
     })
 }
 
-/// 将原始有效载荷封装为 `AW3\x01` + 受限 `bincode(WireEnvelopeV3)` 字节流（帧头与载荷全覆盖 CRC-32C 校验，严禁尾部夹带字节）。
+/// 将原始有效载荷封装为 `AW3\x01` + 受限 `bincode(WireEnvelopeV3)` 字节流（帧头与载荷全覆盖 CRC-32C 校验，超限显式报错）。
 pub fn pack_wire_v3_envelope_bytes(
     raw_bytes: &[u8],
     seq_id: u64,
     ack_seq_id: u64,
     sent_at_ms: i64,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, WireV3EncodeError> {
     if raw_bytes.len() > MAX_WIRE_V3_PAYLOAD_BYTES {
-        return None;
+        return Err(WireV3EncodeError::PayloadTooLarge {
+            actual_bytes: raw_bytes.len(),
+            max_bytes: MAX_WIRE_V3_PAYLOAD_BYTES,
+        });
     }
     let uncompressed_len = raw_bytes.len() as u32;
     let (compressed, body) = if raw_bytes.len() >= WIRE_V3_SNAPPY_THRESHOLD_BYTES {
@@ -205,11 +261,13 @@ pub fn pack_wire_v3_envelope_bytes(
     };
     let encoded_env = bounded_bincode_options(MAX_WIRE_V3_ENVELOPE_BYTES)
         .serialize(&env)
-        .ok()?;
+        .map_err(|_| WireV3EncodeError::EnvelopeTooLarge {
+            max_bytes: MAX_WIRE_V3_ENVELOPE_BYTES,
+        })?;
     let mut out = Vec::with_capacity(WIRE_V3_MAGIC.len() + encoded_env.len());
     out.extend_from_slice(&WIRE_V3_MAGIC);
     out.extend_from_slice(&encoded_env);
-    Some(out)
+    Ok(out)
 }
 
 /// 拆包 `AW3\x01` 帧头、拦截尾部多余字节与预分配炸弹、安全解压 Snappy 并验证帧头+载荷全覆盖 CRC-32C 校验和。
@@ -323,5 +381,19 @@ mod tests {
         oom_bomb.extend_from_slice(&0u32.to_le_bytes()); // crc32c
         oom_bomb.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // payload Vec<u8> 64GiB length bomb!
         assert!(unpack_wire_v3_envelope_bytes(&oom_bomb).is_none());
+    }
+
+    #[test]
+    fn encode_wire_v3_typed_oversize_returns_explicit_error() {
+        let oversized = "x".repeat(MAX_WIRE_V3_PAYLOAD_BYTES + 128);
+        let err = encode_wire_v3_typed(&oversized, 1, 0, 1_765_000_000_000)
+            .expect_err("oversized payload must fail closed with explicit error");
+        assert!(matches!(
+            err,
+            WireV3EncodeError::PayloadTooLarge {
+                actual_bytes,
+                max_bytes: MAX_WIRE_V3_PAYLOAD_BYTES
+            } if actual_bytes > MAX_WIRE_V3_PAYLOAD_BYTES
+        ));
     }
 }

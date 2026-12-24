@@ -66,9 +66,10 @@ pub async fn run_hyperliquid_feed(
     });
 
     let http = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(6))
         .build()
-        .unwrap_or_default();
+        .expect("hyperliquid market http client");
     let rest_info_url = format!("{}/info", cfg.perp_rest_url.trim_end_matches('/'));
 
     loop {
@@ -322,8 +323,13 @@ fn ingest_hyperliquid_trades(
         } else {
             Side::Sell
         };
+        let inst = if tr.coin.trim().starts_with('@') || tr.coin.contains('/') {
+            InstrumentType::Spot
+        } else {
+            InstrumentType::Perp
+        };
         let ts_ms = resolve_venue_event_timestamp_ms(tr.time, local_recv_ms);
-        let fx = store.venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, unified_sym, ts_ms);
+        let fx = store.venue_quote_to_usdt_rate_at(ExchangeId::Hyperliquid, unified_sym, inst, ts_ms);
         store.record_taker_trade(
             ExchangeId::Hyperliquid,
             unified_sym,
@@ -380,9 +386,10 @@ async fn run_hyperliquid_meta_and_funding_poller(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(6))
         .build()
-        .unwrap_or_default();
+        .expect("hyperliquid funding poller http client");
     let mut ticker = tokio::time::interval(Duration::from_secs(HL_FUNDING_POLL_INTERVAL_SECS));
 
     loop {

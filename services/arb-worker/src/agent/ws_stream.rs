@@ -5,19 +5,20 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::WebSocketStream;
 use tracing::{info, warn};
 
 use super::{
     apply_authenticated_full_sync, build_heartbeat_request, build_register_request,
-    build_telemetry_outbound, handle_fenced_telemetry_ack, parse_sync_response_metadata,
-    sign_worker_cluster_v2, PreparedTelemetryBatch, TelemetryWindowSpec, WorkerAgentConfig,
+    build_telemetry_outbound, enforce_autonomous_lease_ttl_safe_hold, handle_fenced_telemetry_ack,
+    parse_sync_response_metadata, sign_worker_cluster_v2, PreparedTelemetryBatch,
+    TelemetryWindowSpec, WorkerAgentConfig,
 };
 use crate::market::connect_low_latency_ws;
 use crate::market::rtt_prober::ExchangeRttProber;
@@ -35,6 +36,8 @@ const WS_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const WS_REPLY_TIMEOUT_MS: u64 = 8_000;
 /// 长连接稳态合并心跳与常规遥测冲刷周期（毫秒），较原双路 1.5s HTTP 轮询降低 75%+ 请求频次。
 const STREAM_PULSE_INTERVAL_MS: u64 = 3_000;
+/// 稳态 WS 主循环本机单调时钟租约 TTL 过期安全围栏巡检步长（`1,000ms`），杜绝跨洋 TCP 半开黑洞静默越权驻留挂单。
+const STREAM_LEASE_FENCE_WATCHDOG_MS: u64 = 1_000;
 /// 独立遥测线程排空无锁入口队列、推进时间轮衰减采样与批量冲刷水位的检查步长（毫秒）。
 const INGRESS_DRAIN_INTERVAL_MS: u64 = 15;
 /// 触发周期外提前流水线冲刷的队列未发积压阈值。
@@ -51,8 +54,6 @@ const MAX_PIPELINE_IN_FLIGHT_FRAMES: usize = 8;
 const IN_FLIGHT_ACK_WATCHDOG_MS: u64 = 10_000;
 /// 周期性触发一次全量盘口镜像自愈刷新的脉冲间隔数（20 拍 × 3s = 60 秒）。
 const FULL_MIRROR_REFRESH_PULSE_MOD: u64 = 20;
-
-type ClusterWsSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Serialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -117,6 +118,8 @@ struct InFlightFrameMeta {
 struct StreamSessionState {
     known_sync_digest: Option<u64>,
     pulse_seq: u64,
+    /// 当前会话已确认的最后一个下行 Wire v3 帧单调递增 `seq_id`（拒绝任何乱序回退或重放帧）。
+    last_downstream_seq_id: u64,
     in_flight_queue: VecDeque<InFlightFrameMeta>,
     inflight_opps: usize,
     inflight_execs: usize,
@@ -182,9 +185,23 @@ pub(super) async fn try_run_persistent_ws_session(
     rtt_prober: &ExchangeRttProber,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    let Some(mut socket) = connect_authenticated_stream(base_http_url, cfg).await else {
+    let Some(socket) = connect_authenticated_stream(base_http_url, cfg).await else {
         return false;
     };
+    run_ws_session_over_stream(socket, cfg, node, rtt_prober, shutdown).await
+}
+
+/// 在任意异步双工字节流承载的 WebSocket 会话上运行完整 Wire v3 注册、稳态多路复用事件循环与 1s 单调租约安全围栏（支持 Sim-Live 内存双工管道确定性故障注入）。
+pub async fn run_ws_session_over_stream<S>(
+    mut socket: WebSocketStream<S>,
+    cfg: &WorkerAgentConfig,
+    node: &WorkerExecutionNode,
+    rtt_prober: &ExchangeRttProber,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut state = StreamSessionState::default();
     if !perform_ws_register(&mut socket, cfg, node, rtt_prober, &mut state).await {
         let _ = socket.close(None).await;
@@ -203,7 +220,7 @@ pub(super) async fn try_run_persistent_ws_session(
 async fn connect_authenticated_stream(
     base_http_url: &str,
     cfg: &WorkerAgentConfig,
-) -> Option<ClusterWsSocket> {
+) -> Option<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     let ws_base = if let Some(rest) = base_http_url.strip_prefix("https://") {
         format!("wss://{rest}")
     } else {
@@ -230,8 +247,8 @@ async fn connect_authenticated_stream(
 }
 
 /// 在双工 WebSocket 会话首帧发送注册请求并等待管控面返回初始全量同步载荷。
-async fn perform_ws_register(
-    socket: &mut ClusterWsSocket,
+async fn perform_ws_register<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     rtt_prober: &ExchangeRttProber,
@@ -247,7 +264,7 @@ async fn perform_ws_register(
     else {
         return false;
     };
-    let Some(reply) = decode_downstream_message(msg) else {
+    let Some(reply) = decode_downstream_message(msg, &mut state.last_downstream_seq_id) else {
         return false;
     };
     match reply {
@@ -264,9 +281,9 @@ async fn perform_ws_register(
     }
 }
 
-/// 在独立遥测线程上多路复用：排空无锁队列、毫秒级推送实盘成交、按 3s 步长合并发送心跳与压缩遥测。
-async fn run_multiplexed_event_loop(
-    socket: &mut ClusterWsSocket,
+/// 在独立遥测线程上多路复用：排空无锁队列、毫秒级推送实盘成交、1s 本机单调租约过期围栏巡检、按 3s 步长合并发送心跳与压缩遥测。
+async fn run_multiplexed_event_loop<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     rtt_prober: &ExchangeRttProber,
@@ -275,13 +292,27 @@ async fn run_multiplexed_event_loop(
 ) {
     let mut pulse_ticker = tokio::time::interval(Duration::from_millis(STREAM_PULSE_INTERVAL_MS));
     let mut drain_ticker = tokio::time::interval(Duration::from_millis(INGRESS_DRAIN_INTERVAL_MS));
+    let mut lease_fence_ticker =
+        tokio::time::interval(Duration::from_millis(STREAM_LEASE_FENCE_WATCHDOG_MS));
     pulse_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     drain_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    lease_fence_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let urgent_notify = node.outbox.urgent_flush_notifier();
 
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
+            _ = lease_fence_ticker.tick() => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                enforce_autonomous_lease_ttl_safe_hold(&cfg.node_id, node, now_ms);
+                if !node.fencer.is_lease_valid_now() {
+                    warn!(
+                        node_id = %cfg.node_id,
+                        "Monotonic lease TTL expired inside active WS stream (possible half-open TCP blackhole) -> fenced resting orders & recycling WS stream!"
+                    );
+                    break;
+                }
+            }
             _ = drain_ticker.tick() => {
                 if state.has_timed_out_inflight() {
                     warn!(node_id = %cfg.node_id, "WS telemetry pipeline ACK timed out -> recycling stream");
@@ -315,6 +346,11 @@ async fn run_multiplexed_event_loop(
                 }
             }
             _ = pulse_ticker.tick() => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                enforce_autonomous_lease_ttl_safe_hold(&cfg.node_id, node, now_ms);
+                if !node.fencer.is_lease_valid_now() {
+                    break;
+                }
                 node.outbox.drain_ingress_and_spawn_probes(true);
                 if !send_coalesced_pulse_frame(socket, cfg, node, rtt_prober, state).await {
                     break;
@@ -333,7 +369,7 @@ async fn run_multiplexed_event_loop(
                     }
                     continue;
                 }
-                let Some(frame) = decode_downstream_message(msg) else {
+                let Some(frame) = decode_downstream_message(msg, &mut state.last_downstream_seq_id) else {
                     continue;
                 };
                 if !handle_downstream_frame(socket, cfg, node, rtt_prober, state, frame).await {
@@ -345,8 +381,8 @@ async fn run_multiplexed_event_loop(
 }
 
 /// 发送独立即时遥测帧（支持跨洋高延迟滑动窗口并发流水线，实盘成交回报零停等极速直发）。
-async fn send_standalone_telemetry_frame(
-    socket: &mut ClusterWsSocket,
+async fn send_standalone_telemetry_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     state: &mut StreamSessionState,
@@ -384,8 +420,8 @@ async fn send_standalone_telemetry_frame(
 }
 
 /// 发送合并后的单帧「心跳指标 + 状态摘要 + 增量遥测」，一次往返同时完成续租与数据上报。
-async fn send_coalesced_pulse_frame(
-    socket: &mut ClusterWsSocket,
+async fn send_coalesced_pulse_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     rtt_prober: &ExchangeRttProber,
@@ -473,8 +509,8 @@ fn prepare_windowed_telemetry(
 }
 
 /// 处理管控面下行帧：`DeltaAck` 仅原子续期租约零锁竞争，`FullSync` 应用配置变更。
-async fn handle_downstream_frame(
-    socket: &mut ClusterWsSocket,
+async fn handle_downstream_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     cfg: &WorkerAgentConfig,
     node: &WorkerExecutionNode,
     rtt_prober: &ExchangeRttProber,
@@ -503,6 +539,7 @@ async fn handle_downstream_frame(
                 );
                 return false;
             }
+            node.reset_autonomous_fence_cancel_latch();
             state.known_sync_digest = Some(sync_digest);
             true
         }
@@ -594,23 +631,53 @@ async fn apply_raw_full_sync(
     true
 }
 
-/// 将上行载荷封装为 v3 `AW3\x01` `bincode` 信封 + `CRC-32C` + `Snappy` 强类型二进制帧。
+/// 将上行载荷封装为 v3 `AW3\x01` `bincode` 信封 + `CRC-32C` + `Snappy` 强类型二进制帧；超限或编码失败时显式记录告警。
 pub(crate) fn encode_upstream_ws_bytes<T: Serialize>(frame: &T) -> Option<Vec<u8>> {
     let seq = WORKER_WIRE_V3_SEQ.fetch_add(1, Ordering::Relaxed);
-    encode_wire_v3_typed(frame, seq, 0, chrono::Utc::now().timestamp_millis())
+    match encode_wire_v3_typed(frame, seq, 0, chrono::Utc::now().timestamp_millis()) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            warn!(seq = seq, error = %err, "Wire v3 upstream frame encoding failed");
+            None
+        }
+    }
 }
 
-async fn send_compressed_ws_frame<T: Serialize>(socket: &mut ClusterWsSocket, frame: &T) -> bool {
+async fn send_compressed_ws_frame<S: AsyncRead + AsyncWrite + Unpin, T: Serialize>(
+    socket: &mut WebSocketStream<S>,
+    frame: &T,
+) -> bool {
     let Some(bytes) = encode_upstream_ws_bytes(frame) else {
         return false;
     };
     socket.send(Message::Binary(bytes)).await.is_ok()
 }
 
-fn decode_downstream_message(msg: Message) -> Option<DownstreamControlFrame> {
+/// 严格解码管控面下行 `AW3\x01` Wire v3 二进制帧：
+/// - 物理废除 `Message::Text` 明文 JSON 降级分支；
+/// - 强制校验 `AW3\x01` 魔数头、`CRC-32C` 完整性校验和及会话级严格单调递增 `seq_id > *last_seq_id`。
+fn decode_downstream_message(
+    msg: Message,
+    last_seq_id: &mut u64,
+) -> Option<DownstreamControlFrame> {
     match msg {
-        Message::Binary(raw) => decode_wire_v3_typed::<DownstreamControlFrame>(&raw).map(|d| d.payload),
-        Message::Text(txt) => serde_json::from_str(&txt).ok(),
+        Message::Binary(raw) => {
+            let decoded = decode_wire_v3_typed::<DownstreamControlFrame>(&raw)?;
+            if decoded.seq_id <= *last_seq_id {
+                warn!(
+                    incoming_seq_id = decoded.seq_id,
+                    last_seq_id = *last_seq_id,
+                    "Rejected out-of-order or replayed Wire v3 downstream control frame"
+                );
+                return None;
+            }
+            *last_seq_id = decoded.seq_id;
+            Some(decoded.payload)
+        }
+        Message::Text(_) => {
+            warn!("Rejected plaintext JSON WebSocket message on Wire v3 binary-only cluster bus");
+            None
+        }
         _ => None,
     }
 }
@@ -621,9 +688,9 @@ mod tests {
     use crate::types::WIRE_V3_MAGIC;
     use serde_json::json;
 
-    /// 验证工作节点侧 v3 `bincode + CRC32C + Snappy` 二进制帧编解码同管控面协议字节级对齐。
+    /// 验证工作节点侧 v3 `bincode + CRC32C + Snappy` 二进制帧编解码同管控面协议字节级对齐，且拒绝明文 Text 帧与乱序/重放 `seq_id`。
     #[test]
-    fn worker_ws_snappy_codec_roundtrips_small_and_large_frames() {
+    fn worker_ws_snappy_codec_roundtrips_and_enforces_binary_monotonic_seq() {
         let small = json!({"frame": "delta_ack", "ok": true, "sync_digest": 7});
         let small_bytes = encode_upstream_ws_bytes(&small).unwrap();
         assert_eq!(&small_bytes[..4], &WIRE_V3_MAGIC);
@@ -640,5 +707,34 @@ mod tests {
         let last = large_bytes.len() - 1;
         large_bytes[last] ^= 0x01;
         assert!(decode_wire_v3_typed::<serde_json::Value>(&large_bytes).is_none());
+
+        // 明文 Message::Text 必须 100% 拒绝，且二进制帧 seq_id 必须严格单调递增
+        let mut seq_cursor = 0u64;
+        let plain_txt = Message::Text(
+            r#"{"frame":"delta_ack","sync_digest":1,"node_lease_epoch":1,"lease_ttl_remaining_ms":6000}"#
+                .into(),
+        );
+        assert!(decode_downstream_message(plain_txt, &mut seq_cursor).is_none());
+        assert_eq!(seq_cursor, 0);
+
+        let f_seq2 = encode_wire_v3_typed(
+            &json!({"frame":"delta_ack","sync_digest":2,"node_lease_epoch":1,"lease_ttl_remaining_ms":6000}),
+            2,
+            0,
+            1_780_000_000_000,
+        )
+        .unwrap();
+        let f_seq1 = encode_wire_v3_typed(
+            &json!({"frame":"delta_ack","sync_digest":1,"node_lease_epoch":1,"lease_ttl_remaining_ms":6000}),
+            1,
+            0,
+            1_780_000_000_000,
+        )
+        .unwrap();
+        assert!(decode_downstream_message(Message::Binary(f_seq2.clone()), &mut seq_cursor).is_some());
+        assert_eq!(seq_cursor, 2);
+        // 重放相同 seq_id=2 或乱序旧 seq_id=1 一律拒绝
+        assert!(decode_downstream_message(Message::Binary(f_seq2), &mut seq_cursor).is_none());
+        assert!(decode_downstream_message(Message::Binary(f_seq1), &mut seq_cursor).is_none());
     }
 }

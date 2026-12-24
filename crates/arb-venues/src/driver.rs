@@ -23,10 +23,10 @@ use crate::execution::live::{
 };
 use crate::execution::venues::astralx::{
     astralx_order_lifecycle_with_catalog, place_astralx_order_with_catalog,
-    reconcile_astralx_by_client_id_with_catalog,
+    reconcile_astralx_by_client_id_with_catalog_at,
 };
 use crate::execution::venues::binance::{
-    binance_order_lifecycle, place_binance_order, reconcile_binance_by_client_id,
+    binance_order_lifecycle, place_binance_order, reconcile_binance_by_client_id_at,
     resolve_binance_symbol_filter,
 };
 use crate::execution::venues::bybit::{
@@ -34,13 +34,13 @@ use crate::execution::venues::bybit::{
 };
 use crate::execution::venues::hotcoin::{
     hotcoin_order_lifecycle_with_catalog, place_hotcoin_order_with_catalog,
-    reconcile_hotcoin_by_client_id_with_catalog,
+    reconcile_hotcoin_by_client_id_with_catalog_at,
 };
 use crate::execution::venues::hyperliquid::{
     hyperliquid_order_lifecycle, place_hyperliquid_order, reconcile_hyperliquid_recent_order,
 };
 use crate::execution::venues::okx::{
-    okx_order_lifecycle, place_okx_order, reconcile_okx_by_client_id_with_catalog,
+    okx_order_lifecycle, place_okx_order, reconcile_okx_by_client_id_with_catalog_at,
 };
 use crate::execution::venues::VenueOrderResult;
 use crate::execution::ws_trade::WsTradeMultiplexer;
@@ -287,13 +287,14 @@ impl VenueDriver for BinanceVenueDriver {
         &self,
         ctx: &VenueDriverContext<'_>,
         req: &OrderRequest,
-        _sent_at_ms: i64,
+        sent_at_ms: i64,
     ) -> Result<MakerOrderProgress> {
-        reconcile_binance_by_client_id(
+        reconcile_binance_by_client_id_at(
             ctx.client,
             ctx.vault,
             &ctx.sys_cfg.exchanges.binance,
             req,
+            sent_at_ms,
         )
         .await
     }
@@ -424,14 +425,15 @@ impl VenueDriver for OkxVenueDriver {
         &self,
         ctx: &VenueDriverContext<'_>,
         req: &OrderRequest,
-        _sent_at_ms: i64,
+        sent_at_ms: i64,
     ) -> Result<MakerOrderProgress> {
-        reconcile_okx_by_client_id_with_catalog(
+        reconcile_okx_by_client_id_with_catalog_at(
             ctx.catalog,
             ctx.client,
             ctx.vault,
             &ctx.sys_cfg.exchanges.okx,
             req,
+            sent_at_ms,
         )
         .await
     }
@@ -845,14 +847,15 @@ impl VenueDriver for HotcoinVenueDriver {
         &self,
         ctx: &VenueDriverContext<'_>,
         req: &OrderRequest,
-        _sent_at_ms: i64,
+        sent_at_ms: i64,
     ) -> Result<MakerOrderProgress> {
-        reconcile_hotcoin_by_client_id_with_catalog(
+        reconcile_hotcoin_by_client_id_with_catalog_at(
             ctx.catalog,
             ctx.client,
             ctx.vault,
             &ctx.sys_cfg.exchanges.hotcoin,
             req,
+            sent_at_ms,
         )
         .await
     }
@@ -926,14 +929,15 @@ impl VenueDriver for AstralxVenueDriver {
         &self,
         ctx: &VenueDriverContext<'_>,
         req: &OrderRequest,
-        _sent_at_ms: i64,
+        sent_at_ms: i64,
     ) -> Result<MakerOrderProgress> {
-        reconcile_astralx_by_client_id_with_catalog(
+        reconcile_astralx_by_client_id_with_catalog_at(
             ctx.catalog,
             ctx.client,
             ctx.vault,
             &ctx.sys_cfg.exchanges.astralx,
             req,
+            sent_at_ms,
         )
         .await
     }

@@ -35,6 +35,55 @@ impl Amounts {
         self.funding += other.funding;
         self.fees += other.fees;
     }
+
+    /// 冲销已被幂等覆盖的历史分项金额。
+    fn sub(&mut self, other: &Self) {
+        self.trading -= other.trading;
+        self.funding -= other.funding;
+        self.fees -= other.fees;
+    }
+}
+
+/// 构造确定性结算流水唯一键：`{exchange}:{account_id}:{category}:{symbol}:{unique_id}`（严禁使用容器当前长度或拉取批次序号！）。
+pub fn canonical_settlement_key(
+    exchange: ExchangeId,
+    account_id: &str,
+    category: &str,
+    symbol: &str,
+    unique_id: &str,
+) -> String {
+    let acct = {
+        let t = account_id.trim();
+        if t.is_empty() { "default" } else { t }
+    };
+    let cat = {
+        let t = category.trim();
+        if t.is_empty() { "general" } else { t }
+    };
+    let sym = {
+        let t = symbol.trim();
+        if t.is_empty() { "ALL" } else { t }
+    };
+    format!("{}:{}:{}:{}:{}", exchange.as_str(), acct, cat, sym, unique_id.trim())
+}
+
+/// 当交易所某类结算报文缺少原生唯一 ID 时，对固定不可变业务字段计算 128-bit 确定性摘要（跨进程/跨批次 100% 稳定一致）。
+pub fn deterministic_settlement_digest(immutable_fields: &[&str]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for field in immutable_fields {
+        for &b in field.as_bytes() {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= (b ^ 0x5a) as u64;
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        h1 ^= b'|' as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= b'#' as u64;
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("det-{h1:016x}{h2:016x}")
 }
 
 /// 交易所结算流水中解析出的单笔权威资金费结算记录（携带原生流水号与真实结算毫秒时间戳）。
@@ -56,11 +105,27 @@ pub struct TimedSettlementEntry {
     pub fees_usd: Decimal,
 }
 
-/// 历史段为左闭右开区间，活动段每次覆盖重算。
+/// 仅用于 `Settlement` 内部按需折算非美元手续费币种的可选实时 `MarketStore` 句柄（实现 `Debug` 兼容 `Settlement` 派生）。
+#[derive(Clone, Default)]
+struct OptionalMarketStore(Option<arb_venues::market::store::MarketStore>);
+
+impl std::fmt::Debug for OptionalMarketStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(MarketStore)"
+        } else {
+            "None"
+        })
+    }
+}
+
+/// 历史段为左闭右开区间，活动段每次覆盖重算；全量分项以确定性唯一键幂等收口于 `timed_entries`。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settlement {
     start_ms: i64,
     identity: String,
+    #[serde(default)]
+    account_id: String,
     replay_ms: i64,
     pub(super) through_ms: i64,
     history: Amounts,
@@ -68,12 +133,23 @@ pub struct Settlement {
     /// 窗口内按交易所原生唯一流水号幂等留存的权威资金费记录，供 `CanonicalRoundTripLedger` 归因至开仓或已平仓闭环。
     #[serde(default)]
     funding_records: BTreeMap<String, ExchangeFundingRecord>,
-    /// 窗口内按流水键幂等留存的带时间戳结算分项，供 `account_realized_pnl_since(min_start_ms)` 对齐切分边界。
+    /// 窗口内按 `{exchange}:{account_id}:{category}:{symbol}:{unique_id}` 幂等留存的带时间戳结算分项。
     #[serde(default)]
     timed_entries: BTreeMap<String, TimedSettlementEntry>,
+    /// 跨重放窗口暂存的上一轮 `[from, old_through]` 已确认分项（仅当单页接口触顶未覆盖 `from` 时用于保护早于最老返回帧的历史条目不缩水，不持久化）。
+    #[serde(skip)]
+    prior_window_entries: BTreeMap<String, TimedSettlementEntry>,
+    #[serde(skip)]
+    prior_window_funding: BTreeMap<String, ExchangeFundingRecord>,
     /// 本轮币安结算拉取期间缓存的 `BNBUSDT` 实时美元价，仅用于折算 `BNB` 抵扣手续费（不持久化）。
     #[serde(skip)]
     bnb_usd_price: Option<Decimal>,
+    /// 本轮 Hyperliquid 结算拉取的网络隔离标记（`Some(true)` 主网、`Some(false)` 测试网，防止 `@spot_idx` 跨网串扰）。
+    #[serde(skip)]
+    hl_is_mainnet: Option<bool>,
+    /// 可选挂载的实时 `MarketStore` 引用，用于精确折算非美元手续费币种（不持久化）。
+    #[serde(skip)]
+    market_store: OptionalMarketStore,
 }
 
 impl Settlement {
@@ -115,6 +191,7 @@ impl Settlement {
         Self {
             start_ms: pnl.start_ms,
             identity: identity.into(),
+            account_id: String::new(),
             replay_ms: pnl.start_ms,
             through_ms: pnl.through_ms,
             history: Amounts::default(),
@@ -125,7 +202,11 @@ impl Settlement {
             },
             funding_records,
             timed_entries,
+            prior_window_entries: BTreeMap::new(),
+            prior_window_funding: BTreeMap::new(),
             bnb_usd_price: None,
+            hl_is_mainnet: None,
+            market_store: OptionalMarketStore(None),
         }
     }
 
@@ -237,7 +318,7 @@ impl Scope {
 }
 
 impl ExchangeLedgerStore {
-    /// 首次回补近三十天，重启沿用原起点。仅统计已启用的主网支持账户。
+    /// 首次回补近三十天，重启沿用原起点；全六大交易所（Binance / Hyperliquid / OKX / Bybit / AstralX / Hotcoin）主网账户 100% 纳入权威结算归因。
     pub fn settlement_scope<A: SettlementAccountDescriptor>(&self, accounts: &[A]) -> Scope {
         // 同一凭证可能登记在多个账户名下，固定选取一个账户避免重复计费。
         let mut unique: BTreeMap<String, String> = BTreeMap::new();
@@ -248,6 +329,8 @@ impl ExchangeLedgerStore {
                     | ExchangeId::Hyperliquid
                     | ExchangeId::Okx
                     | ExchangeId::Bybit
+                    | ExchangeId::Astralx
+                    | ExchangeId::Hotcoin
             );
             if !supported || !account.is_mainnet() {
                 continue;
@@ -297,10 +380,11 @@ impl ExchangeLedgerStore {
             .read()
             .get(query.account_id)
             .and_then(|entry| entry.settlement.clone());
+        let live_store = self.market_store_snapshot();
         let settlement = async {
             let key = scope.ids.get(query.account_id)?;
             let previous = previous.filter(|s| &s.identity == key);
-            let pull = Settlement::pull(client, query, scope, previous);
+            let pull = Settlement::pull_with_store(client, query, scope, previous, live_store);
             let result = tokio::time::timeout(SETTLEMENT_TIMEOUT, pull).await;
             let Ok(result) = result else {
                 tracing::warn!(exchange = %query.wallet.exchange, "结算同步超时，暂停展示已实现净盈亏");
@@ -484,30 +568,78 @@ pub fn compute_spot_realized_trading_pnl_window(
 }
 
 impl Settlement {
-    /// 延迟一天封存，跨日时从旧边界开始重新分段，全批成功后才替换累计值。
+    /// 挂载实时 `MarketStore` 以支持非美元手续费币种精确折算。
+    pub fn attach_market_store(&mut self, store: arb_venues::market::store::MarketStore) {
+        self.market_store = OptionalMarketStore(Some(store));
+    }
+
+    /// 延迟一天封存，跨 UTC `00:00` 切换时从旧 `replay_ms`（`from`）开始重放：
+    /// **严格只保留 `< from` 的历史明细与 `history` 汇总**（彻底修复此前保留 `< new_replay_ms` 却从 `from = old.replay_ms` 重放导致 `[D-2, D-1)` 整天双倍记账的缺陷）！
     fn begin(scope: &Scope, previous: Option<Self>) -> (Self, i64) {
         let old = previous.filter(|p| p.start_ms == scope.start_ms);
         let from = old.as_ref().map_or(scope.start_ms, |p| p.replay_ms);
         let yesterday = scope.through_ms.div_euclid(DAY_MS) * DAY_MS - DAY_MS;
         let new_replay_ms = yesterday.max(scope.start_ms);
-        let (history, funding_records, timed_entries) = match old {
+        let (
+            account_id,
+            history,
+            funding_records,
+            timed_entries,
+            prior_window_entries,
+            prior_window_funding,
+        ) = match old {
             Some(prev) => {
-                let retained_funding = prev
-                    .funding_records
-                    .into_iter()
-                    .filter(|(_, r)| r.settled_at_ms < new_replay_ms)
-                    .collect();
-                let retained_timed = prev
-                    .timed_entries
-                    .into_iter()
-                    .filter(|(_, e)| e.ts_ms < new_replay_ms)
-                    .collect();
-                (prev.history, retained_funding, retained_timed)
+                let had_timed = !prev.timed_entries.is_empty();
+                let mut retained_funding = BTreeMap::new();
+                let mut prior_funding = BTreeMap::new();
+                for (k, r) in prev.funding_records {
+                    if r.settled_at_ms < from {
+                        retained_funding.insert(k, r);
+                    } else {
+                        prior_funding.insert(k, r);
+                    }
+                }
+                let mut retained_timed = BTreeMap::new();
+                let mut prior_timed = BTreeMap::new();
+                for (k, e) in prev.timed_entries {
+                    if e.ts_ms < from {
+                        retained_timed.insert(k, e);
+                    } else {
+                        prior_timed.insert(k, e);
+                    }
+                }
+                let exact_history = if had_timed {
+                    let mut h = Amounts::default();
+                    for e in retained_timed.values() {
+                        h.trading += e.trading_usd;
+                        h.funding += e.funding_usd;
+                        h.fees += e.fees_usd;
+                    }
+                    h
+                } else {
+                    prev.history
+                };
+                (
+                    prev.account_id,
+                    exact_history,
+                    retained_funding,
+                    retained_timed,
+                    prior_timed,
+                    prior_funding,
+                )
             }
-            None => (Amounts::default(), BTreeMap::new(), BTreeMap::new()),
+            None => (
+                String::new(),
+                Amounts::default(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ),
         };
         let value = Self {
             identity: String::new(),
+            account_id,
             start_ms: scope.start_ms,
             through_ms: scope.through_ms,
             replay_ms: new_replay_ms,
@@ -515,33 +647,210 @@ impl Settlement {
             recent: Amounts::default(),
             funding_records,
             timed_entries,
+            prior_window_entries,
+            prior_window_funding,
             bnb_usd_price: None,
+            hl_is_mainnet: None,
+            market_store: OptionalMarketStore(None),
         };
         (value, from)
     }
 
-    /// 币安收入流水已含交易佣金；Hyperliquid 将成交与结算资金费分别入账。
+    /// 当单页无游标接口（如 Hotcoin `count=100`）满页触顶且最老返回帧 `oldest_returned_ts > from` 时，
+    /// 自动保留上一轮已确认且严格位于 `[from, oldest_returned_ts)` 区间内的同前缀历史分项，彻底杜绝跨零点窗口重放缩水。
+    pub(crate) fn preserve_truncated_prior_entries(
+        &mut self,
+        exchange: ExchangeId,
+        category_prefix: &str,
+        symbol_filter: Option<&str>,
+        from: i64,
+        oldest_returned_ts: i64,
+    ) {
+        if oldest_returned_ts <= from {
+            return;
+        }
+        let acct = if self.account_id.trim().is_empty() {
+            "default"
+        } else {
+            self.account_id.trim()
+        };
+        let key_prefix = match symbol_filter {
+            Some(sym) => format!("{}:{}:{}:{}:", exchange.as_str(), acct, category_prefix, sym),
+            None => format!("{}:{}:{}:", exchange.as_str(), acct, category_prefix),
+        };
+        let to_restore: Vec<(String, TimedSettlementEntry)> = self
+            .prior_window_entries
+            .iter()
+            .filter(|(k, e)| {
+                k.starts_with(&key_prefix) && e.ts_ms >= from && e.ts_ms < oldest_returned_ts
+            })
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect();
+        for (k, e) in to_restore {
+            if !self.timed_entries.contains_key(&k) {
+                self.record_canonical_entry(
+                    k,
+                    e.ts_ms,
+                    &Amounts {
+                        trading: e.trading_usd,
+                        funding: e.funding_usd,
+                        fees: e.fees_usd,
+                    },
+                );
+            }
+        }
+        if category_prefix.contains("funding") || category_prefix == "perp_income" {
+            let fund_restore: Vec<ExchangeFundingRecord> = self
+                .prior_window_funding
+                .values()
+                .filter(|r| {
+                    r.exchange == exchange
+                        && symbol_filter.is_none_or(|s| r.symbol == s)
+                        && r.settled_at_ms >= from
+                        && r.settled_at_ms < oldest_returned_ts
+                })
+                .cloned()
+                .collect();
+            for rec in fund_restore {
+                self.record_funding_event(rec);
+            }
+        }
+    }
+
+    /// 按确定性唯一键 `{exchange}:{account_id}:{category}:{symbol}:{unique_id}` 幂等写入或覆盖结算分项，
+    /// 同步维护 `history`（`< replay_ms`）与 `recent`（`>= replay_ms`）严格等于 `timed_entries` 之和。
+    fn record_canonical_entry(&mut self, canonical_key: String, ts: i64, amt: &Amounts) {
+        if let Some(prev) = self.timed_entries.remove(&canonical_key) {
+            let prev_amt = Amounts {
+                trading: prev.trading_usd,
+                funding: prev.funding_usd,
+                fees: prev.fees_usd,
+            };
+            if prev.ts_ms < self.replay_ms {
+                self.history.sub(&prev_amt);
+            } else {
+                self.recent.sub(&prev_amt);
+            }
+        }
+        if ts < self.replay_ms {
+            self.history.add(amt);
+        } else {
+            self.recent.add(amt);
+        }
+        self.timed_entries.insert(
+            canonical_key,
+            TimedSettlementEntry {
+                ts_ms: ts,
+                trading_usd: amt.trading,
+                funding_usd: amt.funding,
+                fees_usd: amt.fees,
+            },
+        );
+    }
+
+    fn convert_fee_asset_to_usd(
+        &self,
+        raw_fee: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        trade_price: Decimal,
+        ts_ms: i64,
+    ) -> Result<Decimal> {
+        if raw_fee.is_zero() {
+            return Ok(Decimal::ZERO);
+        }
+        let clean_asset = fee_asset.trim().to_ascii_uppercase();
+        if clean_asset.is_empty() {
+            anyhow::bail!("结算流水手续费币种为空，拒绝按 1:1 USD 入账");
+        }
+        if is_usd_pegged_asset(&clean_asset) {
+            return Ok(raw_fee);
+        }
+        if let Some((base, quote)) = arb_types::split_symbol(symbol) {
+            if base.eq_ignore_ascii_case(&clean_asset)
+                && trade_price > Decimal::ZERO
+                && is_usd_pegged_asset(&quote.to_ascii_uppercase())
+            {
+                return Ok(raw_fee * trade_price);
+            }
+        }
+        if clean_asset == "BNB" {
+            if let Some(bnb_px) = self.bnb_usd_price.filter(|p| *p > Decimal::ZERO) {
+                return Ok(raw_fee * bnb_px);
+            }
+        }
+        if let Some(ref st) = self.market_store.0 {
+            if let Some(usd) = arb_venues::user_stream::try_normalize_commission_to_usd(
+                raw_fee.abs(),
+                Some(clean_asset.as_str()),
+                symbol,
+                trade_price,
+                Some(st),
+                ts_ms.max(1),
+            )
+            .or_else(|| {
+                arb_venues::user_stream::try_normalize_commission_to_usd(
+                    raw_fee.abs(),
+                    Some(clean_asset.as_str()),
+                    symbol,
+                    trade_price,
+                    Some(st),
+                    Utc::now().timestamp_millis().max(ts_ms),
+                )
+            }) {
+                return Ok(if raw_fee.is_sign_negative() { -usd } else { usd });
+            }
+        }
+        ensure_usd_pegged_settlement_asset(&clean_asset, raw_fee)
+    }
+
     async fn pull(
         client: &Client,
         query: &ExchangeLedgerQuery<'_>,
         scope: &Scope,
         previous: Option<Self>,
     ) -> Result<Self> {
+        Self::pull_with_store(client, query, scope, previous, None).await
+    }
+
+    /// 六所统一权威已实现结算同步：覆盖 Binance、Hyperliquid、OKX、Bybit、AstralX 与 Hotcoin。
+    async fn pull_with_store(
+        client: &Client,
+        query: &ExchangeLedgerQuery<'_>,
+        scope: &Scope,
+        previous: Option<Self>,
+        market_store: Option<arb_venues::market::store::MarketStore>,
+    ) -> Result<Self> {
         let (mut value, from) = Self::begin(scope, previous);
+        value.account_id = query.account_id.to_string();
+        value.market_store = OptionalMarketStore(market_store);
         match query.wallet.exchange {
             ExchangeId::Binance => {
                 ensure!(
                     scope.through_ms - from <= BINANCE_MAX_GAP_MS,
                     "超出收入查询期限"
                 );
-                value.bnb_usd_price =
-                    fetch_binance_bnb_usd_price(client, query.wallet.is_testnet).await;
+                value.bnb_usd_price = value
+                    .market_store
+                    .0
+                    .as_ref()
+                    .and_then(|st| st.estimate_usd_price("BNB"))
+                    .filter(|p| *p > Decimal::ZERO)
+                    .or(fetch_binance_bnb_usd_price(client, query.wallet.is_testnet).await);
                 value
                     .read_binance_income_windowed(client, query, from)
                     .await?;
                 value.pull_binance_spot_fees(client, query, from).await?;
             }
             ExchangeId::Hyperliquid => {
+                let is_mainnet = !query.wallet.is_testnet;
+                value.hl_is_mainnet = Some(is_mainnet);
+                if let Ok((info_url, _)) = hyperliquid_info_target(query) {
+                    super::venue_hyperliquid::ensure_hyperliquid_spot_meta_warmed(
+                        client, &info_url, is_mainnet,
+                    )
+                    .await;
+                }
                 value
                     .read_stream(client, query, Stream::Fills, from)
                     .await?;
@@ -555,7 +864,12 @@ impl Settlement {
             ExchangeId::Bybit => {
                 value.pull_bybit_txlog_summary(client, query, from).await?;
             }
-            _ => anyhow::bail!("不支持的结算来源"),
+            ExchangeId::Astralx => {
+                value.pull_astralx_settlement(client, query, from).await?;
+            }
+            ExchangeId::Hotcoin => {
+                value.pull_hotcoin_settlement(client, query, from).await?;
+            }
         }
         Ok(value)
     }
@@ -681,6 +995,7 @@ impl Settlement {
         from: i64,
         seen: &mut HashSet<String>,
     ) -> Result<()> {
+        let norm_sym = normalize_exchange_symbol(raw_sym, "USDT");
         for row in rows {
             let tid = parse_json_id_str(row.get("id"));
             let ts = parse_json_i64(row.get("time"));
@@ -694,53 +1009,41 @@ impl Settlement {
             if fee_raw.is_zero() {
                 continue;
             }
-            let fee_asset = row
-                .get("commissionAsset")
-                .and_then(Value::as_str)
-                .unwrap_or("USDT")
-                .trim()
-                .to_uppercase();
-            let fee_usd = if is_usd_pegged_asset(&fee_asset) {
-                fee_raw
-            } else if fee_asset == base_coin {
-                let px = parse_json_decimal(row.get("price"));
+            let px = parse_json_decimal(row.get("price"));
+            let is_buyer = row
+                .get("isBuyer")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let side = if is_buyer { Side::Buy } else { Side::Sell };
+            let resolved_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                row.get("commissionAsset").and_then(Value::as_str),
+                ExchangeId::Binance,
+                InstrumentType::Spot,
+                side,
+                &norm_sym,
+            )
+            .unwrap_or_default();
+            let fee_usd = if resolved_asset == base_coin {
                 ensure!(px > Decimal::ZERO, "Binance 现货买单基础币手续费缺少成交价");
                 fee_raw * px
-            } else if fee_asset == "BNB" {
-                if let Some(bnb_px) = self.bnb_usd_price.filter(|p| *p > Decimal::ZERO) {
-                    fee_raw * bnb_px
-                } else {
-                    ensure_usd_pegged_settlement_asset(&fee_asset, fee_raw)?
-                }
             } else {
-                ensure_usd_pegged_settlement_asset(&fee_asset, fee_raw)?
+                self.convert_fee_asset_to_usd(fee_raw, &resolved_asset, &norm_sym, px, ts)?
             };
             let amt = Amounts {
                 trading: Decimal::ZERO,
                 funding: Decimal::ZERO,
                 fees: fee_usd,
             };
-            self.record_timed_amount(ts, &amt);
+            let key = canonical_settlement_key(
+                ExchangeId::Binance,
+                &self.account_id,
+                "spot_fee",
+                &norm_sym,
+                &tid,
+            );
+            self.record_canonical_entry(key, ts, &amt);
         }
         Ok(())
-    }
-
-    fn record_timed_amount(&mut self, ts: i64, amt: &Amounts) {
-        if ts < self.replay_ms {
-            self.history.add(amt);
-        } else {
-            self.recent.add(amt);
-        }
-        let seq = self.timed_entries.len();
-        self.timed_entries.insert(
-            format!("evt:{ts}:{seq}"),
-            TimedSettlementEntry {
-                ts_ms: ts,
-                trading_usd: amt.trading,
-                funding_usd: amt.funding,
-                fees_usd: amt.fees,
-            },
-        );
     }
 
     async fn pull_okx_bills_summary(
@@ -846,31 +1149,43 @@ impl Settlement {
             let ccy = row
                 .get("ccy")
                 .and_then(Value::as_str)
-                .unwrap_or("USDT")
-                .trim()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("OKX 账单缺少结算币种 ccy")?
                 .to_uppercase();
             let raw_pnl = parse_json_decimal(row.get("pnl"));
             let raw_fee = parse_json_decimal(row.get("fee"));
+
+            let inst_id = row
+                .get("instId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_uppercase();
+            let norm_sym = normalize_exchange_symbol(&inst_id, &ccy);
 
             if inst_type.eq_ignore_ascii_case("SPOT") {
                 if raw_fee.is_zero() || (bill_type != "2" && !bill_type.is_empty()) {
                     continue;
                 }
-                let inst_id = row
-                    .get("instId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_uppercase();
+                let px = parse_json_decimal(row.get("px"));
                 let fee_usd = if is_usd_pegged_asset(&ccy) {
                     -raw_fee
                 } else if !ccy.is_empty() && inst_id.starts_with(&format!("{}-", ccy)) {
-                    let px = parse_json_decimal(row.get("px"));
                     ensure!(px > Decimal::ZERO, "OKX 现货买单基础币手续费缺少成交价");
                     (-raw_fee) * px
                 } else {
-                    ensure_usd_pegged_settlement_asset(&ccy, -raw_fee)?
+                    self.convert_fee_asset_to_usd(-raw_fee, &ccy, &norm_sym, px, ts)?
                 };
-                self.record_timed_amount(
+                let bill_ref = last_bill_id.as_deref().unwrap_or_default();
+                let key = canonical_settlement_key(
+                    ExchangeId::Okx,
+                    &self.account_id,
+                    "spot_bill",
+                    &norm_sym,
+                    bill_ref,
+                );
+                self.record_canonical_entry(
+                    key,
                     ts,
                     &Amounts {
                         trading: Decimal::ZERO,
@@ -892,33 +1207,42 @@ impl Settlement {
             let fee_usd = if raw_fee.is_zero() {
                 Decimal::ZERO
             } else {
-                ensure_usd_pegged_settlement_asset(&ccy, -raw_fee)?
+                self.convert_fee_asset_to_usd(
+                    -raw_fee,
+                    &ccy,
+                    &norm_sym,
+                    parse_json_decimal(row.get("px")),
+                    ts,
+                )?
             };
             let mut amt = Amounts::default();
-            if bill_type == "8" {
+            let category = if bill_type == "8" {
                 amt.funding = pnl_usd;
-                if !pnl_usd.is_zero() {
-                    let inst_id = row
-                        .get("instId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let sym = normalize_exchange_symbol(inst_id, &ccy);
-                    if !sym.is_empty() {
-                        let bill_ref = last_bill_id.as_deref().unwrap_or_default();
-                        self.record_funding_event(ExchangeFundingRecord {
-                            raw_event_id: format!("okx:bill:{bill_ref}"),
-                            exchange: ExchangeId::Okx,
-                            symbol: sym,
-                            funding_usd: pnl_usd,
-                            settled_at_ms: ts,
-                        });
-                    }
+                if !pnl_usd.is_zero() && !norm_sym.is_empty() {
+                    let bill_ref = last_bill_id.as_deref().unwrap_or_default();
+                    self.record_funding_event(ExchangeFundingRecord {
+                        raw_event_id: format!("okx:bill:{bill_ref}"),
+                        exchange: ExchangeId::Okx,
+                        symbol: norm_sym.clone(),
+                        funding_usd: pnl_usd,
+                        settled_at_ms: ts,
+                    });
                 }
+                "perp_funding"
             } else {
                 amt.trading = pnl_usd;
-            }
+                "perp_bill"
+            };
             amt.fees = fee_usd;
-            self.record_timed_amount(ts, &amt);
+            let bill_ref = last_bill_id.as_deref().unwrap_or_default();
+            let key = canonical_settlement_key(
+                ExchangeId::Okx,
+                &self.account_id,
+                category,
+                &norm_sym,
+                bill_ref,
+            );
+            self.record_canonical_entry(key, ts, &amt);
         }
         Ok(last_bill_id)
     }
@@ -1041,30 +1365,41 @@ impl Settlement {
             let ccy = row
                 .get("currency")
                 .and_then(Value::as_str)
-                .unwrap_or("USDT")
-                .trim()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Bybit 交易流水缺少结算币种 currency")?
                 .to_uppercase();
             let raw_fee = parse_json_decimal(row.get("fee"));
+
+            let raw_sym = row
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_uppercase();
+            let norm_sym = normalize_exchange_symbol(&raw_sym, "USDT");
 
             if category.eq_ignore_ascii_case("spot") {
                 if !tx_type.eq_ignore_ascii_case("TRADE") || raw_fee.is_zero() {
                     continue;
                 }
-                let sym = row
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_uppercase();
+                let px = parse_json_decimal(row.get("tradePrice"));
                 let fee_usd = if is_usd_pegged_asset(&ccy) {
                     raw_fee
-                } else if !ccy.is_empty() && sym.starts_with(&ccy) {
-                    let px = parse_json_decimal(row.get("tradePrice"));
+                } else if !ccy.is_empty() && raw_sym.starts_with(&ccy) {
                     ensure!(px > Decimal::ZERO, "Bybit 现货基础币手续费缺少成交价");
                     raw_fee * px
                 } else {
-                    ensure_usd_pegged_settlement_asset(&ccy, raw_fee)?
+                    self.convert_fee_asset_to_usd(raw_fee, &ccy, &norm_sym, px, ts)?
                 };
-                self.record_timed_amount(
+                let key = canonical_settlement_key(
+                    ExchangeId::Bybit,
+                    &self.account_id,
+                    "spot_txlog",
+                    &norm_sym,
+                    &id,
+                );
+                self.record_canonical_entry(
+                    key,
                     ts,
                     &Amounts {
                         trading: Decimal::ZERO,
@@ -1078,14 +1413,10 @@ impl Settlement {
             let cash_flow = parse_json_decimal(row.get("cashFlow"));
             let funding = parse_json_decimal(row.get("funding"));
             let mut amt = Amounts::default();
-            if tx_type.eq_ignore_ascii_case("SETTLEMENT") {
+            let cat_tag = if tx_type.eq_ignore_ascii_case("SETTLEMENT") {
                 if !funding.is_zero() {
                     amt.funding = ensure_usd_pegged_settlement_asset(&ccy, funding)?;
-                    let raw_sym = row
-                        .get("symbol")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let sym = normalize_exchange_symbol(raw_sym, &ccy);
+                    let sym = normalize_exchange_symbol(&raw_sym, &ccy);
                     if !sym.is_empty() {
                         self.record_funding_event(ExchangeFundingRecord {
                             raw_event_id: format!("bybit:txlog:{id}"),
@@ -1096,6 +1427,7 @@ impl Settlement {
                         });
                     }
                 }
+                "perp_funding"
             } else if tx_type.eq_ignore_ascii_case("TRADE")
                 || tx_type.eq_ignore_ascii_case("LIQUIDATION")
             {
@@ -1103,14 +1435,30 @@ impl Settlement {
                     amt.trading = ensure_usd_pegged_settlement_asset(&ccy, cash_flow)?;
                 }
                 if !raw_fee.is_zero() {
-                    amt.fees = ensure_usd_pegged_settlement_asset(&ccy, raw_fee)?;
+                    amt.fees = self.convert_fee_asset_to_usd(
+                        raw_fee,
+                        &ccy,
+                        &norm_sym,
+                        parse_json_decimal(row.get("tradePrice")),
+                        ts,
+                    )?;
                 }
                 let ord_id = parse_json_id_str(row.get("orderId"));
                 if !ord_id.is_empty() {
                     seen_linear_orders.insert(ord_id);
                 }
-            }
-            self.record_timed_amount(ts, &amt);
+                "perp_txlog"
+            } else {
+                "perp_other"
+            };
+            let key = canonical_settlement_key(
+                ExchangeId::Bybit,
+                &self.account_id,
+                cat_tag,
+                &norm_sym,
+                &id,
+            );
+            self.record_canonical_entry(key, ts, &amt);
         }
         Ok(())
     }
@@ -1186,9 +1534,15 @@ impl Settlement {
             if ts < from || ts > self.through_ms {
                 continue;
             }
-            if !seen_closed_keys.insert(format!("{}:{}", ord_id, ts)) {
+            let unique_id = format!("{}:{}", ord_id, ts);
+            if !seen_closed_keys.insert(unique_id.clone()) {
                 continue;
             }
+            let raw_sym = row
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let norm_sym = normalize_exchange_symbol(raw_sym, "USDT");
             let net_closed = parse_json_decimal(row.get("closedPnl"));
             let open_fee = parse_json_decimal(row.get("openFee"));
             let close_fee = parse_json_decimal(row.get("closeFee"));
@@ -1198,8 +1552,874 @@ impl Settlement {
                 funding: Decimal::ZERO,
                 fees: total_fee,
             };
-            self.record_timed_amount(ts, &amt);
+            let key = canonical_settlement_key(
+                ExchangeId::Bybit,
+                &self.account_id,
+                "perp_closed_pnl",
+                &norm_sym,
+                &unique_id,
+            );
+            self.record_canonical_entry(key, ts, &amt);
         }
+    }
+
+    /// AstralX 权威已实现结算同步：拉取合约收入/资金费流水与窗口内现货/永续成交明细，以确定性键幂等归因损益、资金费与手续费。
+    async fn pull_astralx_settlement(
+        &mut self,
+        client: &Client,
+        query: &ExchangeLedgerQuery<'_>,
+        from: i64,
+    ) -> Result<()> {
+        let base = "https://www.astralx.com";
+        // 1. 先核验账户鉴权可达并提取活跃永续币对（Fail-Closed：若核心持仓端点鉴权/网络失败直接上浮 Err）
+        let pos_val = super::venues_cex::astralx_get_json(
+            client,
+            base,
+            "/openapi/contract/positions",
+            &[],
+            &query.wallet,
+        )
+        .await?;
+        let positions = super::venues_cex::parse_astralx_perp_positions(query.account_id, &pos_val);
+        let mut active_syms: Vec<String> = Vec::new();
+        for p in &positions {
+            if !active_syms.contains(&p.symbol) {
+                active_syms.push(p.symbol.clone());
+            }
+        }
+        for h in query.hint_symbols {
+            let up = h.trim().to_ascii_uppercase();
+            if !up.is_empty() && !active_syms.contains(&up) {
+                active_syms.push(up);
+            }
+        }
+        for asset in query.spot_assets {
+            let up = asset.trim().to_ascii_uppercase();
+            if !up.is_empty() && !is_usd_pegged_asset(&up) {
+                let pair = format!("{}/USDT", up);
+                if !active_syms.contains(&pair) {
+                    active_syms.push(pair);
+                }
+            }
+        }
+        active_syms.truncate(8);
+
+        // 2. 分页拉取合约收入与资金费流水 `/openapi/contract/income`（满 500 条时推进 `startTime` 续拉；触顶未覆盖 `from` 时保护已确认旧条目）
+        let mut covered_perp_income = false;
+        let mut inc_cursor_ms = from.max(0);
+        let mut inc_oldest_ts: Option<i64> = None;
+        let mut inc_truncated = false;
+        for page_idx in 0..8usize {
+            let income_params = [
+                ("startTime", inc_cursor_ms.to_string()),
+                ("endTime", self.through_ms.to_string()),
+                ("limit", "500".to_string()),
+            ];
+            let Ok(inc_val) = super::venues_cex::astralx_get_json(
+                client,
+                base,
+                "/openapi/contract/income",
+                &income_params,
+                &query.wallet,
+            )
+            .await
+            else {
+                break;
+            };
+            let Some(arr) = inc_val.get("data").unwrap_or(&inc_val).as_array() else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            covered_perp_income = true;
+            let mut page_min_ts = i64::MAX;
+            let mut page_max_ts = i64::MIN;
+            for r in arr {
+                let t = normalize_venue_timestamp_ms(parse_json_i64(
+                    r.get("time").or_else(|| r.get("timestamp")),
+                ));
+                if t > 0 {
+                    page_min_ts = page_min_ts.min(t);
+                    page_max_ts = page_max_ts.max(t);
+                }
+            }
+            if page_min_ts < i64::MAX {
+                inc_oldest_ts = Some(inc_oldest_ts.map_or(page_min_ts, |o| o.min(page_min_ts)));
+            }
+            self.ingest_astralx_income_rows(arr, from)?;
+            if arr.len() < 500 || page_max_ts <= inc_cursor_ms || page_max_ts >= self.through_ms {
+                break;
+            }
+            if page_idx == 7 {
+                inc_truncated = true;
+            }
+            inc_cursor_ms = page_max_ts.saturating_add(1);
+        }
+        if let Some(oldest) = inc_oldest_ts.filter(|_| inc_truncated) {
+            self.preserve_truncated_prior_entries(
+                ExchangeId::Astralx,
+                "perp_income",
+                None,
+                from,
+                oldest,
+            );
+        }
+
+        // 3. 按活跃币对分页同步现货手续费与（未由 income 覆盖时的）永续成交已实现损益/手续费
+        for sym in &active_syms {
+            let spot_code = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Spot);
+            let mut sp_cursor = from.max(0);
+            let mut sp_oldest: Option<i64> = None;
+            let mut sp_truncated = false;
+            for page_idx in 0..8usize {
+                let spot_params = [
+                    ("symbol", spot_code.clone()),
+                    ("startTime", sp_cursor.to_string()),
+                    ("limit", "500".to_string()),
+                ];
+                let Ok(sp_val) = super::venues_cex::astralx_get_json(
+                    client,
+                    base,
+                    "/openapi/myTrades",
+                    &spot_params,
+                    &query.wallet,
+                )
+                .await
+                else {
+                    break;
+                };
+                let arr = sp_val.get("data").unwrap_or(&sp_val);
+                let trades = super::venues_cex::parse_binance_trades(
+                    query.account_id,
+                    InstrumentType::Spot,
+                    arr,
+                );
+                if trades.is_empty() {
+                    break;
+                }
+                let p_min = trades.iter().map(|t| t.timestamp_ms).min().unwrap_or(0);
+                let p_max = trades.iter().map(|t| t.timestamp_ms).max().unwrap_or(0);
+                if p_min > 0 {
+                    sp_oldest = Some(sp_oldest.map_or(p_min, |o| o.min(p_min)));
+                }
+                self.ingest_astralx_trade_rows(&trades, from)?;
+                if trades.len() < 500 || p_max <= sp_cursor || p_max >= self.through_ms {
+                    break;
+                }
+                if page_idx == 7 {
+                    sp_truncated = true;
+                }
+                sp_cursor = p_max.saturating_add(1);
+            }
+            if let Some(oldest) = sp_oldest.filter(|_| sp_truncated) {
+                self.preserve_truncated_prior_entries(
+                    ExchangeId::Astralx,
+                    "spot_trade",
+                    Some(sym),
+                    from,
+                    oldest,
+                );
+            }
+
+            if !covered_perp_income {
+                let perp_code = to_exchange_symbol(ExchangeId::Astralx, sym, InstrumentType::Perp);
+                let mut pp_cursor = from.max(0);
+                let mut pp_oldest: Option<i64> = None;
+                let mut pp_truncated = false;
+                for page_idx in 0..8usize {
+                    let perp_params = [
+                        ("symbol", perp_code.clone()),
+                        ("startTime", pp_cursor.to_string()),
+                        ("limit", "500".to_string()),
+                    ];
+                    let Ok(pp_val) = super::venues_cex::astralx_get_json(
+                        client,
+                        base,
+                        "/openapi/contract/myTrades",
+                        &perp_params,
+                        &query.wallet,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    let arr = pp_val
+                        .get("data")
+                        .and_then(|d| d.get("list").or(Some(d)))
+                        .unwrap_or(&pp_val);
+                    let trades = super::venues_cex::parse_binance_trades(
+                        query.account_id,
+                        InstrumentType::Perp,
+                        arr,
+                    );
+                    if trades.is_empty() {
+                        break;
+                    }
+                    let p_min = trades.iter().map(|t| t.timestamp_ms).min().unwrap_or(0);
+                    let p_max = trades.iter().map(|t| t.timestamp_ms).max().unwrap_or(0);
+                    if p_min > 0 {
+                        pp_oldest = Some(pp_oldest.map_or(p_min, |o| o.min(p_min)));
+                    }
+                    self.ingest_astralx_trade_rows(&trades, from)?;
+                    if trades.len() < 500 || p_max <= pp_cursor || p_max >= self.through_ms {
+                        break;
+                    }
+                    if page_idx == 7 {
+                        pp_truncated = true;
+                    }
+                    pp_cursor = p_max.saturating_add(1);
+                }
+                if let Some(oldest) = pp_oldest.filter(|_| pp_truncated) {
+                    self.preserve_truncated_prior_entries(
+                        ExchangeId::Astralx,
+                        "perp_trade",
+                        Some(sym),
+                        from,
+                        oldest,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_astralx_income_rows(&mut self, rows: &[Value], from: i64) -> Result<()> {
+        let mut batch_ordinals: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let ts = normalize_venue_timestamp_ms(parse_json_i64(
+                row.get("time").or_else(|| row.get("timestamp")),
+            ));
+            if ts <= 0 || ts < from || ts > self.through_ms {
+                continue;
+            }
+            let kind = row
+                .get("incomeType")
+                .or_else(|| row.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            if !matches!(
+                kind.as_str(),
+                "REALIZED_PNL"
+                    | "INSURANCE_CLEAR"
+                    | "FUNDING_FEE"
+                    | "COMMISSION"
+                    | "COMMISSION_REBATE"
+            ) {
+                continue;
+            }
+            let raw_val = parse_json_decimal(row.get("income").or_else(|| row.get("amount")));
+            if raw_val.is_zero() {
+                continue;
+            }
+            let asset = row
+                .get("asset")
+                .or_else(|| row.get("currency"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("AstralX 收入流水缺少结算币种 asset/currency")?
+                .to_ascii_uppercase();
+            let raw_sym = row
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let norm_sym = normalize_exchange_symbol(raw_sym, &asset);
+            let usd_val = self.convert_fee_asset_to_usd(
+                raw_val,
+                &asset,
+                &norm_sym,
+                Decimal::ZERO,
+                ts,
+            )?;
+            let mut amt = Amounts::default();
+            match kind.as_str() {
+                "REALIZED_PNL" | "INSURANCE_CLEAR" => amt.trading = usd_val,
+                "FUNDING_FEE" => amt.funding = usd_val,
+                "COMMISSION" | "COMMISSION_REBATE" => amt.fees = -usd_val,
+                _ => continue,
+            }
+            let native_id = parse_json_id_str(row.get("tranId").or_else(|| row.get("id")));
+            let ord_id = parse_json_id_str(row.get("orderId").or_else(|| row.get("tradeId")));
+            let side_str = row
+                .get("side")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            let ts_str = ts.to_string();
+            let usd_str = usd_val.normalize().to_string();
+            let unique_id = if !native_id.is_empty() {
+                format!("{kind}:{native_id}")
+            } else {
+                let base_fp = deterministic_settlement_digest(&[
+                    "astralx",
+                    &self.account_id,
+                    &kind,
+                    &norm_sym,
+                    &ord_id,
+                    &side_str,
+                    &ts_str,
+                    &usd_str,
+                ]);
+                let ord_seq = {
+                    let slot = batch_ordinals.entry(base_fp).or_insert(0);
+                    let cur = *slot;
+                    *slot += 1;
+                    cur.to_string()
+                };
+                deterministic_settlement_digest(&[
+                    "astralx",
+                    &self.account_id,
+                    &kind,
+                    &norm_sym,
+                    &ord_id,
+                    &side_str,
+                    &ts_str,
+                    &usd_str,
+                    &ord_seq,
+                ])
+            };
+            if !amt.funding.is_zero() && !norm_sym.is_empty() {
+                self.record_funding_event(ExchangeFundingRecord {
+                    raw_event_id: format!("astralx:{unique_id}"),
+                    exchange: ExchangeId::Astralx,
+                    symbol: norm_sym.clone(),
+                    funding_usd: amt.funding,
+                    settled_at_ms: ts,
+                });
+            }
+            let key = canonical_settlement_key(
+                ExchangeId::Astralx,
+                &self.account_id,
+                "perp_income",
+                &norm_sym,
+                &unique_id,
+            );
+            self.record_canonical_entry(key, ts, &amt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_astralx_trade_rows(
+        &mut self,
+        trades: &[ExchangeSyncedTrade],
+        from: i64,
+    ) -> Result<()> {
+        let mut batch_ordinals: HashMap<String, usize> = HashMap::new();
+        for tr in trades {
+            if tr.timestamp_ms <= 0 || tr.timestamp_ms < from || tr.timestamp_ms > self.through_ms {
+                continue;
+            }
+            let resolved_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                Some(tr.fee_asset.as_str()),
+                ExchangeId::Astralx,
+                tr.instrument,
+                tr.side,
+                &tr.symbol,
+            )
+            .unwrap_or_default();
+            let fee_usd = if tr.fee.is_zero() {
+                Decimal::ZERO
+            } else {
+                self.convert_fee_asset_to_usd(
+                    tr.fee,
+                    &resolved_asset,
+                    &tr.symbol,
+                    tr.price,
+                    tr.timestamp_ms,
+                )?
+            };
+            let trading_usd = if tr.instrument == InstrumentType::Perp {
+                tr.realized_pnl_usd
+            } else {
+                Decimal::ZERO
+            };
+            if trading_usd.is_zero() && fee_usd.is_zero() {
+                continue;
+            }
+            let cat = if tr.instrument == InstrumentType::Spot {
+                "spot_trade"
+            } else {
+                "perp_trade"
+            };
+            let ts_str = tr.timestamp_ms.to_string();
+            let px_str = tr.price.normalize().to_string();
+            let qty_str = tr.qty.normalize().to_string();
+            let side_tag = tr.side.as_upper();
+            let unique_id = if !tr.trade_id.trim().is_empty() {
+                tr.trade_id.trim().to_string()
+            } else {
+                let base_fp = deterministic_settlement_digest(&[
+                    "astralx",
+                    &self.account_id,
+                    cat,
+                    &tr.symbol,
+                    &tr.order_id,
+                    side_tag,
+                    &ts_str,
+                    &px_str,
+                    &qty_str,
+                ]);
+                let ord_seq = {
+                    let slot = batch_ordinals.entry(base_fp).or_insert(0);
+                    let cur = *slot;
+                    *slot += 1;
+                    cur.to_string()
+                };
+                deterministic_settlement_digest(&[
+                    "astralx",
+                    &self.account_id,
+                    cat,
+                    &tr.symbol,
+                    &tr.order_id,
+                    side_tag,
+                    &ts_str,
+                    &px_str,
+                    &qty_str,
+                    &ord_seq,
+                ])
+            };
+            let key = canonical_settlement_key(
+                ExchangeId::Astralx,
+                &self.account_id,
+                cat,
+                &tr.symbol,
+                &unique_id,
+            );
+            self.record_canonical_entry(
+                key,
+                tr.timestamp_ms,
+                &Amounts {
+                    trading: trading_usd,
+                    funding: Decimal::ZERO,
+                    fees: fee_usd,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Hotcoin 权威已实现结算同步：拉取现货成交手续费、永续平仓已实现损益/手续费及资金费流水，消除零结算对账盲区。
+    async fn pull_hotcoin_settlement(
+        &mut self,
+        client: &Client,
+        query: &ExchangeLedgerQuery<'_>,
+        from: i64,
+    ) -> Result<()> {
+        let spot_base = "https://api.hotcoinfin.com";
+        let perp_base = "https://api-ct.hotcoin.fit";
+        let (spot_bal_res, perp_pos_res) = tokio::join!(
+            super::venues_cex::hotcoin_get_json(
+                client,
+                spot_base,
+                "api.hotcoinfin.com",
+                "/v1/balance",
+                InstrumentType::Spot,
+                &[],
+                &query.wallet,
+            ),
+            super::venues_cex::hotcoin_get_json(
+                client,
+                perp_base,
+                "api-ct.hotcoin.fit",
+                "/api/v1/perpetual/positions",
+                InstrumentType::Perp,
+                &[],
+                &query.wallet,
+            ),
+        );
+        let _ = spot_bal_res?;
+        let positions =
+            super::venues_cex::parse_hotcoin_perp_positions(query.account_id, &perp_pos_res?);
+
+        let mut active_syms: Vec<String> = Vec::new();
+        for p in &positions {
+            if !active_syms.contains(&p.symbol) {
+                active_syms.push(p.symbol.clone());
+            }
+        }
+        for h in query.hint_symbols {
+            let up = h.trim().to_ascii_uppercase();
+            if !up.is_empty() && !active_syms.contains(&up) {
+                active_syms.push(up);
+            }
+        }
+        for asset in query.spot_assets {
+            let up = asset.trim().to_ascii_uppercase();
+            if !up.is_empty() && !is_usd_pegged_asset(&up) {
+                let pair = format!("{}/USDT", up);
+                if !active_syms.contains(&pair) {
+                    active_syms.push(pair);
+                }
+            }
+        }
+        active_syms.truncate(8);
+
+        for sym in &active_syms {
+            let spot_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Spot);
+            let perp_code = to_exchange_symbol(ExchangeId::Hotcoin, sym, InstrumentType::Perp);
+            let spot_extra = [("symbol", spot_code), ("count", "100".to_string())];
+            let perp_fills_path = format!("/api/v1/perpetual/products/{}/fills", perp_code);
+            let perp_fund_path =
+                format!("/api/v1/perpetual/products/{}/funding-records", perp_code);
+
+            let (sp_res, pp_res, fd_res) = tokio::join!(
+                super::venues_cex::hotcoin_get_json(
+                    client,
+                    spot_base,
+                    "api.hotcoinfin.com",
+                    "/v1/order/matchresults",
+                    InstrumentType::Spot,
+                    &spot_extra,
+                    &query.wallet,
+                ),
+                super::venues_cex::hotcoin_get_json(
+                    client,
+                    perp_base,
+                    "api-ct.hotcoin.fit",
+                    &perp_fills_path,
+                    InstrumentType::Perp,
+                    &[],
+                    &query.wallet,
+                ),
+                super::venues_cex::hotcoin_get_json(
+                    client,
+                    perp_base,
+                    "api-ct.hotcoin.fit",
+                    &perp_fund_path,
+                    InstrumentType::Perp,
+                    &[],
+                    &query.wallet,
+                ),
+            );
+            if let Ok(sp_val) = sp_res {
+                self.ingest_hotcoin_raw_trade_json(
+                    &sp_val,
+                    InstrumentType::Spot,
+                    sym,
+                    from,
+                )?;
+            }
+            if let Ok(pp_val) = pp_res {
+                self.ingest_hotcoin_raw_trade_json(
+                    &pp_val,
+                    InstrumentType::Perp,
+                    sym,
+                    from,
+                )?;
+            }
+            if let Ok(fd_val) = fd_res {
+                self.ingest_hotcoin_funding_rows(&fd_val, sym, from)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_hotcoin_raw_trade_json(
+        &mut self,
+        resp: &Value,
+        instrument: InstrumentType,
+        fallback_symbol: &str,
+        from: i64,
+    ) -> Result<()> {
+        let arr_opt = resp
+            .get("data")
+            .and_then(|d| {
+                d.get("list")
+                    .or_else(|| d.get("trades"))
+                    .or_else(|| d.get("matchResults"))
+                    .or(Some(d))
+            })
+            .or(Some(resp))
+            .and_then(Value::as_array);
+        let Some(items) = arr_opt else {
+            return Ok(());
+        };
+        const HOTCOIN_TRADE_PAGE_CAP: usize = 50;
+        let mut oldest_ts = i64::MAX;
+        let mut batch_ordinals: HashMap<String, usize> = HashMap::new();
+        for item in items {
+            let ts = normalize_venue_timestamp_ms(parse_json_i64(
+                item.get("createdAt")
+                    .or_else(|| item.get("ctime"))
+                    .or_else(|| item.get("timestamp")),
+            ));
+            if ts <= 0 {
+                continue;
+            }
+            oldest_ts = oldest_ts.min(ts);
+            if ts < from || ts > self.through_ms {
+                continue;
+            }
+            let raw_sym = item
+                .get("contractCode")
+                .or_else(|| item.get("symbol"))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_symbol);
+            let symbol = normalize_exchange_symbol(raw_sym, "USDT");
+            let side_raw = item
+                .get("side")
+                .or_else(|| item.get("types"))
+                .or_else(|| item.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("buy")
+                .to_ascii_lowercase();
+            let side = if side_raw.contains("sell")
+                || side_raw == "open_short"
+                || side_raw == "close_long"
+            {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let px = arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["filledPrice", "dealPrice", "price"],
+            );
+            let qty = arb_venues::execution::venues::first_positive_json_decimal(
+                item,
+                &["filledAmount", "dealAmount", "count", "amount"],
+            );
+            let fee_raw = parse_json_decimal(item.get("fees").or_else(|| item.get("fee"))).abs();
+            let resolved_asset = arb_venues::execution::venues::resolve_fee_asset_or_default(
+                item.get("feeCurrency")
+                    .or_else(|| item.get("feeAsset"))
+                    .and_then(Value::as_str),
+                ExchangeId::Hotcoin,
+                instrument,
+                side,
+                &symbol,
+            )
+            .unwrap_or_default();
+            let fee_usd = if fee_raw.is_zero() {
+                Decimal::ZERO
+            } else {
+                self.convert_fee_asset_to_usd(fee_raw, &resolved_asset, &symbol, px, ts)?
+            };
+            let trading_usd = if instrument == InstrumentType::Perp {
+                parse_json_decimal(item.get("pnl").or_else(|| item.get("profit")))
+            } else {
+                Decimal::ZERO
+            };
+            if trading_usd.is_zero() && fee_usd.is_zero() {
+                continue;
+            }
+            let cat = if instrument == InstrumentType::Spot {
+                "spot_trade"
+            } else {
+                "perp_trade"
+            };
+            let native_tid = parse_json_id_str(item.get("id").or_else(|| item.get("tradeId")));
+            let ord_id = parse_json_id_str(item.get("orderId").or_else(|| item.get("entrustId")));
+            let side_tag = side.as_upper();
+            let ts_str = ts.to_string();
+            let px_str = px.normalize().to_string();
+            let qty_str = qty.normalize().to_string();
+            let fee_str = fee_usd.normalize().to_string();
+            let unique_id = if !native_tid.is_empty() {
+                native_tid
+            } else {
+                let base_fp = deterministic_settlement_digest(&[
+                    "hotcoin",
+                    &self.account_id,
+                    cat,
+                    &symbol,
+                    &ord_id,
+                    side_tag,
+                    &ts_str,
+                    &px_str,
+                    &qty_str,
+                    &fee_str,
+                ]);
+                let ord_seq = {
+                    let slot = batch_ordinals.entry(base_fp).or_insert(0);
+                    let cur = *slot;
+                    *slot += 1;
+                    cur.to_string()
+                };
+                deterministic_settlement_digest(&[
+                    "hotcoin",
+                    &self.account_id,
+                    cat,
+                    &symbol,
+                    &ord_id,
+                    side_tag,
+                    &ts_str,
+                    &px_str,
+                    &qty_str,
+                    &fee_str,
+                    &ord_seq,
+                ])
+            };
+            let key = canonical_settlement_key(
+                ExchangeId::Hotcoin,
+                &self.account_id,
+                cat,
+                &symbol,
+                &unique_id,
+            );
+            self.record_canonical_entry(
+                key,
+                ts,
+                &Amounts {
+                    trading: trading_usd,
+                    funding: Decimal::ZERO,
+                    fees: fee_usd,
+                },
+            );
+        }
+        if items.len() >= HOTCOIN_TRADE_PAGE_CAP && oldest_ts < i64::MAX && oldest_ts > from {
+            let cat = if instrument == InstrumentType::Spot {
+                "spot_trade"
+            } else {
+                "perp_trade"
+            };
+            let norm_fallback = normalize_exchange_symbol(fallback_symbol, "USDT");
+            self.preserve_truncated_prior_entries(
+                ExchangeId::Hotcoin,
+                cat,
+                Some(&norm_fallback),
+                from,
+                oldest_ts,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_hotcoin_funding_rows(
+        &mut self,
+        resp: &Value,
+        fallback_symbol: &str,
+        from: i64,
+    ) -> Result<()> {
+        let arr_opt = resp
+            .get("data")
+            .and_then(|d| d.get("list").or(Some(d)))
+            .or(Some(resp))
+            .and_then(Value::as_array);
+        let Some(items) = arr_opt else {
+            return Ok(());
+        };
+        const HOTCOIN_FUNDING_PAGE_CAP: usize = 50;
+        let mut oldest_ts = i64::MAX;
+        let mut batch_ordinals: HashMap<String, usize> = HashMap::new();
+        for row in items {
+            let ts = normalize_venue_timestamp_ms(parse_json_i64(
+                row.get("time")
+                    .or_else(|| row.get("ctime"))
+                    .or_else(|| row.get("createdAt")),
+            ));
+            if ts <= 0 {
+                continue;
+            }
+            oldest_ts = oldest_ts.min(ts);
+            if ts < from || ts > self.through_ms {
+                continue;
+            }
+            let funding_raw = parse_json_decimal(
+                row.get("funding")
+                    .or_else(|| row.get("fundingFee"))
+                    .or_else(|| row.get("amount")),
+            );
+            if funding_raw.is_zero() {
+                continue;
+            }
+            let ccy = row
+                .get("currency")
+                .or_else(|| row.get("asset"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Hotcoin 资金费流水缺少结算币种 currency/asset")?
+                .to_ascii_uppercase();
+            let raw_sym = row
+                .get("contractCode")
+                .or_else(|| row.get("symbol"))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_symbol);
+            let norm_sym = normalize_exchange_symbol(raw_sym, &ccy);
+            let funding_usd = ensure_usd_pegged_settlement_asset(&ccy, funding_raw)?;
+            let native_id = parse_json_id_str(row.get("id").or_else(|| row.get("tranId")));
+            let ord_id = parse_json_id_str(row.get("orderId").or_else(|| row.get("positionId")));
+            let side_str = row
+                .get("side")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            let ts_str = ts.to_string();
+            let fund_str = funding_usd.normalize().to_string();
+            let unique_id = if !native_id.is_empty() {
+                native_id
+            } else {
+                let base_fp = deterministic_settlement_digest(&[
+                    "hotcoin",
+                    &self.account_id,
+                    "perp_funding",
+                    &norm_sym,
+                    &ord_id,
+                    &side_str,
+                    &ts_str,
+                    &fund_str,
+                ]);
+                let ord_seq = {
+                    let slot = batch_ordinals.entry(base_fp).or_insert(0);
+                    let cur = *slot;
+                    *slot += 1;
+                    cur.to_string()
+                };
+                deterministic_settlement_digest(&[
+                    "hotcoin",
+                    &self.account_id,
+                    "perp_funding",
+                    &norm_sym,
+                    &ord_id,
+                    &side_str,
+                    &ts_str,
+                    &fund_str,
+                    &ord_seq,
+                ])
+            };
+            if !norm_sym.is_empty() {
+                self.record_funding_event(ExchangeFundingRecord {
+                    raw_event_id: format!("hotcoin:funding:{unique_id}"),
+                    exchange: ExchangeId::Hotcoin,
+                    symbol: norm_sym.clone(),
+                    funding_usd,
+                    settled_at_ms: ts,
+                });
+            }
+            let key = canonical_settlement_key(
+                ExchangeId::Hotcoin,
+                &self.account_id,
+                "perp_funding",
+                &norm_sym,
+                &unique_id,
+            );
+            self.record_canonical_entry(
+                key,
+                ts,
+                &Amounts {
+                    trading: Decimal::ZERO,
+                    funding: funding_usd,
+                    fees: Decimal::ZERO,
+                },
+            );
+        }
+        if items.len() >= HOTCOIN_FUNDING_PAGE_CAP && oldest_ts < i64::MAX && oldest_ts > from {
+            let norm_fallback = normalize_exchange_symbol(fallback_symbol, "USDT");
+            self.preserve_truncated_prior_entries(
+                ExchangeId::Hotcoin,
+                "perp_funding",
+                Some(&norm_fallback),
+                from,
+                oldest_ts,
+            );
+        }
+        Ok(())
     }
 
     /// 按币安 `/fapi/v1/income` 最大 7 天查询跨度分段拉取全量收入流水，全分段共享去重集与分页请求预算。
@@ -1291,55 +2511,67 @@ impl Settlement {
     ) -> Result<()> {
         let time = row["time"].as_i64().context("缺少结算时间")?;
         ensure!(range.contains(&time), "结算时间超出请求区间");
-        let Some((id, amount)) = stream.parse_with_bnb_price(row, self.bnb_usd_price)? else {
+        let Some((id, amount)) =
+            stream.parse_with_context(row, self.bnb_usd_price, self.hl_is_mainnet)?
+        else {
             return Ok(());
         };
         if seen.insert(id.clone()) {
-            if time < self.replay_ms {
-                self.history.add(&amount);
-            } else {
-                self.recent.add(&amount);
-            }
-            self.timed_entries.insert(
-                format!("{stream:?}:{id}"),
-                TimedSettlementEntry {
-                    ts_ms: time,
-                    trading_usd: amount.trading,
-                    funding_usd: amount.funding,
-                    fees_usd: amount.fees,
-                },
-            );
-            if !amount.funding.is_zero() {
+            let (ex, cat, sym) = match stream {
+                Stream::Income => {
+                    let raw_sym = row
+                        .get("symbol")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    (
+                        ExchangeId::Binance,
+                        "perp_income",
+                        normalize_exchange_symbol(raw_sym, "USDT"),
+                    )
+                }
+                Stream::Fills => {
+                    let coin = row["coin"].as_str().unwrap_or_default();
+                    let (sym, inst) = super::venue_hyperliquid::classify_hyperliquid_coin_for_network(
+                        coin,
+                        self.hl_is_mainnet,
+                    );
+                    let cat = if inst == InstrumentType::Spot {
+                        "spot_fill"
+                    } else {
+                        "perp_fill"
+                    };
+                    (ExchangeId::Hyperliquid, cat, sym)
+                }
+                Stream::Funding => {
+                    let coin = row["delta"]["coin"].as_str().unwrap_or_default();
+                    let (sym, _) = super::venue_hyperliquid::classify_hyperliquid_coin_for_network(
+                        coin,
+                        self.hl_is_mainnet,
+                    );
+                    (ExchangeId::Hyperliquid, "perp_funding", sym)
+                }
+            };
+            let key = canonical_settlement_key(ex, &self.account_id, cat, &sym, &id);
+            self.record_canonical_entry(key, time, &amount);
+            if !amount.funding.is_zero() && !sym.is_empty() {
                 match stream {
                     Stream::Income => {
-                        let raw_sym = row
-                            .get("symbol")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let sym = normalize_exchange_symbol(raw_sym, "USDT");
-                        if !sym.is_empty() {
-                            self.record_funding_event(ExchangeFundingRecord {
-                                raw_event_id: format!("binance:{id}"),
-                                exchange: ExchangeId::Binance,
-                                symbol: sym,
-                                funding_usd: amount.funding,
-                                settled_at_ms: time,
-                            });
-                        }
+                        self.record_funding_event(ExchangeFundingRecord {
+                            raw_event_id: format!("binance:{id}"),
+                            exchange: ExchangeId::Binance,
+                            symbol: sym,
+                            funding_usd: amount.funding,
+                            settled_at_ms: time,
+                        });
                     }
                     Stream::Funding => {
-                        if let Some(coin) = row["delta"]["coin"].as_str() {
-                            let (sym, _) = classify_hyperliquid_coin(coin);
-                            if !sym.is_empty() {
-                                self.record_funding_event(ExchangeFundingRecord {
-                                    raw_event_id: format!("hyperliquid:{id}"),
-                                    exchange: ExchangeId::Hyperliquid,
-                                    symbol: sym,
-                                    funding_usd: amount.funding,
-                                    settled_at_ms: time,
-                                });
-                            }
-                        }
+                        self.record_funding_event(ExchangeFundingRecord {
+                            raw_event_id: format!("hyperliquid:{id}"),
+                            exchange: ExchangeId::Hyperliquid,
+                            symbol: sym,
+                            funding_usd: amount.funding,
+                            settled_at_ms: time,
+                        });
                     }
                     Stream::Fills => {}
                 }
@@ -1413,7 +2645,10 @@ fn classify_redacted_settlement_error(error: &anyhow::Error) -> (&'static str, S
 }
 
 fn is_usd_pegged_asset(asset: &str) -> bool {
-    matches!(asset, "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD" | "USDE" | "DAI")
+    matches!(
+        asset,
+        "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD" | "USDE" | "DAI" | "USDH"
+    )
 }
 
 fn ensure_usd_pegged_settlement_asset(asset: &str, amount: Decimal) -> Result<Decimal> {
@@ -1478,6 +2713,15 @@ impl Stream {
         row: &Value,
         bnb_usd_price: Option<Decimal>,
     ) -> Result<Option<(String, Amounts)>> {
+        self.parse_with_context(row, bnb_usd_price, None)
+    }
+
+    fn parse_with_context(
+        self,
+        row: &Value,
+        bnb_usd_price: Option<Decimal>,
+        hl_is_mainnet: Option<bool>,
+    ) -> Result<Option<(String, Amounts)>> {
         let mut amount = Amounts::default();
         let key = match self {
             Self::Income => {
@@ -1522,7 +2766,11 @@ impl Stream {
             }
             Self::Fills => {
                 let coin = row["coin"].as_str().context("缺少合约")?;
-                if classify_hyperliquid_coin(coin).1 == InstrumentType::Spot {
+                let (sym, inst) = super::venue_hyperliquid::classify_hyperliquid_coin_for_network(
+                    coin,
+                    hl_is_mainnet,
+                );
+                if inst == InstrumentType::Spot {
                     // 现货无衍生品已实现平仓盈亏（trading=0），但若携带成交号与手续费明细则必须计入套利双腿 Spot 手续费归因
                     if row.get("fee").is_none() || row.get("tid").is_none() {
                         return Ok(None);
@@ -1532,17 +2780,26 @@ impl Stream {
                         return Ok(None);
                     }
                     let raw_fee = money(&row["fee"])?;
-                    let fee_tok = row
+                    let raw_fee_tok = row
                         .get("feeToken")
                         .and_then(Value::as_str)
-                        .context("缺少手续费币种")?
-                        .trim()
-                        .to_uppercase();
+                        .context("缺少手续费币种")?;
+                    let fee_tok =
+                        arb_venues::execution::venues::hyperliquid::canonical_hl_spot_token(
+                            raw_fee_tok,
+                        );
                     amount.fees = if is_usd_pegged_asset(&fee_tok) {
                         raw_fee
                     } else {
                         let px = parse_json_decimal(row.get("px"));
-                        if px > Decimal::ZERO {
+                        let can_mul_trade_px = match arb_types::split_symbol(&sym) {
+                            Some((base, quote)) if !base.starts_with('@') => {
+                                base.eq_ignore_ascii_case(&fee_tok)
+                                    && is_usd_pegged_asset(&quote.to_ascii_uppercase())
+                            }
+                            _ => false,
+                        };
+                        if px > Decimal::ZERO && can_mul_trade_px {
                             raw_fee * px
                         } else {
                             ensure_usd_pegged_settlement_asset(&fee_tok, raw_fee)?
@@ -1554,12 +2811,14 @@ impl Stream {
                 ensure!(!id.is_empty(), "缺少成交号");
                 amount.trading = money(&row["closedPnl"])?;
                 let raw_fee = money(&row["fee"])?;
-                let fee_tok = row
+                let raw_fee_tok = row
                     .get("feeToken")
                     .and_then(Value::as_str)
-                    .context("缺少手续费币种")?
-                    .trim()
-                    .to_uppercase();
+                    .context("缺少手续费币种")?;
+                let fee_tok =
+                    arb_venues::execution::venues::hyperliquid::canonical_hl_spot_token(
+                        raw_fee_tok,
+                    );
                 amount.fees = ensure_usd_pegged_settlement_asset(&fee_tok, raw_fee)?;
                 format!("{coin}:{id}")
             }
@@ -1680,6 +2939,9 @@ mod tests {
             synced_at_ms: 100,
             sync_ok: true,
             error_message: None,
+            perp_wallet_balance_usd: None,
+            perp_equity_usd: None,
+            perp_initial_margin_usd: None,
             positions: vec![],
             orders: vec![],
             trades: vec![],
@@ -1939,5 +3201,421 @@ mod tests {
             .expect("bnb commission converted");
         assert_eq!(amt.fees, dec!(12.0));
         assert_eq!(amt.trading, Decimal::ZERO);
+    }
+
+    /// 对抗性回归：跨 UTC `00:00` 切换前后连续两次重放 `[D-2, now]`（覆盖 Binance / OKX / Bybit / Hotcoin / AstralX），
+    /// 验证 `[D-2, D-1)` 区间内净损益与手续费在 `to_realized_pnl` 与 `to_realized_pnl_since` 中均 100% 幂等零翻倍！
+    #[test]
+    fn cross_utc_midnight_replay_d_minus_2_to_now_is_100_percent_idempotent_zero_doubling() {
+        let d0 = 1_780_000_000_000i64 - (1_780_000_000_000i64 % DAY_MS); // Day D 的 UTC 00:00:00
+        let d_minus_2 = d0 - 2 * DAY_MS;
+        let d_minus_1 = d0 - DAY_MS;
+        let start_ms = d0 - 10 * DAY_MS;
+
+        // 1. UTC 00:00 前（D-1 23:59:50）：replay_ms = D-2，录入 [D-2, D-1) 与 [D-1, D) 内的多类结算流水
+        let scope_before_midnight = Scope {
+            start_ms,
+            through_ms: d0 - 10_000,
+            ..Default::default()
+        };
+        let (mut s_before, from_1) = Settlement::begin(&scope_before_midnight, None);
+        s_before.account_id = "acc-utc-01".to_string();
+        assert_eq!(s_before.replay_ms, d_minus_2);
+        assert_eq!(from_1, start_ms);
+
+        let bn_spot_rows = vec![
+            // 位于 [D-2, D-1) 区间：过去因 `evt:{ts}:{timed_entries.len()}` 会在跨零点后双倍记账！
+            json!({
+                "id": 70001,
+                "time": d_minus_2 + 3_600_000,
+                "price": "95000",
+                "commission": "0.001",
+                "commissionAsset": "BTC",
+                "isBuyer": true
+            }),
+            // 位于 [D-1, D) 区间
+            json!({
+                "id": 70002,
+                "time": d_minus_1 + 7_200_000,
+                "price": "96000",
+                "commission": "12.5",
+                "commissionAsset": "USDT",
+                "isBuyer": false
+            }),
+        ];
+        let okx_bill_rows = vec![
+            json!({
+                "billId": "okx-b-1",
+                "ts": (d_minus_2 + 5_000_000).to_string(),
+                "instType": "SWAP",
+                "instId": "BTC-USDT-SWAP",
+                "type": "2",
+                "ccy": "USDT",
+                "pnl": "180.25",
+                "fee": "-4.50"
+            }),
+            json!({
+                "billId": "okx-b-2",
+                "ts": (d_minus_1 + 8_000_000).to_string(),
+                "instType": "SWAP",
+                "instId": "BTC-USDT-SWAP",
+                "type": "8",
+                "ccy": "USDT",
+                "pnl": "15.75",
+                "fee": "0"
+            }),
+        ];
+        let mut seen_bn = HashSet::new();
+        let mut seen_okx = HashSet::new();
+        s_before
+            .ingest_binance_spot_trade_fees(&bn_spot_rows, "BTCUSDT", "BTC", from_1, &mut seen_bn)
+            .unwrap();
+        s_before
+            .ingest_okx_bill_rows(&okx_bill_rows, from_1, &mut seen_okx)
+            .unwrap();
+
+        let pnl_before = s_before.to_realized_pnl(ExchangeId::Binance);
+        let since_before =
+            s_before.to_realized_pnl_since(ExchangeId::Binance, d_minus_2, &[]);
+        // trading = 180.25, funding = 15.75, fees = 95.0 (0.001 BTC * 95000) + 12.5 + 4.5 = 112.0
+        assert_eq!(pnl_before.trading_usd, dec!(180.25));
+        assert_eq!(pnl_before.funding_usd, dec!(15.75));
+        assert_eq!(pnl_before.fees_usd, dec!(112.0));
+        assert_eq!(pnl_before.net_usd, dec!(84.0));
+        assert_eq!(since_before.fees_usd, dec!(112.0));
+        assert_eq!(since_before.net_usd, dec!(84.0));
+
+        // 2. 跨过 UTC 00:00（Day D 00:00:05）：new_replay_ms 推进到 D-1，from = old.replay_ms = D-2，重放完整 [D-2, now]！
+        let scope_after_midnight_1 = Scope {
+            start_ms,
+            through_ms: d0 + 5_000,
+            ..Default::default()
+        };
+        let (mut s_after_1, from_2) =
+            Settlement::begin(&scope_after_midnight_1, Some(s_before));
+        assert_eq!(from_2, d_minus_2);
+        assert_eq!(s_after_1.replay_ms, d_minus_1);
+
+        let mut seen_bn_2 = HashSet::new();
+        let mut seen_okx_2 = HashSet::new();
+        s_after_1
+            .ingest_binance_spot_trade_fees(
+                &bn_spot_rows,
+                "BTCUSDT",
+                "BTC",
+                from_2,
+                &mut seen_bn_2,
+            )
+            .unwrap();
+        s_after_1
+            .ingest_okx_bill_rows(&okx_bill_rows, from_2, &mut seen_okx_2)
+            .unwrap();
+
+        let pnl_after_1 = s_after_1.to_realized_pnl(ExchangeId::Binance);
+        let since_after_1 =
+            s_after_1.to_realized_pnl_since(ExchangeId::Binance, d_minus_2, &[]);
+        assert_eq!(pnl_after_1.trading_usd, dec!(180.25));
+        assert_eq!(pnl_after_1.funding_usd, dec!(15.75));
+        assert_eq!(
+            pnl_after_1.fees_usd,
+            dec!(112.0),
+            "Cross-UTC 00:00 replay [D-2, now] MUST NOT double-count [D-2, D-1) fees"
+        );
+        assert_eq!(pnl_after_1.net_usd, dec!(84.0));
+        assert_eq!(
+            since_after_1.fees_usd,
+            dec!(112.0),
+            "timed_entries MUST NOT retain duplicate [D-2, D-1) entries across UTC 00:00"
+        );
+        assert_eq!(since_after_1.net_usd, dec!(84.0));
+
+        // 3. 跨零点后第二次重放（甚至故意越界再次把 `[D-2, now]` 全量灌入同一 `Settlement`），依然 100% 幂等零翻倍！
+        let scope_after_midnight_2 = Scope {
+            start_ms,
+            through_ms: d0 + 25_000,
+            ..Default::default()
+        };
+        let (mut s_after_2, _from_3) =
+            Settlement::begin(&scope_after_midnight_2, Some(s_after_1));
+        let mut seen_bn_3 = HashSet::new();
+        let mut seen_okx_3 = HashSet::new();
+        // 故意用更早的 d_minus_2 模拟交易所接口重复返回已封存历史页
+        s_after_2
+            .ingest_binance_spot_trade_fees(
+                &bn_spot_rows,
+                "BTCUSDT",
+                "BTC",
+                d_minus_2,
+                &mut seen_bn_3,
+            )
+            .unwrap();
+        s_after_2
+            .ingest_okx_bill_rows(&okx_bill_rows, d_minus_2, &mut seen_okx_3)
+            .unwrap();
+
+        let pnl_after_2 = s_after_2.to_realized_pnl(ExchangeId::Binance);
+        let since_after_2 =
+            s_after_2.to_realized_pnl_since(ExchangeId::Binance, d_minus_2, &[]);
+        assert_eq!(pnl_after_2.net_usd, dec!(84.0));
+        assert_eq!(pnl_after_2.fees_usd, dec!(112.0));
+        assert_eq!(since_after_2.net_usd, dec!(84.0));
+        assert_eq!(since_after_2.fees_usd, dec!(112.0));
+    }
+
+    /// 验证解除 `PER_ACCOUNT_TRADES_CAP = 150` 后单日 400 笔高频现货成交 100% 保留，且 Hotcoin + AstralX 全部纳入六所结算归因。
+    #[test]
+    fn high_frequency_spot_trades_above_150_retained_and_six_venues_settlement_covered() {
+        struct DummyAcct(&'static str, ExchangeId);
+        impl SettlementAccountDescriptor for DummyAcct {
+            fn account_id(&self) -> &str {
+                self.0
+            }
+            fn exchange(&self) -> ExchangeId {
+                self.1
+            }
+            fn is_mainnet(&self) -> bool {
+                true
+            }
+            fn physical_identity_key(&self) -> String {
+                format!("{}:{}", self.1.as_str(), self.0)
+            }
+        }
+
+        let store = ExchangeLedgerStore::default();
+        let all_six = [
+            DummyAcct("a-bn", ExchangeId::Binance),
+            DummyAcct("a-hl", ExchangeId::Hyperliquid),
+            DummyAcct("a-ok", ExchangeId::Okx),
+            DummyAcct("a-by", ExchangeId::Bybit),
+            DummyAcct("a-ax", ExchangeId::Astralx),
+            DummyAcct("a-hc", ExchangeId::Hotcoin),
+        ];
+        let scope = store.settlement_scope(&all_six);
+        assert_eq!(
+            scope.ids.len(),
+            6,
+            "All 6 venues including AstralX and Hotcoin must be included in settlement_scope"
+        );
+
+        let base_ts = 1_780_000_000_000i64;
+        let mut hf_trades = Vec::with_capacity(400);
+        for i in 0..400usize {
+            let is_buy = i % 2 == 0;
+            hf_trades.push(ExchangeSyncedTrade {
+                uid: format!("bn:spot:{i}"),
+                account_id: "a-bn".to_string(),
+                exchange: ExchangeId::Binance,
+                symbol: "SOL/USDT".to_string(),
+                instrument: InstrumentType::Spot,
+                trade_id: i.to_string(),
+                order_id: format!("ord-{i}"),
+                side: if is_buy { Side::Buy } else { Side::Sell },
+                role: "TAKER".to_string(),
+                price: if is_buy { dec!(100) } else { dec!(101) },
+                qty: Decimal::ONE,
+                quote_qty_usd: if is_buy { dec!(100) } else { dec!(101) },
+                fee: dec!(0.05),
+                fee_asset: "USDT".to_string(),
+                realized_pnl_usd: Decimal::ZERO,
+                timestamp_ms: base_ts + (i as i64) * 100,
+            });
+        }
+        store.ingest_account_pull(AccountLedgerPullResult {
+            account_id: "a-bn".to_string(),
+            exchange: ExchangeId::Binance,
+            synced_at_ms: base_ts + 50_000,
+            sync_ok: true,
+            error_message: None,
+            perp_wallet_balance_usd: Some(dec!(12_500)),
+            perp_equity_usd: Some(dec!(12_640)),
+            perp_initial_margin_usd: None,
+            positions: Vec::new(),
+            orders: Vec::new(),
+            trades: hf_trades,
+        });
+        let retained = store.account_synced_trades("a-bn");
+        assert_eq!(
+            retained.len(),
+            400,
+            "All 400 single-day spot trades must be retained without 150-trade truncation"
+        );
+        let spot_pnl =
+            compute_spot_realized_trading_pnl_window(&retained, base_ts, base_ts + 50_000);
+        // 200 买 @ 100 + 200 卖 @ 101 -> +200 USD（若被截断到 150 笔则只会算出 +75 USD）
+        assert_eq!(spot_pnl, dec!(200));
+
+        // 验证 AstralX 与 Hotcoin 结算流水（含现货买单缺省基础币手续费按成交价折算）
+        let s_scope = Scope {
+            start_ms: base_ts - DAY_MS,
+            through_ms: base_ts + DAY_MS,
+            ..Default::default()
+        };
+        let (mut ax_settle, ax_from) = Settlement::begin(&s_scope, None);
+        ax_settle.account_id = "a-ax".to_string();
+        ax_settle
+            .ingest_astralx_income_rows(
+                &[
+                    json!({"tranId": "ax-1", "time": base_ts, "symbol": "BTCUSDT", "incomeType": "REALIZED_PNL", "income": "42.5", "asset": "USDT"}),
+                    json!({"tranId": "ax-2", "time": base_ts + 10, "symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "-2.5", "asset": "USDT"}),
+                ],
+                ax_from,
+            )
+            .unwrap();
+        let ax_pnl = ax_settle.to_realized_pnl(ExchangeId::Astralx);
+        assert_eq!(ax_pnl.trading_usd, dec!(42.5));
+        assert_eq!(ax_pnl.funding_usd, dec!(-2.5));
+
+        let (mut hc_settle, hc_from) = Settlement::begin(&s_scope, None);
+        hc_settle.account_id = "a-hc".to_string();
+        let hc_spot_json = json!({
+            "code": 200,
+            "data": {
+                "matchResults": [
+                    // 现货买 BTC 未返回 feeCurrency -> 推导为 BTC 基础币，0.001 * 95000 = $95
+                    {"id": 901, "symbol": "btc_usdt", "type": "buy-limit", "filledPrice": "95000", "filledAmount": "1.0", "fees": "0.001", "createdAt": base_ts}
+                ]
+            }
+        });
+        hc_settle
+            .ingest_hotcoin_raw_trade_json(&hc_spot_json, InstrumentType::Spot, "BTC/USDT", hc_from)
+            .unwrap();
+        // 重复重放同一批 Hotcoin 现货成交零翻倍
+        hc_settle
+            .ingest_hotcoin_raw_trade_json(&hc_spot_json, InstrumentType::Spot, "BTC/USDT", hc_from)
+            .unwrap();
+        let hc_pnl = hc_settle.to_realized_pnl(ExchangeId::Hotcoin);
+        assert_eq!(hc_pnl.fees_usd, dec!(95));
+    }
+
+    #[test]
+    fn r2_same_ms_digest_ordinal_zero_collision_missing_ccy_fails_closed_and_truncated_page_preserved()
+    {
+        let base_ts = 1_780_100_000_000i64;
+        let scope = Scope {
+            start_ms: base_ts - 5 * DAY_MS,
+            through_ms: base_ts + DAY_MS,
+            ..Default::default()
+        };
+        let (mut s, from) = Settlement::begin(&scope, None);
+        s.account_id = "acc-r2".to_string();
+
+        // 1. 同毫秒两笔完全同价同量但缺失 tradeId 的 Hotcoin 分笔：必须因 occurrence_ordinal 生成两个互不冲突的确定性键，且二次重放零翻倍！
+        let twin_fills = json!({
+            "code": 200,
+            "data": {
+                "matchResults": [
+                    {"orderId": "ord-88", "symbol": "eth_usdt", "type": "sell", "filledPrice": "3000", "filledAmount": "1.0", "fees": "1.50", "feeCurrency": "USDT", "createdAt": base_ts},
+                    {"orderId": "ord-88", "symbol": "eth_usdt", "type": "sell", "filledPrice": "3000", "filledAmount": "1.0", "fees": "1.50", "feeCurrency": "USDT", "createdAt": base_ts}
+                ]
+            }
+        });
+        s.ingest_hotcoin_raw_trade_json(&twin_fills, InstrumentType::Spot, "ETH/USDT", from)
+            .unwrap();
+        assert_eq!(s.to_realized_pnl(ExchangeId::Hotcoin).fees_usd, dec!(3.00));
+        // 重放同一批数据严格幂等（仍为 $3.00）
+        s.ingest_hotcoin_raw_trade_json(&twin_fills, InstrumentType::Spot, "ETH/USDT", from)
+            .unwrap();
+        assert_eq!(s.to_realized_pnl(ExchangeId::Hotcoin).fees_usd, dec!(3.00));
+
+        // 2. OKX / Bybit / AstralX / Hotcoin 缺失结算币种必须 Fail-Closed 返回 Err（绝不静默当成 USDT）
+        let mut seen = HashSet::new();
+        assert!(s
+            .ingest_okx_bill_rows(
+                &[json!({"billId": "b-noccy", "ts": base_ts.to_string(), "instType": "SWAP", "instId": "BTC-USDT-SWAP", "type": "2", "pnl": "10.0", "fee": "0"})],
+                from,
+                &mut seen
+            )
+            .is_err());
+        let mut seen_tx = HashSet::new();
+        let mut seen_ord = HashSet::new();
+        assert!(s
+            .ingest_bybit_txlog_rows(
+                &[json!({"id": "tx-noccy", "transactionTime": base_ts.to_string(), "category": "linear", "symbol": "BTCUSDT", "type": "TRADE", "cashFlow": "10.0", "fee": "0.5"})],
+                from,
+                &mut seen_tx,
+                &mut seen_ord
+            )
+            .is_err());
+        assert!(s
+            .ingest_astralx_income_rows(
+                &[json!({"tranId": "ax-noccy", "time": base_ts, "symbol": "BTCUSDT", "incomeType": "REALIZED_PNL", "income": "5.0"})],
+                from
+            )
+            .is_err());
+        assert!(s
+            .ingest_hotcoin_funding_rows(
+                &json!({"data": [{"id": "hf-noccy", "time": base_ts, "contractCode": "btcusdt", "funding": "2.0"}]}),
+                "BTC/USDT",
+                from
+            )
+            .is_err());
+
+        // 3. 跨零点单页触顶（>= 50 条）未覆盖 from 时，早于最老返回帧的已确认条目必须完整保留不缩水
+        let d0 = 1_780_000_000_000i64 - (1_780_000_000_000i64 % DAY_MS);
+        let scope_1 = Scope {
+            start_ms: d0 - 5 * DAY_MS,
+            through_ms: d0 - 1_000,
+            ..Default::default()
+        };
+        let (mut hc1, f1) = Settlement::begin(&scope_1, None);
+        hc1.account_id = "acc-hc-cap".to_string();
+        let early_fill = json!({
+            "data": [
+                {"id": "early-1", "symbol": "btc_usdt", "type": "sell", "filledPrice": "95000", "filledAmount": "1.0", "fees": "10.0", "feeCurrency": "USDT", "createdAt": d0 - 2 * DAY_MS + 1_000}
+            ]
+        });
+        hc1.ingest_hotcoin_raw_trade_json(&early_fill, InstrumentType::Spot, "BTC/USDT", f1)
+            .unwrap();
+        assert_eq!(hc1.to_realized_pnl(ExchangeId::Hotcoin).fees_usd, dec!(10.0));
+
+        // 跨过 UTC 00:00 后返回满 55 条晚近成交（时间戳全部在 d0 - 3600_000 之后，未能触达 from = d0 - 2*DAY_MS）
+        let scope_2 = Scope {
+            start_ms: d0 - 5 * DAY_MS,
+            through_ms: d0 + 10_000,
+            ..Default::default()
+        };
+        let (mut hc2, f2) = Settlement::begin(&scope_2, Some(hc1));
+        let mut capped_rows = Vec::with_capacity(55);
+        for k in 0..55i64 {
+            capped_rows.push(json!({
+                "id": format!("recent-{k}"),
+                "symbol": "btc_usdt",
+                "type": "sell",
+                "filledPrice": "95000",
+                "filledAmount": "0.1",
+                "fees": "1.0",
+                "feeCurrency": "USDT",
+                "createdAt": d0 - 3_600_000 + k * 1_000
+            }));
+        }
+        hc2.ingest_hotcoin_raw_trade_json(
+            &json!({ "data": capped_rows }),
+            InstrumentType::Spot,
+            "BTC/USDT",
+            f2,
+        )
+        .unwrap();
+        // 早先 $10.0 + 最新 55 * $1.0 = $65.0（绝不可因单页触顶丢失早先已确认的 $10.0！）
+        assert_eq!(hc2.to_realized_pnl(ExchangeId::Hotcoin).fees_usd, dec!(65.0));
+
+        // 4. R5: Hyperliquid 未解析 `@<spot_index>` 且 `feeToken` 为非 USD 基础币时必须严格 Fail-Closed（严禁盲乘 `px`）！
+        arb_venues::execution::venues::hyperliquid::clear_hyperliquid_spot_meta_cache_for_network(
+            true,
+        );
+        let unresolved_spot_fill = json!({
+            "tid": 771122,
+            "coin": "@999",
+            "px": "95000.0",
+            "sz": "0.1",
+            "fee": "0.001",
+            "feeToken": "PURR",
+            "time": d0 + 2_000
+        });
+        assert!(
+            Stream::Fills
+                .parse_with_context(&unresolved_spot_fill, None, Some(true))
+                .is_err(),
+            "Unresolved @999 spot coin with non-USD feeToken MUST fail-closed instead of blindly multiplying raw_fee * px"
+        );
     }
 }

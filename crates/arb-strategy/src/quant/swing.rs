@@ -3,8 +3,8 @@
 //! 2. `QuantOiFundingSqueeze` (`quant_oi_squeeze:`): 中周期持仓量（OI）异动 + 资金费率/预言机溢价拥挤度双向逼空/踩踏；
 //! 3. `QuantCvdAbsorptionDivergence` (`quant_cvd_div:`): 主动成交量差（CVD）吸收背离 + 十档挂单墙共振被动 `Post-Only` 反转。
 
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use uuid::Uuid;
 
 use crate::quant::ranging::{
@@ -42,7 +42,7 @@ const MTF_MAX_COIN_Z12: f64 = 2.55;
 /// 熊市恐慌清算超跌反弹 12h 跌幅上限（防归零/脱锚黑天鹅）：跌破 -3.50σ 视为结构性崩盘，严格 Fail-Closed 拒接。
 const MTF_MAX_BEAR_WASHOUT_Z12: f64 = 3.50;
 const MTF_MAX_CROWDED_FUNDING_BPS: f32 = 2.5;
-const MTF_MIN_NET_BPS: f32 = 12.0;
+const MTF_MIN_NET_BPS_DEC: Decimal = dec!(12.0);
 
 const OI_SQUEEZE_MAX_SPREAD_BPS: f32 = 9.0;
 const OI_SQUEEZE_MIN_DEPTH5_LOG: f32 = 8.0;
@@ -53,7 +53,7 @@ const OI_SQUEEZE_MIN_15M_OI_BUILD_PCT: f32 = 0.75;
 const OI_SQUEEZE_MIN_1H_OI_BUILD_PCT: f32 = 1.40;
 const OI_SQUEEZE_FLUSH_OI_DROP_PCT: f32 = -1.80;
 const OI_SQUEEZE_FLUSH_MIN_MOVE_BPS: f32 = 52.0;
-const OI_SQUEEZE_MIN_NET_BPS: f32 = 12.0;
+const OI_SQUEEZE_MIN_NET_BPS_DEC: Decimal = dec!(12.0);
 
 const CVD_DIV_MAX_SPREAD_BPS: f32 = 8.5;
 const CVD_DIV_MIN_DEPTH5_LOG: f32 = 8.2;
@@ -62,8 +62,8 @@ const CVD_DIV_MIN_15M_EXTENSION_BPS: f32 = 20.0;
 const CVD_DIV_MIN_OBI10_WALL: f32 = 0.16;
 const CVD_DIV_MAX_1H_RUNAWAY_BPS: f32 = 70.0;
 const CVD_DIV_MAX_TREND_ER: f32 = 0.42;
-const CVD_DIV_ADVERSE_SELECTION_BPS: f32 = 3.2;
-const CVD_DIV_MIN_NET_BPS: f32 = 8.0;
+const CVD_DIV_ADVERSE_SELECTION_BPS_DEC: Decimal = dec!(3.20);
+const CVD_DIV_MIN_NET_BPS_DEC: Decimal = dec!(8.0);
 
 /// 波段策略流动性交易所优选顺序（优先低 Taker 费率合约主所）。
 const SWING_TAKER_VENUES: [ExchangeId; 6] = [
@@ -90,6 +90,7 @@ fn map_bear_washout_gross_bps(abs_down_z12: f64) -> f32 {
 /// 1. 大盘温和多头突破态：BTC 30d 涨幅 `> 0` 且 72h/168h 温热共振（`z72 >= 0.85`, `z168 >= 0.30`）；
 /// 2. 个币独立多周期突破态：BTC 短期企稳（`z72 >= 0.25`）且个币自身 30d `> 0`、72h `>= 1.35`、168h `>= 0.80`；
 /// 3. 熊市负费率轧空反弹态：BTC 30d `< 0` 且 72h `<= -0.55`，个币 12h 超跌 `[-3.50, -2.00]` 且 8h 资金费 `<= -2.5 bps`。
+///
 /// 入参为当前币种特征快照 `s` 与严格已闭合 1h 统计 `stats`；命中时返回 `(路由后缀, 中文标签, 预估毛收益bps)`，无副作用。
 fn classify_mtf_regime_signal(
     s: &SymbolFeatureSnapshot,
@@ -153,27 +154,27 @@ pub(crate) fn evaluate_mtf_trend_trailing(
     }
     let stats = tracker.compute_hourly_mtf_breakout_stats(&s.symbol, ctx.now_ms)?;
     let (route_suffix, regime_label, gross_bps) = classify_mtf_regime_signal(s, &stats)?;
-    let notional_usd = compute_risk_budget_notional_usd(45.0);
+    let notional_usd = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(45.0));
     let quote = select_best_swing_taker_quote(&s.symbol, Side::Buy, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = gross_bps - cost_bps;
-    if net_bps < MTF_MIN_NET_BPS {
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, Decimal::ZERO);
+    let gross_dec = f64_to_dec(gross_bps as f64, 4);
+    let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(MTF_MIN_NET_BPS_DEC) {
         return None;
     }
     Some(build_swing_taker_opportunity(
         AlgorithmId::QuantMtfTrendTrailing,
         format!("quant_mtf_cta:{}:{}:{}", s.symbol, quote.exchange.as_str(), route_suffix),
         format!(
-            "[{}] {} Buy {} (btc_z72={:+.2}, btc_z168={:+.2}, coin_z72={:+.2}, coin_z168={:+.2}, z12={:+.2}, fund8h={:+.2}bps => 净+{:.1}bps)",
-            regime_label, s.symbol, quote.exchange, stats.btc_z72, stats.btc_z168, stats.coin_z72, stats.coin_z168, stats.coin_z12, s.funding_rate_bps, net_bps
+            "[{}] {} Buy {} (btc_z72={:+.2}, btc_z168={:+.2}, coin_z72={:+.2}, coin_z168={:+.2}, z12={:+.2}, fund8h={:+.2}bps => 净+{:.2}bps)",
+            regime_label, s.symbol, quote.exchange, stats.btc_z72, stats.btc_z168, stats.coin_z72, stats.coin_z168, stats.coin_z12, s.funding_rate_bps, net_dec
         ),
         &s.symbol,
         Side::Buy,
-        gross_bps,
+        gross_dec,
         cost,
-        net_bps,
+        net_dec,
         &quote,
         ctx.now_ms,
     ))
@@ -192,13 +193,13 @@ pub(crate) fn evaluate_oi_funding_squeeze(
     let sw = tracker.compute_swing_horizon_snapshot(&s.symbol, cur_mid, ctx.now_ms)?;
 
     let (side, dir_key, reason_zh, raw_gross_bps) = select_oi_squeeze_side(s, &sw, cur_mid)?;
-    let notional_usd = compute_risk_budget_notional_usd(45.0);
+    let notional_usd = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(45.0));
     let quote = select_best_swing_taker_quote(&s.symbol, side, notional_usd, ctx)?;
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-    let cost = build_taker_round_trip_cost(&quote, fx_cushion, 0.0);
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(15.0);
-    let net_bps = raw_gross_bps - cost_bps;
-    if net_bps < OI_SQUEEZE_MIN_NET_BPS {
+    let cost = build_taker_round_trip_cost(&quote, fx_cushion, Decimal::ZERO);
+    let gross_dec = f64_to_dec(raw_gross_bps as f64, 4);
+    let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(OI_SQUEEZE_MIN_NET_BPS_DEC) {
         return None;
     }
 
@@ -206,14 +207,14 @@ pub(crate) fn evaluate_oi_funding_squeeze(
         AlgorithmId::QuantOiFundingSqueeze,
         format!("quant_oi_squeeze:{}:{}:{}", s.symbol, quote.exchange.as_str(), dir_key),
         format!(
-            "[OI费率逼空波段] {} {:?} {} ({} | OI15m={:+.2}%, 费率={:+.2}bps, 15m={:+.1}bps => 净+{:.1}bps)",
-            s.symbol, side, quote.exchange, reason_zh, sw.oi_change_15m_pct, s.hl_hourly_funding_bps, sw.ret_15m_bps, net_bps
+            "[OI费率逼空波段] {} {:?} {} ({} | OI15m={:+.2}%, 费率={:+.2}bps, 15m={:+.1}bps => 净+{:.2}bps)",
+            s.symbol, side, quote.exchange, reason_zh, sw.oi_change_15m_pct, s.hl_hourly_funding_bps, sw.ret_15m_bps, net_dec
         ),
         &s.symbol,
         side,
-        raw_gross_bps,
+        gross_dec,
         cost,
-        net_bps,
+        net_dec,
         &quote,
         ctx.now_ms,
     ))
@@ -224,9 +225,11 @@ fn select_oi_squeeze_side(
     sw: &SwingHorizonSnapshot,
     cur_mid: f64,
 ) -> Option<(Side, &'static str, &'static str, f32)> {
-    let oi_expanding = sw.oi_change_15m_pct >= OI_SQUEEZE_MIN_15M_OI_BUILD_PCT
-        || sw.oi_change_1h_pct >= OI_SQUEEZE_MIN_1H_OI_BUILD_PCT
-        || s.hl_oi_change_5m_pct >= 0.70;
+    let oi_15m_ok =
+        sw.oi_change_15m_pct.is_finite() && sw.oi_change_15m_pct >= OI_SQUEEZE_MIN_15M_OI_BUILD_PCT;
+    let oi_1h_ok =
+        sw.oi_change_1h_pct.is_finite() && sw.oi_change_1h_pct >= OI_SQUEEZE_MIN_1H_OI_BUILD_PCT;
+    let oi_expanding = oi_15m_ok || oi_1h_ok || s.hl_oi_change_5m_pct >= 0.70;
     let crowded_shorts = s.hl_hourly_funding_bps <= -0.40
         || s.funding_rate_bps <= -3.0
         || s.hl_oracle_premium_bps <= -8.0;
@@ -234,36 +237,46 @@ fn select_oi_squeeze_side(
         || s.funding_rate_bps >= 3.2
         || s.hl_oracle_premium_bps >= 8.5;
 
-    if sw.efficiency_ratio_30m >= OI_SQUEEZE_MIN_ER_30M
+    // 站上/跌破 1h 均线与 30m 效率比门禁严格要求样本真实覆盖完整 30m 与 1h 时间跨度
+    if sw.has_30m_span()
+        && sw.has_1h_span()
+        && sw.efficiency_ratio_30m.is_finite()
+        && sw.ema_1h.is_finite()
+        && sw.efficiency_ratio_30m >= OI_SQUEEZE_MIN_ER_30M
         && oi_expanding
-        && crowded_shorts
-        && cur_mid >= sw.ema_1h
-        && sw.ret_15m_bps >= OI_SQUEEZE_MIN_15M_MOVE_BPS
-        && s.ret_5m_bps >= OI_SQUEEZE_MIN_5M_CONFIRM_BPS
-        && (sw.cvd_5m_norm >= 0.10 || s.obi_top5 >= 0.14)
     {
-        let gross = (sw.ret_15m_bps.abs() * 0.75
-            + sw.oi_change_15m_pct.abs() * 14.0
-            + s.hl_oracle_premium_bps.abs() * 1.6
-            + sw.atr_15m_bps * 1.4)
-            .clamp(0.0, 170.0);
-        return Some((Side::Buy, "long", "负费率增仓站上1h均线空头逼空", gross));
-    }
+        let oi_15m_abs = if sw.oi_change_15m_pct.is_finite() {
+            sw.oi_change_15m_pct.abs()
+        } else {
+            0.0
+        };
+        if crowded_shorts
+            && cur_mid >= sw.ema_1h
+            && sw.ret_15m_bps >= OI_SQUEEZE_MIN_15M_MOVE_BPS
+            && s.ret_5m_bps >= OI_SQUEEZE_MIN_5M_CONFIRM_BPS
+            && (sw.cvd_5m_norm >= 0.10 || s.obi_top5 >= 0.14)
+        {
+            let gross = (sw.ret_15m_bps.abs() * 0.75
+                + oi_15m_abs * 14.0
+                + s.hl_oracle_premium_bps.abs() * 1.6
+                + sw.atr_15m_bps * 1.4)
+                .clamp(0.0, 170.0);
+            return Some((Side::Buy, "long", "负费率增仓站上1h均线空头逼空", gross));
+        }
 
-    if sw.efficiency_ratio_30m >= OI_SQUEEZE_MIN_ER_30M
-        && oi_expanding
-        && crowded_longs
-        && cur_mid <= sw.ema_1h
-        && sw.ret_15m_bps <= -OI_SQUEEZE_MIN_15M_MOVE_BPS
-        && s.ret_5m_bps <= -OI_SQUEEZE_MIN_5M_CONFIRM_BPS
-        && (sw.cvd_5m_norm <= -0.10 || s.obi_top5 <= -0.14)
-    {
-        let gross = (sw.ret_15m_bps.abs() * 0.75
-            + sw.oi_change_15m_pct.abs() * 14.0
-            + s.hl_oracle_premium_bps.abs() * 1.6
-            + sw.atr_15m_bps * 1.4)
-            .clamp(0.0, 170.0);
-        return Some((Side::Sell, "short", "正费率增仓跌破1h均线多头踩踏", gross));
+        if crowded_longs
+            && cur_mid <= sw.ema_1h
+            && sw.ret_15m_bps <= -OI_SQUEEZE_MIN_15M_MOVE_BPS
+            && s.ret_5m_bps <= -OI_SQUEEZE_MIN_5M_CONFIRM_BPS
+            && (sw.cvd_5m_norm <= -0.10 || s.obi_top5 <= -0.14)
+        {
+            let gross = (sw.ret_15m_bps.abs() * 0.75
+                + oi_15m_abs * 14.0
+                + s.hl_oracle_premium_bps.abs() * 1.6
+                + sw.atr_15m_bps * 1.4)
+                .clamp(0.0, 170.0);
+            return Some((Side::Sell, "short", "正费率增仓跌破1h均线多头踩踏", gross));
+        }
     }
 
     select_oi_flush_exhaustion_side(s, sw)
@@ -273,7 +286,10 @@ fn select_oi_flush_exhaustion_side(
     s: &SymbolFeatureSnapshot,
     sw: &SwingHorizonSnapshot,
 ) -> Option<(Side, &'static str, &'static str, f32)> {
-    if sw.oi_change_15m_pct > OI_SQUEEZE_FLUSH_OI_DROP_PCT {
+    if !sw.oi_change_15m_pct.is_finite()
+        || !sw.ret_15m_bps.is_finite()
+        || sw.oi_change_15m_pct > OI_SQUEEZE_FLUSH_OI_DROP_PCT
+    {
         return None;
     }
     if sw.ret_15m_bps <= -OI_SQUEEZE_FLUSH_MIN_MOVE_BPS
@@ -320,32 +336,35 @@ pub(crate) fn evaluate_cvd_absorption_divergence(
         return None;
     }
 
-    let notional_usd = compute_risk_budget_notional_usd(36.0);
+    let notional_usd = ctx.resolve_notional_usd(compute_risk_budget_notional_usd(36.0));
     let quote = quote_passive_maker_perp_leg(s.primary_exchange, &s.symbol, side, notional_usd, ctx)?;
     if is_same_side_inventory_saturated(ctx.portfolio, &s.symbol, side, s.mid_price_usd) {
         return None;
     }
     let fx_cushion = fx_cushion_for(quote.exchange, &s.symbol);
-    let expected_exit_fee = 0.50 * quote.maker_fee_bps + 0.50 * quote.taker_fee_bps;
+    // 实盘 ExitPlan 通过 Taker IocLimit 平仓：严格采用 Maker 开仓费 + 100% Taker 平仓费 + 半点差 + 平仓端 L2 VWAP 冲击滑点
     let cost = RoundTripCost {
-        entry_fee_bps: f64_to_dec(quote.maker_fee_bps as f64, 2),
-        exit_fee_bps: f64_to_dec(expected_exit_fee as f64, 2),
+        entry_fee_bps: quote.maker_fee_bps,
+        exit_fee_bps: quote.taker_fee_bps,
         entry_vwap_impact_bps: Decimal::ZERO,
-        exit_vwap_impact_bps: Decimal::ZERO,
-        spread_crossing_bps: f64_to_dec((quote.spread_bps * 0.5) as f64, 2),
+        exit_vwap_impact_bps: quote.exit_vwap_impact_bps,
+        spread_crossing_bps: (quote.spread_bps * dec!(0.5)).round_dp(4),
         funding_or_carry_drag_bps: Decimal::ZERO,
-        fx_cushion_bps: f64_to_dec(fx_cushion as f64, 2),
-        tick_lot_drag_bps: f64_to_dec(quote.tick_drag_bps as f64, 2),
-        adverse_selection_bps: f64_to_dec(CVD_DIV_ADVERSE_SELECTION_BPS as f64, 2),
+        fx_cushion_bps: fx_cushion,
+        tick_lot_drag_bps: quote.tick_drag_bps,
+        adverse_selection_bps: CVD_DIV_ADVERSE_SELECTION_BPS_DEC,
     };
-    let cost_bps = cost.total_bps().to_f32().unwrap_or(12.0);
-    let gross_bps = (sw.ret_15m_bps.abs() * 0.62
-        + sw.cvd_half_divergence.abs() * 34.0
-        + s.obi_top10.abs() * 14.0
-        + quote.spread_bps * 0.45)
-        .clamp(0.0, 140.0);
-    let net_bps = gross_bps - cost_bps;
-    if net_bps < CVD_DIV_MIN_NET_BPS {
+    let base_gross_dec = f64_to_dec(
+        ((sw.ret_15m_bps.abs() * 0.62 + sw.cvd_half_divergence.abs() * 34.0 + s.obi_top10.abs() * 14.0)
+            as f64)
+            .clamp(0.0, 140.0),
+        4,
+    );
+    let gross_dec = (base_gross_dec + quote.spread_bps * dec!(0.45))
+        .min(dec!(140.0))
+        .round_dp(4);
+    let net_dec = (gross_dec - cost.total_bps()).round_dp(4);
+    if net_dec < ctx.resolve_min_net_bps(CVD_DIV_MIN_NET_BPS_DEC) {
         return None;
     }
 
@@ -354,14 +373,14 @@ pub(crate) fn evaluate_cvd_absorption_divergence(
             algo: AlgorithmId::QuantCvdAbsorptionDivergence,
             route_key: format!("quant_cvd_div:{}:{}:{}", s.symbol, dir_key, quote.exchange.as_str()),
             summary: format!(
-                "[CVD背离吸收] {} {:?} {} ({} | div={:+.2}, 15m={:+.1}bps, OBI10={:+.2} => 净+{:.1}bps)",
-                s.symbol, side, quote.exchange, reason_zh, sw.cvd_half_divergence, sw.ret_15m_bps, s.obi_top10, net_bps
+                "[CVD背离吸收] {} {:?} {} ({} | div={:+.2}, 15m={:+.1}bps, OBI10={:+.2} => 净+{:.2}bps)",
+                s.symbol, side, quote.exchange, reason_zh, sw.cvd_half_divergence, sw.ret_15m_bps, s.obi_top10, net_dec
             ),
             symbol: &s.symbol,
             side,
-            gross_bps,
+            gross_bps: gross_dec,
             cost,
-            net_bps,
+            net_bps: net_dec,
             now_ms: ctx.now_ms,
         },
         &quote,
@@ -373,8 +392,14 @@ fn select_cvd_divergence_side(
     sw: &SwingHorizonSnapshot,
     cur_mid: f64,
 ) -> Option<(Side, &'static str, &'static str)> {
-    let macro_downtrend = sw.ret_1h_bps <= -CVD_DIV_MAX_1H_RUNAWAY_BPS
-        || (cur_mid < sw.ema_1h
+    if !sw.ret_15m_bps.is_finite() {
+        return None;
+    }
+    let macro_downtrend = (sw.has_1h_span() && sw.ret_1h_bps <= -CVD_DIV_MAX_1H_RUNAWAY_BPS)
+        || (sw.has_1h_span()
+            && sw.has_4h_span()
+            && sw.has_30m_span()
+            && cur_mid < sw.ema_1h
             && sw.ema_1h < sw.ema_4h
             && sw.efficiency_ratio_30m > CVD_DIV_MAX_TREND_ER);
     let bullish_div = !macro_downtrend
@@ -387,8 +412,11 @@ fn select_cvd_divergence_side(
         return Some((Side::Buy, "long", "价格新低但主动买盘CVD底背离被动吸筹"));
     }
 
-    let macro_uptrend = sw.ret_1h_bps >= CVD_DIV_MAX_1H_RUNAWAY_BPS
-        || (cur_mid > sw.ema_1h
+    let macro_uptrend = (sw.has_1h_span() && sw.ret_1h_bps >= CVD_DIV_MAX_1H_RUNAWAY_BPS)
+        || (sw.has_1h_span()
+            && sw.has_4h_span()
+            && sw.has_30m_span()
+            && cur_mid > sw.ema_1h
             && sw.ema_1h > sw.ema_4h
             && sw.efficiency_ratio_30m > CVD_DIV_MAX_TREND_ER);
     let bearish_div = !macro_uptrend
@@ -409,13 +437,14 @@ fn is_liquid_for_swing(s: &SymbolFeatureSnapshot, max_spread_bps: f32, min_depth
         && s.depth_top5_usd_log >= min_depth5_log
 }
 
-fn select_best_swing_taker_quote(
+/// 综合 `双边手续费 + 实际盘口点差 + 多档 L2 开平仓 VWAP 冲击成本 + Tick 损耗 + 汇率缓冲` 挑选往返总摩擦最低的净边际最优交易所（杜绝盲选低费率劣质薄盘口）。
+pub(crate) fn select_best_swing_taker_quote(
     symbol: &str,
     side: Side,
     notional_usd: f64,
     ctx: &RangingEvalContext<'_>,
 ) -> Option<QuantExecVenueQuote> {
-    let mut best: Option<QuantExecVenueQuote> = None;
+    let mut best: Option<(Decimal, QuantExecVenueQuote)> = None;
     for ex in SWING_TAKER_VENUES {
         let cfg = ctx.exchanges.get(ex);
         if !cfg.enabled {
@@ -423,9 +452,7 @@ fn select_best_swing_taker_quote(
         }
         let fee_bps = ctx
             .exchanges
-            .fee_bps_for(ex, symbol, crate::types::InstrumentType::Perp, false)
-            .to_f32()
-            .unwrap_or(5.0);
+            .fee_bps_for(ex, symbol, crate::types::InstrumentType::Perp, false);
         let Some(q) = quote_venue_perp_leg_strict(
             ex,
             symbol,
@@ -438,11 +465,12 @@ fn select_best_swing_taker_quote(
         ) else {
             continue;
         };
-        if best.as_ref().is_none_or(|cur| q.fee_bps < cur.fee_bps) {
-            best = Some(q);
+        let total_friction = q.round_trip_friction_bps(fx_cushion_for(ex, symbol));
+        if best.as_ref().is_none_or(|(cur_cost, _)| total_friction < *cur_cost) {
+            best = Some((total_friction, q));
         }
     }
-    best
+    best.map(|(_, q)| q)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -452,18 +480,18 @@ fn build_swing_taker_opportunity(
     summary: String,
     symbol: &str,
     side: Side,
-    gross_bps: f32,
+    gross_dec: Decimal,
     cost: RoundTripCost,
-    net_bps: f32,
+    net_dec: Decimal,
     quote: &QuantExecVenueQuote,
     now_ms: i64,
 ) -> ArbitrageOpportunity {
     let notional_usd = (quote.qty_dec * quote.avg_px_dec * quote.quote_fx_dec).round_dp(2);
-    let gross_dec = f64_to_dec(gross_bps as f64, 2);
-    let net_dec = f64_to_dec(net_bps as f64, 2);
+    let gross_out = gross_dec.round_dp(4);
+    let net_out = net_dec.round_dp(4);
     let exit_plan = ExitPlan::derive_for_opportunity(
         algo,
-        net_dec,
+        net_out,
         None,
         cost.explicit_fee_bps(),
     );
@@ -474,9 +502,9 @@ fn build_swing_taker_opportunity(
         algorithm: algo,
         route_key,
         summary,
-        raw_spread_bps: gross_dec,
-        estimated_cost_bps: cost.total_bps().round_dp(2),
-        factor_score_bps: net_dec,
+        raw_spread_bps: gross_out,
+        estimated_cost_bps: cost.total_bps(),
+        factor_score_bps: net_out,
         edge_estimate: None,
         notional_usd,
         annualized_yield_pct: None,
@@ -610,6 +638,8 @@ mod tests {
                 exchanges: &cfg.exchanges,
                 portfolio: &pf,
                 spec_provider: None,
+                instance_order_notional_usd: None,
+                instance_min_net_spread_bps: None,
                 now_ms: ts,
             };
             if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
@@ -678,6 +708,8 @@ mod tests {
             exchanges: &cfg.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms: eval_h,
         };
         let sol_snap = snaps_h.iter().find(|x| x.symbol == sym).unwrap();
@@ -729,6 +761,8 @@ mod tests {
                 exchanges: &cfg.exchanges,
                 portfolio: &pf,
                 spec_provider: None,
+                instance_order_notional_usd: None,
+                instance_min_net_spread_bps: None,
                 now_ms: ts,
             };
             if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
@@ -807,6 +841,8 @@ mod tests {
             exchanges: &cfg.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms: eval_h,
         };
 
@@ -925,6 +961,8 @@ mod tests {
             exchanges: &cfg.exchanges,
             portfolio: &pf,
             spec_provider: None,
+            instance_order_notional_usd: None,
+            instance_min_net_spread_bps: None,
             now_ms: eval_h,
         };
 
@@ -984,6 +1022,8 @@ mod tests {
                 exchanges: &cfg.exchanges,
                 portfolio: &pf,
                 spec_provider: None,
+                instance_order_notional_usd: None,
+                instance_min_net_spread_bps: None,
                 now_ms: ts,
             };
             if let Some(s) = snaps.iter().find(|x| x.symbol == sym) {
