@@ -5188,3 +5188,106 @@ async fn round6_worker_isolated_wallets_per_quote_margin_wal_causal_ts_and_zero_
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn live_mode_throttles_shadow_paper_per_symbol_while_keeping_canary_realtime_and_quant_cold_budget()
+{
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = ExecutionMode::Live;
+    cfg.symbols = vec!["ETH/USDT".into(), "SOL/USDT".into()];
+    let node = WorkerExecutionNode::from_system_config(cfg);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let mk_lease = |id: &str, stage: &str| StrategyAssignmentLease {
+        instance_id: id.into(),
+        strategy_name: id.into(),
+        archetype_key: "spatial_taker_taker".into(),
+        stage_key: stage.into(),
+        assigned_node_id: Some("worker-tyo-test".into()),
+        pinned_node_id: None,
+        placement_policy: PlacementPolicy::LatencyAffinity,
+        primary_venue_affinity: ExchangeId::Binance,
+        lease_epoch: 1,
+        lease_expires_at_ms: now_ms + 30_000,
+        lease_ttl_remaining_ms: 30_000,
+        symbols: vec!["ETH/USDT".into(), "SOL/USDT".into()],
+        account_ids: Vec::new(),
+        allowed_exchanges: vec![ExchangeId::Binance, ExchangeId::Okx],
+        symbol_routing_rules: Vec::new(),
+        primary_exchange: None,
+        target_exchanges: Vec::new(),
+        depth_tier_key: "bbo".into(),
+        min_net_spread_bps: dec!(10.0),
+        order_notional_usd: dec!(100.0),
+        allocated_capital_usd: dec!(1_000.0),
+        enabled: true,
+        max_loss_usd: Decimal::ZERO,
+        remaining_loss_budget_usd: None,
+        target_leverage: Decimal::ONE,
+        pause_new_orders: false,
+        approved_model_hash: None,
+        approved_cost_model_version: None,
+        kline_live_seal: None,
+        claimed_accounts: BTreeMap::new(),
+    };
+
+    let sync = WorkerCommandSyncResponse {
+        ok: true,
+        node_id: "worker-tyo-test".into(),
+        status: WorkerNodeStatus::Online,
+        config_version: 1,
+        node_lease_epoch: 1,
+        lease_expires_at_ms: now_ms + 30_000,
+        lease_ttl_remaining_ms: 30_000,
+        drain_requested: false,
+        risk_quota: NodeRiskQuota {
+            max_order_notional_usd: dec!(5_000),
+            allocated_exposure_quota_usd: dec!(10_000),
+            allocated_drawdown_budget_usd: dec!(1_000),
+            global_trading_paused: false,
+            global_kill_switch: false,
+            global_kill_reason: None,
+        },
+        assigned_leases: vec![
+            mk_lease("canary-spatial-rt", "canary_live"),
+            mk_lease("shadow-spatial-1hz", "shadow_paper"),
+        ],
+        pending_sim_scenarios: Vec::new(),
+        control_commands: Vec::new(),
+        runtime_config: None,
+    };
+    apply_control_plane_sync(&node, &sync);
+
+    // 1. ETH/USDT 连续两次紧邻脏批次：canary_live 必须两次实时评估，shadow_paper 仅评估 1 次
+    node.evaluate_dirty_batch(&["ETH/USDT".into()]).await;
+    node.evaluate_dirty_batch(&["ETH/USDT".into()]).await;
+
+    let snaps_after_eth = node.cluster.sandbox.snapshots();
+    let canary_eth = snaps_after_eth
+        .iter()
+        .find(|s| s.strategy_id == "canary-spatial-rt")
+        .unwrap();
+    let shadow_eth = snaps_after_eth
+        .iter()
+        .find(|s| s.strategy_id == "shadow-spatial-1hz")
+        .unwrap();
+    assert_eq!(canary_eth.evaluations_total, 2);
+    assert_eq!(shadow_eth.evaluations_total, 1);
+
+    // 2. 紧接着触发 SOL/USDT：按符号独立节流，shadow_paper 不受 ETH 冷却影响而立即评估第 2 次
+    node.evaluate_dirty_batch(&["SOL/USDT".into()]).await;
+    let snaps_after_sol = node.cluster.sandbox.snapshots();
+    let shadow_sol = snaps_after_sol
+        .iter()
+        .find(|s| s.strategy_id == "shadow-spatial-1hz")
+        .unwrap();
+    assert_eq!(shadow_sol.evaluations_total, 2);
+
+    // 3. 冷平面量化沙箱必须使用 250ms 独立 SLA 预算且无误报
+    let quant_sb = snaps_after_sol
+        .iter()
+        .find(|s| s.strategy_id == "core-quant-alpha")
+        .expect("core-quant-alpha sandbox must be registered");
+    assert_eq!(quant_sb.sla_budget_us, 250_000);
+    assert_eq!(quant_sb.sla_breaches_total, 0);
+}

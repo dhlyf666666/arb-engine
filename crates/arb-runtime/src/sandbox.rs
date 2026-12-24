@@ -99,8 +99,18 @@ impl StrategySandboxSupervisor {
         }
     }
 
-    pub fn ensure_registered(&self, strategy_id: &str, label: &str) {
-        if self.entries.contains_key(strategy_id) {
+    /// 注册或更新带自定义 SLA 预算（微秒）的策略沙箱条目，供冷平面批量任务与热路径逐笔任务隔离计时。
+    pub fn ensure_registered_with_budget(
+        &self,
+        strategy_id: &str,
+        label: &str,
+        sla_budget_us: u64,
+    ) {
+        let clamped_budget = sla_budget_us.max(500);
+        if let Some(existing) = self.entries.get(strategy_id) {
+            existing
+                .sla_budget_us
+                .store(clamped_budget, Ordering::Relaxed);
             return;
         }
         let ring = std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0)));
@@ -108,7 +118,7 @@ impl StrategySandboxSupervisor {
             strategy_id: strategy_id.to_string(),
             status_code: CachePadded::new(AtomicU8::new(STATUS_HEALTHY)),
             quarantined_sla_until_rel_secs: AtomicU32::new(0),
-            sla_budget_us: AtomicU64::new(self.default_sla_budget_us),
+            sla_budget_us: AtomicU64::new(clamped_budget),
             evaluations_total: CachePadded::new(AtomicU64::new(0)),
             throttle_gate_counter: CachePadded::new(AtomicU64::new(0)),
             panics_caught_total: AtomicU64::new(0),
@@ -125,6 +135,10 @@ impl StrategySandboxSupervisor {
             }),
         });
         self.entries.entry(strategy_id.to_string()).or_insert(entry);
+    }
+
+    pub fn ensure_registered(&self, strategy_id: &str, label: &str) {
+        self.ensure_registered_with_budget(strategy_id, label, self.default_sla_budget_us);
     }
 
     fn effective_status_code(entry: &SandboxEntry, now_secs: u32) -> u8 {
@@ -184,7 +198,7 @@ impl StrategySandboxSupervisor {
         true
     }
 
-    /// 在零互斥锁争用的崩溃隔离与微秒级 SLA 计时沙箱内执行策略闭包。
+    /// 在零互斥锁争用的崩溃隔离与微秒级 SLA 计时沙箱内执行策略闭包（使用默认热路径预算）。
     pub fn execute_isolated<F, R>(
         &self,
         strategy_id: &str,
@@ -194,10 +208,30 @@ impl StrategySandboxSupervisor {
     where
         F: FnOnce() -> R,
     {
+        self.execute_isolated_with_budget(strategy_id, label, self.default_sla_budget_us, f)
+    }
+
+    /// 在指定 `sla_budget_us` 预算的崩溃隔离沙箱内执行策略闭包，避免冷平面批量推理误触发热路径 8ms 自熔断。
+    pub fn execute_isolated_with_budget<F, R>(
+        &self,
+        strategy_id: &str,
+        label: &str,
+        sla_budget_us: u64,
+        f: F,
+    ) -> Result<Option<R>, String>
+    where
+        F: FnOnce() -> R,
+    {
+        let clamped_budget = sla_budget_us.max(500);
         let entry = match self.entries.get(strategy_id) {
-            Some(existing) => Arc::clone(existing.value()),
+            Some(existing) => {
+                existing
+                    .sla_budget_us
+                    .store(clamped_budget, Ordering::Relaxed);
+                Arc::clone(existing.value())
+            }
             None => {
-                self.ensure_registered(strategy_id, label);
+                self.ensure_registered_with_budget(strategy_id, label, clamped_budget);
                 Arc::clone(self.entries.get(strategy_id).expect("registered").value())
             }
         };
@@ -423,5 +457,33 @@ mod tests {
             .expect("sandbox snapshot present");
         assert_eq!(snap.status, SandboxStatus::ThrottledSla);
         assert!(snap.last_error.is_none());
+    }
+
+    #[test]
+    fn execute_isolated_with_budget_isolates_cold_batch_sla_from_hot_default() {
+        let sup = StrategySandboxSupervisor::new(8_000);
+        let res = sup
+            .execute_isolated_with_budget("core-quant-alpha", "Quant Alpha", 250_000, || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                7u32
+            })
+            .unwrap();
+        assert_eq!(res, Some(7));
+        let snaps = sup.snapshots();
+        let cold = snaps
+            .iter()
+            .find(|s| s.strategy_id == "core-quant-alpha")
+            .expect("cold sandbox present");
+        assert_eq!(cold.sla_budget_us, 250_000);
+        assert_eq!(cold.sla_breaches_total, 0);
+        assert_eq!(cold.status, SandboxStatus::Healthy);
+
+        let _ = sup.execute_isolated("hot-spatial", "Hot Spatial", || 1u32);
+        let hot = sup
+            .snapshots()
+            .into_iter()
+            .find(|s| s.strategy_id == "hot-spatial")
+            .expect("hot sandbox present");
+        assert_eq!(hot.sla_budget_us, 8_000);
     }
 }

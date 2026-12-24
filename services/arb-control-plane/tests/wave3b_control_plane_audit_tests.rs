@@ -3452,3 +3452,143 @@ async fn instance_modal_and_wizard_partial_put_payloads_deserialize_and_preserve
         .unwrap();
     assert_eq!(res_wizard.status(), StatusCode::OK);
 }
+
+#[test]
+fn diagnostics_respects_per_sandbox_cold_batch_sla_budget_without_false_hot_alert() {
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.seed_demo_data = false;
+    cfg.cluster.strategy_sla_budget_us = 8_000;
+    let engine = ArbitrageEngine::new(cfg);
+
+    let node_id = "worker-sla-budget-test";
+    engine
+        .fleet
+        .register_worker(
+            WorkerRegisterRequest {
+                node_id: node_id.into(),
+                hostname: "sla-host".into(),
+                region: "ap-northeast-1".into(),
+                zone: "apne1-az3".into(),
+                listen_addr: "10.10.10.1:9091".into(),
+                worker_shards: 2,
+                venue_latencies: vec![],
+                tags: vec!["spot".into(), "perp".into()],
+                binary_version: "1.0.0".into(),
+            },
+            &engine,
+        )
+        .unwrap();
+
+    let mk_rt = |sandboxes: Vec<arb_types::StrategySandboxSnapshot>| {
+        let mut rt = engine.cluster.snapshot();
+        rt.sandboxes = sandboxes;
+        rt
+    };
+    let send_hb = |sandboxes: Vec<arb_types::StrategySandboxSnapshot>| {
+        engine
+            .fleet
+            .heartbeat_worker(
+                arb_types::WorkerHeartbeatRequest {
+                    node_id: node_id.into(),
+                    cpu_usage_pct: dec!(25),
+                    memory_mb: 128,
+                    worker_shards: 2,
+                    active_ws_streams: 10,
+                    venue_latencies: vec![],
+                    processed_ticks_total: 1_000,
+                    opportunities_total: 1,
+                    fills_total: 0,
+                    realized_pnl_usd: Decimal::ZERO,
+                    current_exposure_usd: Decimal::ZERO,
+                    outbox_buffered: 0,
+                    in_flight_legs: 0,
+                    active_exposure_instance_ids: vec![],
+                    shard_runtime: Some(mk_rt(sandboxes)),
+                    command_acks: vec![],
+                },
+                &engine,
+            )
+            .unwrap();
+    };
+
+    // 1. Cold batch (48ms within 250ms budget) + hot sandbox (2.4ms within 8ms budget) => ZERO SLA breach alert
+    send_hb(vec![
+        arb_types::StrategySandboxSnapshot {
+            strategy_id: "core-quant-alpha".into(),
+            label: "Quant Alpha & GBDT Engine".into(),
+            status: arb_types::SandboxStatus::Healthy,
+            evaluations_total: 20,
+            panics_caught_total: 0,
+            sla_breaches_total: 0,
+            sla_budget_us: 250_000,
+            last_eval_us: 45_000,
+            p99_eval_us: 48_000,
+            max_eval_us: 52_000,
+            last_error: None,
+        },
+        arb_types::StrategySandboxSnapshot {
+            strategy_id: "inst-fast".into(),
+            label: "Fast Spatial".into(),
+            status: arb_types::SandboxStatus::Healthy,
+            evaluations_total: 10_000,
+            panics_caught_total: 0,
+            sla_breaches_total: 0,
+            sla_budget_us: 8_000,
+            last_eval_us: 1_200,
+            p99_eval_us: 2_400,
+            max_eval_us: 4_100,
+            last_error: None,
+        },
+    ]);
+    let diag_ok = engine.collect_runtime_diagnostics();
+    assert!(
+        !diag_ok
+            .issues
+            .iter()
+            .any(|i| i.code == "perf_strategy_sla_breach"),
+        "cold batch within its own 250ms budget must not raise hot 8ms SLA alert: {:?}",
+        diag_ok.issues
+    );
+
+    // 2. Hot sandbox exceeding its own 8ms budget (12ms > 8ms) => MUST raise alert naming 'inst-slow'
+    send_hb(vec![
+        arb_types::StrategySandboxSnapshot {
+            strategy_id: "core-quant-alpha".into(),
+            label: "Quant Alpha & GBDT Engine".into(),
+            status: arb_types::SandboxStatus::Healthy,
+            evaluations_total: 21,
+            panics_caught_total: 0,
+            sla_breaches_total: 0,
+            sla_budget_us: 250_000,
+            last_eval_us: 45_000,
+            p99_eval_us: 48_000,
+            max_eval_us: 52_000,
+            last_error: None,
+        },
+        arb_types::StrategySandboxSnapshot {
+            strategy_id: "inst-slow".into(),
+            label: "Slow Spatial".into(),
+            status: arb_types::SandboxStatus::ThrottledSla,
+            evaluations_total: 1_000,
+            panics_caught_total: 0,
+            sla_breaches_total: 5,
+            sla_budget_us: 8_000,
+            last_eval_us: 12_500,
+            p99_eval_us: 12_000,
+            max_eval_us: 19_000,
+            last_error: None,
+        },
+    ]);
+    let diag_breach = engine.collect_runtime_diagnostics();
+    let breach = diag_breach
+        .issues
+        .iter()
+        .find(|i| i.code == "perf_strategy_sla_breach")
+        .expect("hot sandbox exceeding 8ms budget must trigger perf_strategy_sla_breach");
+    assert!(
+        breach.summary.contains("inst-slow"),
+        "alert summary must identify offending sandbox 'inst-slow', got: {}",
+        breach.summary
+    );
+    assert!(breach.summary.contains("8000"));
+}

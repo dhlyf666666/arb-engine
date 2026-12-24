@@ -10,6 +10,11 @@ use arb_strategy::{MarketSpecProvider, StrategyMarketSpec, StrategyPluginEvalCon
 
 const SHADOW_CORE_SCAN_INTERVAL_MS: i64 = 1_000;
 const SHADOW_OUTBOX_THROTTLE_MS: i64 = 2_000;
+/// 实盘节点 `shadow_paper` 观察租约按符号无锁 1Hz 节流槽位数（零锁、零堆分配）。
+pub(crate) const SHADOW_SYMBOL_THROTTLE_SLOTS: usize = 512;
+/// 冷平面 4.8s 全宇宙量化特征与 GBDT 批量推理沙箱标识与独立 SLA 预算（250ms）。
+pub const CORE_QUANT_ALPHA_SANDBOX_ID: &str = "core-quant-alpha";
+pub const QUANT_COLD_BATCH_SLA_BUDGET_US: u64 = 250_000;
 /// K 线转实盘目标盘口因果新鲜度硬上限（`5,000ms`），严禁随宽松全局配置放大。
 pub(crate) const KLINE_LIVE_MAX_BOOK_AGE_MS: i64 = 5_000;
 /// 冷平面量化特征与 GBDT 全宇宙刷新步长（毫秒），与分片热循环彻底无锁解耦。
@@ -93,12 +98,18 @@ impl WorkerExecutionNode {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = notify.notified() => {
-                        node.run_isolated_quant_refresh_if_due(Utc::now().timestamp_millis());
-                    }
-                    _ = fallback_tick.tick() => {
-                        node.run_isolated_quant_refresh_if_due(Utc::now().timestamp_millis());
-                    }
+                    _ = notify.notified() => {}
+                    _ = fallback_tick.tick() => {}
+                }
+                let now_ms = Utc::now().timestamp_millis();
+                if now_ms >= node.quant_next_eval_due_ms.load(Ordering::Acquire)
+                    && !node.quant_eval_in_progress.load(Ordering::Acquire)
+                {
+                    let bg_node = node.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        bg_node.run_isolated_quant_refresh_if_due(now_ms);
+                    })
+                    .await;
                 }
             }
             node.quant_bg_worker_active.store(false, Ordering::Release);
@@ -141,9 +152,10 @@ impl WorkerExecutionNode {
             allow_synthetic_paper_spec: cfg.execution_mode != ExecutionMode::Live,
         };
         let instance_params_map = self.instance_params_snapshot();
-        let sandbox_res = self.cluster.sandbox.execute_isolated(
-            "core-quant-alpha",
+        let sandbox_res = self.cluster.sandbox.execute_isolated_with_budget(
+            CORE_QUANT_ALPHA_SANDBOX_ID,
             "Quant Alpha & GBDT Engine",
+            QUANT_COLD_BATCH_SLA_BUDGET_US,
             || {
                 let mut signals = self
                     .quant_engine
@@ -1073,10 +1085,52 @@ impl WorkerExecutionNode {
         false
     }
 
+    #[inline]
+    fn shadow_symbol_slot(symbol: &str) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in symbol.bytes() {
+            h ^= u64::from(b.to_ascii_uppercase());
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h as usize) & (SHADOW_SYMBOL_THROTTLE_SLOTS - 1)
+    }
+
+    /// 对 `shadow_paper` 观察租约执行按符号无锁 1Hz 节流，仅放行距上次评估已满 `SHADOW_CORE_SCAN_INTERVAL_MS` 的币对。
+    fn claim_due_shadow_symbols(&self, dirty_symbols: &[String], now_ms: i64) -> Vec<String> {
+        let mut due = Vec::new();
+        for sym in dirty_symbols {
+            let slot = &self.shadow_symbol_scan_slots_ms[Self::shadow_symbol_slot(sym)];
+            let prev = slot.load(Ordering::Relaxed);
+            if prev == 0 || now_ms.saturating_sub(prev) >= SHADOW_CORE_SCAN_INTERVAL_MS {
+                slot.store(now_ms, Ordering::Relaxed);
+                due.push(sym.clone());
+            }
+        }
+        due
+    }
+
+    /// 判定符号是否属于三角循环腿或稳定币 FX 桥接对，避免无关币种 Tick 误触发全量三角/稳定币扫描。
+    fn is_stablecoin_fx_or_cycle_symbol(
+        sym: &str,
+        cycles: &[crate::config::TriangularCycleConfig],
+    ) -> (bool, bool) {
+        let touches_cycle = cycles.iter().any(|c| {
+            c.leg1_symbol.eq_ignore_ascii_case(sym)
+                || c.leg2_symbol.eq_ignore_ascii_case(sym)
+                || c.leg3_symbol.eq_ignore_ascii_case(sym)
+        });
+        let base = sym.split('/').next().unwrap_or(sym);
+        let is_stablecoin_pair = matches!(
+            base.to_ascii_uppercase().as_str(),
+            "USDC" | "FDUSD" | "DAI" | "USDE" | "PYUSD" | "TUSD" | "USDT"
+        );
+        (touches_cycle, is_stablecoin_pair)
+    }
+
     /// 扫描分片套利与量化信号：
     /// 1) Shadow / Paper / Live 100% 同源注入 `MarketSpecProvider` 开启步长精度截断与 `min_notional` 校验；
-    /// 2) 按活跃租约注入 `StrategyPluginEvalContext` 的 `instance_params` 与 `instance_order_notional_usd: Some(lease.order_notional_usd)`；
-    /// 3) `quant_engine` 4.8s 重型刷新无锁解耦并在 `catch_unwind` 故障舱壁内隔离运行。
+    /// 2) 实盘节点存在 `canary_live`/`production_live` 租约时，仅实时评估实盘租约，同时将 `shadow_paper` 观察租约按符号独立节流至 1Hz；
+    /// 3) `quant_engine` 4.8s 重型刷新已卸载至 `spawn_blocking` 并在 250ms 独立冷平面预算沙箱内隔离运行。
     pub(super) fn collect_candidate_opportunities(
         &self,
         dirty_symbols: &[String],
@@ -1085,7 +1139,7 @@ impl WorkerExecutionNode {
     ) -> Vec<ArbitrageOpportunity> {
         let cfg = self.config_mgr.get_arc();
         let is_live_mode = cfg.execution_mode == crate::config::ExecutionMode::Live;
-        let run_core_scan = match active_leases_opt {
+        let (run_core_scan, shadow_dirty_symbols) = match active_leases_opt {
             Some(leases) if is_live_mode && !leases.is_empty() => {
                 let has_live_core = leases.iter().any(|l| {
                     l.enabled
@@ -1093,24 +1147,20 @@ impl WorkerExecutionNode {
                         && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
                         && !l.archetype_key.starts_with("quant_")
                 });
-                let has_any_core = leases.iter().any(|l| {
-                    l.enabled && l.kline_live_seal.is_none() && !l.archetype_key.starts_with("quant_")
+                let has_shadow_core = leases.iter().any(|l| {
+                    l.enabled
+                        && l.kline_live_seal.is_none()
+                        && !matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+                        && !l.archetype_key.starts_with("quant_")
                 });
-                if has_live_core {
-                    true
-                } else if has_any_core {
-                    let prev = self.last_shadow_core_scan_ms.load(Ordering::Relaxed);
-                    if now_ms.saturating_sub(prev) >= SHADOW_CORE_SCAN_INTERVAL_MS {
-                        self.last_shadow_core_scan_ms.store(now_ms, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
+                let due_shadow = if has_shadow_core {
+                    self.claim_due_shadow_symbols(dirty_symbols, now_ms)
                 } else {
-                    false
-                }
+                    Vec::new()
+                };
+                (has_live_core || !due_shadow.is_empty(), due_shadow)
             }
-            _ => true,
+            _ => (true, dirty_symbols.to_vec()),
         };
 
         // 审计项 3.3：Shadow / Paper 与 Live 模式 100% 同源开启步长精度截断与 min_notional 校验！
@@ -1124,6 +1174,8 @@ impl WorkerExecutionNode {
         let mut opps = if run_core_scan {
             self.evaluate_core_plugins_with_instance_context(
                 dirty_symbols,
+                &shadow_dirty_symbols,
+                is_live_mode,
                 &cfg,
                 active_leases_opt,
                 core_spec_provider,
@@ -1150,23 +1202,25 @@ impl WorkerExecutionNode {
             opps.retain(|o| !self.is_suppressed_by_signal_dedup(o, now_ms));
         }
 
-        let vs = self.validation_store.load();
-        let active_cost_tables = vs.list_cost_tables();
-        if !active_cost_tables.is_empty() {
-            let latest_table = active_cost_tables
-                .iter()
-                .filter(|t| t.valid_until_ms > now_ms)
-                .max_by_key(|t| t.valid_until_ms);
-            for opp in &mut opps {
-                let lease_table = active_leases_opt.and_then(|leases| {
-                    leases
-                        .iter()
-                        .find(|l| lease_matches_opportunity(l, opp))
-                        .and_then(|l| l.approved_cost_model_version.as_deref())
-                        .and_then(|v| vs.get_cost_table(v))
-                });
-                if let Some(tbl) = lease_table.or(latest_table) {
-                    let _ = tbl.apply_to_opportunity(opp, now_ms);
+        if !opps.is_empty() {
+            let vs = self.validation_store.load();
+            let active_cost_tables = vs.list_cost_tables();
+            if !active_cost_tables.is_empty() {
+                let latest_table = active_cost_tables
+                    .iter()
+                    .filter(|t| t.valid_until_ms > now_ms)
+                    .max_by_key(|t| t.valid_until_ms);
+                for opp in &mut opps {
+                    let lease_table = active_leases_opt.and_then(|leases| {
+                        leases
+                            .iter()
+                            .find(|l| lease_matches_opportunity(l, opp))
+                            .and_then(|l| l.approved_cost_model_version.as_deref())
+                            .and_then(|v| vs.get_cost_table(v))
+                    });
+                    if let Some(tbl) = lease_table.or(latest_table) {
+                        let _ = tbl.apply_to_opportunity(opp, now_ms);
+                    }
                 }
             }
         }
@@ -1174,9 +1228,12 @@ impl WorkerExecutionNode {
     }
 
     /// 构造注入 `instance_params` 与 `instance_order_notional_usd: Some(lease.order_notional_usd)` 的 `StrategyPluginEvalContext` 并在沙箱内评估核心套利插件。
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_core_plugins_with_instance_context(
         &self,
         dirty_symbols: &[String],
+        shadow_dirty_symbols: &[String],
+        is_live_mode: bool,
         cfg: &SystemConfig,
         active_leases_opt: Option<&Vec<StrategyAssignmentLease>>,
         spec_provider: Option<&dyn MarketSpecProvider>,
@@ -1200,18 +1257,26 @@ impl WorkerExecutionNode {
             return core_opps;
         };
 
-        let mut touched_triangle_indices: HashSet<usize> = HashSet::new();
-        for sym in dirty_symbols {
-            if let Some(route) = self.cluster.symbol_index.lookup(sym) {
-                for &t_idx in route.triangle_indices.iter() {
-                    touched_triangle_indices.insert(t_idx);
+        let touched_cycles_for = |syms: &[String]| -> Vec<crate::config::TriangularCycleConfig> {
+            let mut touched_indices: HashSet<usize> = HashSet::new();
+            for sym in syms {
+                if let Some(route) = self.cluster.symbol_index.lookup(sym) {
+                    for &t_idx in route.triangle_indices.iter() {
+                        touched_indices.insert(t_idx);
+                    }
                 }
             }
-        }
-        let active_cycles: Vec<_> = touched_triangle_indices
-            .into_iter()
-            .filter_map(|idx| cfg.strategies.triangular.cycles.get(idx).cloned())
-            .collect();
+            touched_indices
+                .into_iter()
+                .filter_map(|idx| cfg.strategies.triangular.cycles.get(idx).cloned())
+                .collect()
+        };
+        let live_cycles = touched_cycles_for(dirty_symbols);
+        let shadow_cycles = if is_live_mode {
+            touched_cycles_for(shadow_dirty_symbols)
+        } else {
+            live_cycles.clone()
+        };
 
         let instance_params_map = self.instance_params_snapshot();
         let registry = self.strategy_engine.plugin_registry();
@@ -1228,23 +1293,55 @@ impl WorkerExecutionNode {
             let Some(plugin) = registry.get(algo) else {
                 continue;
             };
-            let scoped_dirty: Vec<String> = if lease.symbols.is_empty() {
-                dirty_symbols.to_vec()
+            let is_live_lease = !is_live_mode
+                || matches!(lease.stage_key.as_str(), "canary_live" | "production_live");
+            let (base_dirty, active_cycles) = if is_live_lease {
+                (dirty_symbols, &live_cycles)
             } else {
-                dirty_symbols
+                (shadow_dirty_symbols, &shadow_cycles)
+            };
+            if base_dirty.is_empty() && active_cycles.is_empty() {
+                continue;
+            }
+            let scoped_dirty: Vec<String> = match algo {
+                arb_types::AlgorithmId::AutoGraphTriangular => base_dirty
                     .iter()
                     .filter(|d| {
-                        lease.symbols.iter().any(|ls| ls.eq_ignore_ascii_case(d))
-                            || matches!(
-                                algo,
-                                arb_types::AlgorithmId::AutoGraphTriangular
-                                    | arb_types::AlgorithmId::StablecoinBridgeFx
-                            )
+                        let matches_lease = lease.symbols.is_empty()
+                            || lease.symbols.iter().any(|ls| ls.eq_ignore_ascii_case(d));
+                        let (touches_cycle, _) =
+                            Self::is_stablecoin_fx_or_cycle_symbol(d, &cfg.strategies.triangular.cycles);
+                        matches_lease && touches_cycle
                     })
                     .cloned()
-                    .collect()
+                    .collect(),
+                arb_types::AlgorithmId::StablecoinBridgeFx => base_dirty
+                    .iter()
+                    .filter(|d| {
+                        let matches_lease = lease.symbols.is_empty()
+                            || lease.symbols.iter().any(|ls| ls.eq_ignore_ascii_case(d));
+                        let (touches_cycle, is_stable) =
+                            Self::is_stablecoin_fx_or_cycle_symbol(d, &cfg.strategies.triangular.cycles);
+                        matches_lease && (touches_cycle || is_stable)
+                    })
+                    .cloned()
+                    .collect(),
+                _ if lease.symbols.is_empty() => base_dirty.to_vec(),
+                _ => base_dirty
+                    .iter()
+                    .filter(|d| lease.symbols.iter().any(|ls| ls.eq_ignore_ascii_case(d)))
+                    .cloned()
+                    .collect(),
             };
-            if scoped_dirty.is_empty() && active_cycles.is_empty() {
+            if matches!(
+                algo,
+                arb_types::AlgorithmId::AutoGraphTriangular
+                    | arb_types::AlgorithmId::StablecoinBridgeFx
+            ) {
+                if scoped_dirty.is_empty() && active_cycles.is_empty() {
+                    continue;
+                }
+            } else if scoped_dirty.is_empty() {
                 continue;
             }
             let inst_params = instance_params_map.get(&lease.instance_id);
@@ -1258,7 +1355,7 @@ impl WorkerExecutionNode {
                     let ctx = StrategyPluginEvalContext {
                         sys_cfg: cfg,
                         symbols: &scoped_dirty,
-                        triangular_cycles: &active_cycles,
+                        triangular_cycles: active_cycles,
                         store: &self.store,
                         portfolio: Some(&self.portfolio),
                         quant_engine: None,

@@ -475,16 +475,20 @@ impl ArbitrageEngine {
         let (http_reqs, http_avg_ms, http_max_ms, http_slow) =
             self.observability.http_latency_stats();
 
+        let hot_budget = cfg.cluster.strategy_sla_budget_us.max(500);
         let pipe = crate::observability::PipelinePerformanceSnapshot {
+            // 热路径 P99 / 峰值统计仅纳入预算 <= hot_budget 的逐笔策略沙箱，避免冷平面批量推理（如 250ms 预算）掩盖或污染热路径 SLA 指标
             strategy_p99_eval_us: cluster_snap
                 .sandboxes
                 .iter()
+                .filter(|s| s.sla_budget_us == 0 || s.sla_budget_us <= hot_budget)
                 .map(|s| s.p99_eval_us)
                 .max()
                 .unwrap_or(0),
             strategy_max_eval_us: cluster_snap
                 .sandboxes
                 .iter()
+                .filter(|s| s.sla_budget_us == 0 || s.sla_budget_us <= hot_budget)
                 .map(|s| s.max_eval_us)
                 .max()
                 .unwrap_or(0),
@@ -962,14 +966,53 @@ impl ArbitrageEngine {
         rtt_ms_limit: u64,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
-        let sla_quarantined_count = self
-            .fleet
-            .aggregated_cluster_runtime(self.cluster.snapshot())
+        let agg = self.fleet.aggregated_cluster_runtime(self.cluster.snapshot());
+        let sla_quarantined_count = agg
             .sandboxes
             .iter()
             .filter(|s| s.status == crate::types::SandboxStatus::QuarantinedLatencySla)
             .count();
-        if pipe.strategy_p99_eval_us > pipe.strategy_sla_budget_us {
+        let breaching_sandboxes: Vec<&crate::types::StrategySandboxSnapshot> = agg
+            .sandboxes
+            .iter()
+            .filter(|s| {
+                let budget = if s.sla_budget_us > 0 {
+                    s.sla_budget_us
+                } else {
+                    pipe.strategy_sla_budget_us
+                };
+                budget > 0 && s.p99_eval_us > budget
+            })
+            .collect();
+        if let Some(worst) = breaching_sandboxes.iter().copied().max_by_key(|s| {
+            let budget = if s.sla_budget_us > 0 {
+                s.sla_budget_us
+            } else {
+                pipe.strategy_sla_budget_us
+            };
+            s.p99_eval_us.saturating_sub(budget)
+        }) {
+            let worst_budget = if worst.sla_budget_us > 0 {
+                worst.sla_budget_us
+            } else {
+                pipe.strategy_sla_budget_us
+            };
+            issues.push(DiagnosticIssue {
+                code: "perf_strategy_sla_breach".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:strategy".to_string(),
+                summary: format!(
+                    "策略沙箱 '{}' 评估实时延迟超出自身 SLA 预算 (当前 P99 {}µs > 预算 {}µs，累计超时 {} 次 / 历史峰值 {}µs)",
+                    worst.strategy_id,
+                    worst.p99_eval_us,
+                    worst_budget,
+                    worst.sla_breaches_total,
+                    worst.max_eval_us,
+                ),
+                recommendation: "增加 worker_shards 分片并发度或收窄单策略订阅币对数量".to_string(),
+            });
+        } else if agg.sandboxes.is_empty() && pipe.strategy_p99_eval_us > pipe.strategy_sla_budget_us
+        {
             issues.push(DiagnosticIssue {
                 code: "perf_strategy_sla_breach".to_string(),
                 severity: "warning".to_string(),

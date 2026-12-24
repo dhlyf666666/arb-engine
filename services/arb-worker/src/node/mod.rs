@@ -315,8 +315,8 @@ pub struct WorkerExecutionNode {
     signal_dedup: Arc<DashMap<String, (i64, Decimal)>>,
     /// 单腿方向型策略止损后同 `(instance_id, symbol)` 冷却截止时间戳（仅拦截新开仓，不影响逃生平仓）。
     directional_stop_cooldowns: Arc<DashMap<(String, String), i64>>,
-    /// 实盘节点上纯 `shadow_paper` 核心扫描与跨洋发件箱节流时间戳。
-    last_shadow_core_scan_ms: Arc<AtomicI64>,
+    /// 实盘节点上纯 `shadow_paper` 观察租约按符号无锁 1Hz 节流槽位与跨洋发件箱节流时间戳。
+    shadow_symbol_scan_slots_ms: Arc<[AtomicI64; tick_evaluator::SHADOW_SYMBOL_THROTTLE_SLOTS]>,
     last_shadow_outbox_ms: Arc<AtomicI64>,
     processed_command_acks: Arc<RwLock<BTreeMap<Uuid, WorkerControlCommandAck>>>,
     pending_command_acks: Arc<Mutex<Vec<WorkerControlCommandAck>>>,
@@ -535,7 +535,7 @@ impl WorkerExecutionNode {
             realized_pnl_usd: Arc::new(RwLock::new(Decimal::ZERO)),
             signal_dedup: Arc::new(DashMap::new()),
             directional_stop_cooldowns: Arc::new(DashMap::new()),
-            last_shadow_core_scan_ms: Arc::new(AtomicI64::new(0)),
+            shadow_symbol_scan_slots_ms: Arc::new(std::array::from_fn(|_| AtomicI64::new(0))),
             last_shadow_outbox_ms: Arc::new(AtomicI64::new(0)),
             processed_command_acks: Arc::new(RwLock::new(BTreeMap::new())),
             pending_command_acks: Arc::new(Mutex::new(Vec::new())),
