@@ -1054,12 +1054,12 @@ impl RuleAndInstanceEngine {
         if prior_violates {
             return Some((
                 (
-                    "当前绑定的是公开先验成本模型（仅允许小额验证 CanaryLive 且单笔 ≤ $25），在正式实盘或超额单笔下被强制锁定只平不开".to_string(),
-                    "Bound to public-prior cost model (restricted to CanaryLive ≤ $25/order); locked in close-only mode".to_string(),
+                    "当前绑定的是公开先验成本模型（仅允许小额验证 CanaryLive 且单笔 ≤ $250），在正式实盘或超额单笔下被强制锁定只平不开".to_string(),
+                    "Bound to public-prior cost model (restricted to CanaryLive ≤ $250/order); locked in close-only mode".to_string(),
                 ),
                 (
-                    "请将阶段调回「小额验证」且单笔设为 ≤ $25 后点击「恢复开新单」，或停用本实例改用已校准的金丝雀实例".to_string(),
-                    "Switch stage to CanaryLive with order size ≤ $25 and click 'Resume New Orders', or stop this instance".to_string(),
+                    "请将阶段调回「小额验证」且单笔设为 ≤ $250 后点击「恢复开新单」，或停用本实例改用已校准的金丝雀实例".to_string(),
+                    "Switch stage to CanaryLive with order size ≤ $250 and click 'Resume New Orders', or stop this instance".to_string(),
                 ),
             ));
         }

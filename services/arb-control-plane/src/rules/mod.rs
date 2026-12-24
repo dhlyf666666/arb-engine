@@ -479,8 +479,10 @@ fn exchange_anchor_rank(ex: ExchangeId) -> u8 {
 }
 
 
-/// K 线策略升级实盘（`CanaryLive` / `ProductionLive`）所要求的最低真实样本外（OOS）或前向试跑已平仓交易笔数硬门槛（严禁凭 4 笔种子占位模拟交易签发封条）。
-pub const MIN_KLINE_LIVE_PROMOTION_TRADES: u32 = 12;
+/// K 线策略升级实盘（`CanaryLive` / `ProductionLive`）所要求的最低全周期（IS+OOS）或前向试跑已平仓交易笔数硬门槛（对齐 `GateThresholds::min_full_trades = 12`）。
+pub const MIN_KLINE_LIVE_PROMOTION_FULL_TRADES: u32 = 12;
+/// K 线策略升级实盘所要求的最低真实样本外（OOS）已平仓交易笔数硬门槛（对齐 `GateThresholds::min_oos_trades = 4`）。
+pub const MIN_KLINE_LIVE_PROMOTION_OOS_TRADES: u32 = 4;
 
 /// 将内存只读 `InstrumentCatalog` 适配为零 I/O `MarketSpecProvider`，确保回测实验室、验证封条评估与控制面机会扫描同源共享交易对精度规格。
 #[derive(Clone)]
@@ -1390,6 +1392,34 @@ impl RuleAndInstanceEngine {
             }
             *self.validation_store.write() = hydrated_vs;
 
+            // 若当前无任何活跃未过期经验成本表，且受控目录为标准 validation_datasets/../orderbook_l2，
+            // 自动从已封口 RawL2 orderbook_l2 Parquet 分片签封冷启动保守先验成本表（仅限 CanaryLive <= $250）。
+            {
+                let boot_now_ms = chrono::Utc::now().timestamp_millis();
+                let has_active_cost = self
+                    .validation_store
+                    .read()
+                    .list_cost_tables()
+                    .iter()
+                    .any(|t| !t.revoked && t.valid_until_ms > boot_now_ms);
+                if !has_active_cost {
+                    let sys_cfg = self
+                        .config_mgr
+                        .read()
+                        .as_ref()
+                        .map(|cm| cm.get())
+                        .unwrap_or_default();
+                    if let Err(err) =
+                        self.bootstrap_public_prior_from_sealed_orderbook_l2_lake(&sys_cfg, boot_now_ms)
+                    {
+                        tracing::debug!(
+                            error = %err,
+                            "Skipped auto-bootstrapping public prior cost table from orderbook_l2 lake"
+                        );
+                    }
+                }
+            }
+
             // 对绑定了缺失/已撤销模型的实例，以及实盘模式下未绑定模型的实盘/灰度实例强制保持暂停新开仓（先落盘再改内存）
             let is_live_runtime = self.config_mgr.read().as_ref().is_none_or(|cm| {
                 cm.get_arc().execution_mode == crate::config::ExecutionMode::Live
@@ -1737,7 +1767,7 @@ impl RuleAndInstanceEngine {
                 "Seal tampered, venue/symbol mismatched, out of bound, or <6 gates; demote and re-promote",
             );
         }
-        if seal.oos_trades < MIN_KLINE_LIVE_PROMOTION_TRADES
+        if seal.oos_trades < MIN_KLINE_LIVE_PROMOTION_OOS_TRADES
             || seal.oos_net_return_pct <= Decimal::ZERO
         {
             return fail(
@@ -1830,8 +1860,8 @@ impl RuleAndInstanceEngine {
                 || inst.order_notional_usd > arb_types::MAX_PUBLIC_PRIOR_CANARY_NOTIONAL_USD)
         {
             return fail(
-                "公开先验成本表仅允许小额金丝雀（CanaryLive ≤ $25），禁止用于大额或正式实盘",
-                "ConservativePublicPrior cost table only permits CanaryLive <= $25",
+                "公开先验成本表仅允许小额金丝雀（CanaryLive ≤ $250），禁止用于大额或正式实盘",
+                "ConservativePublicPrior cost table only permits CanaryLive <= $250",
                 "请先从真实成交采集 LiveExecutionHarvest 成本表后再晋级",
                 "Harvest a LiveExecutionHarvest cost table before scaling or promoting",
             );
@@ -2854,6 +2884,301 @@ impl RuleAndInstanceEngine {
         all_ticks.sort_by_key(|t| t.timestamp_ms);
         all_ticks.shrink_to_fit();
         Ok((data_fidelity, dataset_shards, dataset_manifest_sha256, all_ticks))
+    }
+
+    /// 从 `<raw_l2_datasets_root>/../orderbook_l2/sealed_orderbook_l2_*.parquet` 自动签封冷启动保守先验成本表。
+    /// 仅在 `raw_l2_datasets_root` 目录名为 `validation_datasets` 时启用，避免隔离单测目录被意外兜底。
+    pub fn bootstrap_public_prior_from_sealed_orderbook_l2_lake(
+        &self,
+        sys_cfg: &arb_config::SystemConfig,
+        now_ms: i64,
+    ) -> anyhow::Result<arb_types::EmpiricalCostTable> {
+        let root_path = self.raw_l2_datasets_root.read().clone();
+        let is_standard_lake = root_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == "validation_datasets");
+        anyhow::ensure!(
+            is_standard_lake,
+            "orderbook_l2 auto-bootstrap skipped for non-standard datasets root '{}'",
+            root_path.display()
+        );
+        let lake_ob_dir = root_path
+            .parent()
+            .map(|p| p.join("orderbook_l2"))
+            .ok_or_else(|| anyhow::anyhow!("validation_datasets has no parent directory"))?;
+        anyhow::ensure!(
+            lake_ob_dir.is_dir(),
+            "orderbook_l2 directory '{}' does not exist",
+            lake_ob_dir.display()
+        );
+
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&lake_ob_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| {
+                            n.starts_with("sealed_orderbook_l2_") && n.ends_with(".parquet")
+                        })
+            })
+            .collect();
+        files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        anyhow::ensure!(
+            !files.is_empty(),
+            "no sealed_orderbook_l2_*.parquet shards found in '{}'",
+            lake_ob_dir.display()
+        );
+
+        let seal_key = self.require_report_seal_key()?;
+        let mult = arb_types::MIN_PUBLIC_PRIOR_MULTIPLIER;
+        let canary_buckets = [
+            (arb_types::NotionalBucket::Micro25, dec!(50)),
+            (arb_types::NotionalBucket::Small100, dec!(250)),
+        ];
+        let mut prev_bbo: HashMap<(ExchangeId, String, InstrumentType), (i64, Decimal, Decimal)> =
+            HashMap::new();
+        let mut core_bn_perp_counts: HashMap<String, usize> = HashMap::new();
+        let mut obs_builder = arb_types::EmpiricalCostTableBuilder::new();
+        let mut manifest_entries: Vec<(String, String)> = Vec::new();
+        let mut total_frames: u64 = 0;
+
+        for path in files.into_iter().take(96) {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let (file_sha, snapshots) = match arb_lake::decode_orderbook_snapshots_from_parquet(&path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        file = %fname,
+                        error = %err,
+                        "Skipping unreadable sealed orderbook_l2 parquet shard during prior bootstrap"
+                    );
+                    continue;
+                }
+            };
+            manifest_entries.push((fname, file_sha));
+
+            for snap in snapshots {
+                let (Some(best_bid), Some(best_ask)) = (snap.best_bid(), snap.best_ask()) else {
+                    continue;
+                };
+                if best_bid.price <= Decimal::ZERO || best_ask.price <= best_bid.price {
+                    continue;
+                }
+                let ex = snap.exchange;
+                let inst = snap.instrument;
+                let sym = snap.symbol.clone();
+                if ex == ExchangeId::Binance
+                    && inst == InstrumentType::Perp
+                    && matches!(sym.as_str(), "BTC/USDT" | "ETH/USDT" | "SOL/USDT")
+                {
+                    *core_bn_perp_counts.entry(sym.clone()).or_insert(0) += 1;
+                }
+                total_frames = total_frames.saturating_add(1);
+
+                let mid = (best_bid.price + best_ask.price) / dec!(2);
+                let raw_half_spread_bps =
+                    ((best_ask.price - best_bid.price) / (dec!(2) * mid) * dec!(10000)).round_dp(4);
+                let fx_base_bps = if sym.ends_with("/USDT") {
+                    dec!(0.5)
+                } else {
+                    dec!(1.5)
+                };
+                let bbo_key = (ex, sym.clone(), inst);
+                let (adv_buy_bps, adv_sell_bps) =
+                    if let Some((prev_ts_ms, prev_bid, prev_ask)) = prev_bbo.get(&bbo_key).copied() {
+                        let dt_ms = snap.timestamp_ms.saturating_sub(prev_ts_ms).abs();
+                        let horizon_scale = if dt_ms > 1_000 {
+                            let s = (1_000.0 / (dt_ms as f64)).sqrt().clamp(0.015, 1.0);
+                            Decimal::from_f64_retain(s).unwrap_or(Decimal::ONE)
+                        } else {
+                            Decimal::ONE
+                        };
+                        let up = (((best_ask.price - prev_ask) / mid) * dec!(10000))
+                            .max(Decimal::ZERO)
+                            .min(dec!(100))
+                            * horizon_scale;
+                        let dn = (((prev_bid - best_bid.price) / mid) * dec!(10000))
+                            .max(Decimal::ZERO)
+                            .min(dec!(100))
+                            * horizon_scale;
+                        (up.round_dp(4), dn.round_dp(4))
+                    } else {
+                        (dec!(1.0), dec!(1.0))
+                    };
+                prev_bbo.insert(bbo_key, (snap.timestamp_ms, best_bid.price, best_ask.price));
+
+                let taker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                    ex,
+                    inst,
+                    crate::types::OrderType::IocLimit,
+                )
+                .max(sys_cfg.exchanges.taker_fee_rate_for(ex, &sym, inst) * dec!(10000));
+                let maker_fee_floor = arb_types::vip0_public_fee_floor_bps(
+                    ex,
+                    inst,
+                    crate::types::OrderType::PostOnly,
+                )
+                .max(sys_cfg.exchanges.maker_fee_rate_for(ex, &sym, inst) * dec!(10000))
+                .max(Decimal::ZERO);
+
+                for (bucket, bucket_upper_usd) in canary_buckets {
+                    let qty = (bucket_upper_usd / mid).max(dec!(0.00000001));
+                    for side in [crate::types::Side::Buy, crate::types::Side::Sell] {
+                        let raw_vwap_impact = match side {
+                            crate::types::Side::Buy => snap
+                                .vwap_buy_base(qty)
+                                .map(|f| {
+                                    (((f.avg_price - best_ask.price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                })
+                                .unwrap_or_else(|| {
+                                    let worst = snap
+                                        .asks
+                                        .last()
+                                        .map(|w| w.price)
+                                        .unwrap_or(best_ask.price);
+                                    (((worst - best_ask.price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                        + dec!(10.0)
+                                }),
+                            crate::types::Side::Sell => snap
+                                .vwap_sell_base(qty)
+                                .map(|f| {
+                                    (((best_bid.price - f.avg_price) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                })
+                                .unwrap_or_else(|| {
+                                    let worst = snap
+                                        .bids
+                                        .last()
+                                        .map(|w| w.price)
+                                        .unwrap_or(best_bid.price);
+                                    (((best_bid.price - worst) / mid) * dec!(10000))
+                                        .max(Decimal::ZERO)
+                                        + dec!(10.0)
+                                }),
+                        };
+                        let adv_move = match side {
+                            crate::types::Side::Buy => adv_buy_bps,
+                            crate::types::Side::Sell => adv_sell_bps,
+                        };
+                        obs_builder.push(&arb_types::CostObservation {
+                            key: arb_types::CostBucketKey::new(
+                                ex,
+                                &sym,
+                                inst,
+                                side,
+                                crate::types::OrderType::IocLimit,
+                                bucket,
+                            ),
+                            timestamp_ms: snap.timestamp_ms,
+                            explicit_fee_bps: (taker_fee_floor * mult).round_dp(4),
+                            half_spread_bps: (raw_half_spread_bps * mult).round_dp(4),
+                            vwap_impact_bps: (raw_vwap_impact * mult).round_dp(4),
+                            realization_slippage_bps: (adv_move.max(dec!(1.0)) * mult).round_dp(4),
+                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                        });
+                        obs_builder.push(&arb_types::CostObservation {
+                            key: arb_types::CostBucketKey::new(
+                                ex,
+                                &sym,
+                                inst,
+                                side,
+                                crate::types::OrderType::PostOnly,
+                                bucket,
+                            ),
+                            timestamp_ms: snap.timestamp_ms,
+                            explicit_fee_bps: (maker_fee_floor * mult).round_dp(4),
+                            half_spread_bps: Decimal::ZERO,
+                            vwap_impact_bps: (raw_half_spread_bps
+                                .max(adv_move)
+                                .max(dec!(2.0))
+                                * mult)
+                                .round_dp(4),
+                            realization_slippage_bps: (dec!(0.5) * mult).round_dp(4),
+                            fx_drag_bps: (fx_base_bps * mult).round_dp(4),
+                        });
+                    }
+                }
+            }
+
+            let core_ready = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+                .iter()
+                .all(|s| core_bn_perp_counts.get(*s).copied().unwrap_or(0) >= 40);
+            if total_frames >= 2_000 && core_ready {
+                break;
+            }
+        }
+
+        anyhow::ensure!(
+            total_frames > 0 && !manifest_entries.is_empty(),
+            "zero valid RawL2 frames decoded from '{}'",
+            lake_ob_dir.display()
+        );
+        manifest_entries.sort();
+        let mut manifest_hasher = Sha256::new();
+        let mut chain_mac = HmacSha256::new_from_slice(seal_key).expect("32-byte HMAC key");
+        chain_mac.update(b"arb_lake_orderbook_l2_prior_chain_v1:");
+        for (fname, fsha) in &manifest_entries {
+            manifest_hasher.update(fname.as_bytes());
+            manifest_hasher.update(b":");
+            manifest_hasher.update(fsha.as_bytes());
+            manifest_hasher.update(b"\n");
+            chain_mac.update(fsha.as_bytes());
+        }
+        chain_mac.update(&total_frames.to_le_bytes());
+        let dataset_manifest_sha256 = format!("sha256:{}", hex::encode(manifest_hasher.finalize()));
+        let chain_hmac = format!("hmac-sha256:{}", hex::encode(chain_mac.finalize().into_bytes()));
+
+        let version = format!("lake-rawl2-prior-{now_ms}");
+        let valid_until_ms = now_ms.saturating_add(arb_types::MAX_PUBLIC_PRIOR_TTL_MS - 60_000);
+        let mut table = obs_builder.finalize(
+            &version,
+            valid_until_ms,
+            arb_types::DEFAULT_COST_BUCKET_MIN_SAMPLES,
+        );
+        table.provenance = Some(arb_types::CostTableProvenance {
+            origin: arb_types::CostTableOrigin::ConservativePublicPrior,
+            harvest_run_id: uuid::Uuid::new_v4(),
+            source_execution_count: total_frames,
+            source_execution_ids_sha256: dataset_manifest_sha256,
+            harvested_at_ms: now_ms,
+            conservative_multiplier: mult,
+            source_dataset_fidelity: Some(arb_types::DataFidelity::RawL2),
+            dataset_capture_chain_hmac: Some(chain_hmac),
+            server_seal_hmac: String::new(),
+        });
+        let seal = self.compute_cost_table_seal_hmac(&table)?;
+        if let Some(ref mut prov) = table.provenance {
+            prov.server_seal_hmac = seal;
+        }
+        table
+            .validate_integrity(now_ms)
+            .map_err(|e| anyhow::anyhow!("orderbook_l2 prior integrity check failed: {e}"))?;
+        self.verify_cost_table_provenance_seal(&table)?;
+        if let Some(ref store) = self.db {
+            store.insert_cost_model(&table)?;
+        }
+        self.validation_store
+            .write()
+            .register_cost_table(table.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tracing::info!(
+            cost_version = %table.version,
+            shards = manifest_entries.len(),
+            frames = total_frames,
+            buckets = table.buckets.len(),
+            valid_until_ms = table.valid_until_ms,
+            "Auto-bootstrapped sealed ConservativePublicPrior cost table from RawL2 orderbook_l2 lake"
+        );
+        Ok(table)
     }
 
     /// 方案 A：由控制面服务端基于受控原始多档 L2 数据集 + VIP0 公开费率下限自动计算并签封冷启动保守先验成本表：

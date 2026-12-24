@@ -16,8 +16,9 @@ pub use public_history::{
 };
 pub use schema::{
     build_market_aux_schema, build_orderbook_l2_schema, build_trade_outcomes_schema,
-    decimal_to_scaled_i64, encode_market_aux_batch, encode_orderbook_batch,
-    encode_trade_outcomes_batch, scaled_i64_to_decimal, MarketAuxTapeRow, OrderBookTapeRow,
-    TradeOutcomeTapeRow, BPS_SCALE_1E4, FIXED_SCALE_1E8, L2_BOOK_LEVELS,
+    decimal_to_scaled_i64, decode_orderbook_snapshots_from_parquet, encode_market_aux_batch,
+    encode_orderbook_batch, encode_trade_outcomes_batch, scaled_i64_to_decimal,
+    MarketAuxTapeRow, OrderBookTapeRow, TradeOutcomeTapeRow, BPS_SCALE_1E4, FIXED_SCALE_1E8,
+    L2_BOOK_LEVELS,
 };
 pub use spooler::{write_parquet_atomically, MarketTapeSpooler, SpoolerConfig};

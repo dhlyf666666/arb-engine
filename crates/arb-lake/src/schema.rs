@@ -402,3 +402,165 @@ pub fn encode_trade_outcomes_batch(
 pub fn market_stream_key(exchange: ExchangeId, instrument: InstrumentType, symbol: &str) -> String {
     format!("{}:{}:{}", exchange.as_str(), instrument.as_str(), symbol)
 }
+
+fn parse_lake_exchange(raw: &str) -> Option<ExchangeId> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "binance" => Some(ExchangeId::Binance),
+        "okx" => Some(ExchangeId::Okx),
+        "bybit" => Some(ExchangeId::Bybit),
+        "astralx" => Some(ExchangeId::Astralx),
+        "hotcoin" => Some(ExchangeId::Hotcoin),
+        "hyperliquid" => Some(ExchangeId::Hyperliquid),
+        _ => None,
+    }
+}
+
+fn parse_lake_instrument(raw: &str) -> Option<InstrumentType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "spot" => Some(InstrumentType::Spot),
+        "perp" | "swap" | "futures" => Some(InstrumentType::Perp),
+        _ => None,
+    }
+}
+
+/// 从已封口的 `orderbook_l2` Parquet 分片解码真实 Top-20 订单簿快照并返回 `(file_sha256_hex, snapshots)`。
+/// 仅用于冷启动先验成本表签封与离线研究；遇交叉盘或空盘口自动跳过。
+pub fn decode_orderbook_snapshots_from_parquet(
+    path: &std::path::Path,
+) -> Result<(String, Vec<OrderBookSnapshot>)> {
+    use arrow_array::Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use sha2::{Digest, Sha256};
+
+    let raw_bytes = std::fs::read(path)
+        .with_context(|| format!("read orderbook_l2 parquet '{}'", path.display()))?;
+    let file_sha256 = hex::encode(Sha256::digest(&raw_bytes));
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open orderbook_l2 parquet '{}'", path.display()))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .with_context(|| format!("parse parquet metadata '{}'", path.display()))?
+        .build()
+        .with_context(|| format!("build parquet reader '{}'", path.display()))?;
+
+    let mut out = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        let exch_ts = batch
+            .column_by_name("exch_ts_ms")
+            .context("missing exch_ts_ms")?
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .context("exch_ts_ms must be Int64")?;
+        let seq_col = batch
+            .column_by_name("seq_id")
+            .context("missing seq_id")?
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .context("seq_id must be Int64")?;
+        let ex_col = batch
+            .column_by_name("exchange")
+            .context("missing exchange")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .context("exchange must be Utf8")?;
+        let inst_col = batch
+            .column_by_name("instrument")
+            .context("missing instrument")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .context("instrument must be Utf8")?;
+        let sym_col = batch
+            .column_by_name("symbol")
+            .context("missing symbol")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .context("symbol must be Utf8")?;
+
+        let mut bid_px_cols = Vec::with_capacity(L2_BOOK_LEVELS);
+        let mut bid_qty_cols = Vec::with_capacity(L2_BOOK_LEVELS);
+        let mut ask_px_cols = Vec::with_capacity(L2_BOOK_LEVELS);
+        let mut ask_qty_cols = Vec::with_capacity(L2_BOOK_LEVELS);
+        for i in 0..L2_BOOK_LEVELS {
+            bid_px_cols.push(
+                batch
+                    .column_by_name(&format!("bid_px_{i}_e8"))
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>()),
+            );
+            bid_qty_cols.push(
+                batch
+                    .column_by_name(&format!("bid_qty_{i}_e8"))
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>()),
+            );
+            ask_px_cols.push(
+                batch
+                    .column_by_name(&format!("ask_px_{i}_e8"))
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>()),
+            );
+            ask_qty_cols.push(
+                batch
+                    .column_by_name(&format!("ask_qty_{i}_e8"))
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>()),
+            );
+        }
+
+        for row in 0..batch.num_rows() {
+            let Some(exchange) = parse_lake_exchange(ex_col.value(row)) else {
+                continue;
+            };
+            let Some(instrument) = parse_lake_instrument(inst_col.value(row)) else {
+                continue;
+            };
+            let symbol = sym_col.value(row).trim().to_ascii_uppercase();
+            if symbol.is_empty() {
+                continue;
+            }
+            let mut bids = Vec::with_capacity(L2_BOOK_LEVELS);
+            let mut asks = Vec::with_capacity(L2_BOOK_LEVELS);
+            for i in 0..L2_BOOK_LEVELS {
+                if let (Some(px_arr), Some(qty_arr)) = (bid_px_cols[i], bid_qty_cols[i]) {
+                    if !px_arr.is_null(row) && !qty_arr.is_null(row) {
+                        let px = px_arr.value(row);
+                        let qty = qty_arr.value(row);
+                        if px > 0 && qty > 0 {
+                            bids.push(arb_types::PriceLevel {
+                                price: scaled_i64_to_decimal(px, 8),
+                                quantity: scaled_i64_to_decimal(qty, 8),
+                            });
+                        }
+                    }
+                }
+                if let (Some(px_arr), Some(qty_arr)) = (ask_px_cols[i], ask_qty_cols[i]) {
+                    if !px_arr.is_null(row) && !qty_arr.is_null(row) {
+                        let px = px_arr.value(row);
+                        let qty = qty_arr.value(row);
+                        if px > 0 && qty > 0 {
+                            asks.push(arb_types::PriceLevel {
+                                price: scaled_i64_to_decimal(px, 8),
+                                quantity: scaled_i64_to_decimal(qty, 8),
+                            });
+                        }
+                    }
+                }
+            }
+            bids.sort_by_key(|l| std::cmp::Reverse(l.price));
+            asks.sort_by_key(|l| l.price);
+            let (Some(b0), Some(a0)) = (bids.first(), asks.first()) else {
+                continue;
+            };
+            if b0.price <= Decimal::ZERO || a0.price <= b0.price {
+                continue;
+            }
+            out.push(OrderBookSnapshot {
+                exchange,
+                symbol,
+                instrument,
+                bids,
+                asks,
+                timestamp_ms: exch_ts.value(row),
+                sequence: seq_col.value(row).max(0) as u64,
+                source: arb_types::FeedSource::LiveWs,
+            });
+        }
+    }
+    Ok((file_sha256, out))
+}

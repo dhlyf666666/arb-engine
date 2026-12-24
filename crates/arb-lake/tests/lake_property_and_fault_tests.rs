@@ -122,6 +122,16 @@ fn fixed_point_orderbook_l2_roundtrip_and_bbo_throttle_invariants() {
     let b100 = batch.column_by_name("bid_notional_100bps_e8").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(2);
     assert!(b10 > 0 && b10 <= b25 && b25 <= b50 && b50 <= b100);
 
+    // 验证 decode_orderbook_snapshots_from_parquet 无损解码 Top-20 订单簿与文件 SHA-256
+    let (file_sha, decoded) = arb_lake::decode_orderbook_snapshots_from_parquet(&file_path).unwrap();
+    assert_eq!(file_sha.len(), 64);
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].symbol, "PEPE/USDT");
+    assert_eq!(decoded[0].best_bid().unwrap().price, dec!(0.00001234));
+    assert_eq!(decoded[2].bids.len(), 20);
+    assert_eq!(decoded[2].asks.len(), 20);
+    assert_eq!(decoded[2].best_bid().unwrap().price, dec!(105000.50));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

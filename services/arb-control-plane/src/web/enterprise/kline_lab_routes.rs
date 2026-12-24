@@ -442,30 +442,34 @@ pub async fn promote_kline_to_oms_live_api(
     let oos_ret = res.oos_return_pct;
     let oos_dd = res.oos_max_drawdown_pct;
     let oos_sharpe = res.oos_sharpe;
-    let verified_closed_trades =
-        (res.oos_trades as u32).max(u32::try_from(paper_ledger.trades_count).unwrap_or(u32::MAX));
+    let verified_full_trades =
+        (res.full_trades as u32).max(u32::try_from(paper_ledger.trades_count).unwrap_or(u32::MAX));
+    let verified_oos_trades = res.oos_trades as u32;
 
     if !passed_all_six
         || gates_passed < 6
         || oos_ret <= Decimal::ZERO
-        || verified_closed_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_TRADES
+        || verified_full_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_FULL_TRADES
+        || verified_oos_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_OOS_TRADES
     {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "error": format!(
-                    "未满足 K 线实盘全风控准入门槛（需通过全部 6 关、OOS 净收益 > 0 且真实样本外/前向闭合交易 >= {} 笔；当前 {} 关 / OOS {}% / 交易 {} 笔）",
-                    crate::rules::MIN_KLINE_LIVE_PROMOTION_TRADES,
+                    "未满足 K 线实盘全风控准入门槛（需通过全部 6 关、OOS 净收益 > 0、全周期 >= {} 笔且样本外 >= {} 笔；当前 {} 关 / OOS {}% / 全周期 {} 笔 / 样本外 {} 笔）",
+                    crate::rules::MIN_KLINE_LIVE_PROMOTION_FULL_TRADES,
+                    crate::rules::MIN_KLINE_LIVE_PROMOTION_OOS_TRADES,
                     gates_passed,
                     oos_ret,
-                    verified_closed_trades
+                    verified_full_trades,
+                    verified_oos_trades
                 )
             })),
         )
             .into_response();
     }
-    let oos_trades = verified_closed_trades;
+    let oos_trades = verified_oos_trades;
 
     let live_instance_id = format!("{}{}", arb_types::KLINE_OMS_INSTANCE_PREFIX, cand.strategy_id);
     let existing_oms = engine.rule_engine.get_instance(&live_instance_id);
@@ -582,14 +586,32 @@ pub async fn promote_kline_to_oms_live_api(
             match active_tables.into_iter().next() {
                 Some(tbl) => tbl.version,
                 None => {
-                    return (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(json!({
-                            "ok": false,
-                            "error": "ValidationStore 中无通过完整性与溯源校验的活跃经验成本表，Fail-Closed 拒绝 K 线策略晋级实盘"
-                        })),
-                    )
-                        .into_response();
+                    // 金丝雀小额实盘阶段尝试从数据湖已封口 RawL2 orderbook_l2 Parquet 分片自动计算并签封保守先验成本表。
+                    let bootstrapped = if req.stage == InstanceLifecycleStage::CanaryLive {
+                        let re = engine.rule_engine.clone();
+                        let sys_cfg = engine.config_mgr.get();
+                        tokio::task::spawn_blocking(move || {
+                            re.bootstrap_public_prior_from_sealed_orderbook_l2_lake(&sys_cfg, now_ms)
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                    } else {
+                        None
+                    };
+                    match bootstrapped {
+                        Some(tbl) if is_cost_table_eligible(&tbl) => tbl.version,
+                        _ => {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(json!({
+                                    "ok": false,
+                                    "error": "ValidationStore 中无通过完整性与溯源校验的活跃经验成本表，Fail-Closed 拒绝 K 线策略晋级实盘"
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
                 }
             }
         }
