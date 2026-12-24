@@ -759,7 +759,7 @@ async fn api_pause(
         Err(err) => return err.into_response(),
     };
     engine.fleet.set_cluster_paused(req.paused);
-    if engine.fleet.online_worker_count() == 0 {
+    if !engine.is_worker_lease_mode() && engine.fleet.online_worker_count() == 0 {
         engine.set_paused(req.paused);
     }
     engine.persist_risk_governance_state();

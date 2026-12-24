@@ -2565,7 +2565,7 @@ impl ArbitrageEngine {
             .map(|r| r.symbol)
             .collect();
         let discovered_triangles = discover_triangular_cycles(&active_rule_syms, &["USDT"]);
-        let effective_paused = if self.fleet.online_worker_count() > 0 {
+        let effective_paused = if self.is_worker_lease_mode() || self.fleet.online_worker_count() > 0 {
             self.fleet.is_cluster_paused()
         } else {
             self.is_paused()

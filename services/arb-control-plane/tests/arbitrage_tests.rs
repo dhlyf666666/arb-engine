@@ -9445,3 +9445,62 @@ async fn test_v7_legacy_table_import_and_cas_optimistic_locking() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn control_plane_lease_mode_reports_worker_offline_instead_of_global_paused_when_zero_workers() {
+    use arb_control_plane::rules::{
+        InstanceLifecycleStage, StrategyArchetype, StrategyInstance,
+    };
+
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.cluster.node_role = arb_control_plane::types::NodeRole::ControlPlane;
+    let engine = ArbitrageEngine::new(cfg);
+    assert!(engine.is_worker_lease_mode());
+    assert!(engine.is_paused());
+    assert_eq!(engine.fleet.online_worker_count(), 0);
+    assert!(!engine.fleet.is_cluster_paused());
+
+    engine
+        .rule_engine
+        .upsert_instance_cas(
+            StrategyInstance {
+                instance_id: "canary-offline-test".to_string(),
+                name: "Canary Offline Regression".to_string(),
+                archetype: StrategyArchetype::SpatialTakerTaker,
+                stage: InstanceLifecycleStage::CanaryLive,
+                enabled: true,
+                pause_new_orders: false,
+                symbols: vec!["BTC/USDT".to_string()],
+                ..StrategyInstance::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    let snap = engine.dashboard_snapshot();
+    assert!(!snap.stats.engine_paused);
+    let view = snap
+        .live_strategies
+        .iter()
+        .find(|s| s.instance_id == "canary-offline-test")
+        .expect("live strategy view");
+    let reason = view.status_reason_zh.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("无可用在线执行节点") || reason.contains("执行节点离线"),
+        "Expected worker-offline reason, got: {reason}"
+    );
+    assert!(!reason.contains("系统全局已暂停自动下单"));
+
+    engine.fleet.set_cluster_paused(true);
+    let paused_snap = engine.dashboard_snapshot();
+    assert!(paused_snap.stats.engine_paused);
+    let paused_view = paused_snap
+        .live_strategies
+        .iter()
+        .find(|s| s.instance_id == "canary-offline-test")
+        .expect("paused strategy view");
+    assert_eq!(
+        paused_view.status_reason_zh.as_deref(),
+        Some("系统全局已暂停自动下单（安全挂起模式）")
+    );
+}

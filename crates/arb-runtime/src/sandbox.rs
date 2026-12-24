@@ -307,11 +307,15 @@ impl StrategySandboxSupervisor {
 
     pub fn snapshots(&self) -> Vec<StrategySandboxSnapshot> {
         let now_secs = monotonic_rel_secs();
-        let mut out: Vec<StrategySandboxSnapshot> = self
+        // 先克隆 Arc<SandboxEntry> 释放 DashMap 分片锁，避免与条目内部 meta RwLock 嵌套加锁
+        let entries: Vec<Arc<SandboxEntry>> = self
             .entries
             .iter()
-            .map(|item| {
-                let e = item.value();
+            .map(|item| Arc::clone(item.value()))
+            .collect();
+        let mut out: Vec<StrategySandboxSnapshot> = entries
+            .into_iter()
+            .map(|e| {
                 let filled =
                     (e.ring_cursor.load(Ordering::Relaxed) as usize).min(LATENCY_RING_SIZE);
                 let p99 = if filled == 0 {
@@ -348,11 +352,16 @@ impl StrategySandboxSupervisor {
                         samples[idx]
                     }
                 };
-                let meta = e.meta.read();
+                // 必须在获取 meta 读锁之前先推进 SLA 冷却状态机（内部会获取 meta 写锁清空 last_error），杜绝同线程读转写自死锁
+                let status = decode_status(Self::effective_status_code(&e, now_secs));
+                let (label, last_error) = {
+                    let meta = e.meta.read();
+                    (meta.label.clone(), meta.last_error.clone())
+                };
                 StrategySandboxSnapshot {
                     strategy_id: e.strategy_id.clone(),
-                    label: meta.label.clone(),
-                    status: decode_status(Self::effective_status_code(e, now_secs)),
+                    label,
+                    status,
                     evaluations_total: e.evaluations_total.load(Ordering::Relaxed),
                     panics_caught_total: e.panics_caught_total.load(Ordering::Relaxed),
                     sla_breaches_total: e.sla_breaches_total.load(Ordering::Relaxed),
@@ -360,7 +369,7 @@ impl StrategySandboxSupervisor {
                     last_eval_us: e.last_eval_us.load(Ordering::Relaxed),
                     p99_eval_us: p99,
                     max_eval_us: e.max_eval_us.load(Ordering::Relaxed),
-                    last_error: meta.last_error.clone(),
+                    last_error,
                 }
             })
             .collect();
@@ -385,5 +394,34 @@ mod tests {
         let entry = sup.entries.get("s1").unwrap();
         assert_eq!(entry.ring_cursor.load(Ordering::Relaxed), 0);
         assert_eq!(entry.latencies_ring[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sandbox_sla_cooldown_expiry_inside_snapshots_never_deadlocks_and_clears_error() {
+        let sup = StrategySandboxSupervisor::new(8_000);
+        sup.ensure_registered("core-quant-alpha", "Quant Alpha");
+        // 确保 monotonic_rel_secs() >= 1，使 until=1 必然命中冷却到期写锁分支
+        let start = monotonic_rel_secs();
+        if start == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1050));
+        }
+        {
+            let entry = sup.entries.get("core-quant-alpha").unwrap();
+            entry
+                .status_code
+                .store(STATUS_QUARANTINED_SLA, Ordering::Relaxed);
+            entry
+                .quarantined_sla_until_rel_secs
+                .store(1, Ordering::Relaxed);
+            entry.meta.write().last_error =
+                Some("Auto-quarantined: simulated SLA breach".to_string());
+        }
+        let snap = sup
+            .snapshots()
+            .into_iter()
+            .find(|s| s.strategy_id == "core-quant-alpha")
+            .expect("sandbox snapshot present");
+        assert_eq!(snap.status, SandboxStatus::ThrottledSla);
+        assert!(snap.last_error.is_none());
     }
 }
