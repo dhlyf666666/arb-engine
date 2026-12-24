@@ -1,6 +1,6 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use arb_types::{SandboxStatus, StrategySandboxSnapshot};
@@ -8,11 +8,32 @@ use crossbeam_utils::CachePadded;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 
-const LATENCY_RING_SIZE: usize = 64;
+const LATENCY_RING_SIZE: usize = 256;
+/// 仅对最近 120 秒窗口内的评估样本计算 P99，避免单次启动或 CPU 抖动尖峰永久钉死告警。
+const RECENT_SLA_WINDOW_SECS: u32 = 120;
 const STATUS_HEALTHY: u8 = 0;
 const STATUS_THROTTLED_SLA: u8 = 1;
 const STATUS_QUARANTINED_SLA: u8 = 2;
 const STATUS_QUARANTINED_PANIC: u8 = 3;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_rel_secs() -> u32 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_secs().min(u32::MAX as u64) as u32
+}
+
+#[inline]
+fn pack_latency_sample(rel_secs: u32, elapsed_us: u64) -> u64 {
+    let us = elapsed_us.clamp(1, u32::MAX as u64);
+    ((rel_secs as u64) << 32) | us
+}
+
+#[inline]
+fn unpack_latency_sample(packed: u64) -> (u32, u64) {
+    ((packed >> 32) as u32, packed & (u32::MAX as u64))
+}
 
 fn encode_status(status: SandboxStatus) -> u8 {
     match status {
@@ -125,6 +146,10 @@ impl StrategySandboxSupervisor {
         entry.arm_panic_drill.store(false, Ordering::SeqCst);
         entry.status_code.store(STATUS_HEALTHY, Ordering::Relaxed);
         entry.consecutive_sla_breaches.store(0, Ordering::Relaxed);
+        entry.ring_cursor.store(0, Ordering::Relaxed);
+        for slot in &entry.latencies_ring {
+            slot.store(0, Ordering::Relaxed);
+        }
         entry.meta.write().last_error = None;
         true
     }
@@ -188,7 +213,8 @@ impl StrategySandboxSupervisor {
     #[inline]
     fn record_normal_completion(entry: &SandboxEntry, elapsed_us: u64) {
         let slot = (entry.ring_cursor.fetch_add(1, Ordering::Relaxed) as usize) % LATENCY_RING_SIZE;
-        entry.latencies_ring[slot].store(elapsed_us.max(1), Ordering::Relaxed);
+        let packed = pack_latency_sample(monotonic_rel_secs(), elapsed_us);
+        entry.latencies_ring[slot].store(packed, Ordering::Relaxed);
         entry.max_eval_us.fetch_max(elapsed_us, Ordering::Relaxed);
 
         let budget = entry.sla_budget_us.load(Ordering::Relaxed);
@@ -246,6 +272,7 @@ impl StrategySandboxSupervisor {
     }
 
     pub fn snapshots(&self) -> Vec<StrategySandboxSnapshot> {
+        let now_secs = monotonic_rel_secs();
         let mut out: Vec<StrategySandboxSnapshot> = self
             .entries
             .iter()
@@ -258,11 +285,34 @@ impl StrategySandboxSupervisor {
                 } else {
                     let mut samples: Vec<u64> = e.latencies_ring[..filled]
                         .iter()
-                        .map(|a| a.load(Ordering::Relaxed))
+                        .filter_map(|a| {
+                            let packed = a.load(Ordering::Relaxed);
+                            if packed == 0 {
+                                return None;
+                            }
+                            let (ts_secs, us) = unpack_latency_sample(packed);
+                            if now_secs.saturating_sub(ts_secs) <= RECENT_SLA_WINDOW_SECS {
+                                Some(us)
+                            } else {
+                                None
+                            }
+                        })
                         .collect();
-                    samples.sort_unstable();
-                    let idx = ((samples.len() * 99) / 100).min(samples.len() - 1);
-                    samples[idx]
+                    if samples.is_empty() {
+                        0
+                    } else if samples.len() < 16 {
+                        // 样本稀疏（< 16）时取次高值过滤单次偶发抖动；仅 1 条样本时返回 0 避免孤点误报
+                        samples.sort_unstable();
+                        if samples.len() >= 2 {
+                            samples[samples.len() - 2]
+                        } else {
+                            0
+                        }
+                    } else {
+                        samples.sort_unstable();
+                        let idx = ((samples.len() * 99) / 100).min(samples.len() - 1);
+                        samples[idx]
+                    }
                 };
                 let meta = e.meta.read();
                 StrategySandboxSnapshot {
@@ -282,5 +332,24 @@ impl StrategySandboxSupervisor {
             .collect();
         out.sort_by(|a, b| a.strategy_id.cmp(&b.strategy_id));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_p99_suppresses_single_outlier_and_clears_ring_on_reset() {
+        let sup = StrategySandboxSupervisor::new(8_000);
+        sup.ensure_registered("s1", "Strategy 1");
+        let _ = sup.execute_isolated("s1", "Strategy 1", || 1u32);
+        let snap_one = sup.snapshots().into_iter().find(|s| s.strategy_id == "s1").unwrap();
+        assert_eq!(snap_one.p99_eval_us, 0);
+
+        assert!(sup.reset_sandbox("s1"));
+        let entry = sup.entries.get("s1").unwrap();
+        assert_eq!(entry.ring_cursor.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.latencies_ring[0].load(Ordering::Relaxed), 0);
     }
 }

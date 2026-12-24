@@ -63,6 +63,10 @@ pub struct PendingLeaseHandoff {
 }
 
 const CLUSTER_EPOCH_RESTART_STEP: u64 = 1_000;
+/// 集群租约世代号 Hi-Low 内存预分配块大小：消除高频注册/切换路径在写锁内同步跨洋写 PG 引发的租约超时。
+const LEASE_EPOCH_RESERVATION_BLOCK: u64 = 1_024;
+/// 剩余预分配世代号低于该阈值时触发异步后台续块，避免阻塞热路径。
+const LEASE_EPOCH_REFILL_THRESHOLD: u64 = 64;
 const RECENT_EXECUTION_DEDUP_CAP: usize = 16_384;
 const MAX_PENDING_COMMANDS_PER_NODE: usize = 256;
 const RECENT_COMMAND_ACKS_CAP: usize = 128;
@@ -88,6 +92,8 @@ pub struct ClusterFleetCoordinator {
     recent_execution_ids: Arc<Mutex<(VecDeque<Uuid>, HashSet<Uuid>)>>,
     recent_instance_leases: Arc<DashMap<(String, String), i64>>,
     cluster_lease_epoch: Arc<AtomicU64>,
+    persisted_epoch_ceiling: Arc<AtomicU64>,
+    epoch_refill_in_flight: Arc<AtomicBool>,
     governance_db: Arc<RwLock<Option<crate::persistence::RelationalStore>>>,
     control_wakeup_tx: Arc<watch::Sender<u64>>,
     control_wakeup_rx: watch::Receiver<u64>,
@@ -152,6 +158,8 @@ impl ClusterFleetCoordinator {
             ))),
             recent_instance_leases: Arc::new(DashMap::new()),
             cluster_lease_epoch: Arc::new(AtomicU64::new(CLUSTER_EPOCH_RESTART_STEP)),
+            persisted_epoch_ceiling: Arc::new(AtomicU64::new(CLUSTER_EPOCH_RESTART_STEP)),
+            epoch_refill_in_flight: Arc::new(AtomicBool::new(false)),
             governance_db: Arc::new(RwLock::new(None)),
             control_wakeup_tx: Arc::new(control_wakeup_tx),
             control_wakeup_rx,
@@ -180,7 +188,10 @@ impl ClusterFleetCoordinator {
         let bumped = loaded
             .saturating_add(CLUSTER_EPOCH_RESTART_STEP)
             .max(CLUSTER_EPOCH_RESTART_STEP);
+        let initial_ceiling = bumped.saturating_add(LEASE_EPOCH_RESERVATION_BLOCK);
         self.cluster_lease_epoch.store(bumped, Ordering::SeqCst);
+        self.persisted_epoch_ceiling
+            .store(initial_ceiling, Ordering::SeqCst);
 
         if let Some(raw_shards) = db
             .load_governance_state_json("target_worker_shards")
@@ -215,7 +226,7 @@ impl ClusterFleetCoordinator {
         }
 
         *self.governance_db.write() = Some(db);
-        self.persist_cluster_lease_epoch(bumped);
+        self.persist_cluster_lease_epoch(initial_ceiling);
     }
 
     /// 更新并持久化目标工作节点活跃分片数上限，同时唤醒集群同步。
@@ -408,10 +419,55 @@ impl ClusterFleetCoordinator {
         );
     }
 
-    /// 分配下一个全局严格单调递增的集群/策略租约世代号，并同步刷新持久化高水位。
+    fn maybe_refill_epoch_ceiling_async(&self, current_epoch: u64) {
+        let ceiling = self.persisted_epoch_ceiling.load(Ordering::Acquire);
+        if ceiling.saturating_sub(current_epoch) > LEASE_EPOCH_REFILL_THRESHOLD {
+            return;
+        }
+        if self
+            .epoch_refill_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(db) = self.governance_db.read().clone() else {
+            self.epoch_refill_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let ceiling_atomic = Arc::clone(&self.persisted_epoch_ceiling);
+        let in_flight = Arc::clone(&self.epoch_refill_in_flight);
+        let next_target = ceiling
+            .max(current_epoch)
+            .saturating_add(LEASE_EPOCH_RESERVATION_BLOCK);
+        let spawned = std::thread::Builder::new()
+            .name("arb-epoch-refill".to_string())
+            .spawn(move || {
+                let raw = serde_json::json!({ "epoch": next_target }).to_string();
+                if let Err(err) = db.upsert_governance_state_json(
+                    "cluster_lease_epoch",
+                    Utc::now().timestamp_millis(),
+                    &raw,
+                ) {
+                    tracing::warn!(
+                        error = %err,
+                        target_epoch = next_target,
+                        "Failed to asynchronously advance persisted cluster_lease_epoch ceiling"
+                    );
+                } else {
+                    ceiling_atomic.fetch_max(next_target, Ordering::Release);
+                }
+                in_flight.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.epoch_refill_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// 分配下一个全局严格单调递增的集群/策略租约世代号（Hi-Low 内存块 `O(1)` 零 I/O，逼近上限时异步后台续块）。
     pub fn next_monotonic_epoch(&self) -> u64 {
         let next = self.cluster_lease_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.persist_cluster_lease_epoch(next);
+        self.maybe_refill_epoch_ceiling_async(next);
         next
     }
 

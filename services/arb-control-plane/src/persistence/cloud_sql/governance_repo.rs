@@ -6,6 +6,19 @@ fn parse_json_value(raw: &str) -> Result<Value> {
     serde_json::from_str::<Value>(raw).context("invalid governance JSON payload")
 }
 
+/// 将数据库权威 SQL `version` 列回填到 JSON 载荷中，防止旧数据缺失 `"version"` 字段时退回 `1` 引发 CAS 冲突死循环。
+fn stamp_json_authoritative_version(raw_json: &str, sql_version: i64) -> String {
+    let auth_ver = sql_version.max(1) as u64;
+    let Ok(mut val) = serde_json::from_str::<Value>(raw_json) else {
+        return raw_json.to_string();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("version".to_string(), Value::from(auth_ver));
+        return serde_json::to_string(&val).unwrap_or_else(|_| raw_json.to_string());
+    }
+    raw_json.to_string()
+}
+
 fn json_dec_or_zero(v: &Value, key: &str) -> Decimal {
     match v.get(key) {
         Some(Value::String(s)) => s.parse::<Decimal>().unwrap_or(Decimal::ZERO),
@@ -68,11 +81,11 @@ impl CloudSqlPool {
             sqlx::query("SELECT hmac_key, username, expires_at_ms, payload::TEXT FROM arb_v7_rbac_sessions WHERE expires_at_ms > $1")
                 .bind(now_ms)
                 .fetch_all(pool),
-            sqlx::query("SELECT account_id, payload::TEXT FROM arb_v7_exchange_accounts ORDER BY account_id ASC")
+            sqlx::query("SELECT account_id, version, payload::TEXT FROM arb_v7_exchange_accounts ORDER BY account_id ASC")
                 .fetch_all(pool),
-            sqlx::query("SELECT symbol, payload::TEXT FROM arb_v7_routing_rules ORDER BY symbol ASC")
+            sqlx::query("SELECT symbol, version, payload::TEXT FROM arb_v7_routing_rules ORDER BY symbol ASC")
                 .fetch_all(pool),
-            sqlx::query("SELECT instance_id, payload::TEXT FROM arb_v7_strategy_instances ORDER BY instance_id ASC")
+            sqlx::query("SELECT instance_id, version, payload::TEXT FROM arb_v7_strategy_instances ORDER BY instance_id ASC")
                 .fetch_all(pool),
             sqlx::query("SELECT exchange, payload::TEXT FROM arb_v7_catalog_snapshots ORDER BY exchange ASC")
                 .fetch_all(pool),
@@ -181,18 +194,33 @@ impl CloudSqlPool {
             }
         }
         for r in acc_rows {
-            if let (Ok(k), Ok(v)) = (r.try_get::<String, _>(0), r.try_get::<String, _>(1)) {
-                next.accounts.insert(k, v);
+            if let (Ok(k), Ok(ver), Ok(v)) = (
+                r.try_get::<String, _>(0),
+                r.try_get::<i64, _>(1),
+                r.try_get::<String, _>(2),
+            ) {
+                next.accounts
+                    .insert(k, stamp_json_authoritative_version(&v, ver));
             }
         }
         for r in rule_rows {
-            if let (Ok(k), Ok(v)) = (r.try_get::<String, _>(0), r.try_get::<String, _>(1)) {
-                next.rules.insert(k, v);
+            if let (Ok(k), Ok(ver), Ok(v)) = (
+                r.try_get::<String, _>(0),
+                r.try_get::<i64, _>(1),
+                r.try_get::<String, _>(2),
+            ) {
+                next.rules
+                    .insert(k, stamp_json_authoritative_version(&v, ver));
             }
         }
         for r in inst_rows {
-            if let (Ok(k), Ok(v)) = (r.try_get::<String, _>(0), r.try_get::<String, _>(1)) {
-                next.instances.insert(k, v);
+            if let (Ok(k), Ok(ver), Ok(v)) = (
+                r.try_get::<String, _>(0),
+                r.try_get::<i64, _>(1),
+                r.try_get::<String, _>(2),
+            ) {
+                next.instances
+                    .insert(k, stamp_json_authoritative_version(&v, ver));
             }
         }
         for r in cat_rows {
@@ -843,7 +871,8 @@ impl CloudSqlPool {
                     let actual = if let Some(r) = row {
                         let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
                         if let Ok(raw) = r.try_get::<String, _>(1) {
-                            cache.write().accounts.insert(account_id.clone(), raw);
+                            let stamped = stamp_json_authoritative_version(&raw, ver as i64);
+                            cache.write().accounts.insert(account_id.clone(), stamped);
                         }
                         ver
                     } else {
@@ -965,7 +994,8 @@ impl CloudSqlPool {
                     let actual = if let Some(r) = row {
                         let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
                         if let Ok(raw) = r.try_get::<String, _>(1) {
-                            cache.write().rules.insert(symbol.clone(), raw);
+                            let stamped = stamp_json_authoritative_version(&raw, ver as i64);
+                            cache.write().rules.insert(symbol.clone(), stamped);
                         }
                         ver
                     } else {
@@ -1073,7 +1103,8 @@ impl CloudSqlPool {
                     let actual = if let Some(r) = row {
                         let ver = r.try_get::<i64, _>(0).unwrap_or(1).max(0) as u64;
                         if let Ok(raw) = r.try_get::<String, _>(1) {
-                            cache.write().instances.insert(instance_id.clone(), raw);
+                            let stamped = stamp_json_authoritative_version(&raw, ver as i64);
+                            cache.write().instances.insert(instance_id.clone(), stamped);
                         }
                         ver
                     } else {
@@ -1448,5 +1479,23 @@ impl CloudSqlPool {
             report: Box::new(report.clone()),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_json_authoritative_version_overwrites_missing_or_stale_version() {
+        let missing = r#"{"account_id":"hyperliquid-main","enabled":true}"#;
+        let stamped: Value =
+            serde_json::from_str(&stamp_json_authoritative_version(missing, 7)).unwrap();
+        assert_eq!(stamped["version"].as_u64(), Some(7));
+
+        let stale = r#"{"account_id":"hyperliquid-main","version":1}"#;
+        let stamped2: Value =
+            serde_json::from_str(&stamp_json_authoritative_version(stale, 3)).unwrap();
+        assert_eq!(stamped2["version"].as_u64(), Some(3));
     }
 }

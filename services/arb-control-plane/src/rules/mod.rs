@@ -1269,6 +1269,15 @@ impl RuleAndInstanceEngine {
             let mut revoked_cost_versions: HashSet<String> = HashSet::new();
             for tbl in tables {
                 if !self.verify_cost_table_cryptographic_seal_any_version(&tbl) {
+                    if tbl.origin() == arb_types::CostTableOrigin::ConservativePublicPrior {
+                        tracing::warn!(
+                            cost_version = %tbl.version,
+                            "Auto-revoking legacy ConservativePublicPrior cost table failing cryptographic HMAC seal verification"
+                        );
+                        let _ = store.revoke_cost_model_status(&tbl.version);
+                        revoked_cost_versions.insert(tbl.version);
+                        continue;
+                    }
                     *self.validation_store.write() = arb_types::ValidationStore::new();
                     self.quarantine_live_instances_on_validation_tamper(&format!(
                         "Fail-Closed reload_from_db: persisted EmpiricalCostTable '{}' failed cryptographic HMAC seal verification",

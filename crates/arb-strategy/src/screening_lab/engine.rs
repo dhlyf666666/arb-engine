@@ -197,7 +197,11 @@ impl KlineScreeningEngine {
         }
 
         let mut results = Vec::with_capacity(candidates.len());
-        for cand in candidates {
+        for (idx, cand) in candidates.iter().enumerate() {
+            // 每评估 4 组候选主动让出 CPU 时间片，防止在 2 vCPU 节点上持续抢占实时交易与心跳线程
+            if idx > 0 && idx % 4 == 0 {
+                std::thread::yield_now();
+            }
             let (res, _ledger, _trades) = Self::simulate_candidate_internal(
                 cand,
                 candles_by_key,

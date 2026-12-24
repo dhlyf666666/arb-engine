@@ -388,96 +388,114 @@ impl AccountRegistry {
     ) {
         use crate::execution::live::CredentialVerifyOutcome;
 
-        let (candidate, governance_changed) = {
-            let accounts = self.accounts.read();
-            let Some(prev) = accounts.get(&tested.account_id) else {
-                return;
-            };
-            let outdated = prev
-                .credential_access
-                .is_some_and(|check| check.checked_at_ms > checked_at_ms);
-            if outdated || !prev.same_credentials(tested) {
-                return;
-            }
-            let mut slot = prev.clone();
-            match report.outcome {
-                CredentialVerifyOutcome::Verified => {
-                    slot.credentials_decryptable = true;
-                    slot.credential_access = Some(CredentialAccess {
-                        authenticated: true,
-                        checked_at_ms,
-                    });
-                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
-                    slot.last_verify_error = None;
-                    slot.withdraw_permission_warning = report.withdraw_enabled_warning;
+        for attempt in 0..2 {
+            let (candidate, governance_changed) = {
+                let accounts = self.accounts.read();
+                let Some(prev) = accounts.get(&tested.account_id) else {
+                    return;
+                };
+                let outdated = prev
+                    .credential_access
+                    .is_some_and(|check| check.checked_at_ms > checked_at_ms);
+                if outdated || !prev.same_credentials(tested) {
+                    return;
                 }
-                CredentialVerifyOutcome::TransportUnreachable => {
-                    slot.credentials_decryptable = true;
-                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::TransportUnreachable);
-                    slot.last_verify_error = Some(format!("{} ({})", report.summary, report.detail));
-                    if slot.credential_access.is_some_and(|c| c.authenticated) {
-                        tracing::warn!(
-                            account_id = %slot.account_id,
-                            exchange = %slot.exchange,
-                            summary = %report.summary,
-                            "零提币准入 Fail-Closed：本轮巡检遭遇网络不可达，Mainnet 密钥准入自动收紧闭合"
-                        );
+                let mut slot = prev.clone();
+                match report.outcome {
+                    CredentialVerifyOutcome::Verified => {
+                        slot.credentials_decryptable = true;
+                        slot.credential_access = Some(CredentialAccess {
+                            authenticated: true,
+                            checked_at_ms,
+                        });
+                        slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
+                        slot.last_verify_error = None;
+                        slot.withdraw_permission_warning = report.withdraw_enabled_warning;
+                    }
+                    CredentialVerifyOutcome::TransportUnreachable => {
+                        slot.credentials_decryptable = true;
+                        slot.last_verify_outcome =
+                            Some(CredentialVerifyOutcome::TransportUnreachable);
+                        slot.last_verify_error =
+                            Some(format!("{} ({})", report.summary, report.detail));
+                        if slot.credential_access.is_some_and(|c| c.authenticated) {
+                            tracing::warn!(
+                                account_id = %slot.account_id,
+                                exchange = %slot.exchange,
+                                summary = %report.summary,
+                                "零提币准入 Fail-Closed：本轮巡检遭遇网络不可达，Mainnet 密钥准入自动收紧闭合"
+                            );
+                        }
+                    }
+                    CredentialVerifyOutcome::DecryptionFailed => {
+                        slot.credentials_decryptable = false;
+                        slot.credential_access = Some(CredentialAccess {
+                            authenticated: false,
+                            checked_at_ms,
+                        });
+                        slot.last_verify_outcome = Some(CredentialVerifyOutcome::DecryptionFailed);
+                        slot.last_verify_error = Some(report.detail.clone());
+                    }
+                    CredentialVerifyOutcome::AuthRejected
+                    | CredentialVerifyOutcome::IncompleteConfig => {
+                        slot.credentials_decryptable = true;
+                        slot.credential_access = Some(CredentialAccess {
+                            authenticated: false,
+                            checked_at_ms,
+                        });
+                        slot.last_verify_outcome = Some(report.outcome);
+                        slot.last_verify_error =
+                            Some(format!("{}: {}", report.summary, report.detail));
                     }
                 }
-                CredentialVerifyOutcome::DecryptionFailed => {
-                    slot.credentials_decryptable = false;
-                    slot.credential_access = Some(CredentialAccess {
-                        authenticated: false,
-                        checked_at_ms,
-                    });
-                    slot.last_verify_outcome = Some(CredentialVerifyOutcome::DecryptionFailed);
-                    slot.last_verify_error = Some(report.detail.clone());
+                let gov_changed = prev.last_verify_outcome != slot.last_verify_outcome
+                    || prev.withdraw_permission_warning != slot.withdraw_permission_warning
+                    || prev.credentials_decryptable != slot.credentials_decryptable
+                    || prev.credential_access.map(|c| c.authenticated)
+                        != slot.credential_access.map(|c| c.authenticated);
+                if gov_changed {
+                    slot.version = prev.version.max(1).saturating_add(1);
                 }
-                CredentialVerifyOutcome::AuthRejected | CredentialVerifyOutcome::IncompleteConfig => {
-                    slot.credentials_decryptable = true;
-                    slot.credential_access = Some(CredentialAccess {
-                        authenticated: false,
-                        checked_at_ms,
-                    });
-                    slot.last_verify_outcome = Some(report.outcome);
-                    slot.last_verify_error = Some(format!("{}: {}", report.summary, report.detail));
-                }
-            }
-            let gov_changed = prev.last_verify_outcome != slot.last_verify_outcome
-                || prev.withdraw_permission_warning != slot.withdraw_permission_warning
-                || prev.credentials_decryptable != slot.credentials_decryptable
-                || prev.credential_access.map(|c| c.authenticated)
-                    != slot.credential_access.map(|c| c.authenticated);
-            if gov_changed {
-                slot.version = prev.version.max(1).saturating_add(1);
-            }
-            (slot, gov_changed)
-        };
+                (slot, gov_changed)
+            };
 
-        // 严格遵守「先构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」：持久层失败时内存与版本号纹丝不动
-        if governance_changed {
-            if let Err(err) = self.persist_account(&candidate) {
-                tracing::error!(
-                    account_id = %candidate.account_id,
-                    error = %err,
-                    "Write-Through persist_account failed in record_credential_verify_report; keeping memory untouched"
-                );
-                return;
-            }
-            let mut accounts = self.accounts.write();
-            if let Some(cur) = accounts.get_mut(&tested.account_id) {
-                if cur.same_credentials(tested) && cur.version < candidate.version {
-                    *cur = candidate;
+            // 严格遵守「先构造候选新版本 -> 持久层 CAS 提交成功 -> 更新内存 RwLock」：持久层失败时内存与版本号纹丝不动
+            if governance_changed {
+                if let Err(err) = self.persist_account(&candidate) {
+                    if attempt == 0
+                        && err
+                            .downcast_ref::<crate::persistence::CasVersionConflictError>()
+                            .is_some()
+                    {
+                        tracing::warn!(
+                            account_id = %candidate.account_id,
+                            "CAS version conflict in record_credential_verify_report after DB resync; retrying once"
+                        );
+                        continue;
+                    }
+                    tracing::error!(
+                        account_id = %candidate.account_id,
+                        error = %err,
+                        "Write-Through persist_account failed in record_credential_verify_report; keeping memory untouched"
+                    );
+                    return;
+                }
+                let mut accounts = self.accounts.write();
+                if let Some(cur) = accounts.get_mut(&tested.account_id) {
+                    if cur.same_credentials(tested) && cur.version < candidate.version {
+                        *cur = candidate;
+                    }
+                }
+            } else {
+                let mut accounts = self.accounts.write();
+                if let Some(cur) = accounts.get_mut(&tested.account_id) {
+                    if cur.same_credentials(tested) && cur.version == candidate.version {
+                        cur.credential_access = candidate.credential_access;
+                        cur.last_verify_error = candidate.last_verify_error;
+                    }
                 }
             }
-        } else {
-            let mut accounts = self.accounts.write();
-            if let Some(cur) = accounts.get_mut(&tested.account_id) {
-                if cur.same_credentials(tested) && cur.version == candidate.version {
-                    cur.credential_access = candidate.credential_access;
-                    cur.last_verify_error = candidate.last_verify_error;
-                }
-            }
+            return;
         }
     }
 

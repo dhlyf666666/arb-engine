@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
@@ -15,8 +15,10 @@ pub const LOW_MEMORY_AVAILABLE_MB: u64 = 110;
 pub const HIGH_SWAP_USED_PCT: f64 = 50.0;
 pub const HIGH_OPEN_FDS_THRESHOLD: usize = 3_000;
 pub const SLOW_DB_PING_THRESHOLD_MS: u64 = 1_200;
-pub const HIGH_EXCHANGE_RTT_THRESHOLD_MS: u64 = 350;
+pub const HIGH_EXCHANGE_RTT_THRESHOLD_MS: u64 = 600;
 pub const WAL_QUEUE_PRESSURE_PCT: f64 = 70.0;
+/// 数据库错误告警滑动窗口长度（15 分钟），避免历史偶发单次超时永久触发 CRITICAL。
+pub const RECENT_DB_ERROR_WINDOW_MS: i64 = 15 * 60 * 1_000;
 
 static GLOBAL_PANIC_SINK: OnceLock<SystemObservability> = OnceLock::new();
 
@@ -76,6 +78,8 @@ pub struct SystemErrorSummary {
     pub quarantined_sandboxes_count: usize,
     pub http_5xx_total: u64,
     pub db_errors_total: u64,
+    pub recent_db_errors_window: u64,
+    pub last_db_error_at_ms: i64,
     pub wal_dropped_overflow_total: u64,
     pub execution_errors_total: u64,
     pub rollbacks_total: u64,
@@ -98,6 +102,7 @@ struct ObservabilityInner {
     http_slow_requests: AtomicU64,
     http_5xx_errors: AtomicU64,
     db_errors: AtomicU64,
+    last_db_error_at_ms: AtomicI64,
     execution_errors: AtomicU64,
     recent_errors: Mutex<VecDeque<SystemErrorEvent>>,
     log_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
@@ -186,6 +191,9 @@ impl SystemObservability {
     /// 记录数据库读写或异步 WAL 批量刷盘失败，便于及时发现云数据库连接抖动、超时或约束冲突。
     pub fn record_db_error(&self, operation: &str, err_msg: impl Into<String>) {
         self.inner.db_errors.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .last_db_error_at_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
         let msg = err_msg.into();
         tracing::error!(
             operation = operation,
@@ -272,13 +280,25 @@ impl SystemObservability {
         rollbacks_total: u64,
         ws_disconnects_total: u64,
     ) -> SystemErrorSummary {
-        let recent = self.inner.recent_errors.lock().iter().cloned().collect();
+        let now_ms = Utc::now().timestamp_millis();
+        let guard = self.inner.recent_errors.lock();
+        let recent_db_errors_window = guard
+            .iter()
+            .filter(|e| {
+                e.category == "database"
+                    && now_ms.saturating_sub(e.timestamp_ms) <= RECENT_DB_ERROR_WINDOW_MS
+            })
+            .count() as u64;
+        let recent = guard.iter().cloned().collect();
+        drop(guard);
         SystemErrorSummary {
             runtime_panics_total: self.inner.runtime_panics.load(Ordering::Relaxed),
             sandbox_panics_total: sandbox_panics,
             quarantined_sandboxes_count: quarantined_sandboxes,
             http_5xx_total: self.inner.http_5xx_errors.load(Ordering::Relaxed),
             db_errors_total: self.inner.db_errors.load(Ordering::Relaxed),
+            recent_db_errors_window,
+            last_db_error_at_ms: self.inner.last_db_error_at_ms.load(Ordering::Relaxed),
             wal_dropped_overflow_total: wal_dropped,
             execution_errors_total: self.inner.execution_errors.load(Ordering::Relaxed),
             rollbacks_total,
@@ -364,4 +384,20 @@ fn read_open_fds_count() -> usize {
         .or_else(|_| fs::read_dir("/dev/fd"))
         .map(|entries| entries.count())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observability_tracks_recent_db_error_window() {
+        let obs = SystemObservability::new();
+        assert_eq!(obs.error_summary(0, 0, 0, 0, 0).recent_db_errors_window, 0);
+        obs.record_db_error("wal_batch_txn", "simulated timeout");
+        let snap = obs.error_summary(0, 0, 0, 0, 0);
+        assert_eq!(snap.db_errors_total, 1);
+        assert_eq!(snap.recent_db_errors_window, 1);
+        assert!(snap.last_db_error_at_ms > 0);
+    }
 }

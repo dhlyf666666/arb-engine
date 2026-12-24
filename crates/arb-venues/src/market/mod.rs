@@ -122,10 +122,10 @@ impl SymbolNormalizer {
 
 /// 单条 WebSocket 连接最大承载交易对数量上限，防止百级币对共用单条 TCP 流引发队头阻塞与帧限频。
 pub const MAX_SYMBOLS_PER_WS_SHARD: usize = 40;
-/// 币安永续普通币对单分片最大币对数上限（每币对拆分为盘口与逐笔成交双通道，单通道控制在 <= 12 条流防止对端发送缓冲溢出重置）。
-const BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD: usize = 6;
+/// 币安永续普通币对单分片最大币对数上限（收敛 TCP/TLS 连接数，避免在 2 vCPU 节点上因大量并发分片触发对端 Reset 重连风暴）。
+const BINANCE_PERP_MAX_SYMBOLS_PER_WS_SHARD: usize = 20;
 /// 币安永续核心高吞吐主流币（BTC/ETH/SOL/BNB/XRP）单分片最大币对数上限，隔离多 MB/s 突发流量。
-const BINANCE_PERP_CORE_SYMBOLS_PER_WS_SHARD: usize = 2;
+const BINANCE_PERP_CORE_SYMBOLS_PER_WS_SHARD: usize = 5;
 /// 触发核心主流币独立快车道连接分片的最小总币对阈值。
 const FAST_LANE_SPLIT_THRESHOLD: usize = 12;
 /// 优先隔离至独立低延迟 WebSocket 连接的核心高流动性币对集合。

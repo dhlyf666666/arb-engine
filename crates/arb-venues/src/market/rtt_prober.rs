@@ -179,10 +179,24 @@ async fn probe_all_venues(
     let mut updated = Vec::with_capacity(EXCHANGE_TIME_ENDPOINTS.len());
     for (ex, url) in EXCHANGE_TIME_ENDPOINTS {
         match probe_single_warm_https_rtt(client, ex, url).await {
-            Some(rtt_ms) => updated.push(VenueLatencyProbe {
-                exchange: ex,
-                rtt_ms,
-            }),
+            Some(rtt_ms) => {
+                // 对单次偶发抖动尖峰（> 上一轮基线 2 倍）执行平滑阻尼，避免单核瞬时抢占放大为误告警
+                let smoothed_ms = previous
+                    .iter()
+                    .find(|p| p.exchange == ex)
+                    .map(|prev| {
+                        if prev.rtt_ms > 0 && rtt_ms > prev.rtt_ms.saturating_mul(2) {
+                            ((prev.rtt_ms.saturating_mul(3) + rtt_ms.saturating_mul(2)) / 5).max(1)
+                        } else {
+                            rtt_ms
+                        }
+                    })
+                    .unwrap_or(rtt_ms);
+                updated.push(VenueLatencyProbe {
+                    exchange: ex,
+                    rtt_ms: smoothed_ms,
+                });
+            }
             None => {
                 tracing::warn!(
                     exchange = %ex,

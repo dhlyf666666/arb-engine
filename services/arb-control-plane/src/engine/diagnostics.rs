@@ -416,12 +416,47 @@ impl ArbitrageEngine {
             .filter(|v| v.status == "LIVE_WS")
             .map(|v| v.exchange)
             .collect();
+        let active_ex_by_node: std::collections::HashMap<
+            String,
+            std::collections::HashSet<ExchangeId>,
+        > = {
+            let mut map: std::collections::HashMap<String, std::collections::HashSet<ExchangeId>> =
+                std::collections::HashMap::new();
+            for inst in self.rule_engine.list_instances() {
+                if !inst.enabled {
+                    continue;
+                }
+                if let Some(node_id) = fleet_snap
+                    .assignments
+                    .iter()
+                    .find(|a| a.instance_id == inst.instance_id)
+                    .and_then(|a| a.assigned_node_id.clone())
+                {
+                    let entry = map.entry(node_id).or_default();
+                    for aid in &inst.account_ids {
+                        if let Some(acc) = self.account_registry.get(aid) {
+                            entry.insert(acc.exchange);
+                        }
+                    }
+                }
+            }
+            map
+        };
         let max_ex_rtt = fleet_snap
             .nodes
             .iter()
             .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
-            .flat_map(|n| n.venue_latencies.iter())
-            .filter(|p| live_ex.contains(&p.exchange))
+            .flat_map(|n| {
+                let assigned = active_ex_by_node.get(&n.node_id);
+                let live_ex_ref = &live_ex;
+                n.venue_latencies.iter().filter(move |p| {
+                    if let Some(set) = assigned {
+                        set.contains(&p.exchange)
+                    } else {
+                        live_ex_ref.contains(&p.exchange)
+                    }
+                })
+            })
             .map(|p| p.rtt_ms)
             .max()
             .unwrap_or(0);
@@ -510,8 +545,11 @@ impl ArbitrageEngine {
                 continue;
             }
             if is_control_plane
-                && matches!(vh.exchange, ExchangeId::Astralx | ExchangeId::Hyperliquid)
-                && self.fleet.has_online_worker_for_exchange(vh.exchange)
+                && (self.fleet.has_online_worker_for_exchange(vh.exchange)
+                    || self.data_lake.has_online_data_node_for_exchange(
+                        vh.exchange,
+                        Utc::now().timestamp_millis(),
+                    ))
             {
                 continue;
             }
@@ -840,16 +878,21 @@ impl ArbitrageEngine {
             HIGH_OPEN_FDS_THRESHOLD, HIGH_SWAP_USED_PCT, LOW_MEMORY_AVAILABLE_MB,
             SLOW_DB_PING_THRESHOLD_MS, WAL_QUEUE_PRESSURE_PCT,
         };
-        if host.cpu_load_per_core_pct >= HIGH_CPU_LOAD_PER_CORE_PCT {
+        let cpu_cores = host.cpu_cores.max(1) as f64;
+        let load_5m_pct = (host.cpu_load_5m / cpu_cores) * 100.0;
+        // 仅当 1m 与 5m 单核平均负载持续偏高时告警，过滤整点研究任务短时峰值误报
+        if host.cpu_load_per_core_pct >= HIGH_CPU_LOAD_PER_CORE_PCT
+            && load_5m_pct >= HIGH_CPU_LOAD_PER_CORE_PCT
+        {
             issues.push(DiagnosticIssue {
                 code: "perf_high_cpu_load".to_string(),
                 severity: "warning".to_string(),
                 component: "system_perf:cpu".to_string(),
                 summary: format!(
-                    "主机 CPU 单核负载率偏高 ({:.1}%, 1m load={:.2})",
-                    host.cpu_load_per_core_pct, host.cpu_load_1m
+                    "主机 CPU 单核负载率持续偏高 (1m={:.1}% / load={:.2}, 5m={:.1}% / load={:.2})",
+                    host.cpu_load_per_core_pct, host.cpu_load_1m, load_5m_pct, host.cpu_load_5m
                 ),
-                recommendation: "检查突发流量或考虑将 t4g.micro 升级至 t4g.small 以留足计算余量"
+                recommendation: "检查突发流量或考虑升级实例 CPU 规格以留足计算余量"
                     .to_string(),
             });
         }
@@ -962,13 +1005,28 @@ impl ArbitrageEngine {
             });
         }
         if pipe.max_exchange_rtt_ms >= rtt_ms_limit {
+            let detail = self
+                .fleet
+                .snapshot(self)
+                .nodes
+                .into_iter()
+                .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
+                .flat_map(|n| {
+                    let nid = n.node_id;
+                    n.venue_latencies
+                        .into_iter()
+                        .map(move |p| (nid.clone(), p.exchange, p.rtt_ms))
+                })
+                .max_by_key(|(_, _, rtt)| *rtt)
+                .map(|(nid, ex, rtt)| format!("node={}, exchange={}, rtt={}ms", nid, ex, rtt))
+                .unwrap_or_else(|| format!("rtt={}ms", pipe.max_exchange_rtt_ms));
             issues.push(DiagnosticIssue {
                 code: "perf_high_exchange_rtt".to_string(),
                 severity: "warning".to_string(),
                 component: "pipeline_perf:exchange_rtt".to_string(),
                 summary: format!(
-                    "执行节点到活跃交易所最大网络 RTT 偏高 ({}ms)",
-                    pipe.max_exchange_rtt_ms
+                    "执行节点到活跃交易所最大网络 RTT 偏高 ({})",
+                    detail
                 ),
                 recommendation: "建议将对应交易所策略亲和调度至东京/新加坡就近节点".to_string(),
             });
@@ -1019,14 +1077,14 @@ impl ArbitrageEngine {
                     .to_string(),
             });
         }
-        if errs.db_errors_total > 0 || errs.wal_dropped_overflow_total > 0 {
+        if errs.recent_db_errors_window > 0 || errs.wal_dropped_overflow_total > 0 {
             issues.push(DiagnosticIssue {
                 code: "err_database_persistence".to_string(),
                 severity: "critical".to_string(),
                 component: "system_error:database".to_string(),
                 summary: format!(
-                    "数据库持久化出现异常 (SQL 错误={} 次, WAL 溢出丢弃={} 条)",
-                    errs.db_errors_total, errs.wal_dropped_overflow_total
+                    "数据库持久化出现异常 (近15分钟 SQL 错误={} 次 / 累计={} 次, WAL 溢出丢弃={} 条)",
+                    errs.recent_db_errors_window, errs.db_errors_total, errs.wal_dropped_overflow_total
                 ),
                 recommendation:
                     "检查 Aiven PostgreSQL 连接数上限、磁盘配额及 recent_errors 错误明细"

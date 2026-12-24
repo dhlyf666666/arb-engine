@@ -523,7 +523,22 @@ async fn run_binance_perp_stream_loop(
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // 使用 URL 确定性散列做 0..400ms 启动错峰，防止多分片在同一毫秒同时建连引发 Reset 风暴
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let startup_stagger_ms = hash % 400;
+    if startup_stagger_ms > 0 {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(startup_stagger_ms)) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
+
     let mut backoff_secs = PERP_INITIAL_BACKOFF_SECS;
+    let mut attempt: u64 = 0;
     loop {
         if *shutdown.borrow() {
             break;
@@ -543,14 +558,18 @@ async fn run_binance_perp_stream_loop(
                 if session_started.elapsed() >= Duration::from_secs(10) {
                     backoff_secs = PERP_INITIAL_BACKOFF_SECS;
                 }
+                let now_nanos = chrono::Utc::now().timestamp_subsec_nanos() as u64;
+                let jitter_ms = (hash ^ now_nanos ^ attempt.wrapping_mul(2654435761)) % 750;
+                attempt = attempt.wrapping_add(1);
                 store.record_feed_error(ExchangeId::Binance, format!("Perp WS ({}): {}", plane, err));
                 warn!(
                     plane,
-                    "Binance Perp WS unavailable ({}), retrying in {}s",
-                    err, backoff_secs
+                    jitter_ms,
+                    "Binance Perp WS unavailable ({}), retrying in {}s+{}ms",
+                    err, backoff_secs, jitter_ms
                 );
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms)) => {}
                     _ = shutdown.changed() => break,
                 }
                 backoff_secs = (backoff_secs * 2).min(PERP_MAX_BACKOFF_SECS);
@@ -727,7 +746,7 @@ mod binance_perp_ws_tests {
     use crate::market::partition_binance_perp_ws_shards;
 
     #[test]
-    fn binance_perp_sharding_caps_core_at_two_and_regular_at_six() {
+    fn binance_perp_sharding_caps_core_at_five_and_regular_at_twenty() {
         let syms: Vec<String> = [
             "BTC/USDT",
             "ETH/USDT",
@@ -746,14 +765,11 @@ mod binance_perp_ws_tests {
         .into_iter()
         .map(String::from)
         .collect();
-        let shards = partition_binance_perp_ws_shards(&syms, 12);
-        // 5 core symbols => 3 shards (2 + 2 + 1); 8 regular symbols => 2 shards (6 + 2)
-        assert_eq!(shards.len(), 5);
-        assert_eq!(shards[0].len(), 2);
-        assert_eq!(shards[1].len(), 2);
-        assert_eq!(shards[2].len(), 1);
-        assert_eq!(shards[3].len(), 6);
-        assert_eq!(shards[4].len(), 2);
+        let shards = partition_binance_perp_ws_shards(&syms, 20);
+        // 5 core symbols => 1 shard (5); 8 regular symbols => 1 shard (8)
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].len(), 5);
+        assert_eq!(shards[1].len(), 8);
     }
 
     #[test]
