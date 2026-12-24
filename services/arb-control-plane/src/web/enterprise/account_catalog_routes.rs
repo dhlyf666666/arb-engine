@@ -217,7 +217,6 @@ pub async fn diagnose_account(
                     Json(json!({
                         "ok": true,
                         "authenticated": false,
-                        "withdraw_enabled_warning": false,
                         "clock_offset_ms": region_report.server_clock_offset_ms,
                         "summary": "诊断异常 — 未配置 API 密钥，无法访问实盘接口",
                         "report": region_report,
@@ -240,14 +239,10 @@ pub async fn diagnose_account(
                             format!("诊断异常 — {}：{}", cred.summary, cred.detail)
                         }
                         crate::execution::live::CredentialVerifyOutcome::Verified => {
-                            if cred.withdraw_enabled_warning {
-                                "诊断阻断 — 检测到 API Key 开启了提币权限（违反零提币密钥红线）！".to_string()
-                            } else {
-                                format!(
-                                    "{} · 时钟偏移 {}ms",
-                                    cred.summary, region_report.server_clock_offset_ms
-                                )
-                            }
+                            format!(
+                                "{} · 时钟偏移 {}ms",
+                                cred.summary, region_report.server_clock_offset_ms
+                            )
                         }
                     };
                     engine.sync_registry_credentials_to_vault();
@@ -259,7 +254,6 @@ pub async fn diagnose_account(
                         "ok": true,
                         "outcome": cred.outcome,
                         "authenticated": cred.authenticated,
-                        "withdraw_enabled_warning": cred.withdraw_enabled_warning,
                         "clock_offset_ms": region_report.server_clock_offset_ms,
                         "summary": summary,
                         "report": region_report,
@@ -412,7 +406,6 @@ fn build_local_paper_unconfigured_response(
             "authenticated": false,
             "spot_ready": false,
             "perp_ready": false,
-            "withdraw_enabled_warning": false,
             "latency_ms": 0,
             "balance_summary": "",
             "balances": {},
@@ -529,10 +522,7 @@ pub async fn test_account_credentials(
         clock_offset_ms,
     };
     let checked_at_ms = chrono::Utc::now().timestamp_millis();
-    let report = engine
-        .account_registry
-        .verify_and_probe_withdraw_permissions(&client, &query)
-        .await;
+    let report = crate::execution::live::verify_exchange_credentials(&client, &query).await;
     persist_saved_account_verify_result(&engine, &input, &report, checked_at_ms);
 
     engine.audit_store.record(

@@ -144,10 +144,9 @@ fn build_live_ws_pair(
     )
 }
 
-fn mark_verified_zero_withdraw(
+fn mark_verified_account(
     engine: &ArbitrageEngine,
     acc: &arb_control_plane::accounts::ExchangeAccount,
-    withdraw_warn: bool,
 ) {
     engine.account_registry.record_credential_verify_report(
         acc,
@@ -159,7 +158,6 @@ fn mark_verified_zero_withdraw(
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: withdraw_warn,
             latency_ms: 2,
             balance_summary: String::new(),
             balances: HashMap::new(),
@@ -289,13 +287,12 @@ async fn r2_current_thread_pg_bridge_zero_panic_and_write_through_cas_rollback()
 
     // 注入持久层写失败：record_credential_verify_report 与 apply_detected_fees_at 均不得污染内存
     engine.db.inject_governance_write_failures(1);
-    mark_verified_zero_withdraw(&engine, &acc, false);
+    mark_verified_account(&engine, &acc);
     let after_failed_verify = engine.account_registry.get("bn-wt-01").unwrap();
     assert_eq!(after_failed_verify.version, v_before);
     assert!(
-        after_failed_verify.withdraw_permission_warning
-            && after_failed_verify.last_verify_outcome.is_none(),
-        "Failed persist on record_credential_verify_report MUST NOT flip in-memory Default-Closed flag"
+        after_failed_verify.last_verify_outcome.is_none(),
+        "Failed persist on record_credential_verify_report MUST NOT flip in-memory unverified state"
     );
 
     engine.db.inject_governance_write_failures(1);
@@ -500,8 +497,8 @@ async fn r2_live_perp_wallet_cash_reconciliation_cumulative_drift_and_inflight_t
             None,
         )
         .unwrap();
-    mark_verified_zero_withdraw(&engine, &bn_acc, false);
-    mark_verified_zero_withdraw(&engine, &okx_acc, false);
+    mark_verified_account(&engine, &bn_acc);
+    mark_verified_account(&engine, &okx_acc);
 
     // 部署实盘永续策略并注册节点 worker-tyo-perp 持有租约
     engine
@@ -1104,7 +1101,7 @@ fn r2_mainnet_default_closed_zero_withdrawal_and_spot_pool_exhaustion_zero_crede
             clear_credentials: false,
         })
         .unwrap();
-    assert!(unverified_bn.withdraw_permission_warning);
+    assert!(unverified_bn.last_verify_outcome.is_none());
     assert!(engine
         .account_registry
         .primary_for_exchange(ExchangeId::Binance)
@@ -1131,7 +1128,6 @@ fn r2_mainnet_default_closed_zero_withdrawal_and_spot_pool_exhaustion_zero_crede
                 authenticated: false,
                 spot_ready: false,
                 perp_ready: false,
-                withdraw_enabled_warning: false,
                 latency_ms: 10,
                 balance_summary: String::new(),
                 balances: HashMap::new(),
@@ -1250,7 +1246,7 @@ fn r2_mainnet_default_closed_zero_withdrawal_and_spot_pool_exhaustion_zero_crede
 
     // 完成零提币核验后，SG 独占获得凭据与 `platform_token_fee_discount: true`，TYO 顶层与作用域凭据均严格为空
     let latest_bn = engine.account_registry.get("bn-unverified-only").unwrap();
-    mark_verified_zero_withdraw(&engine, &latest_bn, false);
+    mark_verified_account(&engine, &latest_bn);
     let _ = engine.reconcile_subscriptions();
 
     let sg_post = engine
@@ -1421,7 +1417,7 @@ async fn r2_pause_new_orders_false_blocks_expired_kline_seal_and_gbdt_validation
             None,
         )
         .unwrap();
-    mark_verified_zero_withdraw(&engine, &bn_acc, false);
+    mark_verified_account(&engine, &bn_acc);
 
     // 采集有效成本表并构造过期 K 线封条（暂停态允许落盘以便维护存量平仓，但解除暂停 `pause_new_orders(false)` 必须硬拒绝！）
     let mut execs = Vec::new();

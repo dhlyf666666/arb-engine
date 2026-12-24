@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arb_control_plane::accounts::{
-    detect_exchange_withdraw_permission, AccountEnvironment, AccountMarginMode,
-    UpsertAccountPayload,
+    AccountEnvironment, AccountMarginMode, UpsertAccountPayload,
 };
 use arb_control_plane::config::{ExecutionMode, SystemConfig};
 use arb_control_plane::engine::ArbitrageEngine;
@@ -196,7 +195,6 @@ fn upsert_mainnet_account(engine: &ArbitrageEngine, account_id: &str, ex: Exchan
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),
@@ -1375,51 +1373,7 @@ async fn hyperliquid_vault_isolation_six_venue_fail_closed_watermark_and_admin_s
     cfg.seed_demo_data = false;
     let engine = ArbitrageEngine::new(cfg);
 
-    // 1. 六所提币权限核验 Fail-Closed：缺失字段、错误码或显式开启提币一律返回 true（阻断准入）
-    for ex in ExchangeId::ALL {
-        assert!(
-            detect_exchange_withdraw_permission(ex, &json!({})),
-            "{ex} 面对空白/未知权限载荷必须 Fail-Closed 返回 true"
-        );
-    }
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Binance,
-        &json!({ "enableWithdrawals": false })
-    ));
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Binance,
-        &json!({ "enableWithdrawals": true })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Okx,
-        &json!({ "code": "0", "data": [{ "perm": "read_only,trade" }] })
-    ));
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Okx,
-        &json!({ "code": "50001", "data": [] })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Bybit,
-        &json!({ "retCode": 0, "result": { "permissions": { "ContractTrade": ["Order"], "Wallet": ["AccountTransfer"] } } })
-    ));
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Bybit,
-        &json!({ "retCode": 10003 })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Hotcoin,
-        &json!({ "canWithdraw": false })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Astralx,
-        &json!({ "enableWithdrawals": false })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Hyperliquid,
-        &json!({ "isAgentWallet": true })
-    ));
-
-    // 2. Hyperliquid 密钥域物理隔离：L1 主钥仅可装入 `TreasuryVaultMaster` 隔离金库槽位，交易账户只允许 API Wallet Agent 子密钥
+    // Hyperliquid 密钥域物理隔离：L1 主钥仅可装入 `TreasuryVaultMaster` 隔离金库槽位，交易账户只允许 API Wallet Agent 子密钥
     let raw_pk = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
     let signer = HyperliquidEip712Signer::from_private_key_hex(raw_pk).unwrap();
     let master_addr = signer.address_hex().to_string();
@@ -2761,7 +2715,6 @@ async fn round6_control_plane_isolated_placement_tombstone_heal_hot_bounds_atomi
                 authenticated: true,
                 spot_ready: true,
                 perp_ready: true,
-                withdraw_enabled_warning: false,
                 latency_ms: 1,
                 balance_summary: String::new(),
                 balances: HashMap::new(),

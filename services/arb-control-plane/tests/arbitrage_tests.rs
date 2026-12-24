@@ -4568,15 +4568,15 @@ fn test_astralx_single_api_key_masked_status_preserve_and_clear_credentials() {
     assert!(created.has_api_credentials());
     assert!(!created.api_key_masked.is_empty());
 
-    // Default-Closed: 未通过零提币核验前严禁装入运行时 CredentialVault
-    assert!(created.withdraw_permission_warning);
+    // Default-Closed: 未通过在线鉴权前严禁装入运行时 CredentialVault
+    assert!(created.last_verify_outcome.is_none());
     engine.sync_registry_credentials_to_vault();
     assert!(
         engine.credential_vault.get().astralx_key.is_none(),
         "Unverified Mainnet account MUST stay Default-Closed and never enter CredentialVault"
     );
 
-    // 通过零提币核验后方可装入运行时 CredentialVault
+    // 通过在线鉴权后方可装入运行时 CredentialVault
     engine.account_registry.record_credential_verify_report(
         &created,
         Utc::now().timestamp_millis(),
@@ -4587,7 +4587,6 @@ fn test_astralx_single_api_key_masked_status_preserve_and_clear_credentials() {
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),

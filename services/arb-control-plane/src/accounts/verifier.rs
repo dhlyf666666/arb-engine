@@ -2,132 +2,6 @@
 
 use super::*;
 use super::region::resolve_detected_region;
-use crate::execution::hyperliquid_signer::HyperliquidEip712Signer;
-
-/// 严格故障闭合（Fail-Closed）解析六大交易所真实 API 权限查询响应，检测 API Key 是否开启提币权限或缺少零提币证明：
-/// - 任何交易所只要查出开启了提币权限、响应状态非成功、或缺少显式禁用提币的权限字段，一律返回 `true`（阻断实盘准入）。
-pub fn detect_exchange_withdraw_permission(
-    exchange: ExchangeId,
-    payload: &serde_json::Value,
-) -> bool {
-    match exchange {
-        ExchangeId::Binance => payload
-            .get("enableWithdrawals")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true),
-        ExchangeId::Okx => {
-            if payload
-                .get("code")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|c| c != "0")
-            {
-                return true;
-            }
-            if let Some(perm) = payload
-                .get("perm")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return perm
-                    .split(',')
-                    .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"));
-            }
-            let Some(arr) = payload
-                .get("data")
-                .and_then(serde_json::Value::as_array)
-                .filter(|a| !a.is_empty())
-            else {
-                return true;
-            };
-            arr.iter().any(|item| {
-                let Some(perm) = item
-                    .get("perm")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return true;
-                };
-                perm.split(',')
-                    .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"))
-            })
-        }
-        ExchangeId::Bybit => {
-            if payload
-                .get("retCode")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|code| code != 0)
-            {
-                return true;
-            }
-            let root = payload.get("result").unwrap_or(payload);
-            let Some(perms_obj) = root
-                .get("permissions")
-                .and_then(serde_json::Value::as_object)
-            else {
-                return true;
-            };
-            let Some(wallet_val) = perms_obj.get("Wallet") else {
-                return false;
-            };
-            let Some(arr) = wallet_val.as_array() else {
-                return true;
-            };
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|entry| entry.to_ascii_lowercase().contains("withdraw"))
-        }
-        ExchangeId::Hotcoin | ExchangeId::Astralx => {
-            parse_generic_withdraw_warning_fail_closed(payload).unwrap_or(true)
-        }
-        ExchangeId::Hyperliquid => {
-            if payload
-                .get("isAgentWallet")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                false
-            } else {
-                parse_generic_withdraw_warning_fail_closed(payload).unwrap_or(true)
-            }
-        }
-    }
-}
-
-/// 严格故障闭合解析通用交易所密钥权限 JSON（如 Hotcoin、AstralX 或 Hyperliquid 非 Agent 载荷）：
-/// 仅当显式给出提币关闭布尔字段或不含 `withdraw` 的非空权限数组时返回 `Some(false)`；缺字段或格式未知返回 `None`（由调用方 `.unwrap_or(true)` 阻断）。
-fn parse_generic_withdraw_warning_fail_closed(payload: &serde_json::Value) -> Option<bool> {
-    for root in [Some(payload), payload.get("data"), payload.get("result")]
-        .into_iter()
-        .flatten()
-    {
-        for bool_key in [
-            "enableWithdrawals",
-            "canWithdraw",
-            "withdrawEnabled",
-            "withdraw_enabled",
-            "allowWithdraw",
-        ] {
-            if let Some(flag) = root.get(bool_key).and_then(serde_json::Value::as_bool) {
-                return Some(flag);
-            }
-        }
-        for arr_key in ["permissions", "authorities", "scopes"] {
-            if let Some(arr) = root.get(arr_key).and_then(serde_json::Value::as_array) {
-                if arr.is_empty() {
-                    return None;
-                }
-                let has_withdraw = arr.iter().any(|v| {
-                    v.as_str()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("withdraw"))
-                });
-                return Some(has_withdraw);
-            }
-        }
-    }
-    None
-}
 
 /// 统一重导出 `arb_types::is_hyperliquid_l1_master_private_key` 唯一权威 Fail-Closed 单一事实源（消除旧版空/畸形私钥 Fail-Open 重复实现）。
 pub use arb_types::is_hyperliquid_l1_master_private_key;
@@ -231,7 +105,7 @@ impl AccountRegistry {
         self.verify_account_credential_report_force(account_id).await
     }
 
-    /// 强制执行单个账户的凭据解密、实时鉴权、提币权限探测与真实费率同步（即使账户当前停用也允许手动诊断核验）。
+    /// 强制执行单个账户的凭据解密、实时鉴权与真实费率同步（即使账户当前停用也允许手动诊断核验）。
     pub async fn verify_account_credential_report_force(
         &self,
         account_id: &str,
@@ -253,7 +127,6 @@ impl AccountRegistry {
                 authenticated: false,
                 spot_ready: false,
                 perp_ready: false,
-                withdraw_enabled_warning: false,
                 latency_ms: 0,
                 balance_summary: String::new(),
                 balances: std::collections::HashMap::new(),
@@ -272,9 +145,7 @@ impl AccountRegistry {
             passphrase: &passphrase,
             clock_offset_ms: acc.clock_offset_ms,
         };
-        let report = self
-            .verify_and_probe_withdraw_permissions(&self.http, &query)
-            .await;
+        let report = verify_exchange_credentials(&self.http, &query).await;
         self.record_credential_verify_report(&acc, checked_at_ms, &report);
         if report.authenticated {
             if let Some(ref fees) = report.detected_fees {
@@ -301,82 +172,6 @@ impl AccountRegistry {
             }
         }
         let _ = self.verify_account_credential_report(account_id).await;
-    }
-
-    /// 执行零下单鉴权与余额核验，并对全部六家交易所执行严格 Fail-Closed 提币权限核验：
-    /// 任何密钥若查出开启提币权限、或权限探测接口报错/超时/无法确认无提币权限，一律标记 `withdraw_enabled_warning = true`。
-    pub async fn verify_and_probe_withdraw_permissions(
-        &self,
-        client: &reqwest::Client,
-        query: &WalletBalanceQuery<'_>,
-    ) -> crate::execution::live::CredentialVerifyReport {
-        let mut report = verify_exchange_credentials(client, query).await;
-        if query.exchange == ExchangeId::Hyperliquid {
-            let missing_or_master = query.api_secret.trim().is_empty()
-                || HyperliquidEip712Signer::from_private_key_hex(query.api_secret.trim()).is_err()
-                || is_hyperliquid_l1_master_private_key(query.api_key, query.api_secret);
-            if missing_or_master && !query.is_testnet {
-                report.withdraw_enabled_warning = true;
-            }
-        }
-        if !query.is_testnet {
-            if !report.authenticated {
-                // 主网鉴权或探测未通过时一律 Fail-Closed 保持提币风险阻断，严禁默认放行
-                report.withdraw_enabled_warning = true;
-            } else {
-                match query.exchange {
-                    ExchangeId::Okx => {
-                        match crate::execution::exchange_ledger::okx_get_json(
-                            client,
-                            "/api/v5/account/config",
-                            query,
-                        )
-                        .await
-                        {
-                            Ok(cfg_json) => {
-                                if detect_exchange_withdraw_permission(ExchangeId::Okx, &cfg_json) {
-                                    report.withdraw_enabled_warning = true;
-                                }
-                            }
-                            Err(err) => {
-                                report.withdraw_enabled_warning = true;
-                                report.detail = format!(
-                                    "{} · OKX /api/v5/account/config 提币权限探测失败（Fail-Closed: {}）",
-                                    report.detail, err
-                                );
-                            }
-                        }
-                    }
-                    ExchangeId::Bybit => {
-                        match crate::execution::exchange_ledger::bybit_get_json(
-                            client,
-                            "https://api.bybit.com",
-                            "/v5/user/query-api",
-                            "",
-                            query,
-                        )
-                        .await
-                        {
-                            Ok(api_json) => {
-                                if detect_exchange_withdraw_permission(ExchangeId::Bybit, &api_json)
-                                {
-                                    report.withdraw_enabled_warning = true;
-                                }
-                            }
-                            Err(err) => {
-                                report.withdraw_enabled_warning = true;
-                                report.detail = format!(
-                                    "{} · Bybit /v5/user/query-api 提币权限探测失败（Fail-Closed: {}）",
-                                    report.detail, err
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        report
     }
 
     /// 按核验结果语义分类原子更新账户访问状态：瞬态网络超时绝不覆盖此前已通过鉴权的账户状态。
@@ -410,7 +205,6 @@ impl AccountRegistry {
                         });
                         slot.last_verify_outcome = Some(CredentialVerifyOutcome::Verified);
                         slot.last_verify_error = None;
-                        slot.withdraw_permission_warning = report.withdraw_enabled_warning;
                     }
                     CredentialVerifyOutcome::TransportUnreachable => {
                         slot.credentials_decryptable = true;
@@ -423,7 +217,7 @@ impl AccountRegistry {
                                 account_id = %slot.account_id,
                                 exchange = %slot.exchange,
                                 summary = %report.summary,
-                                "零提币准入 Fail-Closed：本轮巡检遭遇网络不可达，Mainnet 密钥准入自动收紧闭合"
+                                "本轮巡检遭遇网络不可达，Mainnet 密钥状态暂标为连接超时"
                             );
                         }
                     }
@@ -449,7 +243,6 @@ impl AccountRegistry {
                     }
                 }
                 let gov_changed = prev.last_verify_outcome != slot.last_verify_outcome
-                    || prev.withdraw_permission_warning != slot.withdraw_permission_warning
                     || prev.credentials_decryptable != slot.credentials_decryptable
                     || prev.credential_access.map(|c| c.authenticated)
                         != slot.credential_access.map(|c| c.authenticated);
@@ -505,7 +298,6 @@ impl AccountRegistry {
         &self,
         tested: &ExchangeAccount,
         access: CredentialAccess,
-        withdraw_warn: Option<bool>,
     ) {
         let outcome = if access.authenticated {
             crate::execution::live::CredentialVerifyOutcome::Verified
@@ -526,11 +318,7 @@ impl AccountRegistry {
             let mut slot = prev.clone();
             slot.credential_access = Some(access);
             slot.last_verify_outcome = Some(outcome);
-            if let Some(w) = withdraw_warn {
-                slot.withdraw_permission_warning = w;
-            }
-            let changed = prev.withdraw_permission_warning != slot.withdraw_permission_warning
-                || prev.last_verify_outcome != slot.last_verify_outcome;
+            let changed = prev.last_verify_outcome != slot.last_verify_outcome;
             if changed {
                 slot.version = prev.version.max(1).saturating_add(1);
             }
@@ -724,9 +512,9 @@ mod credential_access_tests {
             authenticated: true,
             checked_at_ms: 100,
         };
-        registry.update_credential_verify_status(&first, failed, None);
-        registry.update_credential_verify_status(&first, passed, Some(true));
-        registry.update_credential_verify_status(&second, passed, None);
+        registry.update_credential_verify_status(&first, failed);
+        registry.update_credential_verify_status(&first, passed);
+        registry.update_credential_verify_status(&second, passed);
 
         let current = registry.get(&first.account_id).unwrap();
         assert_eq!(current.last_health_status, first.last_health_status);
@@ -762,10 +550,10 @@ mod credential_access_tests {
                 .accounts
                 .write()
                 .insert(updated.account_id.clone(), updated);
-            registry.update_credential_verify_status(&tested, passed, Some(true));
+            registry.update_credential_verify_status(&tested, passed);
             let current = registry.get(&tested.account_id).unwrap();
             assert!(current.credential_access.is_none());
-            assert!(!current.withdraw_permission_warning);
+            assert!(current.last_verify_outcome.is_none());
         }
     }
 
@@ -818,7 +606,6 @@ mod credential_access_tests {
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 12,
             balance_summary: "100 USDT".to_string(),
             balances: HashMap::new(),

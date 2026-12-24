@@ -4999,7 +4999,6 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),

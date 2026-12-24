@@ -32,7 +32,7 @@ impl ArbitrageEngine {
                 continue;
             }
             if (is_live || acc.environment == crate::accounts::AccountEnvironment::Mainnet)
-                && !acc.is_zero_withdrawal_admitted_for_execution()
+                && !acc.is_admitted_for_execution()
             {
                 continue;
             }
@@ -311,7 +311,6 @@ impl ArbitrageEngine {
                     "authenticated": r.authenticated,
                     "spot_ready": r.spot_ready,
                     "perp_ready": r.perp_ready,
-                    "withdraw_enabled_warning": r.withdraw_enabled_warning,
                     "latency_ms": r.latency_ms,
                     "balance_summary": r.balance_summary,
                     "summary": r.summary,

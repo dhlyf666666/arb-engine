@@ -850,13 +850,13 @@ impl ClusterFleetCoordinator {
         engine: &ArbitrageEngine,
     ) -> (Option<String>, Option<String>, Option<String>) {
         let is_live = engine.config_mgr.get().execution_mode == ExecutionMode::Live;
-        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount passing Default-Closed zero-withdrawal admission!
+        // 1. Prefer AES-256-GCM AccountRegistry primary enabled subaccount passing credential verification
         if let Some(acc) = engine
             .account_registry
             .primary_for_exchange(ex)
             .filter(|a| {
                 a.enabled
-                    && (!is_live || a.is_zero_withdrawal_admitted_for_execution())
+                    && (!is_live || a.is_admitted_for_execution())
                     && a.has_api_credentials()
             })
         {
@@ -880,7 +880,7 @@ impl ClusterFleetCoordinator {
                 .any(|a| {
                     a.exchange == ex
                         && a.enabled
-                        && !a.is_zero_withdrawal_admitted_for_execution()
+                        && !a.is_admitted_for_execution()
                 })
         {
             return (None, None, None);
@@ -1432,7 +1432,7 @@ impl ClusterFleetCoordinator {
             }
             if (exec_mode == ExecutionMode::Live
                 || acc.environment == crate::accounts::AccountEnvironment::Mainnet)
-                && !acc.is_zero_withdrawal_admitted_for_execution()
+                && !acc.is_admitted_for_execution()
             {
                 continue;
             }

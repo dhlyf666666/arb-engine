@@ -184,7 +184,6 @@ pub struct CredentialVerifyReport {
     pub authenticated: bool,
     pub spot_ready: bool,
     pub perp_ready: bool,
-    pub withdraw_enabled_warning: bool,
     pub latency_ms: u64,
     pub balance_summary: String,
     pub balances: HashMap<String, Decimal>,
@@ -219,7 +218,6 @@ impl CredentialVerifyReport {
             authenticated: false,
             spot_ready: false,
             perp_ready: false,
-            withdraw_enabled_warning: false,
             latency_ms,
             balance_summary: String::new(),
             balances: HashMap::new(),
@@ -1257,329 +1255,6 @@ fn format_binance_error_hint(code: Option<i64>, raw: &str) -> String {
     }
 }
 
-/// 严格故障闭合（Fail-Closed）解析通用权限 JSON 中的提币开关：仅在明确证明禁用提币时返回 `Ok(false)`。
-pub fn parse_generic_withdraw_warning_fail_closed(val: &Value) -> std::result::Result<bool, &'static str> {
-    let root = val.get("data").filter(|d| d.is_object()).unwrap_or(val);
-    for bool_key in ["enableWithdrawals", "canWithdraw", "withdrawEnabled"] {
-        if let Some(flag) = root
-            .get(bool_key)
-            .or_else(|| val.get(bool_key))
-            .and_then(Value::as_bool)
-        {
-            return Ok(flag);
-        }
-    }
-    if let Some(perms) = root
-        .get("permissions")
-        .or_else(|| val.get("permissions"))
-        .and_then(Value::as_array)
-    {
-        let has_withdraw = perms.iter().any(|p| {
-            p.as_str()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("withdraw"))
-        });
-        return Ok(has_withdraw);
-    }
-    if let Some(perm_str) = root
-        .get("perm")
-        .or_else(|| val.get("perm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let has_withdraw = perm_str
-            .split(',')
-            .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"));
-        return Ok(has_withdraw);
-    }
-    Err("missing explicit withdrawal permission restriction metadata")
-}
-
-/// 严格故障闭合（Fail-Closed）解析 OKX `/api/v5/account/config` 响应中的 `perm` 字段。
-pub fn parse_okx_withdraw_warning_fail_closed(val: &Value) -> (bool, String) {
-    if val.get("code").and_then(Value::as_str) != Some("0") {
-        return (
-            true,
-            "提币权限未通过安全核验（OKX /api/v5/account/config 返回非 0 状态，Fail-Closed）"
-                .to_string(),
-        );
-    }
-    let Some(perm) = val
-        .get("data")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("perm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (
-            true,
-            "提币权限未通过安全核验（OKX /api/v5/account/config 缺少 perm 字段，Fail-Closed）"
-                .to_string(),
-        );
-    };
-    let has_withdraw = perm
-        .split(',')
-        .any(|tok| tok.trim().to_ascii_lowercase().contains("withdraw"));
-    if has_withdraw {
-        (
-            true,
-            format!("告警：API Key 包含提币权限 (perm={})", perm),
-        )
-    } else {
-        (false, "零提币权限已核验".to_string())
-    }
-}
-
-/// 严格故障闭合（Fail-Closed）解析 Bybit `/v5/user/query-api` 响应中的 `result.permissions.Wallet`。
-pub fn parse_bybit_withdraw_warning_fail_closed(val: &Value) -> (bool, String) {
-    if val.get("retCode").and_then(Value::as_i64) != Some(0) {
-        return (
-            true,
-            "提币权限未通过安全核验（Bybit /v5/user/query-api retCode != 0，Fail-Closed）"
-                .to_string(),
-        );
-    }
-    let Some(perms_obj) = val
-        .get("result")
-        .and_then(|r| r.get("permissions"))
-        .and_then(Value::as_object)
-    else {
-        return (
-            true,
-            "提币权限未通过安全核验（Bybit /v5/user/query-api 缺少 permissions，Fail-Closed）"
-                .to_string(),
-        );
-    };
-    if let Some(wallet_val) = perms_obj.get("Wallet") {
-        let Some(wallet_arr) = wallet_val.as_array() else {
-            return (
-                true,
-                "提币权限未通过安全核验（Bybit permissions.Wallet 格式非法，Fail-Closed）"
-                    .to_string(),
-            );
-        };
-        let has_withdraw = wallet_arr.iter().any(|item| {
-            item.as_str()
-                .is_some_and(|s| s.trim().to_ascii_lowercase().contains("withdraw"))
-        });
-        if has_withdraw {
-            return (
-                true,
-                "告警：Bybit API Key 包含提币权限 (permissions.Wallet 含 Withdraw)".to_string(),
-            );
-        }
-    }
-    (false, "零提币权限已核验".to_string())
-}
-
-/// 严格故障闭合（Fail-Closed）探测 Binance `/sapi/v1/account/apiRestrictions` 的 `enableWithdrawals` 位：
-/// 请求失败、非 2xx（含测试网不支持 SAPI）或缺少 `enableWithdrawals` 布尔字段时一律返回 `withdraw_enabled_warning = true`。
-async fn probe_binance_withdraw_flag(
-    client: &Client,
-    spot_base: &str,
-    q: &WalletBalanceQuery<'_>,
-    offset_ms: i64,
-) -> (bool, String) {
-    let Ok((status, body)) = send_binance_signed_get(
-        client,
-        spot_base.trim_end_matches('/'),
-        "/sapi/v1/account/apiRestrictions",
-        q,
-        offset_ms,
-    )
-    .await
-    else {
-        return (
-            true,
-            "提币权限未通过安全核验（Binance /sapi/v1/account/apiRestrictions 请求失败，Fail-Closed）"
-                .to_string(),
-        );
-    };
-    if !status.is_success() {
-        return (
-            true,
-            format!(
-                "提币权限未通过安全核验（Binance /sapi/v1/account/apiRestrictions HTTP {}，Fail-Closed）",
-                status.as_u16()
-            ),
-        );
-    }
-    match serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("enableWithdrawals").and_then(Value::as_bool))
-    {
-        Some(false) => (false, "零提币权限已核验".to_string()),
-        Some(true) => (
-            true,
-            "告警：Binance API Key 开启了提币权限 (enableWithdrawals=true)".to_string(),
-        ),
-        None => (
-            true,
-            "提币权限未通过安全核验（缺少 enableWithdrawals 字段，Fail-Closed）".to_string(),
-        ),
-    }
-}
-
-async fn probe_okx_withdraw_flag(
-    client: &Client,
-    okx_base: &str,
-    q: &WalletBalanceQuery<'_>,
-) -> (bool, String) {
-    let Ok((status, body)) =
-        send_okx_signed_get_at(client, okx_base, "/api/v5/account/config", q).await
-    else {
-        return (
-            true,
-            "提币权限未通过安全核验（OKX /api/v5/account/config 请求失败，Fail-Closed）"
-                .to_string(),
-        );
-    };
-    if !status.is_success() {
-        return (
-            true,
-            format!(
-                "提币权限未通过安全核验（OKX /api/v5/account/config HTTP {}，Fail-Closed）",
-                status.as_u16()
-            ),
-        );
-    }
-    match serde_json::from_str::<Value>(&body) {
-        Ok(val) => parse_okx_withdraw_warning_fail_closed(&val),
-        Err(_) => (
-            true,
-            "提币权限未通过安全核验（OKX /api/v5/account/config JSON 解析失败，Fail-Closed）"
-                .to_string(),
-        ),
-    }
-}
-
-async fn probe_bybit_withdraw_flag(
-    client: &Client,
-    bybit_base: &str,
-    q: &WalletBalanceQuery<'_>,
-) -> (bool, String) {
-    let Ok((status, body)) =
-        send_bybit_signed_get(client, bybit_base, "/v5/user/query-api", "", q).await
-    else {
-        return (
-            true,
-            "提币权限未通过安全核验（Bybit /v5/user/query-api 请求失败，Fail-Closed）".to_string(),
-        );
-    };
-    if !status.is_success() {
-        return (
-            true,
-            format!(
-                "提币权限未通过安全核验（Bybit /v5/user/query-api HTTP {}，Fail-Closed）",
-                status.as_u16()
-            ),
-        );
-    }
-    match serde_json::from_str::<Value>(&body) {
-        Ok(val) => parse_bybit_withdraw_warning_fail_closed(&val),
-        Err(_) => (
-            true,
-            "提币权限未通过安全核验（Bybit /v5/user/query-api JSON 解析失败，Fail-Closed）"
-                .to_string(),
-        ),
-    }
-}
-
-async fn probe_astralx_withdraw_flag(
-    client: &Client,
-    astralx_base: &str,
-    account_val: &Value,
-    q: &WalletBalanceQuery<'_>,
-    effective_secret: &str,
-) -> (bool, String) {
-    if let Ok(warn) = parse_generic_withdraw_warning_fail_closed(account_val) {
-        return if warn {
-            (true, "告警：AstralX API Key 包含提币权限".to_string())
-        } else {
-            (false, "零提币权限已核验".to_string())
-        };
-    }
-    let ts = Utc::now().timestamp_millis() + q.clock_offset_ms;
-    let mut params = BTreeMap::new();
-    params.insert("recvWindow".to_string(), BALANCE_RECV_WINDOW_MS.to_string());
-    params.insert("timestamp".to_string(), ts.to_string());
-    let (qs, sig) = sign_astralx_query(&params, effective_secret);
-    let url = format!(
-        "{}/openapi/apiRestrictions?{}&signature={}",
-        astralx_base.trim_end_matches('/'),
-        qs,
-        sig
-    );
-    if let Ok(resp) = client
-        .get(&url)
-        .header("APIKEY-HEADER", q.api_key.trim())
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Ok(warn) = parse_generic_withdraw_warning_fail_closed(&v) {
-                    return if warn {
-                        (true, "告警：AstralX API Key 包含提币权限".to_string())
-                    } else {
-                        (false, "零提币权限已核验".to_string())
-                    };
-                }
-            }
-        }
-    }
-    (
-        true,
-        "提币权限未通过安全核验（AstralX 接口未返回明确禁用提币凭证，Fail-Closed）".to_string(),
-    )
-}
-
-async fn probe_hotcoin_withdraw_flag(
-    client: &Client,
-    hotcoin_base: &str,
-    balance_val: &Value,
-    q: &WalletBalanceQuery<'_>,
-) -> (bool, String) {
-    if let Ok(warn) = parse_generic_withdraw_warning_fail_closed(balance_val) {
-        return if warn {
-            (true, "告警：Hotcoin API Key 包含提币权限".to_string())
-        } else {
-            (false, "零提币权限已核验".to_string())
-        };
-    }
-    let base = hotcoin_base.trim_end_matches('/');
-    let host = extract_host_from_base_url(base, "api.hotcoinfin.com");
-    let adjusted = Utc::now() + chrono::Duration::milliseconds(q.clock_offset_ms);
-    let ts_iso = adjusted.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let mut params = BTreeMap::new();
-    params.insert("AccessKeyId".to_string(), q.api_key.trim().to_string());
-    params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
-    params.insert("SignatureVersion".to_string(), "2".to_string());
-    params.insert("Timestamp".to_string(), ts_iso);
-    let path = "/v1/apiKeyInfo";
-    let (qq, sig_b64) = sign_hotcoin_v2("GET", &host, path, &params, q.api_secret.trim());
-    let url = format!("{}{}?{}&Signature={}", base, path, qq, hotcoin_percent_encode(&sig_b64));
-    if let Ok(resp) = client.get(&url).send().await {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Ok(warn) = parse_generic_withdraw_warning_fail_closed(&v) {
-                    return if warn {
-                        (true, "告警：Hotcoin API Key 包含提币权限".to_string())
-                    } else {
-                        (false, "零提币权限已核验".to_string())
-                    };
-                }
-            }
-        }
-    }
-    (
-        true,
-        "提币权限未通过安全核验（Hotcoin 接口未返回明确禁用提币凭证，Fail-Closed）".to_string(),
-    )
-}
-
 /// 轻量拉取单个实盘/测试网账户的交易所实时 VIP 档位与四维手续费率（不包含额外币对查询）。
 /// 网络超时或鉴权异常时返回 `None`（Fail-Closed 保留上一轮有效费率）。
 pub async fn fetch_exchange_account_fees(
@@ -2118,7 +1793,7 @@ async fn verify_binance_credentials(
 ) -> CredentialVerifyReport {
     let spot_base = endpoints.binance_spot_base.trim_end_matches('/');
     let perp_base = endpoints.binance_perp_base.trim_end_matches('/');
-    let (spot_res, perp_res, comm_res, (withdraw_warn, withdraw_note)) = tokio::join!(
+    let (spot_res, perp_res, comm_res) = tokio::join!(
         send_binance_signed_get(client, spot_base, "/api/v3/account", q, q.clock_offset_ms),
         send_binance_signed_get(client, perp_base, "/fapi/v2/balance", q, q.clock_offset_ms),
         send_binance_signed_get_with_query(
@@ -2129,7 +1804,6 @@ async fn verify_binance_credentials(
             q,
             q.clock_offset_ms,
         ),
-        probe_binance_withdraw_flag(client, spot_base, q, q.clock_offset_ms),
     );
     let latency_ms = (started.elapsed().as_millis() as u64).max(1);
 
@@ -2239,15 +1913,11 @@ async fn verify_binance_credentials(
         authenticated: true,
         spot_ready,
         perp_ready,
-        withdraw_enabled_warning: withdraw_warn,
         latency_ms,
         balance_summary: bal_summary.clone(),
         balances,
         summary: summary.to_string(),
-        detail: format!(
-            "{} · {} · {} · 资产: {}",
-            perp_note, spot_note, withdraw_note, bal_summary
-        ),
+        detail: format!("{} · {} · 资产: {}", perp_note, spot_note, bal_summary),
         detected_fees: Some(fees),
     }
 }
@@ -2287,15 +1957,6 @@ async fn verify_hyperliquid_credentials(
             }
         }
     };
-    // Hyperliquid L1 提币权限核验：签名私钥推导地址等于主钱包地址（或未分离主钱包地址）即为具备 L1 提币权限的主私钥！
-    let is_l1_master_key =
-        !has_explicit_master_addr || user_addr.eq_ignore_ascii_case(&agent_addr);
-    let withdraw_note = if is_l1_master_key {
-        "告警：签名私钥推导地址等于主账户地址，属于具备 L1 提币权限的主私钥"
-    } else {
-        "零提币权限已核验（API Wallet 子私钥无 L1 提币权限）"
-    };
-
     let base = endpoints.hyperliquid_base.trim_end_matches('/');
     let info_url = format!("{}/info", base);
     let agent_note = match verify_hyperliquid_agent_authorization(
@@ -2357,16 +2018,14 @@ async fn verify_hyperliquid_credentials(
                 authenticated: true,
                 spot_ready: true,
                 perp_ready: true,
-                withdraw_enabled_warning: is_l1_master_key,
                 latency_ms,
                 balance_summary: bal_summary.clone(),
                 balances,
                 summary: "Hyperliquid 密钥与链上交易授权验证通过".to_string(),
                 detail: format!(
-                    "主钱包 {} · {} · {} · 资产: {}",
+                    "主钱包 {} · {} · 资产: {}",
                     shorten_eth_addr(&user_addr),
                     agent_note,
-                    withdraw_note,
                     bal_summary
                 ),
                 detected_fees: Some(detected_fees),
@@ -2414,7 +2073,7 @@ async fn verify_okx_credentials(
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
         if let Ok(balances) = parse_okx_balances(&val) {
             if status.is_success() {
-                let (spot_fee_res, perp_fee_res, (withdraw_warn, withdraw_note)) = tokio::join!(
+                let (spot_fee_res, perp_fee_res) = tokio::join!(
                     send_okx_signed_get_at(
                         client,
                         okx_base,
@@ -2427,7 +2086,6 @@ async fn verify_okx_credentials(
                         "/api/v5/account/trade-fee?instType=SWAP&instFamily=BTC-USDT",
                         q,
                     ),
-                    probe_okx_withdraw_flag(client, okx_base, q),
                 );
                 let mut fees = default_venue_fee_profile(ExchangeId::Okx);
                 let mut spot_fees_from_api = false;
@@ -2487,15 +2145,11 @@ async fn verify_okx_credentials(
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
-                    withdraw_enabled_warning: withdraw_warn,
                     latency_ms,
                     balance_summary: bal_summary.clone(),
                     balances,
                     summary: "OKX 统一账户密钥验证通过".to_string(),
-                    detail: format!(
-                        "现货与永续合约权限正常 · {} · 资产: {}",
-                        withdraw_note, bal_summary
-                    ),
+                    detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
                     detected_fees: Some(fees),
                 };
             }
@@ -2574,7 +2228,7 @@ async fn verify_bybit_credentials(
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
         if let Ok(balances) = parse_bybit_balances(&val) {
             if status.is_success() {
-                let (spot_fee_res, perp_fee_res, (withdraw_warn, withdraw_note)) = tokio::join!(
+                let (spot_fee_res, perp_fee_res) = tokio::join!(
                     send_bybit_signed_get(
                         client,
                         base,
@@ -2589,7 +2243,6 @@ async fn verify_bybit_credentials(
                         "category=linear&symbol=BTCUSDT",
                         q,
                     ),
-                    probe_bybit_withdraw_flag(client, base, q),
                 );
                 let mut fees = default_venue_fee_profile(ExchangeId::Bybit);
                 let mut spot_fees_from_api = false;
@@ -2641,15 +2294,11 @@ async fn verify_bybit_credentials(
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
-                    withdraw_enabled_warning: withdraw_warn,
                     latency_ms,
                     balance_summary: bal_summary.clone(),
                     balances,
                     summary: "Bybit V5 密钥验证通过".to_string(),
-                    detail: format!(
-                        "现货与永续合约权限正常 · {} · 资产: {}",
-                        withdraw_note, bal_summary
-                    ),
+                    detail: format!("现货与永续合约权限正常 · 资产: {}", bal_summary),
                     detected_fees: Some(fees),
                 };
             }
@@ -2712,9 +2361,6 @@ async fn verify_astralx_credentials(
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
         if let Ok(balances) = parse_astralx_balances(&val) {
             if status.is_success() {
-                let (withdraw_warn, withdraw_note) =
-                    probe_astralx_withdraw_flag(client, astralx_base, &val, q, effective_secret)
-                        .await;
                 let mut fees = default_venue_fee_profile(ExchangeId::Astralx);
                 let mut spot_fees_from_api = false;
                 if let Some(m) = parse_opt_decimal(val.get("makerCommission")) {
@@ -2737,12 +2383,11 @@ async fn verify_astralx_credentials(
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
-                    withdraw_enabled_warning: withdraw_warn,
                     latency_ms,
                     balance_summary: bal_summary.clone(),
                     balances,
                     summary: "AstralX OpenAPI 密钥验证通过".to_string(),
-                    detail: format!("账户鉴权正常 · {} · 资产: {}", withdraw_note, bal_summary),
+                    detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
                     detected_fees: Some(fees),
                 };
             }
@@ -2807,8 +2452,6 @@ async fn verify_hotcoin_credentials(
     if let Ok(val) = serde_json::from_str::<Value>(&body) {
         if let Ok(balances) = parse_hotcoin_balances(&val) {
             if status.is_success() {
-                let (withdraw_warn, withdraw_note) =
-                    probe_hotcoin_withdraw_flag(client, hotcoin_base, &val, q).await;
                 let bal_summary = format_verified_balance_summary(&balances);
                 return CredentialVerifyReport {
                     exchange: q.exchange,
@@ -2817,12 +2460,11 @@ async fn verify_hotcoin_credentials(
                     authenticated: true,
                     spot_ready: true,
                     perp_ready: true,
-                    withdraw_enabled_warning: withdraw_warn,
                     latency_ms,
                     balance_summary: bal_summary.clone(),
                     balances,
                     summary: "Hotcoin 密钥验证通过".to_string(),
-                    detail: format!("账户鉴权正常 · {} · 资产: {}", withdraw_note, bal_summary),
+                    detail: format!("账户鉴权正常 · 资产: {}", bal_summary),
                     detected_fees: Some(default_venue_fee_profile(ExchangeId::Hotcoin)),
                 };
             }

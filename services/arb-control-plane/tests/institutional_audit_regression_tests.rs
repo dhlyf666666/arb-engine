@@ -182,7 +182,6 @@ async fn test_sec_p0_01_cross_node_impersonation_blocked_and_canary_isolates_mai
                 authenticated: true,
                 spot_ready: true,
                 perp_ready: true,
-                withdraw_enabled_warning: false,
                 latency_ms: 1,
                 balance_summary: String::new(),
                 balances: std::collections::HashMap::new(),
@@ -617,7 +616,6 @@ async fn test_track4_zero_order_control_plane_live_unwind_and_dual_leg_hedged_up
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),
@@ -900,7 +898,6 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
                 authenticated: true,
                 spot_ready: true,
                 perp_ready: true,
-                withdraw_enabled_warning: false,
                 latency_ms: 1,
                 balance_summary: String::new(),
                 balances: std::collections::HashMap::new(),
@@ -1292,9 +1289,7 @@ fn test_track4_two_phase_lease_handoff_persistent_epoch_fencing_dedup_and_negati
 
 #[tokio::test]
 async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_pause() {
-    use arb_control_plane::accounts::{
-        detect_exchange_withdraw_permission, is_hyperliquid_l1_master_private_key,
-    };
+    use arb_control_plane::accounts::is_hyperliquid_l1_master_private_key;
     use arb_control_plane::execution::exchange_ledger::{
         AccountLedgerPullResult, ReconcilerAccountPullPayload, ReconcilerReportRequest,
     };
@@ -1302,25 +1297,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
     use arb_control_plane::treasury::hlp_vault::HlpVaultTransferRequest;
     use arb_control_plane::types::{ExchangeSyncedPosition, InstrumentType};
 
-    // 1. Real exchange API permission parsers detect withdrawal capability across Binance / OKX / Bybit
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Binance,
-        &json!({ "enableReading": true, "enableSpotAndMarginTrading": true, "enableWithdrawals": true })
-    ));
-    assert!(!detect_exchange_withdraw_permission(
-        ExchangeId::Binance,
-        &json!({ "enableReading": true, "enableSpotAndMarginTrading": true, "enableWithdrawals": false })
-    ));
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Okx,
-        &json!({ "data": [{ "perm": "read_only,trade,withdraw" }] })
-    ));
-    assert!(detect_exchange_withdraw_permission(
-        ExchangeId::Bybit,
-        &json!({ "result": { "permissions": { "Wallet": ["AccountTransfer", "Withdraw"] } } })
-    ));
-
-    // 2. Withdraw-enabled account flag persists across metadata edits and is excluded from Live placement
+    // 1. AuthRejected Mainnet account stays excluded from Live placement across metadata edits
     let cfg = SystemConfig {
         execution_mode: ExecutionMode::Live,
         ..Default::default()
@@ -1330,7 +1307,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "bn-unsafe-withdraw".into(),
-            label: "Unsafe Key".into(),
+            label: "AuthRejected Key".into(),
             exchange: ExchangeId::Binance,
             enabled: true,
             environment: AccountEnvironment::Mainnet,
@@ -1355,25 +1332,24 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         &arb_control_plane::execution::live::CredentialVerifyReport {
             exchange: initial_unsafe.exchange,
             environment: "mainnet".to_string(),
-            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::Verified,
-            authenticated: true,
-            spot_ready: true,
-            perp_ready: true,
-            withdraw_enabled_warning: true,
+            outcome: arb_control_plane::execution::live::CredentialVerifyOutcome::AuthRejected,
+            authenticated: false,
+            spot_ready: false,
+            perp_ready: false,
             latency_ms: 10,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),
-            summary: "ok".to_string(),
+            summary: "rejected".to_string(),
             detail: String::new(),
             detected_fees: None,
         },
     );
-    // Metadata update without rotating credentials must preserve withdraw_permission_warning = true
+    // Metadata update without rotating credentials must preserve AuthRejected state
     let updated_acc = engine
         .account_registry
         .upsert(UpsertAccountPayload {
             account_id: "bn-unsafe-withdraw".into(),
-            label: "Renamed Still Unsafe".into(),
+            label: "Renamed Still Rejected".into(),
             exchange: ExchangeId::Binance,
             enabled: true,
             environment: AccountEnvironment::Mainnet,
@@ -1392,7 +1368,10 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             clear_credentials: false,
         })
         .unwrap();
-    assert!(updated_acc.withdraw_permission_warning);
+    assert_eq!(
+        updated_acc.last_verify_outcome,
+        Some(arb_control_plane::execution::live::CredentialVerifyOutcome::AuthRejected)
+    );
 
     engine
         .rule_engine
@@ -1431,7 +1410,7 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
         sync.runtime_config
             .as_ref()
             .is_none_or(|rt| !rt.account_credentials.contains_key("bn-unsafe-withdraw")),
-        "Account with withdraw_permission_warning == true must NEVER be placed or sent to workers in Live mode"
+        "Account with AuthRejected outcome must NEVER be placed or sent to workers in Live mode"
     );
 
     // 3. Hyperliquid L1 master private key physical isolation:
@@ -1535,7 +1514,6 @@ async fn test_track4_zero_withdrawal_key_hlp_live_guard_and_treasury_drift_auto_
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),

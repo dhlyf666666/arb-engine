@@ -1737,16 +1737,16 @@ impl RuleAndInstanceEngine {
                     return fail(
                         "K 线实盘策略禁止绑定本地模拟盘账户",
                         "Kline live strategy cannot bind to LocalPaper account",
-                        "请改绑正式网（Mainnet）零提币子账户",
-                        "Bind a Mainnet zero-withdrawal subaccount",
+                        "请改绑正式网（Mainnet）实盘子账户",
+                        "Bind a Mainnet subaccount",
                     );
                 }
-                if !acc.is_zero_withdrawal_admitted_for_execution() {
+                if !acc.is_admitted_for_execution() {
                     return fail(
-                        "绑定账户未通过零提币权限在线核验或触发提币权限风险告警（Default-Closed）",
-                        "Bound account is not verified zero-withdrawal (default-closed) or flagged with withdrawal permission warning",
-                        "请先完成账户鉴权探测确认零提币权限，或更换为交易专用零提币子密钥",
-                        "Complete account credential probe verifying zero-withdrawal or rotate to a trading-only subkey",
+                        "绑定账户尚未通过在线密钥鉴权",
+                        "Bound account credentials have not passed online verification",
+                        "请先完成账户鉴权探测并确认 API Key 有效",
+                        "Complete account credential probe and verify the API key is valid",
                     );
                 }
                 acc.exchange

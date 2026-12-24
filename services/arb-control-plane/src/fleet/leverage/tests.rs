@@ -3,7 +3,7 @@ use crate::accounts::{AccountMarginMode, ExchangeAccount, UpsertAccountPayload};
 use crate::config::SystemConfig;
 use crate::rules::{InstanceLifecycleStage, StrategyArchetype, StrategyInstance};
 
-/// 在离线单测夹具中将虚拟主网测试账户标记为已完成零提币权限核验（`Verified` 且 `withdraw_enabled_warning = false`）。
+/// 在离线单测夹具中将虚拟主网测试账户标记为已完成在线密钥鉴权（`Verified`）。
 fn mark_offline_mainnet_verified(engine: &ArbitrageEngine, acc: &ExchangeAccount) {
     engine.account_registry.record_credential_verify_report(
         acc,
@@ -15,7 +15,6 @@ fn mark_offline_mainnet_verified(engine: &ArbitrageEngine, acc: &ExchangeAccount
             authenticated: true,
             spot_ready: true,
             perp_ready: true,
-            withdraw_enabled_warning: false,
             latency_ms: 1,
             balance_summary: String::new(),
             balances: std::collections::HashMap::new(),

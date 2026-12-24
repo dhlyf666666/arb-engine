@@ -1308,7 +1308,7 @@ pub async fn instantiate_preset(
         .account_registry
         .list()
         .into_iter()
-        .filter(|a| a.enabled && !a.withdraw_permission_warning)
+        .filter(|a| a.enabled && a.is_admitted_for_execution())
         .collect();
     let chosen_account_ids: Vec<String> = if !tpl.archetype.is_cross_exchange()
         && !tpl.archetype.is_multi_venue_mesh()

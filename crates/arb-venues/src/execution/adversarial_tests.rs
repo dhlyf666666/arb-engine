@@ -1312,7 +1312,7 @@ async fn kill_switch_cancel_all_spot_perp_okx_125_pagination_scode_and_withdraw_
     assert_eq!(okx_err.failed, 1);
     assert!(okx_err.errors[0].contains("okx-ord-113") && okx_err.errors[0].contains("51400"));
 
-    // 4. 提币权限 Fail-Closed 核验（Binance 缺失字段 Fail-Closed、OKX perm 含 withdraw、Bybit Wallet 含 Withdraw、Hyperliquid L1 主钥）
+    // 4. 在线密钥鉴权核验（已移除 API Key 提币权限探测阻断）
     let eps = VenueVerifyEndpoints::all_pointing_to(&base_url);
     let bn_verify = verify_exchange_credentials_with_endpoints(
         &exec.client,
@@ -1328,10 +1328,6 @@ async fn kill_switch_cancel_all_spot_perp_okx_125_pagination_scode_and_withdraw_
     )
     .await;
     assert!(bn_verify.authenticated);
-    assert!(
-        bn_verify.withdraw_enabled_warning,
-        "Missing enableWithdrawals field on Binance MUST fail closed as withdraw_enabled_warning=true"
-    );
 
     let okx_verify = verify_exchange_credentials_with_endpoints(
         &exec.client,
@@ -1346,7 +1342,7 @@ async fn kill_switch_cancel_all_spot_perp_okx_125_pagination_scode_and_withdraw_
         &eps,
     )
     .await;
-    assert!(okx_verify.authenticated && okx_verify.withdraw_enabled_warning);
+    assert!(okx_verify.authenticated);
 
     let byb_verify = verify_exchange_credentials_with_endpoints(
         &exec.client,
@@ -1361,7 +1357,7 @@ async fn kill_switch_cancel_all_spot_perp_okx_125_pagination_scode_and_withdraw_
         &eps,
     )
     .await;
-    assert!(byb_verify.authenticated && byb_verify.withdraw_enabled_warning);
+    assert!(byb_verify.authenticated);
 
     let master_priv = "1111111111111111111111111111111111111111111111111111111111111111";
     let master_addr = HyperliquidEip712Signer::from_private_key_hex(master_priv)
@@ -1382,8 +1378,4 @@ async fn kill_switch_cancel_all_spot_perp_okx_125_pagination_scode_and_withdraw_
     )
     .await;
     assert!(hl_master_verify.authenticated);
-    assert!(
-        hl_master_verify.withdraw_enabled_warning,
-        "Hyperliquid L1 master private key (derived addr == master addr) MUST trigger withdraw_enabled_warning"
-    );
 }

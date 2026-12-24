@@ -1048,7 +1048,7 @@ pub async fn import_toml_config(
                 acc.enabled
                     && acc.environment != crate::accounts::AccountEnvironment::LocalPaper
                     && acc.has_api_credentials()
-                    && !acc.withdraw_permission_warning
+                    && acc.is_admitted_for_execution()
             });
             if updated.execution_mode == ExecutionMode::Live
                 && !has_registry_live_creds

@@ -192,11 +192,7 @@ impl PrecomputedAccountPools {
         let mut has_any_mainnet = false;
 
         for ex in ExchangeId::ALL {
-            let pool: Vec<ExchangeAccount> = registry
-                .mainnet_pool_for_exchange(ex)
-                .into_iter()
-                .filter(|a| !a.withdraw_permission_warning)
-                .collect();
+            let pool: Vec<ExchangeAccount> = registry.mainnet_pool_for_exchange(ex);
             if !pool.is_empty() {
                 has_any_mainnet = true;
             }
@@ -307,16 +303,12 @@ impl ClusterFleetCoordinator {
                 .unwrap_or(&[]);
             anyhow::ensure!(!any_enabled.is_empty(), "{ex} 无执行账户");
             anyhow::ensure!(
-                !any_enabled.iter().all(|a| a.withdraw_permission_warning),
-                "{ex} 账户开启了提币权限（违反零提币密钥红线），禁止实盘调度"
-            );
-            anyhow::ensure!(
                 any_enabled
                     .iter()
                     .any(|a| a.environment == AccountEnvironment::Mainnet),
                 "{ex} 非正式交易账户"
             );
-            anyhow::bail!("{ex} 缺少执行凭据");
+            anyhow::bail!("{ex} 缺少执行凭据或尚未通过密钥鉴权");
         }
 
         if !inst.account_ids.is_empty() {
@@ -811,11 +803,11 @@ impl ClusterFleetCoordinator {
             }
             lease.claimed_accounts.clear();
 
-            // 辅助闭包：仅将通过零提币核验且获独占池分配（plan.scopes）的账户装入 claimed_accounts 与 bundle.account_credentials
+            // 辅助闭包：仅将已通过在线鉴权且获独占池分配（plan.scopes）的账户装入 claimed_accounts 与 bundle.account_credentials
             let mut grant_scope_account =
                 |ex: ExchangeId, sym: &str, acc: &ExchangeAccount| -> bool {
                     if !lease.allowed_exchanges.contains(&ex)
-                        || !acc.is_zero_withdrawal_admitted_for_execution()
+                        || !acc.is_admitted_for_execution()
                     {
                         return false;
                     }

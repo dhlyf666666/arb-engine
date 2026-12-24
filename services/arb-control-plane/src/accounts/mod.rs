@@ -6,10 +6,7 @@ pub use region::{
     default_exchange_region_profile, extract_edge_pop_from_headers,
     region_timezone_from_cloud_region, region_timezone_from_iata_pop,
 };
-pub use verifier::{
-    detect_exchange_withdraw_permission, is_hyperliquid_l1_master_private_key,
-    AccountDiagnosticsReport,
-};
+pub use verifier::{is_hyperliquid_l1_master_private_key, AccountDiagnosticsReport};
 use verifier::MutexExt;
 
 use std::collections::HashMap;
@@ -126,7 +123,6 @@ pub struct ExchangeAccount {
     /// 币对级精准费率覆盖或成交回执校准列表（仅存储异于基准或由成交回执回收校准的币对）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_fee_overrides: Vec<arb_types::SymbolFeeOverride>,
-    pub withdraw_permission_warning: bool,
     #[serde(default)]
     pub recommended_region: String,
     #[serde(default)]
@@ -176,8 +172,6 @@ struct PersistedExchangeAccount {
     last_rtt_ms: Option<u64>,
     #[serde(default)]
     last_health_status: String,
-    #[serde(default)]
-    withdraw_permission_warning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_access: Option<CredentialAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +224,6 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
             clock_offset_ms: a.clock_offset_ms,
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status.clone(),
-            withdraw_permission_warning: a.withdraw_permission_warning,
             credential_access: a.credential_access,
             last_verify_outcome: a.last_verify_outcome,
             recommended_region: a.recommended_region.clone(),
@@ -250,11 +243,6 @@ impl From<&ExchangeAccount> for PersistedExchangeAccount {
 
 impl From<PersistedExchangeAccount> for ExchangeAccount {
     fn from(a: PersistedExchangeAccount) -> Self {
-        // 六所 Mainnet 零提币准入 Default-Closed：未明确完成 Verified 零提币核验的正式网账户一律恢复为闭合阻断态
-        let default_closed_warn = a.withdraw_permission_warning
-            || (a.environment == AccountEnvironment::Mainnet
-                && a.last_verify_outcome
-                    != Some(crate::execution::live::CredentialVerifyOutcome::Verified));
         let mut acc = Self {
             account_id: a.account_id,
             label: a.label,
@@ -309,7 +297,6 @@ impl From<PersistedExchangeAccount> for ExchangeAccount {
             clock_offset_ms: a.clock_offset_ms,
             last_rtt_ms: a.last_rtt_ms,
             last_health_status: a.last_health_status,
-            withdraw_permission_warning: default_closed_warn,
             recommended_region: a.recommended_region,
             server_timezone: a.server_timezone,
             server_utc_offset: a.server_utc_offset,
@@ -413,24 +400,20 @@ impl ExchangeAccount {
         same_venue && same_key_pair && self.encrypted_passphrase == tested.encrypted_passphrase
     }
 
-    /// 判断正式网（`Mainnet`）账户是否已明确通过在线零提币权限核验（Default-Closed）：
-    /// 唯有 `last_verify_outcome == Some(Verified) && !withdraw_permission_warning` 才放行装入金库或下发 `arb-worker`。
-    pub fn is_mainnet_zero_withdrawal_verified(&self) -> bool {
+    /// 判断正式网（`Mainnet`）账户是否已完成在线密钥鉴权（`last_verify_outcome == Some(Verified)`）。
+    pub fn is_mainnet_credential_verified(&self) -> bool {
         self.environment == AccountEnvironment::Mainnet
             && self.last_verify_outcome
                 == Some(crate::execution::live::CredentialVerifyOutcome::Verified)
-            && !self.withdraw_permission_warning
     }
 
-    /// 判断账户是否通过实盘金库装载与执行节点密钥下发的零提币闭合门禁：
-    /// - `Mainnet` 严格要求 `is_mainnet_zero_withdrawal_verified()`（`AuthRejected` / `TransportUnreachable` / 未探测一律闭合阻断）；
-    /// - `ExchangeTestnet` / `LocalPaper` 要求 `!withdraw_permission_warning`。
-    pub fn is_zero_withdrawal_admitted_for_execution(&self) -> bool {
+    /// 判断账户是否允许装入运行时金库并下发至执行节点：
+    /// - `Mainnet` 要求已通过在线密钥鉴权（`AuthRejected` / `DecryptionFailed` / 未核验一律拦截）；
+    /// - `ExchangeTestnet` / `LocalPaper` 直接放行。
+    pub fn is_admitted_for_execution(&self) -> bool {
         match self.environment {
-            AccountEnvironment::Mainnet => self.is_mainnet_zero_withdrawal_verified(),
-            AccountEnvironment::ExchangeTestnet | AccountEnvironment::LocalPaper => {
-                !self.withdraw_permission_warning
-            }
+            AccountEnvironment::Mainnet => self.is_mainnet_credential_verified(),
+            AccountEnvironment::ExchangeTestnet | AccountEnvironment::LocalPaper => true,
         }
     }
 
@@ -666,7 +649,6 @@ impl AccountRegistry {
                                                 "Quarantined persisted Hyperliquid account holding L1 master private key (TreasuryVaultMaster domain isolation)"
                                             );
                                             acc.enabled = false;
-                                            acc.withdraw_permission_warning = true;
                                         }
                                     }
                                 }
@@ -742,7 +724,6 @@ impl AccountRegistry {
             spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
             perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
             symbol_fee_overrides: Vec::new(),
-            withdraw_permission_warning: false,
             recommended_region: "ap-northeast-1".to_string(),
             server_timezone: "Asia/Tokyo".to_string(),
             server_utc_offset: "UTC+9".to_string(),
@@ -810,7 +791,6 @@ impl AccountRegistry {
             spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
             perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
             symbol_fee_overrides: Vec::new(),
-            withdraw_permission_warning: false,
             recommended_region: "ap-southeast-1".to_string(),
             server_timezone: "Asia/Singapore".to_string(),
             server_utc_offset: "UTC+8".to_string(),
@@ -917,7 +897,6 @@ impl AccountRegistry {
                 spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 symbol_fee_overrides: Vec::new(),
-                withdraw_permission_warning: false,
                 recommended_region: "ap-northeast-1".to_string(),
                 server_timezone: "Asia/Tokyo".to_string(),
                 server_utc_offset: "UTC+9".to_string(),
@@ -960,7 +939,6 @@ impl AccountRegistry {
                 spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 symbol_fee_overrides: Vec::new(),
-                withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
@@ -1003,7 +981,6 @@ impl AccountRegistry {
                 spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 symbol_fee_overrides: Vec::new(),
-                withdraw_permission_warning: false,
                 recommended_region: "ap-southeast-1".to_string(),
                 server_timezone: "Asia/Singapore".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
@@ -1046,7 +1023,6 @@ impl AccountRegistry {
                 spot_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 perp_fee_origin: arb_types::FeeRateOrigin::PaperCustom,
                 symbol_fee_overrides: Vec::new(),
-                withdraw_permission_warning: false,
                 recommended_region: "ap-east-1".to_string(),
                 server_timezone: "Asia/Hong_Kong".to_string(),
                 server_utc_offset: "UTC+8".to_string(),
@@ -1095,8 +1071,7 @@ impl AccountRegistry {
         self.cipher.is_custom_master_key()
     }
 
-    /// 返回指定交易所的主可用账户：
-    /// 严格遵守 `Mainnet` 零提币 Default-Closed 门禁（含 `.or_else` 回退分支！未通过 `Verified && !withdraw_permission_warning` 的 `Mainnet` 账户绝不可回退混入）。
+    /// 返回指定交易所的主可用账户（`Mainnet` 需已完成在线密钥鉴权）。
     pub fn primary_for_exchange(&self, ex: ExchangeId) -> Option<ExchangeAccount> {
         self.mainnet_pool_for_exchange(ex)
             .into_iter()
@@ -1106,11 +1081,7 @@ impl AccountRegistry {
                     .accounts
                     .read()
                     .values()
-                    .filter(|a| {
-                        a.exchange == ex
-                            && a.enabled
-                            && a.is_zero_withdrawal_admitted_for_execution()
-                    })
+                    .filter(|a| a.exchange == ex && a.enabled && a.is_admitted_for_execution())
                     .cloned()
                     .collect();
                 all.sort_by(Self::compare_pool_order);
@@ -1122,9 +1093,7 @@ impl AccountRegistry {
                             .read()
                             .values()
                             .filter(|a| {
-                                a.exchange == ex
-                                    && a.enabled
-                                    && a.is_zero_withdrawal_admitted_for_execution()
+                                a.exchange == ex && a.enabled && a.is_admitted_for_execution()
                             })
                             .cloned()
                             .collect();
@@ -1147,7 +1116,7 @@ impl AccountRegistry {
             .then_with(|| a.account_id.cmp(&b.account_id))
     }
 
-    /// 返回指定交易所下可用于实盘抢占的全部启用正式网（Mainnet）、凭证齐全且已通过在线零提币核验（`Verified && !withdraw_permission_warning`）的账户池。
+    /// 返回指定交易所下可用于实盘抢占的全部启用正式网（Mainnet）、凭证齐全且已通过在线鉴权的账户池。
     pub fn mainnet_pool_for_exchange(&self, ex: ExchangeId) -> Vec<ExchangeAccount> {
         let mut pool: Vec<ExchangeAccount> = self
             .accounts
@@ -1156,7 +1125,7 @@ impl AccountRegistry {
             .filter(|a| {
                 a.exchange == ex
                     && a.enabled
-                    && a.is_mainnet_zero_withdrawal_verified()
+                    && a.is_mainnet_credential_verified()
                     && a.credentials_decryptable
                     && a.has_api_credentials()
             })
@@ -1431,24 +1400,6 @@ impl AccountRegistry {
         } else {
             None
         };
-        // 六所 Mainnet 零提币准入 Default-Closed：新录入或轮换密钥的正式网账户默认置于未核验闭合态（withdraw_permission_warning = true, last_verify_outcome = None）
-        let preserved_withdraw_warn = hl_master_key_detected
-            || if payload.environment == AccountEnvironment::Mainnet {
-                if credentials_unchanged {
-                    existing.as_ref().is_none_or(|e| {
-                        e.withdraw_permission_warning
-                            || e.last_verify_outcome
-                                != Some(crate::execution::live::CredentialVerifyOutcome::Verified)
-                    })
-                } else {
-                    true
-                }
-            } else {
-                credentials_unchanged
-                    && existing
-                        .as_ref()
-                        .is_some_and(|e| e.withdraw_permission_warning)
-            };
 
         let preserve_synced_fees = payload.environment != AccountEnvironment::LocalPaper
             && credentials_unchanged
@@ -1565,7 +1516,6 @@ impl AccountRegistry {
             spot_fee_origin: resolved_spot_origin,
             perp_fee_origin: resolved_perp_origin,
             symbol_fee_overrides: resolved_symbol_overrides,
-            withdraw_permission_warning: preserved_withdraw_warn,
             recommended_region: rec_reg,
             server_timezone: srv_tz,
             server_utc_offset: srv_off,
@@ -1944,7 +1894,6 @@ impl AccountRegistry {
                     acc.last_health_status = "READY (Mainnet)".to_string();
                     acc.credential_access = None;
                     acc.last_verify_outcome = None;
-                    acc.withdraw_permission_warning = true;
                     acc.version = prev.version.max(1).saturating_add(1);
                     promoted.push(acc);
                 }

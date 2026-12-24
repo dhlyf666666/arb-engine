@@ -354,12 +354,12 @@ pub async fn promote_kline_to_oms_live_api(
         )
             .into_response();
     };
-    if acc.exchange != venue || !acc.enabled || !acc.is_zero_withdrawal_admitted_for_execution() {
+    if acc.exchange != venue || !acc.enabled || !acc.is_admitted_for_execution() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": "目标账户必须与策略交易所一致、已启用且已通过在线零提币权限核验（Default-Closed）"
+                "error": "目标账户必须与策略交易所一致、已启用且已通过在线密钥鉴权"
             })),
         )
             .into_response();
