@@ -53,6 +53,10 @@ const PRIVATE_WS_WRITE_TIMEOUT_SECS: u64 = 5;
 const BINANCE_LISTEN_KEY_KEEPALIVE_SECS: u64 = 1_500;
 const BINANCE_LISTEN_KEY_FAST_RETRY_SECS: u64 = 30;
 const BINANCE_LISTEN_KEY_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+const BINANCE_SPOT_WS_API_URL: &str = "wss://ws-api.binance.com:443/ws-api/v3";
+const BINANCE_SPOT_WS_API_TESTNET_URL: &str = "wss://ws-api.testnet.binance.vision/ws-api/v3";
+const BINANCE_SPOT_AUTH_BACKOFF_SECS: u64 = 300;
+const BINANCE_SPOT_AUTH_REJECTED_TAG: &str = "[SPOT_AUTH_REJECTED]";
 const HUB_PRUNE_INTERVAL_MS: i64 = 30_000;
 const CLOID_ALIAS_TTL_MS: i64 = 600_000;
 
@@ -772,6 +776,11 @@ fn parse_binance_user_ws(
     v: &Value,
     fee_ctx: &FeeConvertContext<'_>,
 ) -> Vec<PrivateUserStreamEvent> {
+    // Binance Spot WS-API v3 将用户流事件包裹在 `{"subscriptionId": N, "event": {"e": ...}}` 信封内，先解包兼容合约直推格式
+    let v = v
+        .get("event")
+        .filter(|ev| ev.is_object() && ev.get("e").is_some())
+        .unwrap_or(v);
     let mut out = Vec::new();
     let now_ms = fee_ctx.now_ms;
     let evt_type = v["e"].as_str().unwrap_or_default();
@@ -2252,31 +2261,74 @@ async fn run_binance_private_loop(
     inst: InstrumentType,
     mut stop: watch::Receiver<bool>,
 ) {
-    if cred.api_key.trim().is_empty() {
+    if cred.api_key.trim().is_empty()
+        || (inst == InstrumentType::Spot && cred.api_secret.trim().is_empty())
+    {
         return;
     }
     let mut backoff = 2u64;
     let mut reconnect_epoch = 0u64;
+    let mut spot_auth_warned = false;
     loop {
         if *stop.borrow() {
             break;
         }
         let started = tokio::time::Instant::now();
-        match run_binance_listen_key_session(
-            &http,
-            &hub,
-            &cred,
-            &ep,
-            inst,
-            reconnect_epoch,
-            Duration::from_secs(PRIVATE_WS_READ_TIMEOUT_SECS),
-            &mut stop,
-        )
-        .await
-        {
+        let res = match inst {
+            InstrumentType::Spot => {
+                run_binance_spot_ws_api_session(
+                    &hub,
+                    &cred,
+                    &ep,
+                    reconnect_epoch,
+                    Duration::from_secs(PRIVATE_WS_READ_TIMEOUT_SECS),
+                    &mut stop,
+                )
+                .await
+            }
+            InstrumentType::Perp => {
+                run_binance_listen_key_session(
+                    &http,
+                    &hub,
+                    &cred,
+                    &ep,
+                    inst,
+                    reconnect_epoch,
+                    Duration::from_secs(PRIVATE_WS_READ_TIMEOUT_SECS),
+                    &mut stop,
+                )
+                .await
+            }
+        };
+        match res {
             Ok(()) => break,
             Err(err) => {
-                warn!(account = %cred.account_id, ?inst, error = %err, "Binance private WS disconnected");
+                let err_str = err.to_string();
+                if inst == InstrumentType::Spot && err_str.contains(BINANCE_SPOT_AUTH_REJECTED_TAG) {
+                    if !spot_auth_warned {
+                        spot_auth_warned = true;
+                        warn!(
+                            account = %cred.account_id,
+                            ?inst,
+                            error = %err_str,
+                            backoff_secs = BINANCE_SPOT_AUTH_BACKOFF_SECS,
+                            "Binance Spot WS-API userDataStream auth rejected; backing off to prevent log flood"
+                        );
+                    } else {
+                        debug!(
+                            account = %cred.account_id,
+                            ?inst,
+                            error = %err_str,
+                            "Binance Spot WS-API userDataStream auth still rejected"
+                        );
+                    }
+                    if wait_or_stop(&mut stop, BINANCE_SPOT_AUTH_BACKOFF_SECS).await {
+                        break;
+                    }
+                    continue;
+                }
+                spot_auth_warned = false;
+                warn!(account = %cred.account_id, ?inst, error = %err_str, "Binance private WS disconnected");
                 reconnect_epoch = reconnect_epoch.saturating_add(1);
                 if started.elapsed() >= Duration::from_secs(30) {
                     backoff = 2;
@@ -2285,6 +2337,174 @@ async fn run_binance_private_loop(
                     break;
                 }
                 backoff = (backoff * 2).min(30);
+            }
+        }
+    }
+}
+
+fn resolve_binance_spot_ws_api_url(ep: &ExchangeEndpointConfig, is_testnet: bool) -> String {
+    let raw_ws = ep.spot_ws_url.trim_end_matches('/');
+    let is_local = raw_ws.contains("127.0.0.1") || raw_ws.contains("localhost");
+    if is_local {
+        raw_ws.to_string()
+    } else if is_testnet {
+        BINANCE_SPOT_WS_API_TESTNET_URL.to_string()
+    } else {
+        BINANCE_SPOT_WS_API_URL.to_string()
+    }
+}
+
+/// 通过 Binance Spot WebSocket API v3（`userDataStream.subscribe.signature`）建立 HMAC 签名私有流会话。
+async fn run_binance_spot_ws_api_session(
+    hub: &PrivateUserStreamHub,
+    cred: &SubAccountCredential,
+    ep: &ExchangeEndpointConfig,
+    reconnect_epoch: u64,
+    read_timeout: Duration,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let ws_url = resolve_binance_spot_ws_api_url(ep, cred.is_testnet);
+    let (mut ws, _) = connect_low_latency_ws(ws_url.as_str()).await?;
+
+    let api_key = cred.api_key.trim();
+    let api_secret = cred.api_secret.trim();
+    let ts_ms = Utc::now().timestamp_millis() + cred.clock_offset_ms;
+    let recv_window_ms: i64 = 5_000;
+    let query = format!(
+        "apiKey={}&recvWindow={}&timestamp={}",
+        api_key, recv_window_ms, ts_ms
+    );
+    let signature = crate::execution::live::sign_binance_query(api_secret, &query);
+    let req_id = format!("uds-{}", Uuid::new_v4().simple());
+    let sub_req = json!({
+        "id": req_id,
+        "method": "userDataStream.subscribe.signature",
+        "params": {
+            "apiKey": api_key,
+            "recvWindow": recv_window_ms,
+            "timestamp": ts_ms,
+            "signature": signature,
+        }
+    });
+    send_ws_frame_with_timeout(&mut ws, Message::Text(sub_req.to_string()), "BinanceSpot")
+        .await?;
+
+    let sub_deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(sub_deadline);
+    let sub_id = loop {
+        tokio::select! {
+            _ = stop.changed() => {
+                let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                return Ok(());
+            }
+            _ = &mut sub_deadline => {
+                let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                anyhow::bail!("Binance Spot WS-API userDataStream.subscribe.signature timed out");
+            }
+            incoming = ws.next() => {
+                let msg = incoming.context("Binance Spot WS-API closed during subscribe")??;
+                match msg {
+                    Message::Text(txt) => {
+                        let resp: Value = serde_json::from_str(&txt)
+                            .context("Invalid JSON reply to Binance Spot userDataStream.subscribe.signature")?;
+                        let status_code = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
+                        if status_code != 200 {
+                            let err_code = resp.pointer("/error/code").and_then(Value::as_i64);
+                            let err_msg = resp
+                                .pointer("/error/msg")
+                                .and_then(Value::as_str)
+                                .unwrap_or("subscription rejected");
+                            let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                            let is_auth_err = matches!(status_code, 401 | 403)
+                                || matches!(err_code, Some(-2015 | -2014 | -1022));
+                            if is_auth_err {
+                                anyhow::bail!(
+                                    "{} Binance Spot WS-API status={} code={:?} msg={}",
+                                    BINANCE_SPOT_AUTH_REJECTED_TAG,
+                                    status_code,
+                                    err_code,
+                                    err_msg
+                                );
+                            }
+                            anyhow::bail!(
+                                "Binance Spot WS-API userDataStream.subscribe.signature failed status={} code={:?} msg={}",
+                                status_code,
+                                err_code,
+                                err_msg
+                            );
+                        }
+                        break resp
+                            .pointer("/result/subscriptionId")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                    }
+                    Message::Ping(p) => {
+                        send_ws_frame_with_timeout(&mut ws, Message::Pong(p), "BinanceSpot")
+                            .await?;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => anyhow::bail!("Binance Spot WS-API closed during subscribe"),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    info!(
+        account = %cred.account_id,
+        inst = ?InstrumentType::Spot,
+        subscription_id = ?sub_id,
+        reconnect_epoch,
+        "Binance Spot WS-API User Data Stream active"
+    );
+    publish_reconnect_resync(
+        hub,
+        ExchangeId::Binance,
+        &cred.account_id,
+        Some(InstrumentType::Spot),
+        reconnect_epoch,
+    );
+
+    let mut ping = tokio::time::interval(Duration::from_secs(PRIVATE_WS_PING_SECS));
+    ping.tick().await;
+    let read_deadline = tokio::time::sleep(read_timeout);
+    tokio::pin!(read_deadline);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => {
+                let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                return Ok(());
+            }
+            _ = &mut read_deadline => {
+                let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                anyhow::bail!(
+                    "Binance Spot WS-API read watchdog timed out after {:?} silence",
+                    read_timeout
+                );
+            }
+            _ = ping.tick() => {
+                send_ws_frame_with_timeout(&mut ws, Message::Ping(Vec::new()), "BinanceSpot").await?;
+            }
+            incoming = ws.next() => {
+                let msg = incoming.context("Binance Spot WS-API closed by peer")??;
+                read_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + read_timeout);
+                match msg {
+                    Message::Text(txt) => {
+                        if txt.contains("eventStreamTerminated") || txt.contains("listenKeyExpired") {
+                            let _ = tokio::time::timeout(Duration::from_millis(30), ws.close(None)).await;
+                            anyhow::bail!("Binance Spot userDataStream terminated by server");
+                        }
+                        hub.ingest_raw_ws_frame(ExchangeId::Binance, &cred.account_id, &txt);
+                    }
+                    Message::Ping(p) => {
+                        send_ws_frame_with_timeout(&mut ws, Message::Pong(p), "BinanceSpot").await?;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => anyhow::bail!("Binance Spot WS-API peer closed"),
+                    _ => {}
+                }
             }
         }
     }
@@ -2345,7 +2565,7 @@ async fn run_binance_listen_key_session_with_timers(
     timers: BinanceListenKeySessionTimers,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (rest_base, ws_base, path) = resolve_binance_user_endpoints(ep, inst, cred.is_testnet);
+    let (rest_base, ws_base, path) = resolve_binance_perp_listen_key_endpoints(ep, cred.is_testnet);
     let create_url = format!("{}{}", rest_base, path);
     let resp: Value = http
         .post(&create_url)
@@ -2466,44 +2686,27 @@ async fn run_binance_listen_key_session_with_timers(
     }
 }
 
-fn resolve_binance_user_endpoints(
+/// 解析 Binance U 本位永续合约 `listenKey` 端点（现货已彻底迁移至 WS-API v3 `userDataStream.subscribe.signature`）。
+fn resolve_binance_perp_listen_key_endpoints(
     ep: &ExchangeEndpointConfig,
-    inst: InstrumentType,
     is_testnet: bool,
 ) -> (String, String, &'static str) {
-    let raw_rest = match inst {
-        InstrumentType::Spot => ep.spot_rest_url.trim_end_matches('/'),
-        InstrumentType::Perp => ep.perp_rest_url.trim_end_matches('/'),
-    };
-    let raw_ws = match inst {
-        InstrumentType::Spot => ep.spot_ws_url.trim_end_matches('/'),
-        InstrumentType::Perp => ep.perp_ws_url.trim_end_matches('/'),
-    };
+    let raw_rest = ep.perp_rest_url.trim_end_matches('/');
+    let raw_ws = ep.perp_ws_url.trim_end_matches('/');
     let is_local = raw_rest.contains("127.0.0.1") || raw_rest.contains("localhost");
     if is_testnet && !is_local {
-        match inst {
-            InstrumentType::Spot => (
-                "https://testnet.binance.vision".into(),
-                "wss://stream.testnet.binance.vision/ws".into(),
-                "/api/v3/userDataStream",
-            ),
-            InstrumentType::Perp => (
-                "https://testnet.binancefuture.com".into(),
-                "wss://stream.binancefuture.com/ws".into(),
-                "/fapi/v1/listenKey",
-            ),
-        }
+        (
+            "https://testnet.binancefuture.com".into(),
+            "wss://stream.binancefuture.com/ws".into(),
+            "/fapi/v1/listenKey",
+        )
     } else {
         let ws_root = if raw_ws.ends_with("/ws") || is_local {
             raw_ws.to_string()
         } else {
             format!("{}/ws", raw_ws)
         };
-        let path = match inst {
-            InstrumentType::Spot => "/api/v3/userDataStream",
-            InstrumentType::Perp => "/fapi/v1/listenKey",
-        };
-        (raw_rest.to_string(), ws_root, path)
+        (raw_rest.to_string(), ws_root, "/fapi/v1/listenKey")
     }
 }
 
@@ -3542,7 +3745,7 @@ mod tests {
             .unwrap();
         let put_outcome = keepalive_binance_listen_key(
             &http,
-            &format!("http://{http_addr}/api/v3/userDataStream?listenKey=expired"),
+            &format!("http://{http_addr}/fapi/v1/listenKey?listenKey=expired"),
             "bn-k",
         )
         .await;
@@ -3842,6 +4045,106 @@ mod tests {
                 assert!(!*is_terminal);
             }
             other => panic!("expected Bybit TradeFill, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn binance_spot_ws_api_user_data_stream_subscribes_with_hmac_and_unwraps_events() {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = ws_listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let txt = msg.into_text().unwrap();
+            let req: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(req["method"], "userDataStream.subscribe.signature");
+            let params = &req["params"];
+            let api_key = params["apiKey"].as_str().unwrap();
+            let recv_window = params["recvWindow"].as_i64().unwrap();
+            let ts = params["timestamp"].as_i64().unwrap();
+            let expected_query = format!(
+                "apiKey={}&recvWindow={}&timestamp={}",
+                api_key, recv_window, ts
+            );
+            let expected_sig =
+                crate::execution::live::sign_binance_query("bn-spot-sec", &expected_query);
+            assert_eq!(params["signature"].as_str(), Some(expected_sig.as_str()));
+
+            let ok_reply = json!({
+                "id": req["id"],
+                "status": 200,
+                "result": { "subscriptionId": 3 }
+            });
+            ws.send(Message::Text(ok_reply.to_string())).await.unwrap();
+
+            let exec_frame = r#"{"subscriptionId":3,"event":{"e":"executionReport","E":1765000010000,"s":"BTCUSDT","c":"spot-cl-9","S":"BUY","X":"FILLED","i":55501,"l":"0.02","z":"0.02","L":"96000.0","Z":"1920.0","n":"1.92","N":"USDT","t":777}}"#;
+            ws.send(Message::Text(exec_frame.to_string())).await.unwrap();
+            let bal_frame = r#"{"subscriptionId":3,"event":{"e":"outboundAccountPosition","E":1765000010005,"B":[{"a":"USDT","f":"808.25","l":"0"}]}}"#;
+            ws.send(Message::Text(bal_frame.to_string())).await.unwrap();
+            let term_frame = r#"{"subscriptionId":3,"event":{"e":"eventStreamTerminated","E":1765000010010}}"#;
+            ws.send(Message::Text(term_frame.to_string())).await.unwrap();
+        });
+
+        let mut ep = SystemConfig::default().exchanges.binance;
+        ep.enabled = true;
+        ep.spot_ws_url = format!("ws://{}", ws_addr);
+        let cred = SubAccountCredential {
+            account_id: "bn-spot-sub".into(),
+            exchange: ExchangeId::Binance,
+            is_testnet: false,
+            api_key: "bn-spot-key".into(),
+            api_secret: "bn-spot-sec".into(),
+            passphrase: String::new(),
+            clock_offset_ms: 0,
+        };
+        let hub = PrivateUserStreamHub::default();
+        let mut rx = hub.subscribe();
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+
+        let err = run_binance_spot_ws_api_session(
+            &hub,
+            &cred,
+            &ep,
+            1,
+            Duration::from_secs(2),
+            &mut sd_rx,
+        )
+        .await
+        .expect_err("eventStreamTerminated must end session for reconnect");
+        assert!(err.to_string().contains("terminated"));
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PrivateUserStreamEvent::StreamResyncRequired {
+                exchange: ExchangeId::Binance,
+                instrument: Some(InstrumentType::Spot),
+                ..
+            }
+        ));
+        match rx.try_recv().unwrap() {
+            PrivateUserStreamEvent::TradeFill {
+                symbol,
+                instrument,
+                fill_qty,
+                fill_price,
+                ..
+            } => {
+                assert_eq!(instrument, InstrumentType::Spot);
+                assert_eq!(symbol, "BTC/USDT");
+                assert_eq!(fill_qty, dec!(0.02));
+                assert_eq!(fill_price, dec!(96000));
+            }
+            other => panic!("expected Spot TradeFill, got {:?}", other),
+        }
+        match rx.try_recv().unwrap() {
+            PrivateUserStreamEvent::BalanceDelta {
+                asset, wallet_free, ..
+            } => {
+                assert_eq!(asset, "USDT");
+                assert_eq!(wallet_free, dec!(808.25));
+            }
+            other => panic!("expected BalanceDelta, got {:?}", other),
         }
     }
 }
