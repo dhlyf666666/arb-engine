@@ -165,8 +165,8 @@ impl ClusterFleetCoordinator {
             control_wakeup_rx,
             auto_failover_enabled: Arc::new(AtomicBool::new(true)),
             cluster_paused: Arc::new(AtomicBool::new(false)),
-            lease_ttl_ms: Arc::new(AtomicI64::new(6_000)),
-            heartbeat_timeout_ms: Arc::new(AtomicI64::new(10_000)),
+            lease_ttl_ms: Arc::new(AtomicI64::new(12_000)),
+            heartbeat_timeout_ms: Arc::new(AtomicI64::new(16_000)),
             admin_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8080".to_string())),
             desk_api_origin: Arc::new(RwLock::new("http://127.0.0.1:8081".to_string())),
             sticky_in_position_instances: Arc::new(RwLock::new(HashSet::new())),
@@ -780,6 +780,9 @@ impl ClusterFleetCoordinator {
             if let Some(inst_id) = matched_inst {
                 if ack.success {
                     self.pending_handoffs.remove(&inst_id);
+                    if let Some(lease) = self.assignments.write().get_mut(&inst_id) {
+                        lease.pause_new_orders = false;
+                    }
                     unlocked_handoff = true;
                 } else if let Some(mut handoff) = self.pending_handoffs.get_mut(&inst_id) {
                     let backoff_ms = (250_i64 << handoff.retry_count.min(3)).min(2_000);

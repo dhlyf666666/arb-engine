@@ -1230,13 +1230,45 @@ impl RuleAndInstanceEngine {
                 }
             }
             if let Ok(rows) = store.load_instances_json() {
+                let mut healed_shadow_instances: Vec<StrategyInstance> = Vec::new();
                 let mut i_guard = self.instances.write();
                 for raw in rows {
                     if let Ok(mut inst) = serde_json::from_str::<StrategyInstance>(&raw) {
                         inst.version = inst.version.max(1);
                         inst.normalize_account_roles(None);
+                        // 自愈历史因 ShadowPaper 误触发两阶段租约移交超时而永久暂停的观察策略。
+                        if inst.stage == InstanceLifecycleStage::ShadowPaper
+                            && inst.pause_new_orders
+                            && matches!(
+                                inst.pause_new_orders_cause,
+                                Some(
+                                    PauseNewOrdersCause::ManualPositionUnwind
+                                        | PauseNewOrdersCause::LeaseHandoffTimeout
+                                )
+                            )
+                        {
+                            inst.pause_new_orders = false;
+                            inst.pause_new_orders_cause = None;
+                            inst.version = inst.version.saturating_add(1);
+                            healed_shadow_instances.push(inst.clone());
+                        }
                         i_guard.insert(inst.instance_id.clone(), inst);
                         loaded_instances += 1;
+                    }
+                }
+                drop(i_guard);
+                for healed in healed_shadow_instances {
+                    if let Ok(json_str) = serde_json::to_string(&healed) {
+                        let _ = store.upsert_instance_json(
+                            &healed.instance_id,
+                            healed.archetype.as_key(),
+                            chrono::Utc::now().timestamp_millis(),
+                            &json_str,
+                        );
+                        tracing::info!(
+                            instance_id = %healed.instance_id,
+                            "Auto-healed stuck ShadowPaper pause_new_orders after handoff fix"
+                        );
                     }
                 }
             }

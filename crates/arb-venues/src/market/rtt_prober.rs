@@ -148,9 +148,13 @@ fn build_keepalive_probe_client() -> Client {
 async fn probe_single_warm_https_rtt(client: &Client, ex: ExchangeId, url: &str) -> Option<u64> {
     let send_once = || async {
         if ex == ExchangeId::Hyperliquid {
+            // 使用仅 15 字节的轻量 userRole 查询替代 17.7KB meta 全量宇宙响应，避免跨洋大包放大 RTT。
             client
                 .post(url)
-                .json(&serde_json::json!({ "type": "meta" }))
+                .json(&serde_json::json!({
+                    "type": "userRole",
+                    "user": "0x0000000000000000000000000000000000000000"
+                }))
                 .send()
                 .await
         } else {

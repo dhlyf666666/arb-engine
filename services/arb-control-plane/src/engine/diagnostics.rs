@@ -423,7 +423,15 @@ impl ArbitrageEngine {
             let mut map: std::collections::HashMap<String, std::collections::HashSet<ExchangeId>> =
                 std::collections::HashMap::new();
             for inst in self.rule_engine.list_instances() {
-                if !inst.enabled {
+                // 仅统计已启用、未暂停开新单且处于实盘阶段（CanaryLive/ProductionLive）的交易所 RTT。
+                if !inst.enabled
+                    || inst.pause_new_orders
+                    || !matches!(
+                        inst.stage,
+                        crate::rules::InstanceLifecycleStage::CanaryLive
+                            | crate::rules::InstanceLifecycleStage::ProductionLive
+                    )
+                {
                     continue;
                 }
                 if let Some(node_id) = fleet_snap
@@ -442,20 +450,24 @@ impl ArbitrageEngine {
             }
             map
         };
+        let _ = &live_ex;
         let max_ex_rtt = fleet_snap
             .nodes
             .iter()
             .filter(|n| n.status == crate::types::WorkerNodeStatus::Online)
             .flat_map(|n| {
                 let assigned = active_ex_by_node.get(&n.node_id);
-                let live_ex_ref = &live_ex;
                 n.venue_latencies.iter().filter(move |p| {
-                    if let Some(set) = assigned {
-                        set.contains(&p.exchange)
-                    } else {
-                        live_ex_ref.contains(&p.exchange)
-                    }
+                    assigned.is_some_and(|set| set.contains(&p.exchange))
                 })
+            })
+            .filter(|p| {
+                let limit = if p.exchange == ExchangeId::Hyperliquid {
+                    crate::observability::HIGH_L1_EXCHANGE_RTT_THRESHOLD_MS
+                } else {
+                    crate::observability::HIGH_EXCHANGE_RTT_THRESHOLD_MS
+                };
+                p.rtt_ms >= limit
             })
             .map(|p| p.rtt_ms)
             .max()
@@ -950,19 +962,14 @@ impl ArbitrageEngine {
         rtt_ms_limit: u64,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
-        let active_sla_degraded = self
+        let sla_quarantined_count = self
             .fleet
             .aggregated_cluster_runtime(self.cluster.snapshot())
             .sandboxes
             .iter()
-            .any(|s| {
-                matches!(
-                    s.status,
-                    crate::types::SandboxStatus::ThrottledSla
-                        | crate::types::SandboxStatus::QuarantinedLatencySla
-                )
-            });
-        if active_sla_degraded || pipe.strategy_p99_eval_us > pipe.strategy_sla_budget_us {
+            .filter(|s| s.status == crate::types::SandboxStatus::QuarantinedLatencySla)
+            .count();
+        if pipe.strategy_p99_eval_us > pipe.strategy_sla_budget_us {
             issues.push(DiagnosticIssue {
                 code: "perf_strategy_sla_breach".to_string(),
                 severity: "warning".to_string(),
@@ -975,6 +982,19 @@ impl ArbitrageEngine {
                     pipe.strategy_max_eval_us,
                 ),
                 recommendation: "增加 worker_shards 分片并发度或收窄单策略订阅币对数量".to_string(),
+            });
+        } else if sla_quarantined_count > 0 {
+            issues.push(DiagnosticIssue {
+                code: "perf_strategy_sla_breach".to_string(),
+                severity: "warning".to_string(),
+                component: "pipeline_perf:strategy".to_string(),
+                summary: format!(
+                    "有 {} 个策略沙箱因瞬时连续超时处于 60s 自动冷却恢复期 (当前实时 P99 {}µs / 预算 {}µs)",
+                    sla_quarantined_count,
+                    pipe.strategy_p99_eval_us,
+                    pipe.strategy_sla_budget_us,
+                ),
+                recommendation: "冷却期满将自动恢复 50% 采样探测并在健康评估后回归正常状态".to_string(),
             });
         }
         let wal_pct = if pipe.wal_queue_capacity > 0 {

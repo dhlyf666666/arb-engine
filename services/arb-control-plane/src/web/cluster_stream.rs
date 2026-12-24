@@ -69,6 +69,7 @@ enum DownstreamControlFrame {
         sync_digest: u64,
         node_lease_epoch: u64,
         lease_expires_at_ms: i64,
+        lease_ttl_remaining_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         telemetry_ack: Option<WorkerTelemetryAckResponse>,
     },
@@ -473,6 +474,7 @@ async fn handle_coalesced_pulse(
                     sync_digest,
                     node_lease_epoch: sync.node_lease_epoch,
                     lease_expires_at_ms: sync.lease_expires_at_ms,
+                    lease_ttl_remaining_ms: sync.lease_ttl_remaining_ms,
                     telemetry_ack,
                 }
             } else {
@@ -507,6 +509,7 @@ mod tests {
             sync_digest: 42,
             node_lease_epoch: 1,
             lease_expires_at_ms: 999_999,
+            lease_ttl_remaining_ms: 12_000,
             telemetry_ack: None,
         };
         let tiny_bytes = encode_downstream_frame(&delta).unwrap();

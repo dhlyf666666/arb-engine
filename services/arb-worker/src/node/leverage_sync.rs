@@ -31,6 +31,8 @@ const OKX_LEVERAGE_PATH: &str = "/api/v5/account/set-leverage";
 const LEVERAGE_RECV_WINDOW_MS: u64 = 10_000;
 const LEVERAGE_CONNECT_TIMEOUT_SECS: u64 = 5;
 const LEVERAGE_REQUEST_TIMEOUT_SECS: u64 = 8;
+/// 单次杠杆同步失败后的冷却退避时长（秒），防止 400/权限错误引发高频 REST 风暴与 CPU 过载。
+const LEVERAGE_FAILURE_COOLDOWN_SECS: u64 = 300;
 
 /// 幂等杠杆缓存键：`(account_id_lower, exchange, symbol_upper)`。
 pub(super) type LeverageSyncKey = (String, ExchangeId, String);
@@ -203,11 +205,12 @@ impl WorkerExecutionNode {
             } else {
                 Err(anyhow::anyhow!("missing leverage HTTP client"))
             };
-            match push_res
-            {
+            match push_res {
                 Ok(()) => {
                     self.synced_perp_leverages
-                        .insert(cache_key, item.target_leverage);
+                        .insert(cache_key.clone(), item.target_leverage);
+                    self.failed_leverage_backoff
+                        .remove(&(cache_key, item.target_leverage.normalize().to_string()));
                     self.grant_local_verified_perp(
                         &item.instance_id,
                         &item.account_id,
@@ -225,6 +228,10 @@ impl WorkerExecutionNode {
                     );
                 }
                 Err(err) => {
+                    self.failed_leverage_backoff.insert(
+                        (cache_key, item.target_leverage.normalize().to_string()),
+                        std::time::Instant::now(),
+                    );
                     warn!(
                         instance = %item.instance_id,
                         account = %item.account_id,
@@ -232,7 +239,7 @@ impl WorkerExecutionNode {
                         symbol = %norm_sym,
                         target_leverage = %item.target_leverage,
                         error = %err,
-                        "Worker 按需同步租约目标杠杆未通过（保持 Fail-Closed 等待下次变更或重试）"
+                        "Worker 按需同步租约目标杠杆未通过（已进入 300s 退避冷却，保持 Fail-Closed）"
                     );
                 }
             }
@@ -267,6 +274,16 @@ impl WorkerExecutionNode {
                     .synced_perp_leverages
                     .get(&key)
                     .is_some_and(|v| *v.value() == lease.target_leverage)
+                {
+                    continue;
+                }
+                let backoff_key = (key, lease.target_leverage.normalize().to_string());
+                if self
+                    .failed_leverage_backoff
+                    .get(&backoff_key)
+                    .is_some_and(|ts| {
+                        ts.elapsed() < Duration::from_secs(LEVERAGE_FAILURE_COOLDOWN_SECS)
+                    })
                 {
                     continue;
                 }
@@ -455,14 +472,23 @@ async fn push_venue_target_leverage(
             );
             let sig = sign_binance_query(&cred.api_secret, &params);
             let url = format!("{base_url}{BINANCE_LEVERAGE_PATH}?{params}&signature={sig}");
-            let reply: Value = client
+            let resp = client
                 .post(url)
                 .header("X-MBX-APIKEY", &cred.api_key)
                 .send()
-                .await?
-                .error_for_status()?
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Binance leverage transport error ({code}): {}", e.without_url())
+                })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body_snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                bail!("Binance set_leverage({code}) HTTP {status}: {body_snip}");
+            }
+            let reply: Value = resp
                 .json()
-                .await?;
+                .await
+                .map_err(|e| anyhow::anyhow!("Binance leverage JSON error ({code}): {e}"))?;
             ensure!(
                 parse_json_decimal(reply.get("leverage")) == target,
                 "Binance leverage response mismatch"
@@ -474,7 +500,7 @@ async fn push_venue_target_leverage(
                 .to_rfc3339_opts(SecondsFormat::Millis, true);
             let body = json!({"instId": code, "mgnMode": "cross", "lever": lever_str}).to_string();
             let sig = sign_okx_request(&cred.api_secret, &iso, "POST", OKX_LEVERAGE_PATH, &body);
-            let reply: Value = client
+            let resp = client
                 .post(format!("{base_url}{OKX_LEVERAGE_PATH}"))
                 .header("OK-ACCESS-KEY", &cred.api_key)
                 .header("OK-ACCESS-TIMESTAMP", iso)
@@ -483,10 +509,16 @@ async fn push_venue_target_leverage(
                 .header("Content-Type", "application/json")
                 .body(body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("OKX leverage transport error ({code}): {}", e.without_url())
+                })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body_snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                bail!("OKX set-leverage({code}) HTTP {status}: {body_snip}");
+            }
+            let reply: Value = resp.json().await?;
             ensure!(reply["code"] == "0", "OKX set-leverage rejected");
         }
         ExchangeId::Bybit => {
@@ -504,7 +536,7 @@ async fn push_venue_target_leverage(
                 LEVERAGE_RECV_WINDOW_MS,
                 &body,
             );
-            let reply: Value = client
+            let resp = client
                 .post(format!("{base_url}{BYBIT_LEVERAGE_PATH}"))
                 .header("X-BAPI-API-KEY", &cred.api_key)
                 .header("X-BAPI-SIGN", sig)
@@ -513,10 +545,16 @@ async fn push_venue_target_leverage(
                 .header("Content-Type", "application/json")
                 .body(body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Bybit leverage transport error ({code}): {}", e.without_url())
+                })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body_snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                bail!("Bybit set-leverage({code}) HTTP {status}: {body_snip}");
+            }
+            let reply: Value = resp.json().await?;
             let ret_code = reply["retCode"].as_i64().unwrap_or(-1);
             // Bybit retCode 110043 代表杠杆已是目标值未发生变化（幂等成功）
             ensure!(
@@ -538,14 +576,20 @@ async fn push_venue_target_leverage(
             let signer = HyperliquidEip712Signer::from_private_key_hex(&cred.api_secret)?;
             let nonce = next_hyperliquid_nonce_ms(signer.address_hex(), cred.clock_offset_ms);
             let action = signer.sign_leverage_action(asset, true, lev_u32, nonce, mainnet)?;
-            let reply: Value = client
+            let resp = client
                 .post(format!("{base_url}/exchange"))
                 .json(&action)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Hyperliquid leverage transport error ({code}): {}", e.without_url())
+                })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body_snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                bail!("Hyperliquid updateLeverage({code}) HTTP {status}: {body_snip}");
+            }
+            let reply: Value = resp.json().await?;
             ensure!(reply["status"] == "ok", "Hyperliquid updateLeverage rejected");
         }
         ExchangeId::Hotcoin => {
@@ -570,14 +614,20 @@ async fn push_venue_target_leverage(
                     sign_hotcoin_v2("POST", &host, &path, &params, &cred.api_secret);
                 let url = format!("{base_url}{path}?{query}&Signature={}", hotcoin_percent_encode(&sig));
                 let body = json!({"type": 0, "side": side, "lever": lev_u32});
-                let reply: Value = client
+                let resp = client
                     .post(url)
                     .json(&body)
                     .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("Hotcoin leverage transport error ({code}): {}", e.without_url())
+                    })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body_snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                    bail!("Hotcoin set-leverage({code}) HTTP {status}: {body_snip}");
+                }
+                let reply: Value = resp.json().await?;
                 if let Some(st) = reply.get("code") {
                     ensure!(st == 200, "Hotcoin set-leverage rejected");
                 }
@@ -586,4 +636,52 @@ async fn push_venue_target_leverage(
         ExchangeId::Astralx => bail!("AstralX uses per-order leverage"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_paper_and_paused_leases_never_trigger_live_leverage_sync() {
+        let mut lease = StrategyAssignmentLease {
+            instance_id: "obs-quant-funding-snapback".into(),
+            strategy_name: "obs".into(),
+            archetype_key: "quant_funding_snapback".into(),
+            stage_key: "shadow_paper".into(),
+            assigned_node_id: None,
+            pinned_node_id: None,
+            placement_policy: crate::types::PlacementPolicy::LatencyAffinity,
+            primary_venue_affinity: ExchangeId::Binance,
+            lease_epoch: 1,
+            lease_expires_at_ms: 0,
+            lease_ttl_remaining_ms: 0,
+            symbols: vec!["BTC/USDT".into()],
+            account_ids: vec!["binance-sim".into()],
+            allowed_exchanges: vec![ExchangeId::Binance],
+            symbol_routing_rules: Vec::new(),
+            primary_exchange: None,
+            target_exchanges: Vec::new(),
+            depth_tier_key: "bbo".into(),
+            min_net_spread_bps: Decimal::ZERO,
+            order_notional_usd: Decimal::from(50u32),
+            allocated_capital_usd: Decimal::from(100u32),
+            enabled: true,
+            max_loss_usd: Decimal::ZERO,
+            remaining_loss_budget_usd: None,
+            target_leverage: Decimal::from(3u32),
+            pause_new_orders: false,
+            approved_model_hash: None,
+            approved_cost_model_version: None,
+            kline_live_seal: None,
+            claimed_accounts: BTreeMap::new(),
+        };
+        assert!(!WorkerExecutionNode::lease_requires_perp_leverage(&lease));
+
+        lease.stage_key = "canary_live".into();
+        assert!(WorkerExecutionNode::lease_requires_perp_leverage(&lease));
+
+        lease.pause_new_orders = true;
+        assert!(!WorkerExecutionNode::lease_requires_perp_leverage(&lease));
+    }
 }

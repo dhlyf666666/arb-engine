@@ -264,6 +264,8 @@ pub struct WorkerExecutionNode {
     pub(super) ambiguous_reconcile_mutex: Arc<tokio::sync::Mutex<()>>,
     /// 按 `(account_id, exchange, symbol)` 幂等缓存已对齐的租约 `target_leverage`。
     pub(super) synced_perp_leverages: Arc<DashMap<leverage_sync::LeverageSyncKey, Decimal>>,
+    /// 杠杆同步失败退避记录表（键为 `(LeverageSyncKey, target_leverage_str)`，300s 冷却期内不重复打扰交易所 REST 接口）。
+    pub(super) failed_leverage_backoff: Arc<DashMap<(leverage_sync::LeverageSyncKey, String), Instant>>,
     pub(super) leverage_sync_running: Arc<AtomicBool>,
     /// 围栏或撤回租约期间存量未平仓位的子账户路由保险箱（仅在持仓平净后释放）。
     pub(super) fenced_position_account_routing:
@@ -494,6 +496,7 @@ impl WorkerExecutionNode {
             ambiguous_coid_index: Arc::new(DashMap::new()),
             ambiguous_reconcile_mutex: Arc::new(tokio::sync::Mutex::new(())),
             synced_perp_leverages: Arc::new(DashMap::new()),
+            failed_leverage_backoff: Arc::new(DashMap::new()),
             leverage_sync_running: Arc::new(AtomicBool::new(false)),
             fenced_position_account_routing: Arc::new(RwLock::new(
                 lease_router::FencedPositionAccountRouting::default(),

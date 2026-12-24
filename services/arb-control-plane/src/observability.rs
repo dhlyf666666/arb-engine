@@ -16,6 +16,8 @@ pub const HIGH_SWAP_USED_PCT: f64 = 50.0;
 pub const HIGH_OPEN_FDS_THRESHOLD: usize = 3_000;
 pub const SLOW_DB_PING_THRESHOLD_MS: u64 = 1_200;
 pub const HIGH_EXCHANGE_RTT_THRESHOLD_MS: u64 = 600;
+/// 跨太平洋链上 L1（Hyperliquid）RPC 延迟告警阈值（毫秒）。
+pub const HIGH_L1_EXCHANGE_RTT_THRESHOLD_MS: u64 = 1_000;
 pub const WAL_QUEUE_PRESSURE_PCT: f64 = 70.0;
 /// 数据库错误告警滑动窗口长度（15 分钟），避免历史偶发单次超时永久触发 CRITICAL。
 pub const RECENT_DB_ERROR_WINDOW_MS: i64 = 15 * 60 * 1_000;

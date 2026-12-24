@@ -15,6 +15,8 @@ const STATUS_HEALTHY: u8 = 0;
 const STATUS_THROTTLED_SLA: u8 = 1;
 const STATUS_QUARANTINED_SLA: u8 = 2;
 const STATUS_QUARANTINED_PANIC: u8 = 3;
+/// SLA 超时隔离自动冷却恢复时长（秒）：冷却期满转入 50% 限流探测态，健康评估立即恢复。
+const SLA_QUARANTINE_COOLDOWN_SECS: u32 = 60;
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -61,6 +63,7 @@ struct SandboxMeta {
 struct SandboxEntry {
     strategy_id: String,
     status_code: CachePadded<AtomicU8>,
+    quarantined_sla_until_rel_secs: AtomicU32,
     sla_budget_us: AtomicU64,
     evaluations_total: CachePadded<AtomicU64>,
     throttle_gate_counter: CachePadded<AtomicU64>,
@@ -104,6 +107,7 @@ impl StrategySandboxSupervisor {
         let entry = Arc::new(SandboxEntry {
             strategy_id: strategy_id.to_string(),
             status_code: CachePadded::new(AtomicU8::new(STATUS_HEALTHY)),
+            quarantined_sla_until_rel_secs: AtomicU32::new(0),
             sla_budget_us: AtomicU64::new(self.default_sla_budget_us),
             evaluations_total: CachePadded::new(AtomicU64::new(0)),
             throttle_gate_counter: CachePadded::new(AtomicU64::new(0)),
@@ -123,11 +127,36 @@ impl StrategySandboxSupervisor {
         self.entries.entry(strategy_id.to_string()).or_insert(entry);
     }
 
+    fn effective_status_code(entry: &SandboxEntry, now_secs: u32) -> u8 {
+        let code = entry.status_code.load(Ordering::Relaxed);
+        if code == STATUS_QUARANTINED_SLA {
+            let until = entry.quarantined_sla_until_rel_secs.load(Ordering::Relaxed);
+            if until > 0 && now_secs >= until {
+                if entry
+                    .status_code
+                    .compare_exchange(
+                        STATUS_QUARANTINED_SLA,
+                        STATUS_THROTTLED_SLA,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    entry.quarantined_sla_until_rel_secs.store(0, Ordering::Relaxed);
+                    entry.consecutive_sla_breaches.store(3, Ordering::Relaxed);
+                    entry.meta.write().last_error = None;
+                }
+                return entry.status_code.load(Ordering::Relaxed);
+            }
+        }
+        code
+    }
+
     pub fn is_runnable(&self, strategy_id: &str) -> bool {
         let Some(entry) = self.entries.get(strategy_id) else {
             return true;
         };
-        let code = entry.status_code.load(Ordering::Relaxed);
+        let code = Self::effective_status_code(&entry, monotonic_rel_secs());
         code != STATUS_QUARANTINED_PANIC && code != STATUS_QUARANTINED_SLA
     }
 
@@ -145,6 +174,7 @@ impl StrategySandboxSupervisor {
         };
         entry.arm_panic_drill.store(false, Ordering::SeqCst);
         entry.status_code.store(STATUS_HEALTHY, Ordering::Relaxed);
+        entry.quarantined_sla_until_rel_secs.store(0, Ordering::Relaxed);
         entry.consecutive_sla_breaches.store(0, Ordering::Relaxed);
         entry.ring_cursor.store(0, Ordering::Relaxed);
         for slot in &entry.latencies_ring {
@@ -172,7 +202,7 @@ impl StrategySandboxSupervisor {
             }
         };
 
-        let cur_status = entry.status_code.load(Ordering::Relaxed);
+        let cur_status = Self::effective_status_code(&entry, monotonic_rel_secs());
         if cur_status == STATUS_QUARANTINED_PANIC || cur_status == STATUS_QUARANTINED_SLA {
             return Ok(None);
         }
@@ -225,6 +255,10 @@ impl StrategySandboxSupervisor {
                 .fetch_add(1, Ordering::Relaxed)
                 + 1;
             if consec >= 8 {
+                entry.quarantined_sla_until_rel_secs.store(
+                    monotonic_rel_secs().saturating_add(SLA_QUARANTINE_COOLDOWN_SECS),
+                    Ordering::Relaxed,
+                );
                 entry.status_code.store(
                     encode_status(SandboxStatus::QuarantinedLatencySla),
                     Ordering::Relaxed,
@@ -318,7 +352,7 @@ impl StrategySandboxSupervisor {
                 StrategySandboxSnapshot {
                     strategy_id: e.strategy_id.clone(),
                     label: meta.label.clone(),
-                    status: decode_status(e.status_code.load(Ordering::Relaxed)),
+                    status: decode_status(Self::effective_status_code(e, now_secs)),
                     evaluations_total: e.evaluations_total.load(Ordering::Relaxed),
                     panics_caught_total: e.panics_caught_total.load(Ordering::Relaxed),
                     sla_breaches_total: e.sla_breaches_total.load(Ordering::Relaxed),

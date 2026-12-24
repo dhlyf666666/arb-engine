@@ -1742,6 +1742,16 @@ impl ArbitrageEngine {
                     "Complete OOS calibration to bind an approved model, or stop and delete this legacy instance once flat".to_string(),
                 ),
             ),
+            Some(crate::rules::PauseNewOrdersCause::LeaseHandoffTimeout) => (
+                (
+                    "跨节点两阶段租约移交期间源节点未按期返回撤单确认（ACK），系统已临时暂停新开仓防双主并发".to_string(),
+                    "Temporarily paused during two-phase lease handoff awaiting source worker revocation ACK".to_string(),
+                ),
+                (
+                    "源节点恢复响应或确认围栏解锁后系统将自动恢复开新单；亦可检查节点在线状态后手动恢复".to_string(),
+                    "Will auto-resume once the handoff ACK completes; inspect worker connectivity if delayed".to_string(),
+                ),
+            ),
             Some(crate::rules::PauseNewOrdersCause::OperatorManual) | None => (
                 (
                     "已开启「暂停新单」收敛模式：拒绝一切新开仓信号，已有持仓照常盯市与自动/手动平仓".to_string(),

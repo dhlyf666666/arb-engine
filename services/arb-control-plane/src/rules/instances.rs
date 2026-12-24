@@ -46,6 +46,8 @@ pub enum PauseNewOrdersCause {
     ModelAdmissionQuarantine,
     /// 交易所真实账本对账检测到未归因余额或持仓偏差超容差，自动冻结新开仓。
     ReconciliationDriftFreeze,
+    /// 跨节点两阶段租约移交撤销确认超时时的临时保护暂停（移交解锁后自动恢复）。
+    LeaseHandoffTimeout,
 }
 
 /// K 线指标信号策略附加档案（挂接在统一 `StrategyInstance` 与 `InstanceLiveMonitorView` 上，保持 25 大套利原型集合不变）。

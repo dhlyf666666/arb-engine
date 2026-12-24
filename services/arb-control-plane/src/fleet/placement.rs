@@ -229,7 +229,7 @@ impl ClusterFleetCoordinator {
                 let _ = eng.rule_engine.set_instance_pause_new_orders_with_cause(
                     &inst_id,
                     true,
-                    Some(crate::rules::PauseNewOrdersCause::ManualPositionUnwind),
+                    Some(crate::rules::PauseNewOrdersCause::LeaseHandoffTimeout),
                 );
                 eng.alert_mgr.emit_deduped(
                     &format!("fencing_handoff_timeout:{inst_id}"),
@@ -569,6 +569,7 @@ impl ClusterFleetCoordinator {
                         } else if is_stateful_directional_live {
                             false
                         } else if entry.placement_policy == PlacementPolicy::LatencyAffinity {
+                            // 稳态跨洋节点防抖滞回（15ms / 120 综合分），过滤微小 RTT 抖动同时保留显著延迟优势节点自动收敛。
                             let cur_node_opt = nodes_map.get(nid);
                             let cur_rtt = cur_node_opt
                                 .and_then(|n| {
@@ -608,8 +609,8 @@ impl ClusterFleetCoordinator {
                                 })
                                 .min()
                                 .unwrap_or(i64::MAX / 2);
-                            cur_rtt > min_online_rtt.saturating_add(8)
-                                && best_other_score.saturating_add(60) < cur_score
+                            cur_rtt > min_online_rtt.saturating_add(15)
+                                && best_other_score.saturating_add(120) < cur_score
                         } else {
                             false
                         }
@@ -641,6 +642,11 @@ impl ClusterFleetCoordinator {
                         entry.lease_ttl_remaining_ms = ttl.max(0) as u64;
 
                         if let Some(old_id) = prev_node {
+                            let is_live_stage = matches!(
+                                inst.stage,
+                                crate::rules::InstanceLifecycleStage::CanaryLive
+                                    | crate::rules::InstanceLifecycleStage::ProductionLive
+                            );
                             Self::collect_two_phase_handoff(
                                 &nodes_map,
                                 &entry.instance_id,
@@ -649,6 +655,7 @@ impl ClusterFleetCoordinator {
                                 old_lease_epoch,
                                 old_lease_expires,
                                 now_ms,
+                                is_live_stage,
                                 trigger_note,
                                 &mut handoffs_to_remove,
                                 &mut handoffs_to_insert,
@@ -758,11 +765,33 @@ impl ClusterFleetCoordinator {
         old_lease_epoch: u64,
         old_lease_expires: i64,
         now_ms: i64,
+        is_live_stage: bool,
         trigger_note: Option<&str>,
         handoffs_to_remove: &mut Vec<String>,
         handoffs_to_insert: &mut Vec<(String, PendingLeaseHandoff)>,
         revocation_commands: &mut Vec<(String, WorkerControlCommand)>,
     ) {
+        if !is_live_stage {
+            // 观察/模拟盘不发真实挂单：跳过阻塞式两阶段围栏，仅下发非阻塞清理指令释放旧节点租约。
+            handoffs_to_remove.push(instance_id.to_string());
+            if nodes_map.get(old_id).is_some_and(|n| {
+                matches!(n.status, WorkerNodeStatus::Online | WorkerNodeStatus::Draining)
+            }) {
+                revocation_commands.push((
+                    old_id.to_string(),
+                    WorkerControlCommand::RevokeStrategyLease {
+                        command_id: Uuid::new_v4(),
+                        instance_id: instance_id.to_string(),
+                        revoked_lease_epoch: old_lease_epoch,
+                        cancel_resting_orders: false,
+                        reason: trigger_note
+                            .unwrap_or("Non-blocking shadow_paper lease migration")
+                            .to_string(),
+                    },
+                ));
+            }
+            return;
+        }
         let old_node_state = nodes_map
             .get(old_id)
             .map(|n| (n.status, n.lease_expires_at_ms));
@@ -781,7 +810,9 @@ impl ClusterFleetCoordinator {
             handoffs_to_remove.push(instance_id.to_string());
             return;
         }
-        let fence_deadline_ms = effective_old_exp.saturating_add(500);
+        let fence_deadline_ms = effective_old_exp
+            .max(now_ms.saturating_add(8_000))
+            .saturating_add(500);
         let cmd_id = Uuid::new_v4();
         let reason_str = trigger_note
             .unwrap_or("Two-phase strategy lease migration")
@@ -956,9 +987,27 @@ impl ClusterFleetCoordinator {
                     .is_some_and(|h| h.to_node_id == node_id)
             })
             .filter_map(|l| {
-                engine
+                let mut filtered = engine
                     .rule_engine
-                    .filter_lease_by_rules(l, &engine.account_registry)
+                    .filter_lease_by_rules(l, &engine.account_registry)?;
+                if !self.pending_handoffs.contains_key(&filtered.instance_id)
+                    && engine
+                        .rule_engine
+                        .get_instance(&filtered.instance_id)
+                        .is_some_and(|inst| {
+                            inst.pause_new_orders
+                                && inst.pause_new_orders_cause
+                                    == Some(crate::rules::PauseNewOrdersCause::LeaseHandoffTimeout)
+                        })
+                {
+                    let _ = engine.rule_engine.set_instance_pause_new_orders_with_cause(
+                        &filtered.instance_id,
+                        false,
+                        None,
+                    );
+                    filtered.pause_new_orders = false;
+                }
+                Some(filtered)
             })
             .map(|mut l| {
                 l.lease_ttl_remaining_ms = (l.lease_expires_at_ms - now_ms).max(0) as u64;
@@ -1950,5 +1999,69 @@ mod stateful_directional_stickiness_tests {
             fleet.assignments.read()["live-swing"].assigned_node_id.as_deref(),
             Some("worker-sg")
         );
+    }
+
+    #[test]
+    fn shadow_paper_migration_is_nonblocking_while_live_requires_two_phase_handoff() {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "worker-tyo".to_string(),
+            make_test_worker(
+                "worker-tyo",
+                "tyo",
+                "ap-northeast-1",
+                "127.0.0.1:9091",
+                now_ms,
+                dec!(10),
+                10,
+            ),
+        );
+        let mut rem_paper = Vec::new();
+        let mut ins_paper = Vec::new();
+        let mut cmds_paper = Vec::new();
+        ClusterFleetCoordinator::collect_two_phase_handoff(
+            &nodes,
+            "obs-spot-funding",
+            "worker-tyo",
+            "worker-sg",
+            1,
+            now_ms + 10_000,
+            now_ms,
+            false,
+            Some("test"),
+            &mut rem_paper,
+            &mut ins_paper,
+            &mut cmds_paper,
+        );
+        assert!(ins_paper.is_empty(), "ShadowPaper must not block on PendingLeaseHandoff");
+        assert_eq!(rem_paper, vec!["obs-spot-funding"]);
+        assert!(matches!(
+            cmds_paper.first(),
+            Some((_, WorkerControlCommand::RevokeStrategyLease { cancel_resting_orders: false, .. }))
+        ));
+
+        let mut rem_live = Vec::new();
+        let mut ins_live = Vec::new();
+        let mut cmds_live = Vec::new();
+        ClusterFleetCoordinator::collect_two_phase_handoff(
+            &nodes,
+            "oms-kline-BTC_4h_sig1_144",
+            "worker-tyo",
+            "worker-sg",
+            1,
+            now_ms + 10_000,
+            now_ms,
+            true,
+            Some("test"),
+            &mut rem_live,
+            &mut ins_live,
+            &mut cmds_live,
+        );
+        assert_eq!(ins_live.len(), 1, "Live strategy must enforce two-phase PendingLeaseHandoff");
+        assert!(matches!(
+            cmds_live.first(),
+            Some((_, WorkerControlCommand::RevokeStrategyLease { cancel_resting_orders: true, .. }))
+        ));
     }
 }

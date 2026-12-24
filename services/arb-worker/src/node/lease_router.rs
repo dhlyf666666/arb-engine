@@ -799,8 +799,11 @@ impl WorkerExecutionNode {
         }
     }
 
+    /// 仅真实实盘阶段（`canary_live` / `production_live`）且未暂停开新单的永续租约需要同步杠杆，严禁 `shadow_paper` 观察策略写入实盘账户杠杆。
     pub(super) fn lease_requires_perp_leverage(lease: &StrategyAssignmentLease) -> bool {
-        lease.kline_live_seal.is_some() || Self::archetype_uses_perp(&lease.archetype_key)
+        matches!(lease.stage_key.as_str(), "canary_live" | "production_live")
+            && !lease.pause_new_orders
+            && (lease.kline_live_seal.is_some() || Self::archetype_uses_perp(&lease.archetype_key))
     }
 
     pub(super) fn archetype_uses_perp(archetype_key: &str) -> bool {
