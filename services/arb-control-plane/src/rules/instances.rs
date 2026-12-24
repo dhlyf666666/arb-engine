@@ -27,10 +27,19 @@ pub enum LossProtectionAction {
     StopOnly,
 }
 
-fn default_survival_max_losing_streak() -> u32 {
+pub(crate) fn default_twap_slice_usd() -> Decimal {
+    dec!(1000)
+}
+pub(crate) fn default_max_breakeven_days() -> Decimal {
+    dec!(2.0)
+}
+pub(crate) fn default_alpha_decay_50ms_survival_pct() -> Decimal {
+    dec!(90.0)
+}
+pub(crate) fn default_survival_max_losing_streak() -> u32 {
     8
 }
-fn default_max_drawdown_demotion_pct() -> Decimal {
+pub(crate) fn default_max_drawdown_demotion_pct() -> Decimal {
     dec!(2.0)
 }
 
@@ -109,7 +118,9 @@ pub struct StrategyInstance {
     pub stage: InstanceLifecycleStage,
     pub enabled: bool,
     pub allocated_capital_usd: Decimal,
+    #[serde(default)]
     pub symbols: Vec<String>,
+    #[serde(default)]
     pub account_ids: Vec<String>,
     /// 跨所策略的主交易所账户（定价基准与对冲流动性兜底盘，如 `bn-main`）
     #[serde(default)]
@@ -121,15 +132,23 @@ pub struct StrategyInstance {
     pub min_net_spread_bps: Decimal,
     pub order_notional_usd: Decimal,
     /// For Maker-Taker: max ms to rest passive Post-Only order before cancel/refresh
+    #[serde(default)]
     pub maker_timeout_ms: u64,
     /// For Derivatives Funding: TWAP per-slice order size USD & max break-even days
+    #[serde(default = "default_twap_slice_usd")]
     pub twap_slice_usd: Decimal,
+    #[serde(default = "default_max_breakeven_days")]
     pub max_breakeven_days: Decimal,
     /// For VIP Volume / Rebalance mode: daily max fee burn USD
+    #[serde(default)]
     pub daily_fee_budget_usd: Decimal,
+    #[serde(default)]
     pub realized_pnl_usd: Decimal,
+    #[serde(default)]
     pub trades_count: u64,
+    #[serde(default)]
     pub shadow_signals_count: u64,
+    #[serde(default = "default_alpha_decay_50ms_survival_pct")]
     pub alpha_decay_50ms_survival_pct: Decimal,
     /// 单策略独立最大允许净亏损阈值（USD，`<= 0` 表示未启用单策略亏损保护）。
     #[serde(default)]
@@ -1142,6 +1161,8 @@ impl RuleAndInstanceEngine {
                 inst.loss_guard_tripped = prev.loss_guard_tripped;
                 inst.loss_guard_reason = prev.loss_guard_reason.clone();
                 inst.loss_guard_tripped_at_ms = prev.loss_guard_tripped_at_ms;
+                inst.consecutive_losing_trades = prev.consecutive_losing_trades;
+                inst.peak_realized_pnl_usd = prev.peak_realized_pnl_usd;
                 if inst.params.is_null() && !prev.params.is_null() {
                     inst.params = prev.params.clone();
                 }

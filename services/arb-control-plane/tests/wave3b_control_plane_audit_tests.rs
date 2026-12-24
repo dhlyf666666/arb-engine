@@ -3245,3 +3245,210 @@ async fn round6_control_plane_isolated_placement_tombstone_heal_hot_bounds_atomi
     }
     let _ = std::fs::remove_dir_all(&dir_42b);
 }
+
+#[tokio::test]
+async fn instance_modal_and_wizard_partial_put_payloads_deserialize_and_preserve_runtime_state() {
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.seed_demo_data = false;
+    let engine = ArbitrageEngine::new(cfg);
+    let bearer = login_super_admin_bearer(&engine, "sa_modal_upsert").await;
+    upsert_mainnet_account(&engine, "bn-modal-1", ExchangeId::Binance, "ak-bn-modal-1");
+    upsert_mainnet_account(&engine, "hot-modal-1", ExchangeId::Hotcoin, "ak-hot-modal-1");
+    let app = build_router(engine.clone());
+
+    // 1. InstanceModal.tsx exact payload shape on create (omits realized_pnl_usd, trades_count, shadow_signals_count, params, etc.)
+    let modal_create_body = json!({
+        "instance_id": "obs-dislocation-wick-sg-hotcoin",
+        "name": "观测-主从盘异常插针与脱钩狙击 (Hotcoin 新加坡就近)",
+        "archetype": "dislocation_wick_sniper",
+        "stage": "shadow_paper",
+        "enabled": true,
+        "pause_new_orders": false,
+        "depth_tier": "bbo",
+        "allocated_capital_usd": 15000,
+        "order_notional_usd": 800,
+        "min_net_spread_bps": 120.0,
+        "maker_timeout_ms": 0,
+        "twap_slice_usd": 800,
+        "max_breakeven_days": 2.0,
+        "daily_fee_budget_usd": 0,
+        "target_leverage": 3,
+        "max_loss_usd": 0,
+        "loss_protection_action": "stop_and_unwind",
+        "symbols": ["BTC/USDT", "ETH/USDT"],
+        "account_ids": ["bn-modal-1", "hot-modal-1"],
+        "primary_account_id": "bn-modal-1",
+        "target_account_ids": ["hot-modal-1"],
+        "expected_version": 0
+    });
+    let res_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/instances?mode=create")
+                .header("content-type", "application/json")
+                .header("authorization", &bearer)
+                .body(Body::from(modal_create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_create.status(), StatusCode::OK);
+    let created_json: Value =
+        serde_json::from_slice(&to_bytes(res_create.into_body(), 131_072).await.unwrap()).unwrap();
+    assert_eq!(created_json["instance"]["version"], 1);
+
+    // 2. Seed an existing instance carrying server-authoritative runtime counters, survival settings, model hash, and params
+    let seeded_inst = arb_control_plane::rules::StrategyInstance {
+        instance_id: "obs-dislocation-wick-edit-guard".to_string(),
+        name: "Edit Guard Instance".to_string(),
+        archetype: arb_control_plane::rules::StrategyArchetype::DislocationWickSniper,
+        stage: arb_control_plane::rules::InstanceLifecycleStage::ShadowPaper,
+        enabled: true,
+        allocated_capital_usd: dec!(15000),
+        symbols: vec!["BTC/USDT".to_string(), "ETH/USDT".to_string()],
+        account_ids: vec!["bn-modal-1".to_string(), "hot-modal-1".to_string()],
+        primary_account_id: Some("bn-modal-1".to_string()),
+        target_account_ids: vec!["hot-modal-1".to_string()],
+        depth_tier: arb_control_plane::subscription::DepthTier::Bbo,
+        min_net_spread_bps: dec!(100.0),
+        order_notional_usd: dec!(800),
+        realized_pnl_usd: dec!(-14.25),
+        trades_count: 37,
+        shadow_signals_count: 95,
+        consecutive_losing_trades: 3,
+        max_consecutive_losing_trades: 5,
+        peak_realized_pnl_usd: dec!(22.50),
+        max_drawdown_demotion_pct: dec!(4.5),
+        approved_model_hash: Some("sha256:model-v1".to_string()),
+        params: json!({ "wick_z": 2.8 }),
+        ..Default::default()
+    };
+    engine
+        .rule_engine
+        .upsert_instance_cas(seeded_inst, None)
+        .unwrap();
+
+    // Edit via InstanceModal.tsx exact payload shape updating min_net_spread_bps=140.0 and target_leverage=2
+    let modal_edit_body = json!({
+        "instance_id": "obs-dislocation-wick-edit-guard",
+        "name": "Edit Guard Instance",
+        "archetype": "dislocation_wick_sniper",
+        "stage": "shadow_paper",
+        "enabled": true,
+        "pause_new_orders": false,
+        "depth_tier": "bbo",
+        "allocated_capital_usd": 15000,
+        "order_notional_usd": 800,
+        "min_net_spread_bps": 140.0,
+        "maker_timeout_ms": 0,
+        "twap_slice_usd": 800,
+        "max_breakeven_days": 2.0,
+        "daily_fee_budget_usd": 0,
+        "target_leverage": 2,
+        "max_loss_usd": 0,
+        "loss_protection_action": "stop_and_unwind",
+        "symbols": ["BTC/USDT", "ETH/USDT"],
+        "account_ids": ["bn-modal-1", "hot-modal-1"],
+        "primary_account_id": "bn-modal-1",
+        "target_account_ids": ["hot-modal-1"],
+        "expected_version": 1
+    });
+    let res_edit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/instances?mode=edit")
+                .header("content-type", "application/json")
+                .header("authorization", &bearer)
+                .body(Body::from(modal_edit_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_edit.status(), StatusCode::OK);
+    let edited = engine
+        .rule_engine
+        .get_instance("obs-dislocation-wick-edit-guard")
+        .unwrap();
+    assert_eq!(edited.version, 2);
+    assert_eq!(edited.min_net_spread_bps, dec!(140.0));
+    assert_eq!(edited.target_leverage, dec!(2));
+    assert_eq!(edited.realized_pnl_usd, dec!(-14.25));
+    assert_eq!(edited.trades_count, 37);
+    assert_eq!(edited.shadow_signals_count, 95);
+    assert_eq!(edited.consecutive_losing_trades, 3);
+    assert_eq!(edited.peak_realized_pnl_usd, dec!(22.50));
+    assert_eq!(edited.max_consecutive_losing_trades, 5);
+    assert_eq!(edited.max_drawdown_demotion_pct, dec!(4.5));
+    assert_eq!(
+        edited.approved_model_hash.as_deref(),
+        Some("sha256:model-v1")
+    );
+    assert_eq!(edited.params["wick_z"], 2.8);
+
+    // 3. Explicit `"primary_account_id": null` clears manual primary so normalize_account_roles auto-ranks bn-modal-1
+    let clear_primary_body = json!({
+        "instance_id": "obs-dislocation-wick-edit-guard",
+        "archetype": "dislocation_wick_sniper",
+        "account_ids": ["hot-modal-1", "bn-modal-1"],
+        "primary_account_id": null,
+        "expected_version": 2
+    });
+    let res_clear = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/instances?mode=edit")
+                .header("content-type", "application/json")
+                .header("authorization", &bearer)
+                .body(Body::from(clear_primary_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_clear.status(), StatusCode::OK);
+    let cleared = engine
+        .rule_engine
+        .get_instance("obs-dislocation-wick-edit-guard")
+        .unwrap();
+    assert_eq!(cleared.version, 3);
+    assert_eq!(cleared.primary_account_id.as_deref(), Some("bn-modal-1"));
+    assert_eq!(cleared.target_account_ids, vec!["hot-modal-1".to_string()]);
+
+    // 4. WizardPage.tsx exact 16-field payload shape (omits maker_timeout_ms, twap_slice_usd, max_breakeven_days, daily_fee_budget_usd, realized_pnl_usd)
+    let wizard_create_body = json!({
+        "instance_id": "inst-wizard-partial-1",
+        "name": "Wizard Partial Create",
+        "archetype": "dislocation_wick_sniper",
+        "stage": "shadow_paper",
+        "enabled": true,
+        "pause_new_orders": false,
+        "allocated_capital_usd": 5000,
+        "order_notional_usd": 200,
+        "min_net_spread_bps": 6.5,
+        "depth_tier": "l2_top5",
+        "loss_protection_action": "stop_and_unwind",
+        "symbols": ["BTC/USDT", "ETH/USDT"],
+        "account_ids": ["bn-modal-1", "hot-modal-1"],
+        "primary_account_id": "bn-modal-1",
+        "target_account_ids": ["hot-modal-1"],
+        "expected_version": 0
+    });
+    let res_wizard = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/admin/instances?mode=create")
+                .header("content-type", "application/json")
+                .header("authorization", &bearer)
+                .body(Body::from(wizard_create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_wizard.status(), StatusCode::OK);
+}

@@ -27,9 +27,19 @@ pub struct UpsertRuleHttpRequest {
     pub expected_version: Option<u64>,
 }
 
-/// 策略实例创建/写入请求载荷（`POST /api/admin/rules/instances` 与 `POST /api/admin/instances` 共享，原生尊重 `enabled: Option<bool>`，传 `Some(false)` 直接以停用态原子落库）。
+/// 区分 JSON 字段显式传入 `null`（`Some(None)`）与未传该字段（`None`）的反序列化辅助函数。
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// 策略实例统一写入 HTTP 请求载荷（`POST` / `PUT /api/admin/instances` 与 `/api/admin/rules/instances` 共享单一契约）。
+/// 缺省字段在编辑态下继承服务端既有配置，在创建态下应用安全默认值；服务端权威统计字段不从此载荷反序列化覆盖。
 #[derive(Debug, Clone, Deserialize)]
-pub struct CreateInstanceHttpRequest {
+pub struct UpsertInstanceHttpRequest {
     #[serde(default)]
     pub instance_id: Option<String>,
     #[serde(default)]
@@ -45,8 +55,8 @@ pub struct CreateInstanceHttpRequest {
     pub symbols: Option<Vec<String>>,
     #[serde(default)]
     pub account_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub primary_account_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub primary_account_id: Option<Option<String>>,
     #[serde(default)]
     pub target_account_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -72,6 +82,12 @@ pub struct CreateInstanceHttpRequest {
     #[serde(default)]
     pub pause_new_orders: Option<bool>,
     #[serde(default)]
+    pub pause_new_orders_cause: Option<crate::rules::PauseNewOrdersCause>,
+    #[serde(default)]
+    pub max_consecutive_losing_trades: Option<u32>,
+    #[serde(default)]
+    pub max_drawdown_demotion_pct: Option<Decimal>,
+    #[serde(default)]
     pub approved_model_hash: Option<String>,
     #[serde(default)]
     pub approved_cost_model_version: Option<String>,
@@ -89,13 +105,152 @@ pub struct CreateInstanceHttpRequest {
     pub expected_version: Option<u64>,
 }
 
-/// 策略实例写入 HTTP 请求载荷（支持携带 `expected_version` 乐观锁 CAS 版本号）。
-#[derive(Debug, Clone, Deserialize)]
-pub struct UpsertInstanceHttpRequest {
-    #[serde(flatten)]
-    pub instance: StrategyInstance,
-    #[serde(default)]
-    pub expected_version: Option<u64>,
+impl UpsertInstanceHttpRequest {
+    /// 将统一写入请求合并为领域模型 `StrategyInstance`：编辑态未传字段保留 `existing` 既有值，创建态应用默认参数。
+    pub fn into_strategy_instance(
+        self,
+        resolved_id: String,
+        existing: Option<&StrategyInstance>,
+    ) -> StrategyInstance {
+        if let Some(prev) = existing {
+            let primary_account_id = match self.primary_account_id {
+                Some(explicit) => explicit
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                None => prev.primary_account_id.clone(),
+            };
+            let target_account_ids = if let Some(targets) = self.target_account_ids {
+                targets
+            } else if self.account_ids.is_some() {
+                Vec::new()
+            } else {
+                prev.target_account_ids.clone()
+            };
+            let account_ids = self
+                .account_ids
+                .unwrap_or_else(|| prev.account_ids.clone());
+            let params = self
+                .params
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| prev.params.clone());
+            StrategyInstance {
+                instance_id: resolved_id,
+                name: self
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| prev.name.clone()),
+                archetype: self.archetype,
+                stage: self.stage.unwrap_or(prev.stage),
+                enabled: self.enabled.unwrap_or(prev.enabled),
+                allocated_capital_usd: self
+                    .allocated_capital_usd
+                    .unwrap_or(prev.allocated_capital_usd),
+                symbols: self
+                    .symbols
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| prev.symbols.clone()),
+                account_ids,
+                primary_account_id,
+                target_account_ids,
+                depth_tier: self.depth_tier.unwrap_or(prev.depth_tier),
+                min_net_spread_bps: self.min_net_spread_bps.unwrap_or(prev.min_net_spread_bps),
+                order_notional_usd: self.order_notional_usd.unwrap_or(prev.order_notional_usd),
+                maker_timeout_ms: self.maker_timeout_ms.unwrap_or(prev.maker_timeout_ms),
+                twap_slice_usd: self.twap_slice_usd.unwrap_or(prev.twap_slice_usd),
+                max_breakeven_days: self.max_breakeven_days.unwrap_or(prev.max_breakeven_days),
+                daily_fee_budget_usd: self
+                    .daily_fee_budget_usd
+                    .unwrap_or(prev.daily_fee_budget_usd),
+                max_loss_usd: self.max_loss_usd.unwrap_or(prev.max_loss_usd),
+                loss_protection_action: self
+                    .loss_protection_action
+                    .unwrap_or(prev.loss_protection_action),
+                target_leverage: self.target_leverage.unwrap_or(prev.target_leverage),
+                pause_new_orders: self.pause_new_orders.unwrap_or(prev.pause_new_orders),
+                pause_new_orders_cause: self
+                    .pause_new_orders_cause
+                    .or(prev.pause_new_orders_cause),
+                max_consecutive_losing_trades: self
+                    .max_consecutive_losing_trades
+                    .unwrap_or(prev.max_consecutive_losing_trades),
+                max_drawdown_demotion_pct: self
+                    .max_drawdown_demotion_pct
+                    .unwrap_or(prev.max_drawdown_demotion_pct),
+                approved_model_hash: self
+                    .approved_model_hash
+                    .or_else(|| prev.approved_model_hash.clone()),
+                approved_cost_model_version: self
+                    .approved_cost_model_version
+                    .or_else(|| prev.approved_cost_model_version.clone()),
+                validation_report_id: self
+                    .validation_report_id
+                    .or_else(|| prev.validation_report_id.clone()),
+                model_expires_at_ms: self.model_expires_at_ms.or(prev.model_expires_at_ms),
+                kline_live_seal: self
+                    .kline_live_seal
+                    .or_else(|| prev.kline_live_seal.clone()),
+                kline_profile: self.kline_profile.or_else(|| prev.kline_profile.clone()),
+                params,
+                ..prev.clone()
+            }
+        } else {
+            let stage = self.stage.unwrap_or(InstanceLifecycleStage::ShadowPaper);
+            let default_notional = if stage == InstanceLifecycleStage::CanaryLive {
+                dec!(250)
+            } else {
+                dec!(1000)
+            };
+            let primary_account_id = self
+                .primary_account_id
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            StrategyInstance {
+                instance_id: resolved_id,
+                name: self
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("{:?} Strategy", self.archetype)),
+                archetype: self.archetype,
+                stage,
+                enabled: self.enabled.unwrap_or(true),
+                allocated_capital_usd: self.allocated_capital_usd.unwrap_or(dec!(5000)),
+                symbols: self
+                    .symbols
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| vec!["BTC/USDT".to_string()]),
+                account_ids: self.account_ids.unwrap_or_default(),
+                primary_account_id,
+                target_account_ids: self.target_account_ids.unwrap_or_default(),
+                depth_tier: self.depth_tier.unwrap_or(crate::subscription::DepthTier::Bbo),
+                min_net_spread_bps: self.min_net_spread_bps.unwrap_or(dec!(5.0)),
+                order_notional_usd: self.order_notional_usd.unwrap_or(default_notional),
+                maker_timeout_ms: self.maker_timeout_ms.unwrap_or(2000),
+                twap_slice_usd: self.twap_slice_usd.unwrap_or(dec!(500)),
+                max_breakeven_days: self.max_breakeven_days.unwrap_or(dec!(2.5)),
+                daily_fee_budget_usd: self.daily_fee_budget_usd.unwrap_or(dec!(35)),
+                max_loss_usd: self.max_loss_usd.unwrap_or(Decimal::ZERO),
+                loss_protection_action: self.loss_protection_action.unwrap_or_default(),
+                target_leverage: self.target_leverage.unwrap_or(Decimal::ZERO),
+                pause_new_orders: self.pause_new_orders.unwrap_or(false),
+                pause_new_orders_cause: self.pause_new_orders_cause,
+                max_consecutive_losing_trades: self
+                    .max_consecutive_losing_trades
+                    .unwrap_or_else(crate::rules::default_survival_max_losing_streak),
+                max_drawdown_demotion_pct: self
+                    .max_drawdown_demotion_pct
+                    .unwrap_or_else(crate::rules::default_max_drawdown_demotion_pct),
+                approved_model_hash: self.approved_model_hash,
+                approved_cost_model_version: self.approved_cost_model_version,
+                validation_report_id: self.validation_report_id,
+                model_expires_at_ms: self.model_expires_at_ms,
+                kline_live_seal: self.kline_live_seal,
+                kline_profile: self.kline_profile,
+                params: self.params.unwrap_or(serde_json::Value::Null),
+                ..Default::default()
+            }
+        }
+    }
 }
 
 pub async fn upsert_rule(
@@ -227,97 +382,7 @@ pub async fn list_instances(
     .into_response()
 }
 
-/// `POST /api/admin/rules/instances`（及 `POST /api/admin/instances`）：支持一步创建已启用或初始停用（`enabled: Some(false)`）的策略实例，彻底消除先启用再关闭的实盘竞态窗口。
-pub async fn create_instance_api(
-    headers: HeaderMap,
-    axum::extract::Query(mut q): axum::extract::Query<UpsertModeQuery>,
-    State(engine): State<ArbitrageEngine>,
-    Json(req): Json<CreateInstanceHttpRequest>,
-) -> impl IntoResponse {
-    let resolved_id = req
-        .instance_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "inst-{}-{}",
-                req.archetype.as_key().replace('_', "-"),
-                &Uuid::new_v4().to_string()[..6]
-            )
-        });
-    if q.mode.as_deref() == Some("create")
-        && engine.rule_engine.get_instance(&resolved_id).is_some()
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": format!("策略实例 '{}' 已存在", resolved_id)
-            })),
-        )
-            .into_response();
-    }
-    if q.expected_version.is_none() {
-        q.expected_version = req.expected_version;
-    }
-    let stage = req.stage.unwrap_or(InstanceLifecycleStage::ShadowPaper);
-    let default_notional = if stage == InstanceLifecycleStage::CanaryLive {
-        dec!(250)
-    } else {
-        dec!(1000)
-    };
-    let inst = StrategyInstance {
-        instance_id: resolved_id,
-        name: req
-            .name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{:?} Strategy", req.archetype)),
-        archetype: req.archetype,
-        stage,
-        enabled: req.enabled.unwrap_or(true),
-        allocated_capital_usd: req.allocated_capital_usd.unwrap_or(dec!(5000)),
-        symbols: req
-            .symbols
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec!["BTC/USDT".to_string()]),
-        account_ids: req.account_ids.unwrap_or_default(),
-        primary_account_id: req.primary_account_id,
-        target_account_ids: req.target_account_ids.unwrap_or_default(),
-        depth_tier: req.depth_tier.unwrap_or(crate::subscription::DepthTier::Bbo),
-        min_net_spread_bps: req.min_net_spread_bps.unwrap_or(dec!(5.0)),
-        order_notional_usd: req.order_notional_usd.unwrap_or(default_notional),
-        maker_timeout_ms: req.maker_timeout_ms.unwrap_or(2000),
-        twap_slice_usd: req.twap_slice_usd.unwrap_or(dec!(500)),
-        max_breakeven_days: req.max_breakeven_days.unwrap_or(dec!(2.5)),
-        daily_fee_budget_usd: req.daily_fee_budget_usd.unwrap_or(dec!(35)),
-        max_loss_usd: req.max_loss_usd.unwrap_or(Decimal::ZERO),
-        loss_protection_action: req.loss_protection_action.unwrap_or_default(),
-        target_leverage: req.target_leverage.unwrap_or(Decimal::ZERO),
-        pause_new_orders: req.pause_new_orders.unwrap_or(false),
-        approved_model_hash: req.approved_model_hash,
-        approved_cost_model_version: req.approved_cost_model_version,
-        validation_report_id: req.validation_report_id,
-        model_expires_at_ms: req.model_expires_at_ms,
-        kline_live_seal: req.kline_live_seal,
-        kline_profile: req.kline_profile,
-        params: req.params.unwrap_or(serde_json::Value::Null),
-        ..Default::default()
-    };
-    upsert_instance(
-        headers,
-        axum::extract::Query(q),
-        State(engine),
-        Json(UpsertInstanceHttpRequest {
-            instance: inst,
-            expected_version: req.expected_version,
-        }),
-    )
-    .await
-    .into_response()
-}
-
+/// 统一处理 `POST` / `PUT /api/admin/instances`（及 `/api/admin/rules/instances`）的新增与 CAS 编辑请求。
 pub async fn upsert_instance(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<UpsertModeQuery>,
@@ -328,14 +393,46 @@ pub async fn upsert_instance(
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    let mut inst = req.instance;
+    let explicit_id = req
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if q.mode.as_deref() == Some("edit") && explicit_id.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "编辑策略实例时必须指定 instance_id" })),
+        )
+            .into_response();
+    }
+    let resolved_id = explicit_id.unwrap_or_else(|| {
+        format!(
+            "inst-{}-{}",
+            req.archetype.as_key().replace('_', "-"),
+            &Uuid::new_v4().to_string()[..6]
+        )
+    });
+    if q.mode.as_deref() == Some("create")
+        && (engine.rule_engine.get_instance(&resolved_id).is_some()
+            || engine.kline_trials.has_ledger(&resolved_id))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("策略实例 '{}' 已存在", resolved_id)
+            })),
+        )
+            .into_response();
+    }
+    let raw_max_dd_pct = req.max_drawdown_demotion_pct.filter(|d| *d > Decimal::ZERO);
+    let req_expected_version = req.expected_version;
+    let existing = engine.rule_engine.get_instance(&resolved_id);
+    let mut inst = req.into_strategy_instance(resolved_id, existing.as_ref());
     if engine.kline_trials.has_ledger(&inst.instance_id) {
         let is_prod = inst.stage == InstanceLifecycleStage::ProductionLive;
-        let max_dd_pct = if inst.max_drawdown_demotion_pct > Decimal::ZERO {
-            Some(inst.max_drawdown_demotion_pct)
-        } else {
-            None
-        };
+        let max_dd_pct = raw_max_dd_pct;
         engine.sync_registry_credentials_to_vault();
         let updated_ledger = match engine.kline_trials.update_ledger_settings(
             &inst.instance_id,
@@ -378,7 +475,7 @@ pub async fn upsert_instance(
         }))
         .into_response();
     }
-    let expected_ver = req.expected_version.or(q.expected_version);
+    let expected_ver = req_expected_version.or(q.expected_version);
     let ceiling = engine.risk_engine.master_ceiling();
     if !sess.role.can_edit_risk_ceilings() {
         if inst.order_notional_usd > ceiling.ceiling_max_order_usd {

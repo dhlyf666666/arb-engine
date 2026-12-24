@@ -412,13 +412,13 @@ pub fn build_router(engine: ArbitrageEngine) -> Router {
         .route(
             "/api/admin/instances",
             get(enterprise::list_instances)
-                .post(enterprise::create_instance_api)
+                .post(enterprise::upsert_instance)
                 .put(enterprise::upsert_instance),
         )
         .route(
             "/api/admin/rules/instances",
             get(enterprise::list_instances)
-                .post(enterprise::create_instance_api)
+                .post(enterprise::upsert_instance)
                 .put(enterprise::upsert_instance),
         )
         .route(

@@ -136,13 +136,20 @@ pub struct SymbolRoutingRule {
     pub symbol: String,
     pub enabled: bool,
     pub category_tag: String,
+    #[serde(default)]
     pub spot_account_ids: Vec<String>,
+    #[serde(default)]
     pub perp_account_ids: Vec<String>,
     /// Optional directional blocks formatted as `"bn-main->okx-uta-01"`
+    #[serde(default)]
     pub blocked_directions: Vec<String>,
+    #[serde(default)]
     pub depth_tier_override: Option<DepthTier>,
+    #[serde(default)]
     pub min_net_spread_bps_override: Option<Decimal>,
+    #[serde(default)]
     pub max_order_usd_override: Option<Decimal>,
+    #[serde(default)]
     pub slippage_bps_override: Option<Decimal>,
     /// 乐观锁（CAS）单调递增实体修订版本号。
     #[serde(default = "default_rule_entity_version")]
