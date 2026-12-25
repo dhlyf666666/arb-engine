@@ -5138,8 +5138,8 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
     .await;
     assert_eq!(skip_canary.status(), StatusCode::BAD_REQUEST);
 
-    // 2b. 仅凭 4 笔种子占位模拟交易未通过完整 6 关统计显著性检验时，必须严厉拒绝签发实盘封条
-    let seed_only_rejected = post_json(
+    // 2b. 未满 6 关且无权威筛选报告的模拟试跑策略允许直接晋级小额金丝雀（仍受经验成本表与 HMAC 封条约束）
+    let seed_only_missing_cost = post_json(
         "/api/admin/kline-lab/promote-live",
         serde_json::json!({
             "source_strategy_id": "BTC_4h_sig1_138",
@@ -5152,9 +5152,9 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
     )
     .await;
     assert_eq!(
-        seed_only_rejected.status(),
-        StatusCode::BAD_REQUEST,
-        "4-trade seed placeholder trial without 6-gate OOS report must NEVER mint live seal"
+        seed_only_missing_cost.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Even without 6-gate restriction, promote-live MUST still enforce empirical cost table (422)"
     );
 
     // 登记通过完整 6 关且样本外闭合交易数 >= 12 的权威 OOS 筛选报告后方可准入
@@ -5339,19 +5339,35 @@ async fn kline_promote_live_and_demote_paper_enforce_seals_exclusivity_and_flat_
         .verify_instance_kline_live_seal(&expired, chrono::Utc::now().timestamp_millis())
         .is_err());
 
-    // 5. 同账户同币对独占拦截第二个 BTC/USDT 策略（BTC_4h_sig1_141）
-    let dup_sym = post_json(
+    // 5a. 同账户同币对不同目标杠杆必须被 409 CONFLICT 拦截（防交易所币对杠杆互踩）
+    let diff_lev = post_json(
         "/api/admin/kline-lab/promote-live",
         serde_json::json!({
             "source_strategy_id": "BTC_4h_sig1_141",
             "account_id": "bn-live-kline",
             "stage": "canary_live",
             "allocated_capital_usd": "100",
-            "order_notional_usd": "50"
+            "order_notional_usd": "50",
+            "target_leverage": "2"
         }),
     )
     .await;
-    assert_eq!(dup_sym.status(), StatusCode::CONFLICT);
+    assert_eq!(diff_lev.status(), StatusCode::CONFLICT);
+
+    // 5b. 同账户同币对相同目标杠杆允许共享绑定（运行期动态持仓互斥抢占）
+    let same_lev = post_json(
+        "/api/admin/kline-lab/promote-live",
+        serde_json::json!({
+            "source_strategy_id": "BTC_4h_sig1_141",
+            "account_id": "bn-live-kline",
+            "stage": "canary_live",
+            "allocated_capital_usd": "100",
+            "order_notional_usd": "50",
+            "target_leverage": "1"
+        }),
+    )
+    .await;
+    assert_eq!(same_lev.status(), StatusCode::OK);
 
     // 6. 通过权威成交记录接口写入完整开平仓往返（真实净盈亏 = (53490 - 50000) * 0.001 - 0.04 = +3.45 USD）
     let rt_id = Uuid::new_v4();

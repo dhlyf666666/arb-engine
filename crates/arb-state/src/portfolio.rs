@@ -161,6 +161,11 @@ impl InflightReservationLedger {
     }
 }
 
+/// 同子账户永续合约动态活跃槽位锁类型别名。
+type PerpSlotKey = (String, ExchangeId, String);
+type PerpActiveSlotMap = Arc<Mutex<HashMap<PerpSlotKey, ActivePerpSlot>>>;
+
+/// 内存态账户余额与实时仓位账本，按交易所与子账户严格隔离。
 #[derive(Clone)]
 pub struct AccountPortfolio {
     inner: Arc<RwLock<PortfolioInner>>,
@@ -177,14 +182,62 @@ pub struct AccountPortfolio {
     /// 实盘模式标记：开启后若交易所级共享池尚未经真实对账水合，一律按 `0` 处理，严禁读取 `PaperConfig` 仿真假钱。
     live_mode_strict: Arc<AtomicBool>,
     hydrated_exchanges: Arc<DashMap<ExchangeId, bool>>,
-    /// 同子账户下永续合约独占归属登记表：`(account_id, exchange, symbol) -> instance_id`（严禁两套策略在同一子账户碰撞同一永续合约）
-    perp_contract_owners: Arc<DashMap<(String, ExchangeId, String), String>>,
+    /// 同子账户永续合约动态活跃槽位锁：`(account_norm, exchange, symbol_upper) -> ActivePerpSlot`（空仓时多策略共享竞争，在途或持仓期单策略独占）
+    perp_active_slots: PerpActiveSlotMap,
     /// 单调递增在途预扣流水号生成器。
     next_reservation_id: Arc<AtomicU64>,
     /// 统一原子在途敞口、三维集中度、子账户现货余额与永续保证金预扣账本。
     reservation_ledger: Arc<Mutex<InflightReservationLedger>>,
     /// 可选挂载的实时行情库引用，用于在非 USD 计价币成交扣费未显式提供汇率时做因果折算（缺失时严格 Fail-Closed）。
     market_store: Arc<RwLock<Option<MarketStore>>>,
+}
+
+/// 同子账户同永续币对动态活跃槽位状态（同一时刻最多由单一策略持有在途开仓或未平仓位）。
+#[derive(Debug, Clone)]
+pub struct ActivePerpSlot {
+    pub owner_instance_id: String,
+    pub inflight_entries: usize,
+    pub has_open_position: bool,
+}
+
+/// 动态永续开仓槽位 RAII 守卫：在途期间锁定槽位，析构时自动递减 `inflight_entries`；仅当无在途且未标记开仓时释放槽位。
+pub struct PerpSlotEntryGuard {
+    portfolio: AccountPortfolio,
+    slot_keys: Vec<(String, ExchangeId, String)>,
+    owner_instance_id: String,
+}
+
+impl std::fmt::Debug for PerpSlotEntryGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PerpSlotEntryGuard")
+            .field("owner_instance_id", &self.owner_instance_id)
+            .field("slot_keys", &self.slot_keys)
+            .finish()
+    }
+}
+
+impl Drop for PerpSlotEntryGuard {
+    fn drop(&mut self) {
+        if self.slot_keys.is_empty() {
+            return;
+        }
+        let mut slots = self.portfolio.perp_active_slots.lock();
+        for key in &self.slot_keys {
+            let should_remove = if let Some(slot) = slots.get_mut(key) {
+                if slot.owner_instance_id == self.owner_instance_id {
+                    slot.inflight_entries = slot.inflight_entries.saturating_sub(1);
+                    slot.inflight_entries == 0 && !slot.has_open_position
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_remove {
+                slots.remove(key);
+            }
+        }
+    }
 }
 
 /// 策略、全局毛敞口、三维集中度与子账户余额/保证金未决在途预扣 RAII 守卫：支持按单号幂等提前释放，析构时自动归还未释放额度。
@@ -275,7 +328,7 @@ impl AccountPortfolio {
             hydrated_subaccounts: Arc::new(DashMap::new()),
             live_mode_strict: Arc::new(AtomicBool::new(false)),
             hydrated_exchanges: Arc::new(DashMap::new()),
-            perp_contract_owners: Arc::new(DashMap::new()),
+            perp_active_slots: Arc::new(Mutex::new(HashMap::new())),
             next_reservation_id: Arc::new(AtomicU64::new(1)),
             reservation_ledger: Arc::new(Mutex::new(InflightReservationLedger::default())),
             market_store: Arc::new(RwLock::new(None)),
@@ -797,45 +850,175 @@ impl AccountPortfolio {
             .unwrap_or(Decimal::ZERO)
     }
 
-    /// 校验并登记同一 `(AccountId, ExchangeId, Symbol)` 永续合约的策略独占权：
-    /// 即使多套策略允许共享同一 `AccountId` 资金池，也绝不允许两套策略在同一子账户操作同一永续合约（防杠杆与净头寸互相踩踏）。
-    pub fn claim_perp_contract_exclusivity(
+    /// 原子抢占一组 `(account_id, exchange, symbol)` 永续合约的动态开仓槽位：
+    /// 1. 阶段 A：对已无在途且原持有者已平仓归零的旧槽位自动自愈清理；对未跟踪的既有活跃仓位（如崩溃恢复后）自动补登锁；
+    /// 2. 若任意一腿正被其他策略占用（在途或持仓），零副作用返回 `Err(owner_instance_id)`；
+    /// 3. 阶段 B：全部通过后原子递增 `inflight_entries` 并返回 `PerpSlotEntryGuard`。
+    pub fn try_acquire_perp_entry_slots<FCheck, FDiscover>(
+        &self,
+        legs: &[(String, ExchangeId, String)],
+        instance_id: &str,
+        mut is_owner_still_open: FCheck,
+        mut discover_untracked_owner: FDiscover,
+    ) -> Result<PerpSlotEntryGuard, String>
+    where
+        FCheck: FnMut(&str, &str, ExchangeId, &str) -> bool,
+        FDiscover: FnMut(&str, ExchangeId, &str) -> Option<String>,
+    {
+        let mut unique_keys: Vec<(String, ExchangeId, String)> = Vec::with_capacity(legs.len());
+        for (acc, ex, sym) in legs {
+            let acc_norm = normalize_account_scope_key(acc);
+            let sym_up = sym.trim().to_uppercase();
+            if sym_up.is_empty() {
+                continue;
+            }
+            let key = (acc_norm, *ex, sym_up);
+            if !unique_keys.contains(&key) {
+                unique_keys.push(key);
+            }
+        }
+        if unique_keys.is_empty() {
+            return Ok(PerpSlotEntryGuard {
+                portfolio: self.clone(),
+                slot_keys: Vec::new(),
+                owner_instance_id: instance_id.to_string(),
+            });
+        }
+
+        let mut slots = self.perp_active_slots.lock();
+        // 阶段 A：自愈释放已平仓旧槽位、发现未登记持仓并检查异策略冲突
+        for key in &unique_keys {
+            let (acc_norm, ex, sym_up) = key;
+            let stale = slots.get(key).is_some_and(|slot| {
+                slot.inflight_entries == 0
+                    && !is_owner_still_open(&slot.owner_instance_id, acc_norm, *ex, sym_up)
+            });
+            if stale {
+                slots.remove(key);
+            }
+            if !slots.contains_key(key) {
+                if let Some(existing_owner) = discover_untracked_owner(acc_norm, *ex, sym_up) {
+                    slots.insert(
+                        key.clone(),
+                        ActivePerpSlot {
+                            owner_instance_id: existing_owner,
+                            inflight_entries: 0,
+                            has_open_position: true,
+                        },
+                    );
+                }
+            }
+            if let Some(slot) = slots.get(key) {
+                if slot.owner_instance_id != instance_id {
+                    return Err(slot.owner_instance_id.clone());
+                }
+            }
+        }
+        // 阶段 B：全部腿无冲突后原子递增在途计数
+        for key in &unique_keys {
+            let entry = slots.entry(key.clone()).or_insert_with(|| ActivePerpSlot {
+                owner_instance_id: instance_id.to_string(),
+                inflight_entries: 0,
+                has_open_position: false,
+            });
+            entry.inflight_entries = entry.inflight_entries.saturating_add(1);
+        }
+        Ok(PerpSlotEntryGuard {
+            portfolio: self.clone(),
+            slot_keys: unique_keys,
+            owner_instance_id: instance_id.to_string(),
+        })
+    }
+
+    /// 在成交写入持仓管理器后，将对应 `(account_id, exchange, symbol)` 槽位无缝升级为 `has_open_position = true`（必须在释放 `PerpSlotEntryGuard` 前调用）。
+    pub fn mark_perp_slot_position_open(
         &self,
         account_id: &str,
         exchange: ExchangeId,
         symbol: &str,
         instance_id: &str,
-    ) -> Result<(), String> {
+    ) {
         let key = (
-            account_id.trim().to_lowercase(),
+            normalize_account_scope_key(account_id),
             exchange,
             symbol.trim().to_uppercase(),
         );
-        match self.perp_contract_owners.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => {
-                if occ.get() == instance_id {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "Perp exclusivity conflict on account '{}' ({} {}): already owned by strategy '{}'",
-                        account_id,
-                        exchange,
-                        symbol,
-                        occ.get()
-                    ))
-                }
+        let mut slots = self.perp_active_slots.lock();
+        let entry = slots.entry(key).or_insert_with(|| ActivePerpSlot {
+            owner_instance_id: instance_id.to_string(),
+            inflight_entries: 0,
+            has_open_position: true,
+        });
+        entry.owner_instance_id = instance_id.to_string();
+        entry.has_open_position = true;
+    }
+
+    /// 在持仓确认平净归零后释放槽位持仓标记；若无在途开仓单则立即移除该槽位恢复公平竞争。
+    pub fn release_perp_slot_position(
+        &self,
+        account_id: &str,
+        exchange: ExchangeId,
+        symbol: &str,
+        instance_id: Option<&str>,
+    ) {
+        let key = (
+            normalize_account_scope_key(account_id),
+            exchange,
+            symbol.trim().to_uppercase(),
+        );
+        let mut slots = self.perp_active_slots.lock();
+        let should_remove = if let Some(slot) = slots.get_mut(&key) {
+            if instance_id.is_none_or(|id| slot.owner_instance_id == id) {
+                slot.has_open_position = false;
+                slot.inflight_entries == 0
+            } else {
+                false
             }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(instance_id.to_string());
-                Ok(())
-            }
+        } else {
+            false
+        };
+        if should_remove {
+            slots.remove(&key);
         }
     }
 
-    /// 释放指定策略实例在子账户上持有的全部永续合约独占锁（策略停用或租约迁移时调用）。
+    /// 按自定义存活校验回调批量扫描并释放所有已无在途且已平净归零的永续槽位。
+    pub fn release_settled_perp_slots<FCheck>(&self, mut is_owner_still_open: FCheck)
+    where
+        FCheck: FnMut(&str, &str, ExchangeId, &str) -> bool,
+    {
+        let mut slots = self.perp_active_slots.lock();
+        slots.retain(|(acc_norm, ex, sym_up), slot| {
+            slot.inflight_entries > 0
+                || is_owner_still_open(&slot.owner_instance_id, acc_norm, *ex, sym_up)
+        });
+    }
+
+    /// 只读查询指定 `(account_id, exchange, symbol)` 当前活跃永续槽位的占用策略 ID。
+    pub fn active_perp_slot_owner(
+        &self,
+        account_id: &str,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<String> {
+        let key = (
+            normalize_account_scope_key(account_id),
+            exchange,
+            symbol.trim().to_uppercase(),
+        );
+        self.perp_active_slots
+            .lock()
+            .get(&key)
+            .map(|slot| slot.owner_instance_id.clone())
+    }
+
+    /// 释放指定策略实例在子账户上已无在途且无持仓的闲置永续槽位记录（策略停用或租约迁移时调用）。
     pub fn release_perp_claims_for_instance(&self, instance_id: &str) {
-        self.perp_contract_owners
-            .retain(|_, owner| owner != instance_id);
+        self.perp_active_slots.lock().retain(|_, slot| {
+            !(slot.owner_instance_id == instance_id
+                && slot.inflight_entries == 0
+                && !slot.has_open_position)
+        });
     }
 
     /// 查询单套策略当前未决在途订单预扣名义敞口。
@@ -1672,10 +1855,7 @@ impl AccountPortfolio {
             if qty.is_zero() {
                 continue;
             }
-            if let Some(owner) = self
-                .perp_contract_owners
-                .get(&(acc_id.clone(), *ex, sym.clone()))
-            {
+            if let Some(owner) = self.active_perp_slot_owner(acc_id, *ex, sym) {
                 let Some(px) = store
                     .get_book(*ex, sym, InstrumentType::Perp)
                     .and_then(|b| b.mid_price())
@@ -1689,9 +1869,7 @@ impl AccountPortfolio {
                 let base = split_symbol(sym)
                     .map(|(b, _)| b.to_ascii_uppercase())
                     .unwrap_or_else(|| sym.to_ascii_uppercase());
-                *by_3d_gross
-                    .entry((*ex, base, owner.value().clone()))
-                    .or_insert(Decimal::ZERO) += qty.abs() * px;
+                *by_3d_gross.entry((*ex, base, owner)).or_insert(Decimal::ZERO) += qty.abs() * px;
             }
         }
 
@@ -2462,24 +2640,53 @@ mod tests {
         );
         assert_eq!(portfolio.spot_balance(ExchangeId::Binance, "USDT"), dec!(15000));
 
-        portfolio
-            .claim_perp_contract_exclusivity("acc-alpha", ExchangeId::Binance, "BTC/USDT", "inst-1")
-            .expect("first strategy claims exclusivity");
-        assert!(
-            portfolio
-                .claim_perp_contract_exclusivity(
-                    "acc-alpha",
-                    ExchangeId::Binance,
-                    "BTC/USDT",
-                    "inst-2"
-                )
-                .is_err(),
-            "second strategy on same subaccount + contract must be rejected"
+        let leg_key = vec![("acc-alpha".to_string(), ExchangeId::Binance, "BTC/USDT".to_string())];
+        // 1. 策略 1 抢占在途期间，策略 2 必须礼让被拒
+        let guard_1 = portfolio
+            .try_acquire_perp_entry_slots(&leg_key, "inst-1", |_, _, _, _| true, |_, _, _| None)
+            .expect("first strategy acquires dynamic perp slot");
+        assert_eq!(
+            portfolio.try_acquire_perp_entry_slots(
+                &leg_key,
+                "inst-2",
+                |_, _, _, _| true,
+                |_, _, _| None,
+            ).unwrap_err(),
+            "inst-1",
+            "second strategy on same subaccount + contract must be blocked while inst-1 is in flight"
         );
-        portfolio.release_perp_claims_for_instance("inst-1");
-        portfolio
-            .claim_perp_contract_exclusivity("acc-alpha", ExchangeId::Binance, "BTC/USDT", "inst-2")
-            .expect("after release, inst-2 can claim");
+        // 2. 策略 1 零成交 Drop guard 后，槽位立即释放，策略 2 成功抢占
+        drop(guard_1);
+        assert_eq!(portfolio.active_perp_slot_owner("acc-alpha", ExchangeId::Binance, "BTC/USDT"), None);
+        let guard_2 = portfolio
+            .try_acquire_perp_entry_slots(&leg_key, "inst-2", |_, _, _, _| true, |_, _, _| None)
+            .expect("after zero-fill drop, inst-2 can acquire");
+        // 3. 策略 2 成交后标记持仓打开，即使 Drop guard 槽位仍保持独占锁定
+        portfolio.mark_perp_slot_position_open("acc-alpha", ExchangeId::Binance, "BTC/USDT", "inst-2");
+        drop(guard_2);
+        assert_eq!(
+            portfolio.active_perp_slot_owner("acc-alpha", ExchangeId::Binance, "BTC/USDT").as_deref(),
+            Some("inst-2")
+        );
+        assert_eq!(
+            portfolio.try_acquire_perp_entry_slots(
+                &leg_key,
+                "inst-1",
+                |_, _, _, _| true,
+                |_, _, _| None,
+            ).unwrap_err(),
+            "inst-2",
+            "slot must remain locked while inst-2 has an open position"
+        );
+        // 4. 策略 2 平仓后（回调返回 false），策略 1 立即自愈抢占成功
+        let guard_1_again = portfolio
+            .try_acquire_perp_entry_slots(&leg_key, "inst-1", |_, _, _, _| false, |_, _, _| None)
+            .expect("after inst-2 closes position, inst-1 can reclaim slot");
+        drop(guard_1_again);
+        // 5. 主动 release_perp_slot_position 也可立即释放槽位
+        portfolio.mark_perp_slot_position_open("acc-alpha", ExchangeId::Binance, "BTC/USDT", "inst-1");
+        portfolio.release_perp_slot_position("acc-alpha", ExchangeId::Binance, "BTC/USDT", Some("inst-1"));
+        assert_eq!(portfolio.active_perp_slot_owner("acc-alpha", ExchangeId::Binance, "BTC/USDT"), None);
 
         assert!(AccountPortfolio::validate_strategy_quota_slice(
             dec!(5000),

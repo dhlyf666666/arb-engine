@@ -417,70 +417,54 @@ pub async fn promote_kline_to_oms_live_api(
         }
     }
 
-    // 严格核验完整 6 关 OOS 统计显著性报告与最低真实样本外/前向闭合交易数门槛（严禁凭 4 笔种子占位模拟交易签发实盘封条！）。
+    // 若权威筛选报告中存在该策略则沿用其指标，否则直接由模拟试跑账本派生（不再强制要求 6 关全过或最小成交笔数）。
     let latest_report = engine.kline_trials.latest_report();
-    let Some(res) = latest_report.as_ref().and_then(|r| {
-        r.leaderboard
-            .iter()
-            .find(|item| item.candidate.strategy_id == cand.strategy_id)
-    }) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "缺少权威 6 关样本外（OOS）统计显著性报告，严禁凭种子占位试跑账本直接签发实盘封条"
-            })),
-        )
-            .into_response();
-    };
-    let run_id = latest_report
-        .as_ref()
-        .map(|r| r.run_id.clone())
-        .unwrap_or_default();
-    let gates_passed = res.gates_passed;
-    let passed_all_six = res.passed_all_six;
-    let oos_ret = res.oos_return_pct;
-    let oos_dd = res.oos_max_drawdown_pct;
-    let oos_sharpe = res.oos_sharpe;
-    let verified_full_trades =
-        (res.full_trades as u32).max(u32::try_from(paper_ledger.trades_count).unwrap_or(u32::MAX));
-    let verified_oos_trades = res.oos_trades as u32;
-
-    if !passed_all_six
-        || gates_passed < 6
-        || oos_ret <= Decimal::ZERO
-        || verified_full_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_FULL_TRADES
-        || verified_oos_trades < crate::rules::MIN_KLINE_LIVE_PROMOTION_OOS_TRADES
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": format!(
-                    "未满足 K 线实盘全风控准入门槛（需通过全部 6 关、OOS 净收益 > 0、全周期 >= {} 笔且样本外 >= {} 笔；当前 {} 关 / OOS {}% / 全周期 {} 笔 / 样本外 {} 笔）",
-                    crate::rules::MIN_KLINE_LIVE_PROMOTION_FULL_TRADES,
-                    crate::rules::MIN_KLINE_LIVE_PROMOTION_OOS_TRADES,
-                    gates_passed,
-                    oos_ret,
-                    verified_full_trades,
-                    verified_oos_trades
-                )
-            })),
-        )
-            .into_response();
-    }
-    let oos_trades = verified_oos_trades;
+    let (run_id, gates_passed, passed_all_six, oos_ret, oos_dd, oos_sharpe, oos_trades) =
+        if let Some(res) = latest_report.as_ref().and_then(|r| {
+            r.leaderboard
+                .iter()
+                .find(|item| item.candidate.strategy_id == cand.strategy_id)
+        }) {
+            (
+                latest_report
+                    .as_ref()
+                    .map(|r| r.run_id.clone())
+                    .unwrap_or_default(),
+                res.gates_passed,
+                res.passed_all_six,
+                res.oos_return_pct,
+                res.oos_max_drawdown_pct,
+                res.oos_sharpe,
+                res.oos_trades as u32,
+            )
+        } else {
+            let tier_gates = match paper_ledger.gate_tier.as_str() {
+                "passed_6_gates" | "preliminary_tier_a" => 6u8,
+                "passed_5_gates" | "preliminary_tier_b" => 5u8,
+                _ => 0u8,
+            };
+            let derived_ret = if paper_ledger.initial_capital_usd > Decimal::ZERO {
+                ((paper_ledger.equity_usd - paper_ledger.initial_capital_usd)
+                    / paper_ledger.initial_capital_usd
+                    * dec!(100))
+                .round_dp(4)
+            } else {
+                Decimal::ZERO
+            };
+            (
+                format!("paper-ledger:{}", paper_ledger.strategy_id),
+                tier_gates,
+                tier_gates >= 6,
+                derived_ret,
+                paper_ledger.current_drawdown_pct,
+                Decimal::ZERO,
+                u32::try_from(paper_ledger.trades_count).unwrap_or(u32::MAX),
+            )
+        };
 
     let live_instance_id = format!("{}{}", arb_types::KLINE_OMS_INSTANCE_PREFIX, cand.strategy_id);
     let existing_oms = engine.rule_engine.get_instance(&live_instance_id);
     if req.stage == InstanceLifecycleStage::ProductionLive {
-        if !passed_all_six {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "正式全额实盘要求通过全部 6 关 OOS 筛选（含单笔盈利集中度 ≤ 60%）" })),
-            )
-                .into_response();
-        }
         let canary_ok = existing_oms.as_ref().is_some_and(|ex| {
             ex.stage == InstanceLifecycleStage::CanaryLive
                 && ex.trades_count >= 1
@@ -496,16 +480,28 @@ pub async fn promote_kline_to_oms_live_api(
         }
     }
 
-    // 检查交易所真实账本中同账户同币对是否存在未归属在途实仓。
-    let ledger_snap = engine.exchange_ledger.snapshot(50, 50);
-    let has_foreign_pos = ledger_snap.positions.iter().any(|p| {
-        p.exchange == venue
-            && p.account_id == req.account_id
-            && p.instrument == InstrumentType::Perp
-            && p.symbol.eq_ignore_ascii_case(&symbol)
-            && p.quantity.abs() > Decimal::ZERO
-            && existing_oms.as_ref().is_none_or(|ex| ex.stage == InstanceLifecycleStage::ShadowPaper)
+    // 检查交易所真实账本中同账户同币对是否存在未归属野生实仓；若已由活跃实盘主 OMS 永续实例合法托管，则允许同杠杆共享抢占绑定。
+    let has_active_managed_owner = engine.rule_engine.list_instances().into_iter().any(|other| {
+        other.instance_id != live_instance_id
+            && other.enabled
+            && other.archetype.uses_perp()
+            && matches!(
+                other.stage,
+                InstanceLifecycleStage::CanaryLive | InstanceLifecycleStage::ProductionLive
+            )
+            && other.account_ids.iter().any(|a| a == &req.account_id)
+            && other.symbols.iter().any(|s| s.eq_ignore_ascii_case(&symbol))
     });
+    let ledger_snap = engine.exchange_ledger.snapshot(50, 50);
+    let has_foreign_pos = !has_active_managed_owner
+        && ledger_snap.positions.iter().any(|p| {
+            p.exchange == venue
+                && p.account_id == req.account_id
+                && p.instrument == InstrumentType::Perp
+                && p.symbol.eq_ignore_ascii_case(&symbol)
+                && p.quantity.abs() > Decimal::ZERO
+                && existing_oms.as_ref().is_none_or(|ex| ex.stage == InstanceLifecycleStage::ShadowPaper)
+        });
     if has_foreign_pos {
         return (
             StatusCode::CONFLICT,

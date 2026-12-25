@@ -39,7 +39,7 @@ pub(crate) struct PendingAmbiguousLeg {
     pub consecutive_zero_terminal_probes: u8,
 }
 
-/// 跨周期托管的未知态执行计划上下文（同时锁定 `_dispatcher_guard` 币对/路由互斥锁直至全部未知腿闭环或 90s 超时熔断）。
+/// 跨周期托管的未知态执行计划上下文（同时锁定 `_dispatcher_guard` 币对/路由互斥锁与动态永续开仓槽位锁直至全部未知腿闭环或 90s 超时熔断）。
 pub(crate) struct EscrowedAmbiguousPlan {
     pub instance_id: Option<String>,
     pub escrowed_at_ms: i64,
@@ -47,6 +47,7 @@ pub(crate) struct EscrowedAmbiguousPlan {
     pub scoped_accounts: HashMap<ExchangeId, String>,
     pub pending_legs: HashMap<String, PendingAmbiguousLeg>,
     pub _dispatcher_guard: ExecutionReservationGuard,
+    pub _perp_slot_guard: Option<arb_state::portfolio::PerpSlotEntryGuard>,
 }
 
 impl WorkerExecutionNode {
@@ -64,6 +65,7 @@ impl WorkerExecutionNode {
         dispatcher_guard: ExecutionReservationGuard,
         risk_guard: Option<InflightLegsGuard>,
         portfolio_guard: PortfolioInflightReservationGuard,
+        perp_slot_guard: Option<arb_state::portfolio::PerpSlotEntryGuard>,
     ) -> bool {
         let eff_leverage = target_leverage.max(Decimal::ONE);
         let has_report_ambiguous = report
@@ -304,6 +306,7 @@ impl WorkerExecutionNode {
                 scoped_accounts,
                 pending_legs,
                 _dispatcher_guard: dispatcher_guard,
+                _perp_slot_guard: perp_slot_guard,
             })),
         );
         true

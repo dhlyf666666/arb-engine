@@ -486,11 +486,6 @@ fn exchange_anchor_rank(ex: ExchangeId) -> u8 {
 }
 
 
-/// K 线策略升级实盘（`CanaryLive` / `ProductionLive`）所要求的最低全周期（IS+OOS）或前向试跑已平仓交易笔数硬门槛（对齐 `GateThresholds::min_full_trades = 12`）。
-pub const MIN_KLINE_LIVE_PROMOTION_FULL_TRADES: u32 = 12;
-/// K 线策略升级实盘所要求的最低真实样本外（OOS）已平仓交易笔数硬门槛（对齐 `GateThresholds::min_oos_trades = 4`）。
-pub const MIN_KLINE_LIVE_PROMOTION_OOS_TRADES: u32 = 4;
-
 /// 将内存只读 `InstrumentCatalog` 适配为零 I/O `MarketSpecProvider`，确保回测实验室、验证封条评估与控制面机会扫描同源共享交易对精度规格。
 #[derive(Clone)]
 pub struct CatalogMarketSpecProvider(pub crate::catalog::InstrumentCatalog);
@@ -1802,18 +1797,8 @@ impl RuleAndInstanceEngine {
             return fail(
                 "K 线实盘准入封条 HMAC 或全风控门禁验签失败",
                 &format!("KlineLiveAdmissionSeal verification failed: {reason}"),
-                "封条已被篡改、跨所/跨币对挪用、超额或未通过全部 6 关，请降级并重新升级",
-                "Seal tampered, venue/symbol mismatched, out of bound, or <6 gates; demote and re-promote",
-            );
-        }
-        if seal.oos_trades < MIN_KLINE_LIVE_PROMOTION_OOS_TRADES
-            || seal.oos_net_return_pct <= Decimal::ZERO
-        {
-            return fail(
-                "K 线实盘封条样本外交易笔数或净收益未达统计显著性硬门槛",
-                "KlineLiveAdmissionSeal OOS trades or OOS net return below live threshold",
-                "请完成真实 6 关样本外筛选（杜绝种子占位账本）后重新升级",
-                "Run full 6-gate OOS screening with sufficient trades before promoting",
+                "封条已被篡改、跨所/跨币对挪用或超额，请降级并重新升级",
+                "Seal tampered, venue/symbol mismatched, or out of bound; demote and re-promote",
             );
         }
         if seal.kline_code_sha256 != arb_strategy::screening_lab::kline_screening_code_fingerprint() {
@@ -1842,24 +1827,12 @@ impl RuleAndInstanceEngine {
                 "Demote to paper and re-promote",
             );
         }
-        if inst.stage == InstanceLifecycleStage::CanaryLive
-            && (!seal.passed_all_six || seal.gates_passed < 6 || inst.order_notional_usd > dec!(250))
-        {
+        if inst.stage == InstanceLifecycleStage::CanaryLive && inst.order_notional_usd > dec!(250) {
             return fail(
-                "金丝雀实盘要求通过全部 6 关且单笔 ≤ $250",
-                "CanaryLive requires all 6 gates passed and order notional <= $250",
-                "请调整单笔金额 ≤ $250 或更换全 6 关过关策略",
-                "Set order notional <= $250 or choose a 6-gate qualifying strategy",
-            );
-        }
-        if inst.stage == InstanceLifecycleStage::ProductionLive
-            && (!seal.passed_all_six || seal.gates_passed < 6)
-        {
-            return fail(
-                "正式实盘要求通过全部 6 关初筛（含单笔集中度 ≤ 60%）",
-                "ProductionLive requires all 6 OOS gates passed",
-                "请保持在小额金丝雀阶段或选择 6 关全过策略",
-                "Keep in CanaryLive or select a 6-gate strategy",
+                "金丝雀实盘要求单笔名义金额 ≤ $250",
+                "CanaryLive requires order notional <= $250",
+                "请调整单笔金额 ≤ $250",
+                "Set order notional <= $250",
             );
         }
         let Some(cost_ver) = inst

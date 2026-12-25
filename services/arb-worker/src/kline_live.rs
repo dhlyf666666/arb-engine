@@ -86,7 +86,7 @@ async fn step_all_kline_live_leases(
     let Some(leases_arc) = node.leased_instances_snapshot() else {
         return;
     };
-    let live_kline_leases: Vec<StrategyAssignmentLease> = leases_arc
+    let mut live_kline_leases: Vec<StrategyAssignmentLease> = leases_arc
         .iter()
         .filter(|l| {
             l.enabled
@@ -98,6 +98,17 @@ async fn step_all_kline_live_leases(
     if live_kline_leases.is_empty() {
         return;
     }
+    // 将当前已有持仓的 K 线租约排在空仓租约之前先评估，确保同根 Bar 上先平仓释放槽位、兄弟策略可随即接力。
+    live_kline_leases.sort_by_key(|l| {
+        let Some(ref seal) = l.kline_live_seal else {
+            return 1u8;
+        };
+        if current_open_direction(node, &l.instance_id, seal.venue, &seal.symbol) != 0 {
+            0u8
+        } else {
+            1u8
+        }
+    });
     let now_ms = Utc::now().timestamp_millis();
     for lease in live_kline_leases {
         let Some(ref seal) = lease.kline_live_seal else {
@@ -289,6 +300,7 @@ pub async fn evaluate_kline_live_lease_with_bars(
         let remaining = node
             .close_kline_live_directional_position(&lease.instance_id, seal.venue, &seal.symbol)
             .await;
+        node.sync_release_settled_perp_slots();
         if remaining > 0
             || current_open_direction(node, &lease.instance_id, seal.venue, &seal.symbol) != 0
         {
@@ -300,6 +312,25 @@ pub async fn evaluate_kline_live_lease_with_bars(
 
     let flat_now = current_open_direction(node, &lease.instance_id, seal.venue, &seal.symbol) == 0;
     if !flat_now || decision.entry_dir == 0 || lease.pause_new_orders {
+        node.exec_wal.save_kline_bar_cursor(&cursor_key, bar_close_ms)?;
+        return Ok(false);
+    }
+    let claimed_acc_pre = lookup_lease_account_for_venue(lease, seal.venue, &seal.symbol);
+    if let Some(holder) = node.check_shared_perp_slot_busy(
+        &lease.instance_id,
+        claimed_acc_pre.as_deref(),
+        seal.venue,
+        &seal.symbol,
+    ) {
+        node.record_instance_gate_notice(
+            &lease.instance_id,
+            "shared_symbol_busy",
+            format!(
+                "同账户 {} {} 当前由策略 {} 持仓/在途占用，本根 K 线信号礼让跳过",
+                seal.venue, seal.symbol, holder
+            ),
+            now_ms,
+        );
         node.exec_wal.save_kline_bar_cursor(&cursor_key, bar_close_ms)?;
         return Ok(false);
     }
@@ -604,6 +635,16 @@ fn compute_seal_expected_gross_bps(
         if ref_px > Decimal::ZERO {
             let tp_bps = ((tp - ref_px).abs() / ref_px * dec!(10_000)).round_dp(4);
             return (tp_bps * dec!(0.35)).round_dp(4);
+        }
+    }
+    // 趋势/突破类策略无固定止盈目标且无历史 OOS 报告时，按当前 ATR 波动空间估算保守期望毛边际
+    if decision.atr_val > Decimal::ZERO && ref_px > Decimal::ZERO {
+        return ((decision.atr_val / ref_px) * dec!(10_000)).round_dp(4);
+    }
+    if let Some(sl) = decision.stop_price.filter(|p| *p > Decimal::ZERO) {
+        if ref_px > Decimal::ZERO {
+            let sl_bps = ((sl - ref_px).abs() / ref_px * dec!(10_000)).round_dp(4);
+            return (sl_bps * dec!(0.5)).round_dp(4);
         }
     }
     Decimal::ZERO

@@ -722,28 +722,36 @@ impl ArbitrageEngine {
             "主 OMS 实例 ID '{}' 不得与历史 K 线账本命名空间冲突",
             inst.instance_id
         );
+        let uses_perp = inst.archetype.uses_perp();
+        let target_lev = inst.effective_target_leverage();
         for acc_id in &inst.account_ids {
             let ex = self
                 .account_registry
                 .get(acc_id)
                 .map(|a| a.exchange)
                 .unwrap_or(ExchangeId::Binance);
-            self.validate_account_symbol_exclusivity(
+            self.validate_account_symbol_sharing_rules(
                 acc_id,
                 ex,
                 &inst.symbols,
+                uses_perp,
+                target_lev,
                 Some(&inst.instance_id),
             )?;
         }
         Ok(())
     }
 
-    /// 跨模块校验目标 `(account_id, exchange, symbol)` 独占性，同时覆盖主 OMS 实例与 K 线历史账本。
-    pub fn validate_account_symbol_exclusivity(
+    /// 跨模块校验目标 `(account_id, exchange, symbol)` 共享与独占规则：
+    /// - 历史遗留 K 线实盘账本与纯现货策略维持独占拦截；
+    /// - 主 OMS 永续合约策略允许同账户同币对共享监听（运行期动态持仓互斥抢占），但要求目标杠杆严格一致防互踩。
+    pub fn validate_account_symbol_sharing_rules(
         &self,
         account_id: &str,
         exchange: ExchangeId,
         symbols: &[String],
+        uses_perp: bool,
+        target_leverage: Decimal,
         self_instance_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let acc_trimmed = account_id.trim();
@@ -764,15 +772,32 @@ impl ArbitrageEngine {
                 continue;
             }
             for sym in symbols {
-                if inst.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
-                    anyhow::bail!(
-                        "同账户同币种独占拦截：账户 '{}' ({}) 已有主 OMS 实例 '{}' 占用 {}",
-                        acc_trimmed,
-                        exchange,
-                        inst.instance_id,
-                        sym
-                    );
+                if !inst.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym)) {
+                    continue;
                 }
+                let both_perp = uses_perp && inst.archetype.uses_perp();
+                if both_perp {
+                    let other_lev = inst.effective_target_leverage();
+                    if other_lev != target_leverage {
+                        anyhow::bail!(
+                            "同账户同币种杠杆冲突：账户 '{}' ({} {}) 已有实盘实例 '{}' 使用 {}x 杠杆，请将目标杠杆对齐为 {}x 后再共享监听",
+                            acc_trimmed,
+                            exchange,
+                            sym,
+                            inst.instance_id,
+                            other_lev,
+                            other_lev
+                        );
+                    }
+                    continue;
+                }
+                anyhow::bail!(
+                    "同账户同币种独占拦截：账户 '{}' ({}) 已有主 OMS 实例 '{}' 占用 {}",
+                    acc_trimmed,
+                    exchange,
+                    inst.instance_id,
+                    sym
+                );
             }
         }
         for ledger in self.kline_trials.list_all_ledgers() {
@@ -798,6 +823,24 @@ impl ArbitrageEngine {
             }
         }
         Ok(())
+    }
+
+    /// 兼容旧调用签名的严格独占校验封装（现货与历史账本场景）。
+    pub fn validate_account_symbol_exclusivity(
+        &self,
+        account_id: &str,
+        exchange: ExchangeId,
+        symbols: &[String],
+        self_instance_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.validate_account_symbol_sharing_rules(
+            account_id,
+            exchange,
+            symbols,
+            false,
+            Decimal::ONE,
+            self_instance_id,
+        )
     }
 
     /// 统一收尾运行期配置变更：原子落盘脱敏配置、立即撤销失配模型并暂停关联实盘/灰度实例、通知集群节点并记录审计日志。

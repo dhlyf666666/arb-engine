@@ -392,7 +392,7 @@ impl KlineLiveAdmissionSeal {
         self.server_seal_hmac = format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()));
     }
 
-    /// 唯一权威 K 线实盘封条验签门禁：常量时间校验 `server_seal_hmac`、有效期、全 6 关准入、目标交易所/币对归一化及单笔名义金额上限。
+    /// 唯一权威 K 线实盘封条验签门禁：常量时间校验 `server_seal_hmac`、有效期、目标交易所/币对归一化及单笔名义金额上限。
     pub fn verify_hmac_sha256(
         &self,
         instance_id: &str,
@@ -429,12 +429,6 @@ impl KlineLiveAdmissionSeal {
             return Err(format!(
                 "KlineLiveAdmissionSeal expired (valid_until_ms={} <= now_ms={})",
                 self.valid_until_ms, now_ms
-            ));
-        }
-        if !self.passed_all_six || self.gates_passed < 6 {
-            return Err(format!(
-                "KlineLiveAdmissionSeal requires passed_all_six (gates_passed={})",
-                self.gates_passed
             ));
         }
         if self.venue != expected_venue {
@@ -1386,6 +1380,7 @@ mod tests {
             )
             .is_err());
 
+        // 未满 6 关但签名合法且未过期、未超额的封条允许通过验签
         let mut five_gates = sample_kline_seal();
         five_gates.gates_passed = 5;
         five_gates.passed_all_six = false;
@@ -1399,7 +1394,7 @@ mod tests {
                 dec!(100),
                 1_780_000_500_000,
             )
-            .is_err());
+            .is_ok());
     }
 
     #[test]

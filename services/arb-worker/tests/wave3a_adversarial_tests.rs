@@ -1529,19 +1529,11 @@ async fn ambiguous_order_freezes_subaccount_inflight_exposure_and_symbol_mutex_u
     node.fencer.acquire_or_renew_monotonic(1, 60_000);
     node.set_new_entries_paused(false);
 
-    // 水合子账户 bn-sub-ambig $1,000 永续保证金、合约独占授权并绑定策略租约（2x 杠杆，$200 名义订单冻结 >= $100 初始保证金）
+    // 水合子账户 bn-sub-ambig $1,000 永续保证金并绑定策略租约（2x 杠杆，$200 名义订单冻结 >= $100 初始保证金）
     node.portfolio
         .replace_account_perp_collateral("bn-sub-ambig", ExchangeId::Binance, dec!(1_000));
     node.portfolio
         .replace_account_perp_positions("bn-sub-ambig", ExchangeId::Binance, HashMap::new());
-    node.portfolio
-        .claim_perp_contract_exclusivity(
-            "bn-sub-ambig",
-            ExchangeId::Binance,
-            "SOL/USDT",
-            "inst-sol-ambig",
-        )
-        .expect("claim perp exclusivity for inst-sol-ambig");
 
     let mut claimed = BTreeMap::new();
     claimed.insert("binance:SOL/USDT".to_string(), "bn-sub-ambig".to_string());

@@ -67,6 +67,8 @@ struct ClaimOwner {
     instance_id: String,
     instance_name: String,
     target_leverage: Decimal,
+    uses_perp: bool,
+    assigned_node_id: Option<String>,
     account_id: String,
     account_label: String,
 }
@@ -515,14 +517,27 @@ impl ClusterFleetCoordinator {
                         }
                         Ok(Some(pool)) => {
                             if uses_perp {
-                                let picked = pool.iter().find(|acc| {
+                                // 优先选取完全空闲子账户；若池内无空闲子账户，允许同节点且同目标杠杆的永续策略共享绑定（运行期动态持仓互斥抢占）。
+                                let free_acc = pool.iter().find(|acc| {
                                     let key = (acc.physical_identity_key(), symbol.clone());
                                     !claims.contains_key(&key)
                                         && live_exposure_locks
                                             .get(&key)
                                             .is_none_or(|holder| holder == &inst.instance_id)
                                 });
-                                if let Some(acc) = picked {
+                                let shared_acc = if free_acc.is_none() {
+                                    pool.iter().find(|acc| {
+                                        let key = (acc.physical_identity_key(), symbol.clone());
+                                        claims.get(&key).is_some_and(|owner| {
+                                            owner.uses_perp
+                                                && owner.target_leverage == target_lev
+                                                && owner.assigned_node_id == lease.assigned_node_id
+                                        })
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(acc) = free_acc.or(shared_acc) {
                                     venue_claimed.insert(ex, acc.clone());
                                 } else if let Some(first_acc) = pool.first() {
                                     let key = (first_acc.physical_identity_key(), symbol.clone());
@@ -536,6 +551,8 @@ impl ClusterFleetCoordinator {
                                                 instance_id: locked_id.clone(),
                                                 instance_name: locked_id.clone(),
                                                 target_leverage: Decimal::ONE,
+                                                uses_perp: true,
+                                                assigned_node_id: None,
                                                 account_id: first_acc.account_id.clone(),
                                                 account_label: first_acc.label.clone(),
                                             },
@@ -592,11 +609,13 @@ impl ClusterFleetCoordinator {
                             instance_id: inst.instance_id.clone(),
                             instance_name: inst.name.clone(),
                             target_leverage: target_lev,
+                            uses_perp,
+                            assigned_node_id: lease.assigned_node_id.clone(),
                             account_id: acc.account_id.clone(),
                             account_label: acc.label.clone(),
                         };
                         if uses_perp {
-                            claims.insert(key, owner);
+                            claims.entry(key).or_insert(owner);
                         } else {
                             claims.insert(key, owner.clone());
                             spot_physical_owners.insert(phys_key, owner);

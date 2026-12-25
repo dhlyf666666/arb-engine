@@ -94,7 +94,7 @@ impl WorkerExecutionNode {
         self.sync_verified_perps_with_accounts(verified, Vec::new());
     }
 
-    /// 结合账户级合约授权同步开仓白名单，并在 `AccountPortfolio` 中强制执行 `(account_id, exchange, symbol)` 单向净仓独占校验！
+    /// 结合账户级合约授权同步开仓白名单，强制核验同账户同币对活跃永续租约的目标杠杆一致性（同杠杆允许共享抢占，异杠杆冻结冲突策略）。
     pub(crate) fn sync_verified_perps_with_accounts(
         &self,
         verified: Vec<(String, ExchangeId, String)>,
@@ -102,6 +102,18 @@ impl WorkerExecutionNode {
     ) {
         let now_ms = Utc::now().timestamp_millis();
         let mut conflicted_triples: HashSet<(String, ExchangeId, String)> = HashSet::new();
+        let mut claimed_perp_levs: HashMap<(String, ExchangeId, String), (String, Decimal)> =
+            HashMap::new();
+        let lease_lev_map: HashMap<String, Decimal> = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|l| (l.instance_id.clone(), l.target_leverage.max(Decimal::ONE)))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         for (instance, exchange, symbol, account_id) in verified_accounts {
             let eff_acct = if account_id.trim().is_empty() {
@@ -117,28 +129,37 @@ impl WorkerExecutionNode {
                     eff_acct,
                 );
             }
-            if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
-                eff_acct,
+            let lev = lease_lev_map.get(&instance).copied().unwrap_or(Decimal::ONE);
+            let key = (
+                eff_acct.to_ascii_lowercase(),
                 exchange,
-                &symbol,
-                &instance,
-            ) {
-                warn!(
-                    instance = %instance,
-                    account = %eff_acct,
-                    exchange = %exchange,
-                    symbol = %symbol,
-                    reason = %conflict_msg,
-                    "拦截同子账户同币对永续合约多策略共享冲突，自动冻结冲突策略合约授权"
-                );
-                conflicted_triples.insert((instance.clone(), exchange, symbol.clone()));
-                self.pause_instance_new_orders(&instance);
-                self.record_instance_gate_notice(
-                    &instance,
-                    "perp_exclusivity_conflict",
-                    conflict_msg,
-                    now_ms,
-                );
+                symbol.trim().to_ascii_uppercase(),
+            );
+            if let Some((owner_id, owner_lev)) = claimed_perp_levs.get(&key) {
+                if owner_id != &instance && *owner_lev != lev {
+                    let conflict_msg = format!(
+                        "Perp leverage conflict on account '{}' ({} {}): '{}' uses {}x while '{}' uses {}x",
+                        eff_acct, exchange, symbol, owner_id, owner_lev, instance, lev
+                    );
+                    warn!(
+                        instance = %instance,
+                        account = %eff_acct,
+                        exchange = %exchange,
+                        symbol = %symbol,
+                        reason = %conflict_msg,
+                        "拦截同子账户同币对异杠杆永续策略冲突，自动冻结冲突策略合约授权"
+                    );
+                    conflicted_triples.insert((instance.clone(), exchange, symbol.clone()));
+                    self.pause_instance_new_orders(&instance);
+                    self.record_instance_gate_notice(
+                        &instance,
+                        "perp_leverage_conflict",
+                        conflict_msg,
+                        now_ms,
+                    );
+                }
+            } else {
+                claimed_perp_levs.insert(key, (instance.clone(), lev));
             }
         }
 
@@ -150,28 +171,37 @@ impl WorkerExecutionNode {
             }
             let acct = Self::lookup_claimed_account_in_map(&claimed_snap, &instance, exchange, &symbol)
                 .unwrap_or_else(|| "venue-default".to_string());
-            if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
-                &acct,
+            let lev = lease_lev_map.get(&instance).copied().unwrap_or(Decimal::ONE);
+            let key = (
+                acct.trim().to_ascii_lowercase(),
                 exchange,
-                &symbol,
-                &instance,
-            ) {
-                warn!(
-                    instance = %instance,
-                    account = %acct,
-                    exchange = %exchange,
-                    symbol = %symbol,
-                    reason = %conflict_msg,
-                    "拦截永续合约独占权冲突，拒绝授予合约开仓白名单"
-                );
-                self.pause_instance_new_orders(&instance);
-                self.record_instance_gate_notice(
-                    &instance,
-                    "perp_exclusivity_conflict",
-                    conflict_msg,
-                    now_ms,
-                );
-                continue;
+                symbol.trim().to_ascii_uppercase(),
+            );
+            if let Some((owner_id, owner_lev)) = claimed_perp_levs.get(&key) {
+                if owner_id != &instance && *owner_lev != lev {
+                    let conflict_msg = format!(
+                        "Perp leverage conflict on account '{}' ({} {}): '{}' uses {}x while '{}' uses {}x",
+                        acct, exchange, symbol, owner_id, owner_lev, instance, lev
+                    );
+                    warn!(
+                        instance = %instance,
+                        account = %acct,
+                        exchange = %exchange,
+                        symbol = %symbol,
+                        reason = %conflict_msg,
+                        "拦截永续合约异杠杆冲突，拒绝授予合约开仓白名单"
+                    );
+                    self.pause_instance_new_orders(&instance);
+                    self.record_instance_gate_notice(
+                        &instance,
+                        "perp_leverage_conflict",
+                        conflict_msg,
+                        now_ms,
+                    );
+                    continue;
+                }
+            } else {
+                claimed_perp_levs.insert(key, (instance.clone(), lev));
             }
             index
                 .entry(instance)
@@ -646,15 +676,283 @@ impl WorkerExecutionNode {
                 .get(&leg.exchange)
                 .map(String::as_str)
                 .unwrap_or("venue-default");
-            if self
-                .portfolio
-                .claim_perp_contract_exclusivity(acct_scope, leg.exchange, &leg.symbol, instance)
-                .is_err()
+            if let Some(holder) =
+                self.portfolio
+                    .active_perp_slot_owner(acct_scope, leg.exchange, &leg.symbol)
             {
-                return false;
+                let acc_norm = acct_scope.trim().to_ascii_lowercase();
+                let sym_up = leg.symbol.trim().to_ascii_uppercase();
+                if holder != instance
+                    && self.is_instance_holding_perp_exposure(&holder, &acc_norm, leg.exchange, &sym_up)
+                {
+                    return false;
+                }
             }
         }
         true
+    }
+
+    /// 核验同账户同币对上是否已存在其他同币对活跃永续租约使用了不同目标杠杆。
+    pub(crate) fn find_conflicting_perp_leverage_owner(
+        &self,
+        instance_id: &str,
+        account_id: &str,
+        exchange: ExchangeId,
+        symbol: &str,
+        target_leverage: Decimal,
+    ) -> Option<String> {
+        let eff_lev = target_leverage.max(Decimal::ONE);
+        let acc_norm = account_id.trim().to_ascii_lowercase();
+        let leases_arc = self.leased_instances.load_full()?;
+        for other in leases_arc.iter() {
+            if other.instance_id == instance_id
+                || !other.enabled
+                || other.pause_new_orders
+                || !matches!(other.stage_key.as_str(), "canary_live" | "production_live")
+            {
+                continue;
+            }
+            if !other.symbols.iter().any(|s| s.eq_ignore_ascii_case(symbol)) {
+                continue;
+            }
+            let exact = format!("{}:{}", exchange.as_str(), symbol);
+            let wild = format!("{}:*", exchange.as_str());
+            let other_acc = other
+                .claimed_accounts
+                .get(&exact)
+                .or_else(|| other.claimed_accounts.get(&wild))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "venue-default".to_string());
+            if other_acc == acc_norm && other.target_leverage.max(Decimal::ONE) != eff_lev {
+                return Some(format!(
+                    "Perp leverage conflict on account '{}' ({} {}): '{}' uses {}x while '{}' uses {}x",
+                    account_id,
+                    exchange,
+                    symbol,
+                    other.instance_id,
+                    other.target_leverage.max(Decimal::ONE),
+                    instance_id,
+                    eff_lev
+                ));
+            }
+        }
+        None
+    }
+
+    fn position_account_matches_scope(
+        &self,
+        scoped_accounts: &BTreeMap<ExchangeId, String>,
+        owner_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+        acc_norm: &str,
+    ) -> bool {
+        if let Some(pos_acc) = scoped_accounts.get(&exchange) {
+            return pos_acc.trim().to_ascii_lowercase() == acc_norm;
+        }
+        let fallback = self
+            .resolve_scoped_account_for_instance_leg(owner_id, exchange, symbol)
+            .unwrap_or_else(|| "venue-default".to_string());
+        fallback.trim().to_ascii_lowercase() == acc_norm
+    }
+
+    fn resolve_scoped_account_for_instance_leg(
+        &self,
+        instance_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<String> {
+        let inst = instance_id?;
+        let map = self.lease_claimed_accounts.read();
+        Self::lookup_claimed_account_in_map(&map, inst, exchange, symbol)
+            .or_else(|| self.fenced_account_for_position(Some(inst), exchange, symbol))
+    }
+
+    /// 扫描当前 `PositionManager`、活跃挂单与实盘水合永续仓位，返回指定 `(acc_norm, exchange, sym_up)` 上的活跃持仓占用策略 ID。
+    pub fn find_active_perp_exposure_owner(
+        &self,
+        acc_norm: &str,
+        exchange: ExchangeId,
+        sym_up: &str,
+    ) -> Option<String> {
+        for dpos in self.position_mgr.all_directional_positions() {
+            if dpos.status != arb_oms::positions::PositionStatus::Closed
+                && dpos.instrument == InstrumentType::Perp
+                && dpos.exchange == exchange
+                && dpos.symbol.eq_ignore_ascii_case(sym_up)
+                && self.position_account_matches_scope(
+                    &dpos.scoped_accounts,
+                    dpos.opening_strategy_id.as_deref(),
+                    exchange,
+                    sym_up,
+                    acc_norm,
+                )
+            {
+                return Some(
+                    dpos.opening_strategy_id
+                        .unwrap_or_else(|| "__unattributed_directional__".to_string()),
+                );
+            }
+        }
+        for pos in self.position_mgr.all_positions() {
+            if pos.status == arb_oms::positions::PositionStatus::Closed
+                || !pos.symbol.eq_ignore_ascii_case(sym_up)
+            {
+                continue;
+            }
+            let long_hit = pos.long_instrument == InstrumentType::Perp && pos.exchange == exchange;
+            let short_hit = pos.short_venue() == exchange;
+            if (long_hit || short_hit)
+                && self.position_account_matches_scope(
+                    &pos.scoped_accounts,
+                    pos.opening_strategy_ids.first().map(String::as_str),
+                    exchange,
+                    sym_up,
+                    acc_norm,
+                )
+            {
+                return Some(
+                    pos.opening_strategy_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "__unattributed_hedged__".to_string()),
+                );
+            }
+        }
+        for ord in self.coordinator.order_fsm().active_open_orders(None) {
+            if ord.instrument == InstrumentType::Perp
+                && ord.exchange == exchange
+                && ord.symbol.eq_ignore_ascii_case(sym_up)
+            {
+                let ord_acc = if ord.account_id.trim().is_empty() {
+                    "venue-default".to_string()
+                } else {
+                    ord.account_id.trim().to_ascii_lowercase()
+                };
+                if ord_acc == acc_norm {
+                    return Some(
+                        ord.instance_id
+                            .unwrap_or_else(|| "__unattributed_order__".to_string()),
+                    );
+                }
+            }
+        }
+        if self.config_mgr.get_arc().execution_mode == ExecutionMode::Live
+            && acc_norm != "venue-default"
+            && !self
+                .portfolio
+                .perp_position_for_account(acc_norm, exchange, sym_up)
+                .is_zero()
+        {
+            return Some("__unattributed_exchange_position__".to_string());
+        }
+        None
+    }
+
+    /// 校验指定策略 `owner_id` 在 `(acc_norm, exchange, sym_up)` 上是否仍持有未闭合永续仓位或活跃挂单。
+    pub fn is_instance_holding_perp_exposure(
+        &self,
+        owner_id: &str,
+        acc_norm: &str,
+        exchange: ExchangeId,
+        sym_up: &str,
+    ) -> bool {
+        if owner_id == "__unattributed_exchange_position__" {
+            return self.config_mgr.get_arc().execution_mode == ExecutionMode::Live
+                && acc_norm != "venue-default"
+                && !self
+                    .portfolio
+                    .perp_position_for_account(acc_norm, exchange, sym_up)
+                    .is_zero();
+        }
+        for dpos in self.position_mgr.all_directional_positions() {
+            if dpos.status != arb_oms::positions::PositionStatus::Closed
+                && dpos.instrument == InstrumentType::Perp
+                && dpos.exchange == exchange
+                && dpos.symbol.eq_ignore_ascii_case(sym_up)
+                && dpos.opening_strategy_id.as_deref() == Some(owner_id)
+                && self.position_account_matches_scope(
+                    &dpos.scoped_accounts,
+                    Some(owner_id),
+                    exchange,
+                    sym_up,
+                    acc_norm,
+                )
+            {
+                return true;
+            }
+        }
+        for pos in self.position_mgr.all_positions() {
+            if pos.status == arb_oms::positions::PositionStatus::Closed
+                || !pos.symbol.eq_ignore_ascii_case(sym_up)
+                || !pos.opening_strategy_ids.iter().any(|id| id == owner_id)
+            {
+                continue;
+            }
+            let long_hit = pos.long_instrument == InstrumentType::Perp && pos.exchange == exchange;
+            let short_hit = pos.short_venue() == exchange;
+            if (long_hit || short_hit)
+                && self.position_account_matches_scope(
+                    &pos.scoped_accounts,
+                    Some(owner_id),
+                    exchange,
+                    sym_up,
+                    acc_norm,
+                )
+            {
+                return true;
+            }
+        }
+        for ord in self.coordinator.order_fsm().active_open_orders(Some(owner_id)) {
+            if ord.instrument == InstrumentType::Perp
+                && ord.exchange == exchange
+                && ord.symbol.eq_ignore_ascii_case(sym_up)
+            {
+                let ord_acc = if ord.account_id.trim().is_empty() {
+                    "venue-default".to_string()
+                } else {
+                    ord.account_id.trim().to_ascii_lowercase()
+                };
+                if ord_acc == acc_norm {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 主动扫描并释放所有已无在途且已平净归零的动态永续槽位。
+    pub fn sync_release_settled_perp_slots(&self) {
+        self.portfolio.release_settled_perp_slots(|owner, acc, ex, sym| {
+            self.is_instance_holding_perp_exposure(owner, acc, ex, sym)
+        });
+    }
+
+    /// 检查指定 K 线租约的目标 `(account_id, exchange, symbol)` 当前是否正被其他共享策略持仓或在途占用。
+    pub(crate) fn check_shared_perp_slot_busy(
+        &self,
+        instance_id: &str,
+        account_id: Option<&str>,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<String> {
+        let eff_acc = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("venue-default");
+        let acc_norm = eff_acc.to_ascii_lowercase();
+        let sym_up = symbol.trim().to_ascii_uppercase();
+        if let Some(holder) = self.portfolio.active_perp_slot_owner(eff_acc, exchange, symbol) {
+            if holder != instance_id {
+                if self.is_instance_holding_perp_exposure(&holder, &acc_norm, exchange, &sym_up) {
+                    return Some(holder);
+                }
+                self.portfolio
+                    .release_perp_slot_position(eff_acc, exchange, symbol, Some(&holder));
+            }
+        }
+        self.find_active_perp_exposure_owner(&acc_norm, exchange, &sym_up)
+            .filter(|holder| holder != instance_id)
     }
 
     /// 对整组新订单逐腿核验租约有效性与永续合约杠杆对齐授权（供单元测试断言调用）。
@@ -714,7 +1012,11 @@ impl WorkerExecutionNode {
             }
         }
 
-        if leases.is_empty() {
+        self.prune_unleased_leverage_cache(&leases);
+        let leases_arc = Arc::new(leases);
+        self.leased_instances.store(Some(Arc::clone(&leases_arc)));
+
+        if leases_arc.is_empty() {
             self.verified_perps.write().clear();
             self.paused_new_order_instances.write().clear();
             self.locally_fault_paused_instances.write().clear();
@@ -726,8 +1028,10 @@ impl WorkerExecutionNode {
         } else {
             let mut revoked_guard = self.revoked_lease_instances.write();
             let mut cap_guard = self.lease_capital_limits.write();
+            let mut accepted_perp_levs: HashMap<(String, ExchangeId, String), (String, Decimal)> =
+                HashMap::new();
             let now_ms = Utc::now().timestamp_millis();
-            for lease in &leases {
+            for lease in leases_arc.iter() {
                 self.coordinator.set_instance_target_leverage(
                     &lease.instance_id,
                     lease.target_leverage.max(Decimal::ONE),
@@ -737,7 +1041,7 @@ impl WorkerExecutionNode {
                     if lease.allocated_capital_usd > Decimal::ZERO {
                         cap_guard.insert(lease.instance_id.clone(), lease.allocated_capital_usd);
                     }
-                    self.claim_perp_exclusivity_for_lease(lease, now_ms);
+                    self.claim_perp_exclusivity_for_lease(lease, &mut accepted_perp_levs, now_ms);
                 } else {
                     self.portfolio
                         .release_perp_claims_for_instance(&lease.instance_id);
@@ -751,17 +1055,21 @@ impl WorkerExecutionNode {
             }
         }
 
-        self.prune_unleased_leverage_cache(&leases);
-        self.leased_instances.store(Some(Arc::new(leases)));
         self.snapshot_active_routing_into_fenced_table();
         self.prune_settled_fenced_account_routing();
         self.trigger_background_leverage_sync_if_needed();
     }
 
-    fn claim_perp_exclusivity_for_lease(&self, lease: &StrategyAssignmentLease, now_ms: i64) {
+    fn claim_perp_exclusivity_for_lease(
+        &self,
+        lease: &StrategyAssignmentLease,
+        accepted_perp_levs: &mut HashMap<(String, ExchangeId, String), (String, Decimal)>,
+        now_ms: i64,
+    ) {
         if !Self::lease_requires_perp_leverage(lease) {
             return;
         }
+        let eff_lev = lease.target_leverage.max(Decimal::ONE);
         for (scope_key, acct_id) in &lease.claimed_accounts {
             let Some((ex_str, sym_part)) = scope_key.split_once(':') else {
                 continue;
@@ -781,19 +1089,28 @@ impl WorkerExecutionNode {
                     sym,
                     acct_id,
                 );
-                if let Err(conflict_msg) = self.portfolio.claim_perp_contract_exclusivity(
-                    acct_id,
+                let key = (
+                    acct_id.trim().to_ascii_lowercase(),
                     ex,
-                    sym,
-                    &lease.instance_id,
-                ) {
-                    self.pause_instance_new_orders(&lease.instance_id);
-                    self.record_instance_gate_notice(
-                        &lease.instance_id,
-                        "perp_exclusivity_conflict",
-                        conflict_msg,
-                        now_ms,
-                    );
+                    sym.trim().to_ascii_uppercase(),
+                );
+                if let Some((owner_id, owner_lev)) = accepted_perp_levs.get(&key) {
+                    if owner_id != &lease.instance_id && *owner_lev != eff_lev {
+                        let conflict_msg = format!(
+                            "Perp leverage conflict on account '{}' ({} {}): '{}' uses {}x while '{}' uses {}x",
+                            acct_id, ex, sym, owner_id, owner_lev, lease.instance_id, eff_lev
+                        );
+                        self.pause_instance_new_orders(&lease.instance_id);
+                        self.record_instance_gate_notice(
+                            &lease.instance_id,
+                            "perp_leverage_conflict",
+                            conflict_msg,
+                            now_ms,
+                        );
+                        continue;
+                    }
+                } else {
+                    accepted_perp_levs.insert(key, (lease.instance_id.clone(), eff_lev));
                 }
             }
         }

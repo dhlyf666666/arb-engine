@@ -4232,14 +4232,25 @@ fn test_phase0_3_live_strict_zero_paper_balance_hydration_and_perp_exclusivity()
             .spot_balance_for_account("okx-sub-a", ExchangeId::Okx, "ETH"),
         dec!(1.25)
     );
-    // Second strategy sharing (bn-sub-a, Binance, ETH/USDT) Perp MUST be blocked by exclusivity guard!
+    // 同杠杆共享同一 (bn-sub-a, Binance, ETH/USDT) 的两条永续策略均可正常激活（运行期动态持仓互斥抢占）
+    assert!(!node.is_lease_new_orders_paused("strat-perp-1"));
+    assert!(
+        !node.is_lease_new_orders_paused("strat-perp-2"),
+        "Same-leverage Perp strategies sharing (account_id, exchange, symbol) must both stay active"
+    );
+    // 异杠杆共享同一 (bn-sub-a, Binance, ETH/USDT) 时，冲突策略必须被立即暂停新开仓
+    let mut sync_diff_lev = sync.clone();
+    let mut strat2_diff = mk_perp_lease("strat-perp-2");
+    strat2_diff.target_leverage = dec!(5);
+    sync_diff_lev.assigned_leases = vec![mk_perp_lease("strat-perp-1"), strat2_diff];
+    apply_control_plane_sync(&node, &sync_diff_lev);
     assert!(!node.is_lease_new_orders_paused("strat-perp-1"));
     assert!(
         node.is_lease_new_orders_paused("strat-perp-2"),
-        "Conflicting Perp strategy sharing same (account_id, exchange, symbol) must be immediately paused"
+        "Different-leverage Perp strategy sharing same (account_id, exchange, symbol) must be immediately paused"
     );
 
-    // Removing strat-perp-1 releases its Perp exclusivity lock cleanly so a new strategy can claim it
+    // Removing strat-perp-1 releases its scope cleanly so strat-perp-3 can run
     let mut sync_after_remove = sync.clone();
     sync_after_remove.assigned_leases = vec![mk_perp_lease("strat-perp-3")];
     if let Some(ref mut rt) = sync_after_remove.runtime_config {
@@ -4864,4 +4875,279 @@ async fn test_worker_audit_p0_1_p0_7_p0_9_lifecycle_flip_exit_and_post_risk_dedu
         1,
         "Risk-rejected opportunity must NOT poison signal_dedup; once risk limit is lifted it executes immediately"
     );
+}
+
+#[tokio::test]
+async fn shared_account_symbol_multi_signal_dynamic_slot_preemption_and_release_works() {
+    use std::collections::BTreeMap;
+    use arb_worker::agent::apply_control_plane_sync;
+    use arb_worker::config::ExecutionMode;
+    use arb_worker::types::{
+        AlgorithmId, ArbitrageOpportunity, ExchangeId, HydratedAccountBalance, InstrumentType,
+        KlineLiveAdmissionSeal, OpportunityIntentKind, PlannedLeg, PlacementPolicy, Side,
+        StrategyAssignmentLease, StrategyKind, WorkerCommandSyncResponse, WorkerNodeStatus,
+        WorkerRuntimeConfigSync,
+    };
+    use uuid::Uuid;
+
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.execution_mode = ExecutionMode::Paper;
+    cfg.risk.cooldown_ms_per_route = 0;
+    let node = WorkerExecutionNode::from_system_config(cfg);
+    let now = Utc::now().timestamp_millis();
+    let secret = "shared-slot-test-secret-32bytes!";
+    node.set_cluster_secret(secret);
+    node.fencer.acquire_or_renew_monotonic(1, 60_000);
+    node.set_new_entries_paused(false);
+
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(50000), dec!(10))],
+        vec![(dec!(50001), dec!(10))],
+        now,
+    ));
+
+    let mk_kline_lease = |inst_id: &str, strat_id: &str| {
+        let cand = arb_strategy::screening_lab::KlineStrategyCandidate {
+            strategy_id: strat_id.into(),
+            title_zh: strat_id.into(),
+            family: arb_strategy::screening_lab::LabStrategyFamily::EmaTrend,
+            symbols: vec!["BTC/USDT".into()],
+            timeframe: arb_strategy::screening_lab::KlineTimeframe::H1,
+            params: arb_strategy::screening_lab::StrategyParamSpec::EmaTrend {
+                fast: 20,
+                slow: 50,
+                sl_atr: dec!(2.5),
+            },
+        };
+        let mut seal = KlineLiveAdmissionSeal {
+            source_strategy_id: strat_id.into(),
+            family_key: cand.family.as_key().into(),
+            timeframe: "1h".into(),
+            venue: ExchangeId::Binance,
+            symbol: "BTC/USDT".into(),
+            candidate_json: serde_json::to_string(&cand).unwrap(),
+            kline_code_sha256: arb_strategy::screening_lab::kline_screening_code_fingerprint(),
+            kline_params_sha256: cand.compute_params_sha256(),
+            screening_run_id: "paper-ledger".into(),
+            gates_passed: 5,
+            passed_all_six: false,
+            oos_net_return_pct: dec!(5),
+            oos_max_drawdown_pct: dec!(2),
+            oos_sharpe: dec!(1.2),
+            oos_trades: 5,
+            max_notional_usd: dec!(100),
+            anchor_bar_close_ms: now - 3_600_000,
+            sealed_at_ms: now - 10_000,
+            valid_until_ms: now + 3_600_000,
+            server_seal_hmac: String::new(),
+        };
+        seal.sign_hmac_sha256(inst_id, secret);
+        StrategyAssignmentLease {
+            instance_id: inst_id.into(),
+            strategy_name: inst_id.into(),
+            archetype_key: "quant_mtf_trend_trailing".into(),
+            stage_key: "canary_live".into(),
+            assigned_node_id: Some("w-01".into()),
+            pinned_node_id: None,
+            placement_policy: PlacementPolicy::LatencyAffinity,
+            primary_venue_affinity: ExchangeId::Binance,
+            lease_epoch: 1,
+            lease_expires_at_ms: now + 60_000,
+            lease_ttl_remaining_ms: 60_000,
+            symbols: vec!["BTC/USDT".into()],
+            account_ids: vec!["bn-shared-slot".into()],
+            allowed_exchanges: vec![ExchangeId::Binance],
+            symbol_routing_rules: Vec::new(),
+            primary_exchange: None,
+            target_exchanges: Vec::new(),
+            depth_tier_key: "bbo".into(),
+            min_net_spread_bps: dec!(0),
+            order_notional_usd: dec!(100),
+            allocated_capital_usd: dec!(1000),
+            enabled: true,
+            max_loss_usd: dec!(100),
+            remaining_loss_budget_usd: Some(dec!(100)),
+            target_leverage: dec!(2),
+            pause_new_orders: false,
+            approved_model_hash: None,
+            approved_cost_model_version: None,
+            kline_live_seal: Some(seal),
+            claimed_accounts: BTreeMap::from([("binance:BTC/USDT".into(), "bn-shared-slot".into())]),
+        }
+    };
+
+    let lease_a = mk_kline_lease("oms-kline-A", "BTC_1h_ema_A");
+    let lease_b = mk_kline_lease("oms-kline-B", "BTC_1h_ema_B");
+    let sync = WorkerCommandSyncResponse {
+        ok: true,
+        node_id: "w-01".into(),
+        status: WorkerNodeStatus::Online,
+        config_version: 1,
+        node_lease_epoch: 2,
+        lease_expires_at_ms: now + 60_000,
+        lease_ttl_remaining_ms: 60_000,
+        drain_requested: false,
+        risk_quota: arb_worker::types::NodeRiskQuota {
+            max_order_notional_usd: dec!(10_000),
+            allocated_exposure_quota_usd: dec!(50_000),
+            allocated_drawdown_budget_usd: dec!(5_000),
+            global_trading_paused: false,
+            global_kill_switch: false,
+            global_kill_reason: None,
+        },
+        assigned_leases: vec![lease_a, lease_b],
+        pending_sim_scenarios: Vec::new(),
+        control_commands: Vec::new(),
+        runtime_config: Some(WorkerRuntimeConfigSync {
+            execution_mode: "paper".into(),
+            feed_mode: "simulated".into(),
+            hydrated_accounts: vec![HydratedAccountBalance {
+                account_id: "bn-shared-slot".into(),
+                exchange: ExchangeId::Binance,
+                spot_balances: BTreeMap::new(),
+                perp_collateral_usd: dec!(5000),
+                perp_wallet_balance_usd: Some(dec!(5000)),
+                perp_equity_usd: Some(dec!(5000)),
+                perp_positions: BTreeMap::new(),
+                perp_entry_prices: BTreeMap::new(),
+                perp_used_margins_usd: BTreeMap::new(),
+                synced_order_filled_qty: BTreeMap::new(),
+                synced_at_ms: now,
+            }],
+            verified_perps: vec![
+                ("oms-kline-A".into(), ExchangeId::Binance, "BTC/USDT".into()),
+                ("oms-kline-B".into(), ExchangeId::Binance, "BTC/USDT".into()),
+            ],
+            verified_perp_accounts: vec![
+                ("oms-kline-A".into(), ExchangeId::Binance, "BTC/USDT".into(), "bn-shared-slot".into()),
+                ("oms-kline-B".into(), ExchangeId::Binance, "BTC/USDT".into(), "bn-shared-slot".into()),
+            ],
+            ..Default::default()
+        }),
+    };
+    apply_control_plane_sync(&node, &sync);
+    assert!(!node.is_lease_new_orders_paused("oms-kline-A"));
+    assert!(!node.is_lease_new_orders_paused("oms-kline-B"));
+
+    // 1. 策略 A 持仓期间，槽位 owner 必须锁定为 oms-kline-A；策略 B 信号必须礼让被拦截
+    node.portfolio
+        .mark_perp_slot_position_open("bn-shared-slot", ExchangeId::Binance, "BTC/USDT", "oms-kline-A");
+    node.position_mgr.record_directional_quant_entry_with_accounts(
+        &ArbitrageOpportunity {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Dislocation,
+            algorithm: AlgorithmId::QuantMtfTrendTrailing,
+            route_key: "kline_oms:oms-kline-A:binance:1h:BTC/USDT".into(),
+            summary: "A entry".into(),
+            raw_spread_bps: dec!(120),
+            estimated_cost_bps: dec!(12),
+            factor_score_bps: dec!(108),
+            notional_usd: dec!(100),
+            edge_estimate: None,
+            annualized_yield_pct: None,
+            legs: vec![PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".into(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(50001),
+                quantity: dec!(0.002),
+                client_order_id: Some("cid-slot-a".into()),
+                reduce_only: false,
+            }],
+            detected_at_ms: now,
+            intent_kind: OpportunityIntentKind::Entry,
+            exit_plan: None,
+            cost_breakdown: None,
+            cost_estimate: None,
+        },
+        &arb_worker::types::ExecutionReport {
+            schema_version: arb_types::CURRENT_SCHEMA_VERSION,
+            execution_id: Uuid::new_v4(),
+            execution_instance_id: Some("oms-kline-A".into()),
+            opportunity_id: Uuid::new_v4(),
+            round_trip_id: Uuid::new_v4(),
+            execution_role: arb_types::ExecutionRole::Entry,
+            cost_model_version: None,
+            strategy: StrategyKind::Dislocation,
+            summary: "A filled".into(),
+            status: arb_worker::types::ExecutionStatus::Filled,
+            notional_usd: dec!(100),
+            calibrated_ev_usd: None,
+            realized_pnl_usd: Decimal::ZERO,
+            total_fees_usd: dec!(0.05),
+            leg_results: vec![arb_worker::types::LegExecutionResult {
+                leg_index: 0,
+                client_order_id: "cid-slot-a".into(),
+                exchange: ExchangeId::Binance,
+                symbol: "BTC/USDT".into(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                requested_qty: dec!(0.002),
+                filled_qty: dec!(0.002),
+                avg_fill_price: dec!(50001),
+                fee_usd: dec!(0.05),
+                authoritative_fee_usd: None,
+                fee_in_base_qty: Decimal::ZERO,
+                account_id: Some("bn-shared-slot".into()),
+                quote_to_usd_fx: Some(Decimal::ONE),
+                success: true,
+                is_rollback: false,
+                certainty: arb_worker::types::OrderDeliveryCertainty::Confirmed,
+                exchange_order_id: Some("ex-slot-a".into()),
+                error: None,
+                latency_us: 100,
+                execution_microstructure: None,
+            }],
+            rollback_results: Vec::new(),
+            total_latency_us: 100,
+            timestamp_ms: now,
+            notes: String::new(),
+        },
+        BTreeMap::from([(ExchangeId::Binance, "bn-shared-slot".into())]),
+    );
+    assert_eq!(
+        node.portfolio
+            .active_perp_slot_owner("bn-shared-slot", ExchangeId::Binance, "BTC/USDT")
+            .as_deref(),
+        Some("oms-kline-A")
+    );
+    assert!(
+        node.portfolio
+            .try_acquire_perp_entry_slots(
+                &[("bn-shared-slot".into(), ExchangeId::Binance, "BTC/USDT".into())],
+                "oms-kline-B",
+                |owner, acc, ex, sym| node.is_instance_holding_perp_exposure(owner, acc, ex, sym),
+                |acc, ex, sym| node.find_active_perp_exposure_owner(acc, ex, sym),
+            )
+            .is_err(),
+        "Strategy B must yield while Strategy A holds an open position on the shared account/symbol"
+    );
+
+    // 2. 策略 A 平仓归零后，槽位立即释放，策略 B 成功抢占
+    let remaining = node
+        .close_kline_live_directional_position("oms-kline-A", ExchangeId::Binance, "BTC/USDT")
+        .await;
+    assert_eq!(remaining, 0);
+    node.sync_release_settled_perp_slots();
+    assert_eq!(
+        node.portfolio
+            .active_perp_slot_owner("bn-shared-slot", ExchangeId::Binance, "BTC/USDT"),
+        None
+    );
+    let guard_b = node
+        .portfolio
+        .try_acquire_perp_entry_slots(
+            &[("bn-shared-slot".into(), ExchangeId::Binance, "BTC/USDT".into())],
+            "oms-kline-B",
+            |owner, acc, ex, sym| node.is_instance_holding_perp_exposure(owner, acc, ex, sym),
+            |acc, ex, sym| node.find_active_perp_exposure_owner(acc, ex, sym),
+        )
+        .expect("Strategy B must acquire the slot immediately once Strategy A is flat");
+    drop(guard_b);
 }

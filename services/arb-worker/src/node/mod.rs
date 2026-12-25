@@ -1377,7 +1377,7 @@ impl WorkerExecutionNode {
     }
 
     /// 针对 K 线实盘信号触发的出场或反手，按单腿 `reduceOnly` 平仓并统一回写成交、风控亏损预算与发件箱。
-    pub(crate) async fn close_kline_live_directional_position(
+    pub async fn close_kline_live_directional_position(
         &self,
         instance_id: &str,
         venue: ExchangeId,

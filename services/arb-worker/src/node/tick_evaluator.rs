@@ -79,6 +79,7 @@ pub(crate) struct PreparedExecutionPlan {
     dispatcher_guard: ExecutionReservationGuard,
     risk_inflight_guard: Option<InflightLegsGuard>,
     portfolio_inflight_guard: PortfolioInflightReservationGuard,
+    perp_slot_guard: Option<arb_state::portfolio::PerpSlotEntryGuard>,
     done_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -392,13 +393,15 @@ impl WorkerExecutionNode {
             return None;
         }
         let is_lifecycle_pos = Self::is_lifecycle_opportunity(opp);
-        let Some((risk_guard, pf_guard)) = self.validate_and_reserve_fast_memory_gates(
-            opp,
-            live_tag,
-            matched_lease.as_ref(),
-            is_lifecycle_pos,
-            now_ms,
-        ) else {
+        let Some((risk_guard, pf_guard, perp_slot_guard)) = self
+            .validate_and_reserve_fast_memory_gates(
+                opp,
+                live_tag,
+                matched_lease.as_ref(),
+                is_lifecycle_pos,
+                now_ms,
+            )
+        else {
             self.cluster
                 .latency_histograms
                 .record_duration(LatencyStage::RiskGate, risk_started.elapsed());
@@ -429,6 +432,7 @@ impl WorkerExecutionNode {
             dispatcher_guard,
             risk_inflight_guard: risk_guard,
             portfolio_inflight_guard: pf_guard,
+            perp_slot_guard,
             done_tx,
         };
         match target_tx.try_send(plan) {
@@ -497,6 +501,7 @@ impl WorkerExecutionNode {
             dispatcher_guard,
             risk_inflight_guard,
             portfolio_inflight_guard,
+            perp_slot_guard,
             done_tx,
         } = plan;
         let _notify_guard = scopeguard_oneshot(done_tx);
@@ -610,7 +615,30 @@ impl WorkerExecutionNode {
             (tick_to_trade_ms * 1_000).max(venue_ack_dur.as_micros() as u64),
         );
 
-        // 审计项 2.3.1：若执行回报仍包含 Ambiguous 未知腿，必须跨周期托管子账户在途预扣与币对互斥锁，严禁随栈帧退出提前释放！
+        // 第一步：先对已成交永续腿无缝标记动态永续槽位为持仓占用态（确保后续 guard Drop 前零微秒竞态缝隙）。
+        if !opp.is_reduce_only_exit() {
+            for res in report.leg_results.iter().chain(&report.rollback_results) {
+                if res.instrument == InstrumentType::Perp
+                    && res.success
+                    && !res.is_rollback
+                    && res.filled_qty > Decimal::ZERO
+                {
+                    let acc = res
+                        .account_id
+                        .as_deref()
+                        .or_else(|| scoped_accounts.get(&res.exchange).map(String::as_str))
+                        .unwrap_or("venue-default");
+                    self.portfolio.mark_perp_slot_position_open(
+                        acc,
+                        res.exchange,
+                        &res.symbol,
+                        live_tag,
+                    );
+                }
+            }
+        }
+
+        // 第二步：若执行回报包含 Ambiguous 未知腿，跨周期托管子账户在途预扣、动态永续槽位与币对互斥锁，严禁随栈帧退出提前释放。
         let _escrowed = self.try_escrow_ambiguous_execution(
             &opp,
             &report,
@@ -620,8 +648,11 @@ impl WorkerExecutionNode {
             dispatcher_guard,
             risk_inflight_guard,
             portfolio_inflight_guard,
+            perp_slot_guard,
         );
 
+        // 第三步：记录成交结果、归因与持仓状态；若已完全回滚且无残余敞口则主动释放槽位。
+        let was_rolled_back = report.status == ExecutionStatus::RolledBack;
         self.record_executed_opportunity_outcome(
             &opp,
             report,
@@ -632,6 +663,9 @@ impl WorkerExecutionNode {
                 scoped_accounts: scoped_btree,
             },
         );
+        if was_rolled_back {
+            self.sync_release_settled_perp_slots();
+        }
     }
 
     /// Shadow / Paper 模式同源步长精度截断与 `min_qty` / `min_notional_usd` 硬门禁校验（消除 Sim-Live 精度偏差）。
@@ -2540,7 +2574,11 @@ impl WorkerExecutionNode {
         matched_lease: Option<&MatchedLeaseExecContext>,
         is_lifecycle_pos: bool,
         now_ms: i64,
-    ) -> Option<(Option<InflightLegsGuard>, PortfolioInflightReservationGuard)> {
+    ) -> Option<(
+        Option<InflightLegsGuard>,
+        PortfolioInflightReservationGuard,
+        Option<arb_state::portfolio::PerpSlotEntryGuard>,
+    )> {
         let exec_mode = self.config_mgr.get_arc().execution_mode;
         let algo = opp.resolved_algorithm();
         let is_hl_maker = exec_mode == ExecutionMode::Live
@@ -2624,6 +2662,46 @@ impl WorkerExecutionNode {
         }
 
         let scoped_accounts = self.resolve_scoped_accounts_for_opp(live_tag, opp);
+        let perp_slot_guard = if !opp.is_reduce_only_exit() {
+            let perp_legs: Vec<(String, ExchangeId, String)> = opp
+                .legs
+                .iter()
+                .filter(|l| l.instrument == InstrumentType::Perp)
+                .map(|l| {
+                    let acc = scoped_accounts
+                        .get(&l.exchange)
+                        .cloned()
+                        .unwrap_or_else(|| "venue-default".to_string());
+                    (acc, l.exchange, l.symbol.clone())
+                })
+                .collect();
+            if perp_legs.is_empty() {
+                None
+            } else {
+                match self.portfolio.try_acquire_perp_entry_slots(
+                    &perp_legs,
+                    live_tag,
+                    |owner, acc, ex, sym| self.is_instance_holding_perp_exposure(owner, acc, ex, sym),
+                    |acc, ex, sym| self.find_active_perp_exposure_owner(acc, ex, sym),
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(holder) => {
+                        self.record_instance_gate_notice(
+                            live_tag,
+                            "shared_symbol_busy",
+                            format!(
+                                "同账户 {} 当前由策略 {} 持仓/在途占用，本轮信号礼让跳过",
+                                opp.route_key, holder
+                            ),
+                            now_ms,
+                        );
+                        return None;
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let ctx = match matched_lease {
             Some(m) => LeaseRiskValidationContext {
                 instance_id: Some(m.instance_id.as_str()),
@@ -2647,7 +2725,7 @@ impl WorkerExecutionNode {
             ctx,
             now_ms,
         ) {
-            Ok(guards) => Some(guards),
+            Ok((rg, pg)) => Some((rg, pg, perp_slot_guard)),
             Err(reason) => {
                 self.record_risk_rejection_notice(live_tag, &reason, now_ms);
                 warn!(instance = live_tag, route = %opp.route_key, reason = %reason, "信号被原子事前风控门禁拦截");
@@ -2743,6 +2821,7 @@ impl WorkerExecutionNode {
                     self.position_mgr
                         .apply_worker_funding_close(&report, &self.store);
                     self.prune_settled_fenced_account_routing();
+                    self.sync_release_settled_perp_slots();
                 } else {
                     for (&ex, acc) in &entry_ctx.scoped_accounts {
                         for leg in &opp.legs {
@@ -2852,6 +2931,7 @@ impl WorkerExecutionNode {
         self.oms.record_execution_attribution(&report);
         self.outbox.enqueue_execution(report, matched_id.as_deref());
         self.prune_settled_fenced_account_routing();
+        self.sync_release_settled_perp_slots();
     }
 
     /// 汇总单腿方向型量化实盘持仓三屏障自动平仓回报。
@@ -2879,6 +2959,7 @@ impl WorkerExecutionNode {
         self.oms.record_execution_attribution(&report);
         self.outbox.enqueue_execution(report, matched_id.as_deref());
         self.prune_settled_fenced_account_routing();
+        self.sync_release_settled_perp_slots();
     }
 
     pub(super) fn is_in_directional_stop_loss_cooldown(

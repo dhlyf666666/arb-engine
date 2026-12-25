@@ -334,11 +334,24 @@ impl ClusterFleetCoordinator {
         for nid in &online_set {
             load_counts.insert(nid.clone(), 0);
         }
+        let mut active_perp_node_bindings: Vec<(String, Vec<String>, Vec<String>, String)> =
+            Vec::new();
         for lease in assign_guard.values() {
             if lease.enabled {
                 if let Some(ref cur_node) = lease.assigned_node_id {
                     if online_set.contains(cur_node) {
                         *load_counts.entry(cur_node.clone()).or_insert(0) += 1;
+                        if matches!(lease.stage_key.as_str(), "canary_live" | "production_live")
+                            && !lease.account_ids.is_empty()
+                            && !lease.symbols.is_empty()
+                        {
+                            active_perp_node_bindings.push((
+                                lease.instance_id.clone(),
+                                lease.account_ids.clone(),
+                                lease.symbols.clone(),
+                                cur_node.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -624,13 +637,60 @@ impl ClusterFleetCoordinator {
                         *c = c.saturating_sub(1);
                     }
                 }
-                let chosen = self.pick_best_online_node_from_map(
-                    &nodes_map,
-                    entry.placement_policy,
-                    entry.pinned_node_id.as_deref(),
-                    affinity,
-                    &load_counts,
-                );
+                // 多节点集群下，共享同一显式永续 `(account_id, symbol)` 的活跃实盘策略优先亲和至同一在线工作节点，确保运行期动态持仓互斥锁在同一进程内生效。
+                let shared_perp_peer_node = if entry.placement_policy != PlacementPolicy::ManualPin
+                    && inst.archetype.uses_perp()
+                    && matches!(
+                        inst.stage,
+                        crate::rules::InstanceLifecycleStage::CanaryLive
+                            | crate::rules::InstanceLifecycleStage::ProductionLive
+                    )
+                    && !inst.account_ids.is_empty()
+                    && !inst.symbols.is_empty()
+                {
+                    active_perp_node_bindings
+                        .iter()
+                        .find(|(other_id, other_accs, other_syms, _)| {
+                            other_id != &entry.instance_id
+                                && other_accs.iter().any(|aid| inst.account_ids.contains(aid))
+                                && other_syms.iter().any(|sym| {
+                                    inst.symbols
+                                        .iter()
+                                        .any(|s| s.eq_ignore_ascii_case(sym))
+                                })
+                        })
+                        .map(|(_, _, _, nid)| nid.clone())
+                } else {
+                    None
+                };
+                let chosen = shared_perp_peer_node.or_else(|| {
+                    self.pick_best_online_node_from_map(
+                        &nodes_map,
+                        entry.placement_policy,
+                        entry.pinned_node_id.as_deref(),
+                        affinity,
+                        &load_counts,
+                    )
+                });
+                if let Some(ref new_id) = chosen {
+                    if inst.archetype.uses_perp()
+                        && matches!(
+                            inst.stage,
+                            crate::rules::InstanceLifecycleStage::CanaryLive
+                                | crate::rules::InstanceLifecycleStage::ProductionLive
+                        )
+                        && !inst.account_ids.is_empty()
+                        && !inst.symbols.is_empty()
+                    {
+                        active_perp_node_bindings.retain(|(id, _, _, _)| id != &entry.instance_id);
+                        active_perp_node_bindings.push((
+                            entry.instance_id.clone(),
+                            inst.account_ids.clone(),
+                            inst.symbols.clone(),
+                            new_id.clone(),
+                        ));
+                    }
+                }
                 if chosen != prev_node {
                     assignment_mutated = true;
                     let old_lease_epoch = entry.lease_epoch;

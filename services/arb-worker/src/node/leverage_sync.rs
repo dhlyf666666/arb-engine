@@ -425,10 +425,16 @@ impl WorkerExecutionNode {
         } else {
             account_id.trim()
         };
+        let target_lev = self
+            .leased_instances
+            .load()
+            .as_ref()
+            .and_then(|list| list.iter().find(|l| l.instance_id == instance_id))
+            .map(|l| l.target_leverage)
+            .unwrap_or(Decimal::ONE);
         if self
-            .portfolio
-            .claim_perp_contract_exclusivity(eff_acct, exchange, symbol, instance_id)
-            .is_ok()
+            .find_conflicting_perp_leverage_owner(instance_id, eff_acct, exchange, symbol, target_lev)
+            .is_none()
         {
             self.verified_perps
                 .write()

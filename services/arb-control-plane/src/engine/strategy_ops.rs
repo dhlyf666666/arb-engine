@@ -1929,6 +1929,15 @@ impl ArbitrageEngine {
     ) -> Option<((String, String), (String, String))> {
         if let Some(ref notice) = lv.last_gate_notice {
             if now_ms.saturating_sub(notice.updated_at_ms) <= ttl_ms {
+                if notice.code == "shared_symbol_busy" {
+                    return Some((
+                        (notice.message.clone(), notice.message.clone()),
+                        (
+                            "同账户同币对当前由其他共享策略持仓/在途占用；待其平仓归零后本策略自动恢复公平竞争".to_string(),
+                            "Another shared strategy holds the account/symbol slot; resumes competing automatically once flat".to_string(),
+                        ),
+                    ));
+                }
                 return Some((
                     (notice.message.clone(), notice.message.clone()),
                     (
